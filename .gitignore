@@ -20,6 +20,12 @@ __pycache__/
 /.agents/skills/code-audit/
 /.agents/skills/context-init/
 /.agents/skills/continue/
+/.agents/skills/dev-mod-ast/
+/.agents/skills/dev-mod-aw-coding/
+/.agents/skills/dev-mod-aw/
+/.agents/skills/dev-mod-core/
+/.agents/skills/dev-mod-dev/
+/.agents/skills/dev-mod-kdb/
 /.agents/skills/discuss/
 /.agents/skills/how-to-config-yscb/
 /.agents/skills/how-to-yscb/

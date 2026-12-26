@@ -43,7 +43,7 @@ last_updated: "2026-12-26"
 | `aw plan check [plan] [-p <plan>] [--model <M>] [--auto]` *(別名 `verify`)* | `SAFE` | 防偽重驗 `[x]` 步階並貪婪推進前沿門禁 |
 | `aw plan resume [plan] [-p <plan>] [--model <M>]` | `SAFE` | 消費 `PAUSED` `on_resume` 步階或萃取恢復膠囊 |
 | `aw plan search <query> [--dr] [--plan <subpath>] [--limit N]` | `SAFE` | 檢索活躍與封存計畫內容或 `DR-XX` 決策紀錄 |
-| `aw plan archive [plan] [--model <M>]` | `CONDITIONAL` | 驗證母計畫與全體 `sub_XX` 達 `CLOSED` 後搬入 `aw.archived://` |
+| `aw plan archive [plan] [--model <M>]` | `CONDITIONAL` | 驗證母計畫與全體 `sub_XX` 達 `CLOSED` 後按年月搬入 `aw.archived://<YYYY>/<MM>/<plan_rel>` |
 | `aw plan override (--skip [--step <id>] \| --truncate) -m <reason> [-p <plan>] [--model <M>]` | `GATED` | 人工強制標記 `[-]` 或截尾（須當輪授權與理由） |
 | `aw roadmap list` / `aw roadmap promote <topic> [--slug <s>] [-p <plan>] [-s <ref>...] [--model <M>]` | `SAFE` | 列示或實體搬移長期路線圖提案入計畫 |
 | `aw todo add <text> [--tag <t>]` / `list [-a] [--tag <t>]` / `promote <ids...> [--slug <s>] [-p <plan>] [--model <M>]` | `SAFE` | 單調 `TODO-XX` 待辦追加、查詢與晉升 |

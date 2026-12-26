@@ -796,12 +796,13 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_temp_res.verdict, "FAIL")
             self.assertTrue(any(i.category == "TEMP_GOAL_RESIDUAL" for i in c_temp_res.issues))
 
-            # Remove temporary goal marker -> Approved PASS
-            agents_entry.write_text(orig_agents, encoding="utf-8")
+            # Remove temporary goal anchor (prose mentioning the marker name alone must NOT false-trigger) -> Approved PASS
+            agents_entry.write_text(orig_agents + "\n| Note about `YSCB_TEMP_LOOP_GOAL` guard |\n", encoding="utf-8")
             c_rev_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_rev_ok.verdict, "PASS")
             self.assertEqual(c_rev_ok.passed_steps, ("code.perf-review",))
             self.assertIsNone(c_rev_ok.frontier_step)
+            agents_entry.write_text(orig_agents, encoding="utf-8")
 
     @e2e_test
     @test_timeout(120000)

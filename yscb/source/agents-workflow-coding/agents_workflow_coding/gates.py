@@ -67,6 +67,7 @@ _PERF_NONZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _PERF_TEMP_GOAL_MARKER: Final[str] = "YSCB_TEMP_LOOP_GOAL"
+_PERF_TEMP_GOAL_ANCHOR_RE: Final[re.Pattern[str]] = re.compile(r"<!--\s*===\s*YSCB_TEMP_LOOP_GOAL\b")
 _PERF_HOST_ENTRY_CANDIDATES: Final[tuple[str, ...]] = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 _SPLIT_TEMPLATES: Final[dict[int, str]] = {
     1: "P01_requirements_spec.tmpl.md",
@@ -1245,7 +1246,7 @@ def _find_residual_temp_loop_goal_files(ctx: TaskContext) -> tuple[str, ...]:
             text = ctx.vfs.read_text(uri)
         except (YscbError, OSError):
             continue
-        if _PERF_TEMP_GOAL_MARKER in text:
+        if _PERF_TEMP_GOAL_ANCHOR_RE.search(text) is not None:
             hits.append(filename)
     return tuple(hits)
 

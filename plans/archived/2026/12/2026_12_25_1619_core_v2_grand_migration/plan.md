@@ -16,11 +16,18 @@
 - [x] `aw.sub-plan@docs_governance_unification#07` — [sub_07_docs_governance_unification/](./sub_07_docs_governance_unification/plan.md)
 - [x] `aw.sub-plan@docs_overhaul_and_dev_manuals#08` — [sub_08_docs_overhaul_and_dev_manuals/](./sub_08_docs_overhaul_and_dev_manuals/plan.md)
 - [x] `aw.close#02`
+- [x] `aw.sub-plan@archive_path_and_gate_fixes#09` — [sub_09_archive_path_and_gate_fixes/](./sub_09_archive_path_and_gate_fixes/plan.md)
+- [x] `aw.close#03`
 
 ## 2. Changelog
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-26 13:17 | ARCHIVE | Unknown | 結案封存至 project://plans/archived/2026/12/2026_12_25_1619_core_v2_grand_migration |
+| 2026-12-26 13:16 | PASS aw.close#03 | Unknown | 完成計畫結案守門 |
+| 2026-12-26 13:16 | PLAN_ADD | Unknown | 追加步階：aw.close#03 |
+| 2026-12-26 13:16 | PASS aw.sub-plan@archive_path_and_gate_fixes#09 | Unknown | 子計畫 sub_09_archive_path_and_gate_fixes 已結案 |
+| 2026-12-26 13:03 | PLAN_ADD | Unknown | 追加步階：aw.sub-plan@archive_path_and_gate_fixes#09 |
 | 2026-12-26 12:53 | PASS aw.close#02 | Unknown | 完成計畫結案守門 |
 | 2026-12-26 12:53 | PLAN_ADD | Unknown | 追加步階：aw.close#02 |
 | 2026-12-26 12:53 | PASS aw.sub-plan@docs_overhaul_and_dev_manuals#08 | Unknown | 子計畫 sub_08_docs_overhaul_and_dev_manuals 已結案 |

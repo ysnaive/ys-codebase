@@ -77,7 +77,7 @@ last_updated: "2026-12-26"
 | **`gate_iterate_dev`** | `revision_log.md` §1 含 $\ge 1$ 節非空 `### [REV-XX]`，且 §2 結束確認已勾選。 | 空欄位 $\to$ `FAIL [EMPTY_FIELD]`；§2 未勾選 $\to$ `IN_PROGRESS [WAITING_APPROVAL]`。 |
 | **`gate_perf_preflight`** | `testing="on"`、§1 全勾且 $\ge 3$ 項自檢、§3 勾選 $\ge 1$ 項停機條件、§4 勾選 `[授權啟動]`。 | `testing="off"` $\to$ `FAIL [TESTING_DISABLED]`；未簽核 $\to$ `WAITING_APPROVAL`；勾中止 $\to$ `FAIL [PREFLIGHT_ABORTED]`。 |
 | **`gate_perf_run`** | 雙檔 `experiment_log.md` + `deferred_audit.md` 均存在、§0 基線非空、§1 具實證列、§3 已填停機原因。 | 缺任一檔 $\to$ `FAIL [COMPANION]`；§3 仍空／Pending $\to$ `IN_PROGRESS`。 |
-| **`gate_perf_review`** | 宿主入口檔零殘留 `YSCB_TEMP_LOOP_GOAL`、§1 最終全量回歸全綠（正確區分 `0 failed` 與非零失敗）、§2 量化成果非空、§4 勾選 `[驗收通過]`。 | 殘留暫態錨點 $\to$ `FAIL [TEMP_GOAL_RESIDUAL]`；未簽核 $\to$ `WAITING_APPROVAL`；勾退回 $\to$ `FAIL [REVIEW_REJECTED]`。 |
+| **`gate_perf_review`** | 宿主入口檔零殘留 `<!-- === YSCB_TEMP_LOOP_GOAL` 暫態註解錨點（一般說明提及詞彙不誤報）、§1 最終全量回歸全綠（正確區分 `0 failed` 與非零失敗）、§2 量化成果非空、§4 勾選 `[驗收通過]`。 | 殘留暫態錨點 $\to$ `FAIL [TEMP_GOAL_RESIDUAL]`；未簽核 $\to$ `WAITING_APPROVAL`；勾退回 $\to$ `FAIL [REVIEW_REJECTED]`。 |
 
 ## 6. 7 類 `coding.*` 文檔分類與 `coding.missing_spec` 規則
 

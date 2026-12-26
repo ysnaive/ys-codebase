@@ -341,6 +341,76 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         query_markdown_regions_chunked(fake_ctx, (MarkdownRegionItem("doc1.md", md_a),))  # type: ignore[arg-type]
         self.assertEqual(len(calls), 3)
 
+    def test_archive_ym_bucket_and_atomic_rollback_on_source_delete_failure(self) -> None:
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri, YscbError
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.plan_engine import (
+            PlanArchiveInput,
+            _resolve_archive_ym,
+            _run_plan_archive_scoped,
+        )
+
+        self.assertEqual(_resolve_archive_ym("2026_12_25_1619_demo"), ("2026", "12"))
+        y_fb, m_fb = _resolve_archive_ym("custom_non_date_plan")
+        self.assertTrue(len(y_fb) == 4 and y_fb.isdigit() and len(m_fb) == 2 and m_fb.isdigit())
+
+        top_rel = "2026_12_25_1619_demo"
+        top_u = SemanticUri.parse(f"project://plans/{top_rel}")
+        dst_u = SemanticUri.parse(f"project://plans/archived/2026/12/{top_rel}")
+        orig_ld = object()
+        archived_ld = object()
+        written_ledgers: list[object] = []
+        deleted_readonly: list[str] = []
+        existing: set[str] = {str(top_u)}
+
+        class _FakeVfs:
+            def exists(self, u: SemanticUri) -> bool:
+                return str(u) in existing
+
+            def mkdir(self, u: SemanticUri, parents: bool = False) -> None:
+                _ = parents
+                existing.add(str(u))
+
+            def iter_entries(self, _u: SemanticUri, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                _ = recursive
+                return ()
+
+            def delete(self, u: SemanticUri, recursive: bool = False) -> None:
+                _ = (u, recursive)
+                raise YscbError(ErrorCode.READONLY_VIOLATION, "readonly file in source")
+
+            def delete_through_readonly(self, u: SemanticUri, recursive: bool = False) -> None:
+                _ = recursive
+                deleted_readonly.append(str(u))
+                existing.discard(str(u))
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+            caller_env: dict[str, str] = {}
+
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+        def _fake_copy(_ctx: object, _src: SemanticUri, dst: SemanticUri) -> None:
+            existing.add(str(dst))
+
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
+            patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=(top_rel, top_u)),
+            patch("agents_workflow.plan_engine._verify_plan_ready_for_archive", return_value=None),
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=orig_ld),
+            patch("agents_workflow.plan_engine._prepend_audit", return_value=archived_ld),
+            patch("agents_workflow.plan_engine._write_plan_ledger", side_effect=lambda _c, _u, ld: written_ledgers.append(ld)),
+            patch("agents_workflow.plan_engine._archive_copy_through_readonly", side_effect=_fake_copy),
+        ):
+            with self.assertRaises(YscbError) as cm:
+                _run_plan_archive_scoped(_FakeCtx(), PlanArchiveInput(selector=top_rel))  # type: ignore[arg-type]
+        self.assertEqual(cm.exception.detail.code, ErrorCode.READONLY_VIOLATION)
+        self.assertEqual(deleted_readonly, [str(dst_u)])
+        self.assertEqual(len(written_ledgers), 2)
+        self.assertEqual(written_ledgers[-1], orig_ld)
+
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
@@ -508,7 +578,9 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertTrue(arc.cleared_active)
             self.assertIsNone(assert_outcome_ok(self, cli.call(st_ref, Empty())).recent_closed)
             self.assertEqual(assert_outcome_ok(self, cli.call(cur_ref, Empty())).active_plan, "none")
-            arch_dir = self.sandbox.project_dir / "plans" / "archived" / plan_rel
+            arch_yyyy, arch_mm = plan_rel.split("_", 2)[:2]
+            self.assertIn(f"/{arch_yyyy}/{arch_mm}/{plan_rel}", arc.archived_uri)
+            arch_dir = self.sandbox.project_dir / "plans" / "archived" / arch_yyyy / arch_mm / plan_rel
             self.assertTrue((arch_dir / "plan.md").is_file())
             self.assertFalse((arch_dir / "handoff.md").exists())
             self.assertIn("ARCHIVE", (arch_dir / "plan.md").read_text(encoding="utf-8"))

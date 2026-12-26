@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 import re
 from typing import Final, Literal, Optional
 
@@ -1380,6 +1381,18 @@ def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutp
         return _run_plan_archive_scoped(ctx, req)
 
 
+_ARCHIVE_DATE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{4})_(\d{2})_")
+
+
+def _resolve_archive_ym(plan_rel: str) -> tuple[str, str]:
+    """Derive (YYYY, MM) archive bucket from plan directory prefix or current local date."""
+    m = _ARCHIVE_DATE_PREFIX_RE.match(plan_rel)
+    if m is not None:
+        return (m.group(1), m.group(2))
+    now = datetime.now()
+    return (f"{now.year:04d}", f"{now.month:02d}")
+
+
 def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
     aw_cfg = ctx.load_config(AwConfig)
     step_specs, _workflows, _wires = _load_workflow_registries(ctx)
@@ -1396,7 +1409,8 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
     arch_root = aw_cfg.paths.archived
     if not ctx.vfs.exists(arch_root):
         ctx.vfs.mkdir(arch_root, parents=True)
-    dst_u = arch_root.join(top_rel)
+    arch_yyyy, arch_mm = _resolve_archive_ym(top_rel)
+    dst_u = arch_root.join(arch_yyyy, arch_mm, top_rel)
     if ctx.vfs.exists(dst_u):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Archive destination '{dst_u}' already exists.")
 
@@ -1412,11 +1426,13 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
 
     try:
         _archive_copy_through_readonly(ctx, top_u, dst_u)
+        ctx.vfs.delete(top_u, recursive=True)
     except Exception:
         if ctx.vfs.exists(dst_u):
             ctx.vfs.delete_through_readonly(dst_u, recursive=True)
+        if ctx.vfs.exists(top_u):
+            _write_plan_ledger(ctx, top_u, top_ld)
         raise
-    ctx.vfs.delete(top_u, recursive=True)
 
     cur_active = read_active_plan_rel(ctx)
     cleared = False
