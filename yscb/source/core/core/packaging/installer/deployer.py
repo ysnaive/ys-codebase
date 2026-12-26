@@ -8,10 +8,12 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+import py_compile
 import shutil
 import stat
 import threading
 from typing import Final, Mapping, Optional
+import warnings
 import zipfile
 import zlib
 
@@ -644,6 +646,42 @@ def _inplace_atomic_sync_directory(
             ins_robust_rmtree(backup_raw)
 
 
+def _precompile_staged_bytecode(source_root_raw: str, final_root_raw: str) -> None:
+    """入stage/dst->靜默預編雙階pyc->回None"""
+    if not os.path.isdir(source_root_raw) or is_symlink_or_reparse(source_root_raw):
+        return
+    stack: list[str] = [source_root_raw]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for ent in entries:
+                ent_path = ent.path
+                if ent.name == "__pycache__" or ent.is_symlink() or is_symlink_or_reparse(ent_path):
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        stack.append(ent_path)
+                    elif ent.name.endswith(".py") and ent.is_file(follow_symlinks=False):
+                        rel_py = os.path.relpath(ent_path, source_root_raw)
+                        final_py = os.path.join(final_root_raw, rel_py)
+                        for opt_lvl in (0, 1):
+                            py_compile.compile(
+                                ent_path,
+                                dfile=final_py,
+                                doraise=False,
+                                optimize=opt_lvl,
+                                quiet=2,
+                            )
+                except OSError:
+                    continue
+
+
 def _replace_directory_with_exdev_fallback(
     src_raw: str,
     dst_raw: str,
@@ -701,6 +739,7 @@ def _atomic_swap_staged_module_dir(
             except OSError as rename_err:
                 if _is_handle_locked_directory_rename(rename_err, parent_raw, target_raw, seq):
                     _inplace_atomic_sync_directory(staging_raw, target_raw, parent_raw, mod_name, seq)
+                    _precompile_staged_bytecode(target_raw, target_raw)
                     swap_ok = True
                     return
                 raise
@@ -934,6 +973,7 @@ class AtomicPackageDeployer:
             _strip_staging_templates_and_verify(staging_hp)
 
             target_hp = resolve_contained_subpath(self._modules_root, module_id.value)
+            _precompile_staged_bytecode(str(staging_hp), str(target_hp))
             _atomic_swap_staged_module_dir(
                 staging_hp,
                 target_hp,

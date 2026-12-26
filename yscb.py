@@ -1135,6 +1135,44 @@ def _persist_verified_core_mirror(
     _atomic_write_json(mirror_core_dir / "index.json", {"module_id": "core", "versions": sorted_vers, "releases": merged_rels})
 
 
+def _precompile_dir_bytecode(staging_dir: Path, final_dir: Path) -> None:
+    """入暫存與目標目錄->靜默預編雙階pyc供-B子程序快取命中->回None"""
+    import py_compile
+    import warnings
+
+    staging_raw = str(staging_dir)
+    final_raw = str(final_dir)
+    stack: list[str] = [staging_raw]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for ent in entries:
+                if ent.name == "__pycache__" or ent.is_symlink() or _is_reparse_or_symlink(Path(ent.path)):
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        stack.append(ent.path)
+                    elif ent.name.endswith(".py") and ent.is_file(follow_symlinks=False):
+                        rel_py = os.path.relpath(ent.path, staging_raw)
+                        final_py = os.path.join(final_raw, rel_py)
+                        for opt_lvl in (0, 1):
+                            py_compile.compile(
+                                ent.path,
+                                dfile=final_py,
+                                doraise=False,
+                                optimize=opt_lvl,
+                                quiet=2,
+                            )
+                except OSError:
+                    continue
+
+
 def _deploy_core_from_provider(
     host_dir: Path,
     yscb_root: Path,
@@ -1205,6 +1243,7 @@ def _deploy_core_from_provider(
         if not _is_installed_core_healthy(staging_dir, selected_ver):
             raise _BootstrapNonFallbackError(f"Extracted core archive failed health or version check for {selected_ver}.")
         _deploy_configurable_templates(staging_dir, yscb_root)
+        _precompile_dir_bytecode(staging_dir, target_dir)
 
         mirror_root = yscb_root / ".mirror"
         is_same_mirror = (

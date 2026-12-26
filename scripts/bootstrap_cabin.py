@@ -14,11 +14,13 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import py_compile
 import shutil
 import stat
 import subprocess
 import sys
 from typing import Final, Optional, Sequence
+import warnings
 import zipfile
 
 _BOOTSTRAP_MODULES: Final[tuple[str, ...]] = ("core", "dev")
@@ -185,10 +187,46 @@ def _seed_module_from_source(src_dir: Path, dst_dir: Path) -> None:
 
     try:
         shutil.copytree(src_dir, staging, ignore=_ignore)
+        _precompile_dir_bytecode(staging, dst_dir)
         _swap_dir_atomically(staging, dst_dir)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+
+
+def _precompile_dir_bytecode(staging_dir: Path, final_dir: Path) -> None:
+    """Quietly precompile both opt=0 and opt=1 `.pyc` files so `-B` children hit bytecode."""
+    staging_raw = str(staging_dir)
+    final_raw = str(final_dir)
+    stack: list[str] = [staging_raw]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        while stack:
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for ent in entries:
+                if ent.name == "__pycache__" or ent.is_symlink():
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        stack.append(ent.path)
+                    elif ent.name.endswith(".py") and ent.is_file(follow_symlinks=False):
+                        rel_py = os.path.relpath(ent.path, staging_raw)
+                        final_py = os.path.join(final_raw, rel_py)
+                        for opt_lvl in (0, 1):
+                            py_compile.compile(
+                                ent.path,
+                                dfile=final_py,
+                                doraise=False,
+                                optimize=opt_lvl,
+                                quiet=2,
+                            )
+                except OSError:
+                    continue
 
 
 def _extract_build_zip_atomically(zip_path: Path, dst_dir: Path) -> None:
@@ -222,6 +260,7 @@ def _extract_build_zip_atomically(zip_path: Path, dst_dir: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src_f, target.open("wb") as out_f:
                     shutil.copyfileobj(src_f, out_f)
+        _precompile_dir_bytecode(staging, dst_dir)
         _swap_dir_atomically(staging, dst_dir)
     finally:
         if staging.exists():

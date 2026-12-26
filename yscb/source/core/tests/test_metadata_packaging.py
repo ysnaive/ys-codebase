@@ -6735,6 +6735,9 @@ class TestMetadataPackaging(LogicalTestFixture):
     def test_snapshot_sole_prev_copy_and_tx_local_fallback(self) -> None:
         _verify_snapshot_sole_prev_copy_and_tx_local_fallback(self.temp_dir)
 
+    def test_deployer_precompiles_dual_opt_bytecode_quietly(self) -> None:
+        _verify_deployer_precompiles_dual_opt_bytecode_quietly(self.temp_dir)
+
     @e2e_test
     @test_timeout(60_000)
     def test_update_checker_versioning_and_restore_installed_at(self) -> None:
@@ -7151,3 +7154,53 @@ def _verify_task04_secret_only_redaction_schema_defaults_and_os_locale(base_root
     with mock.patch.dict(os.environ, {**clean_loc_env, "LC_ALL": "zh_TW.UTF-8"}, clear=False):
         check(parse_locale_chain_tokens(None, store) == ("ko", "en"))
         check(parse_locale_chain_tokens("de", store) == ("de", "en"))
+
+
+def _verify_deployer_precompiles_dual_opt_bytecode_quietly(tmp_path: Path) -> None:
+    """W9-P1: materialize_module quietly precompiles opt=0 and opt=1 .pyc with final co_filename."""
+    import contextlib
+    import importlib.util
+    import marshal
+
+    ws = tmp_path / "precompile_ws"
+    yscb_root_path = ws / "yscb"
+    (yscb_root_path / ".modules").mkdir(parents=True, exist_ok=True)
+    host_dir = HostPath(ws)
+    yscb_root = HostPath(yscb_root_path)
+    store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+    vfs = VfsHub(
+        UriMountTable(build_standard_mount_rules(host_dir, yscb_root, project_root=host_dir))
+    ).for_kernel()
+    deployer = AtomicPackageDeployer(yscb_root=yscb_root, config_store=store, vfs=vfs)
+
+    pkg_zip = tmp_path / "premod.zip"
+    with zipfile.ZipFile(pkg_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "id": "premod",
+                    "version": "1.0.0.0",
+                    "description": "Precompile verification module",
+                }
+            ),
+        )
+        zf.writestr("module_entry.py", "VALUE = 42\n")
+        zf.writestr("assets/broken_sample.py", "def broken(:\n")
+
+    stderr_buf = io.StringIO()
+    with contextlib.redirect_stderr(stderr_buf):
+        deployer.materialize_module(ModuleId("premod"), HostPath(pkg_zip))
+
+    check(stderr_buf.getvalue() == "", f"Precompile must stay quiet on broken .py asset, got: {stderr_buf.getvalue()!r}")
+    installed_py = yscb_root_path / ".modules" / "premod" / "module_entry.py"
+    check(installed_py.is_file(), "Installed module_entry.py missing")
+    for opt_arg in ("", 1):
+        pyc_path = Path(importlib.util.cache_from_source(str(installed_py), optimization=opt_arg))
+        check(pyc_path.is_file(), f"Missing precompiled bytecode for optimization={opt_arg!r}: {pyc_path}")
+        code_obj = marshal.loads(pyc_path.read_bytes()[16:])
+        check(
+            code_obj.co_filename == str(installed_py),
+            f"Precompiled co_filename must point to final path, got {code_obj.co_filename!r}",
+        )
