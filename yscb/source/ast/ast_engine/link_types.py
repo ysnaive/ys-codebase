@@ -4,9 +4,27 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Optional
 
 from .models import EdgeKind, ImportSpec, RelationEdge, ResolutionStatus, Span
+
+
+def normalize_rel_ref_path(source_file: str, raw_path: str) -> str:
+    """Resolve a relative or slash-prefixed POSIX reference path against source_file's directory."""
+    src_dir = PurePosixPath(source_file).parent
+    raw = raw_path.strip()
+    cand_base = str((src_dir / raw).as_posix()) if (raw.startswith(".") or not raw.startswith("/")) else raw.lstrip("/")
+    norm_parts: list[str] = []
+    for seg in cand_base.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if norm_parts:
+                norm_parts.pop()
+            continue
+        norm_parts.append(seg)
+    return "/".join(norm_parts)
 
 
 @dataclass(frozen=True, slots=True)

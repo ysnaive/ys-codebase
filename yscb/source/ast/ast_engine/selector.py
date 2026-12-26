@@ -56,28 +56,11 @@ def row_to_symbol_node(row: Sequence[object]) -> SymbolNode:
     )
 
 
+from yscb.ast.sdk import _split_selector_params
+
+
 def split_top_level_params(inner: str) -> list[str]:
-    parts: list[str] = []
-    depth = 0
-    buf: list[str] = []
-    for ch in inner:
-        if ch in "([{<":
-            depth += 1
-            buf.append(ch)
-        elif ch in ")]}>":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-        elif ch == "," and depth == 0:
-            seg = "".join(buf).strip()
-            if seg:
-                parts.append(seg)
-            buf = []
-        else:
-            buf.append(ch)
-    tail = "".join(buf).strip()
-    if tail:
-        parts.append(tail)
-    return parts
+    return list(_split_selector_params(inner))
 
 
 def _extract_param_segments(signature: str) -> list[str]:
@@ -229,9 +212,14 @@ def _fetch_candidate_rows(
             if file_exact:
                 rows = list(file_exact)
             else:
+                suffix = f"/{norm_fp}"
+                suf_len = len(suffix)
                 file_suffix = reader.query_all(
-                    base_sql + "s.kind = 'file' AND s.file_path GLOB ?" + space_clause + " ORDER BY s.file_path",
-                    (f"*/{norm_fp}", *sp_only_params),
+                    base_sql
+                    + "s.kind = 'file' AND length(s.file_path) >= ? AND substr(s.file_path, -?) = ?"
+                    + space_clause
+                    + " ORDER BY s.file_path",
+                    (suf_len, suf_len, suffix, *sp_only_params),
                 )
                 rows = list(file_suffix)
 

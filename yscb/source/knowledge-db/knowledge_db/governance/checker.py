@@ -1197,17 +1197,27 @@ def _prewarm_phase1_resolve_fast_path(
 
     if needed_files:
         _batch_query_file_symbols(ctx, needed_files, file_sym_cache)
-    if needed_types:
-        _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
-        ancestor_files = [
-            _strip_leading_dot_slash(t_node.file_path)
-            for chain in ancestor_cache.values()
-            for t_node in chain
-            if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
-        ]
-        if ancestor_files:
-            _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
+    _prewarm_ancestor_file_symbols(ctx, needed_types, file_sym_cache, ancestor_cache)
     return (doc_own_types, frozenset(direct_hits), {})
+
+
+def _prewarm_ancestor_file_symbols(
+    ctx: TaskContext,
+    needed_types: Sequence[SymbolNode],
+    file_sym_cache: dict[str, tuple[SymbolNode, ...]],
+    ancestor_cache: dict[str, tuple[SymbolNode, ...]],
+) -> None:
+    if not needed_types:
+        return
+    _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
+    ancestor_files = [
+        _strip_leading_dot_slash(t_node.file_path)
+        for chain in ancestor_cache.values()
+        for t_node in chain
+        if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
+    ]
+    if ancestor_files:
+        _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
 
 
 def _prewarm_docs_ast_caches(
@@ -1417,16 +1427,7 @@ def _prewarm_docs_ast_caches(
                 seen_type_ids.add(t_node.id)
                 needed_types.append(t_node)
 
-    if needed_types:
-        _batch_traverse_ancestors(ctx, needed_types, ancestor_cache)
-        ancestor_files = [
-            _strip_leading_dot_slash(t_node.file_path)
-            for chain in ancestor_cache.values()
-            for t_node in chain
-            if t_node.file_path and _strip_leading_dot_slash(t_node.file_path) not in file_sym_cache
-        ]
-        if ancestor_files:
-            _batch_query_file_symbols(ctx, ancestor_files, file_sym_cache)
+    _prewarm_ancestor_file_symbols(ctx, needed_types, file_sym_cache, ancestor_cache)
     return (doc_own_types, frozenset(), {})
 
 

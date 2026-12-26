@@ -924,29 +924,124 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         self.assertEqual(by_expr["Child.raw.run"].resolution_status, ResolutionStatus.UNRESOLVED)
         self.assertIsNone(by_expr["Child.raw.run"].target_id)
 
+    def test_w8_barrel_imports_parity_tsx_region_cache_and_bracket_selector(self) -> None:
+        """Verify W8-BUG-01 (barrel IMPORTS parity), W8-BUG-02 (.ts/.tsx cache isolation), and W8-BUG-03 (case-sensitive literal suffix)."""
+        from ast_engine.l0_service import L0Service
+        from ast_engine.linker import run_body_only_link
+        from ast_engine.selector import resolve_selectors
 
-def _configure_test_ast_space(yscb_root: Path) -> None:
-    import json as _json
-    core_cfg = yscb_root / "config" / "core" / "contribute.json"
-    ast_cfg = yscb_root / "config" / "ast" / "contribute.json"
-    core_cfg.parent.mkdir(parents=True, exist_ok=True)
-    ast_cfg.parent.mkdir(parents=True, exist_ok=True)
-    core_cfg.write_text(
-        _json.dumps(
-            {
-                "spaces": {
-                    "source": {
-                        "entries": ["project://"],
-                        "include": ["*"],
-                        "exclude": [".git", "__pycache__", ".venv", ".agents", ".vscode"],
-                        "watch": True,
-                    }
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(
+                        name="Python",
+                        extensions=(".py",),
+                        barrel_filenames=("__init__.py",),
+                        grammar="tree_sitter_python",
+                    ),
+                    "typescript": LanguageSpec(
+                        name="TypeScript",
+                        extensions=(".ts", ".tsx"),
+                        grammar="tree_sitter_typescript:language_typescript",
+                        grammar_by_extension={".tsx": "tree_sitter_typescript:language_tsx"},
+                        region_query_files=("module://ast/ts.regions.scm",),
+                    ),
                 }
-            }
-        ),
-        encoding="utf-8",
-    )
-    ast_cfg.write_text(_json.dumps({"spaces": ["project/source"]}), encoding="utf-8")
+            )
+        )
+        sp = Span(0, 10, 1, 0, 1, 10)
+        impl_rec = LinkFileRecord(
+            "pkg/impl.py", "/source", "python", True, False, "hi", ("ping",), (),
+            (LinkSymbolHeader("pkg/impl.py::ping", "pkg/impl.py", None, "ping", "ping", (), "function", "python", True, "public", True, False, sp),),
+            (),
+        )
+        barrel_rec = LinkFileRecord(
+            "pkg/__init__.py", "/source", "python", True, True, "hb", ("ping",),
+            (ImportSpec(target_expr=".impl:ping", local_alias="ping", span=sp, relative_level=1, flags=("reexport",)),),
+            (), (),
+        )
+        app_rec = LinkFileRecord(
+            "app.py", "/source", "python", True, False, "ha", (),
+            (ImportSpec(target_expr="pkg:ping", local_alias="ping", span=sp),),
+            (), (),
+        )
+        files = {"pkg/impl.py": impl_rec, "pkg/__init__.py": barrel_rec, "app.py": app_rec}
+        full_out = run_full_4pass_link(files, reg)
+        full_imp = [e for e in full_out.edges_by_file["app.py"] if e.edge_kind == EdgeKind.IMPORTS]
+        self.assertEqual(len(full_imp), 1)
+        self.assertEqual(full_imp[0].resolution_status, ResolutionStatus.RESOLVED)
+        binds_by_f: dict[str, dict[str, object]] = {}
+        for b in full_out.import_bindings:
+            binds_by_f.setdefault(b.source_file, {})[b.local_alias] = b
+        body_out = run_body_only_link(frozenset({"app.py"}), files, binds_by_f, reg)  # type: ignore[arg-type]
+        body_imp = [e for e in body_out["app.py"] if e.edge_kind == EdgeKind.IMPORTS]
+        self.assertEqual(body_imp[0].resolution_status, full_imp[0].resolution_status)
+
+        # W8-BUG-02: identical content in .ts vs .tsx must not share L0Service._region_cache
+        tsx_src = 'const el = <div>"hello" /* not comment */</div>;\n'
+
+        class _RegVfs:
+            def read_text(self, _u: str) -> str:
+                return "(comment) @region.comment\n(string) @region.string_literal\n"
+
+        class _RegCtx:
+            vfs = _RegVfs()
+
+        l0 = L0Service(reg)
+        q_out = l0.query_regions(
+            _RegCtx(),  # type: ignore[arg-type]
+            ast_sdk.QueryRegionsInput(
+                items=(
+                    ast_sdk.FileParseItem(target="a.ts", inline_content=tsx_src, language="typescript"),
+                    ast_sdk.FileParseItem(target="a.tsx", inline_content=tsx_src, language="typescript"),
+                ),
+                kinds=("string_literal", "comment"),
+            ),
+            ast_sdk.AstConfig(),
+        )
+        self.assertEqual(len(q_out.results), 2)
+        self.assertTrue(len(q_out.results[0].regions) > 0)
+        self.assertEqual(q_out.results[1].regions, ())
+
+        # W8-BUG-03: bare file-path suffix must treat [...] literally and remain ASCII case-sensitive
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, '/source', 'typescript', 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)",
+                [("app/users/[id]/page.tsx",), ("app/users/i/page.tsx",), ("src/Foo.py",)],
+            )
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, NULL, ?, '__file__', '[]', 'file', 'typescript', 1, 'public', 0, 0, 0, 10, 1, 0, 1, 10, 1, '', '', NULL)",
+                [
+                    ("app/users/[id]/page.tsx::__file__", "app/users/[id]/page.tsx", "page.tsx"),
+                    ("app/users/i/page.tsx::__file__", "app/users/i/page.tsx", "page.tsx"),
+                    ("src/Foo.py::__file__", "src/Foo.py", "Foo.py"),
+                ],
+            )
+            conn.commit()
+
+            class _MemRd:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+            res_bracket = resolve_selectors(_MemRd(), ("[id]/page.tsx",))  # type: ignore[arg-type]
+            self.assertEqual(res_bracket[0].status, ResolutionStatus.RESOLVED)
+            self.assertEqual([t.id for t in res_bracket[0].targets], ["app/users/[id]/page.tsx::__file__"])
+            res_case = resolve_selectors(_MemRd(), ("foo.py",))  # type: ignore[arg-type]
+            self.assertEqual(res_case[0].status, ResolutionStatus.NOT_FOUND)
+        finally:
+            conn.close()
+
+
+from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 
 
 class TestL1SyncAndS06Healing(WorkspaceTestFixture):

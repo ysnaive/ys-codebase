@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from pathlib import PurePosixPath
 from typing import Optional
 
 from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskContext, TaskRef, YscbError
@@ -112,7 +113,7 @@ class L0Service:
     def __init__(self, registry: GrammarRegistry) -> None:
         self._registry = registry
         self._query_cache: dict[str, str] = {}
-        self._region_cache: dict[tuple[str, str, tuple[str, ...]], tuple[SyntaxRegion, ...]] = {}
+        self._region_cache: dict[tuple[str, str, str, tuple[str, ...]], tuple[SyntaxRegion, ...]] = {}
 
     def _make_query_loader(self, ctx: TaskContext) -> Callable[[str], str]:
         cache = self._query_cache
@@ -400,7 +401,8 @@ class L0Service:
                     )
                 )
                 continue
-            cache_key = (lang.lang_id, content_hash, req.kinds)
+            grammar_ref = lang.grammar_ref_for_extension(PurePosixPath(norm_path).suffix)
+            cache_key = (lang.lang_id, grammar_ref, content_hash, req.kinds)
             cached_regs = self._region_cache.get(cache_key)
             if cached_regs is not None:
                 results.append(

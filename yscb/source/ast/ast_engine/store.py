@@ -21,6 +21,7 @@ from .link_types import (
     LinkRawEdge,
     LinkSymbolHeader,
     ResolvedEdgeRow,
+    normalize_rel_ref_path,
 )
 from .models import (
     CallableDetail,
@@ -439,22 +440,6 @@ def _strip_generics_for_lookup(expr: str) -> str:
         elif depth == 0:
             out.append(ch)
     return "".join(out)
-
-
-def _normalize_rel_ref_path(source_file: str, raw_path: str) -> str:
-    src_dir = PurePosixPath(source_file).parent
-    raw = raw_path.strip()
-    cand_base = str((src_dir / raw).as_posix()) if (raw.startswith(".") or not raw.startswith("/")) else raw.lstrip("/")
-    norm_parts: list[str] = []
-    for seg in cand_base.split("/"):
-        if seg in ("", "."):
-            continue
-        if seg == "..":
-            if norm_parts:
-                norm_parts.pop()
-            continue
-        norm_parts.append(seg)
-    return "/".join(norm_parts)
 
 
 _LINK_SYM_COLS: Final[str] = (
@@ -1210,7 +1195,7 @@ class AstStore:
                 if e.kind == EdgeKind.REFERENCES and ("/" in raw_e or "#" in raw_e):
                     p_part, anchor = raw_e.split("#", 1) if "#" in raw_e else (raw_e, "")
                     if p_part and "://" not in p_part:
-                        norm_ref = _normalize_rel_ref_path(fp, p_part)
+                        norm_ref = normalize_rel_ref_path(fp, p_part)
                         raw_ref = p_part.lstrip("/")
                         ref_files.add(norm_ref)
                         ref_files.add(raw_ref)

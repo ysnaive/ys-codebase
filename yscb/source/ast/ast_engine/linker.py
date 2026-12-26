@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Optional
 
@@ -18,6 +18,7 @@ from .link_types import (
     LinkSymbolHeader,
     ResolvedEdgeRow,
     LinkOutcome,
+    normalize_rel_ref_path,
 )
 from .models import EdgeKind, ResolutionStatus, Span
 
@@ -313,18 +314,7 @@ def _resolve_module_file(
     result: Optional[str] = None
     # Relative path (JS/TS ./ ../ or C/C++ header relative)
     if is_rel_or_slash:
-        src_dir = PurePosixPath(source_file).parent
-        cand_base = str((src_dir / raw).as_posix()) if (raw.startswith(".") or not raw.startswith("/")) else raw.lstrip("/")
-        norm_parts: list[str] = []
-        for seg in cand_base.split("/"):
-            if seg in ("", "."):
-                continue
-            if seg == "..":
-                if norm_parts:
-                    norm_parts.pop()
-                continue
-            norm_parts.append(seg)
-        norm = "/".join(norm_parts)
+        norm = normalize_rel_ref_path(source_file, raw)
         if norm in idx.file_set:
             result = norm
         else:
@@ -404,6 +394,7 @@ def _pass2_imports(
     exts = tuple(sorted(registry.indexed_extensions()))
     barrels = tuple(sorted(registry.all_barrel_filenames()))
     bindings_by_file: dict[str, dict[str, ImportBindingRow]] = {}
+    import_edge_idx: dict[tuple[str, str], int] = {}
     resolve_cache: dict[tuple[str, str, int], Optional[str]] = {}
 
     for f_idx, fp in enumerate(sorted(idx.files.keys())):
@@ -437,6 +428,11 @@ def _pass2_imports(
                         target_file = cand_file
                         sym_part = maybe_sym
 
+            if is_wild and (not imp.local_alias or imp.local_alias == "*"):
+                alias_key = f"*:{mod_part or t_expr}"
+            else:
+                alias_key = imp.local_alias or t_expr
+
             target_ids: list[str] = []
             if target_file is not None:
                 if is_wild or sym_part in (None, "*", "default"):
@@ -451,6 +447,7 @@ def _pass2_imports(
                         status = ResolutionStatus.RESOLVED
                     else:
                         status = ResolutionStatus.UNRESOLVED
+                import_edge_idx[(fp, alias_key)] = len(f_edges)
                 f_edges.append(
                     ResolvedEdgeRow(
                         source_file=fp, is_synthetic=True, edge_ord=len(f_edges), target_ord=0,
@@ -460,12 +457,9 @@ def _pass2_imports(
                     )
                 )
             else:
+                import_edge_idx.pop((fp, alias_key), None)
                 status = ResolutionStatus.UNRESOLVED if imp.relative_level > 0 else ResolutionStatus.EXTERNAL
 
-            if is_wild and (not imp.local_alias or imp.local_alias == "*"):
-                alias_key = f"*:{mod_part or t_expr}"
-            else:
-                alias_key = imp.local_alias or t_expr
             f_map[alias_key] = ImportBindingRow(
                 source_file=fp, local_alias=alias_key, target_expr=t_expr,
                 is_wildcard=is_wild, is_reexport=is_reexp,
@@ -481,15 +475,15 @@ def _pass2_imports(
 
     if reexport_hub_files:
         hub_referrers = [
-            f_map
-            for f_map in bindings_by_file.values()
+            (ref_fp, f_map)
+            for ref_fp, f_map in bindings_by_file.items()
             if any(b.target_file in reexport_hub_files for b in f_map.values())
         ]
         for _round in range(_MAX_BARREL_ROUNDS):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             changed = False
-            for f_map in hub_referrers:
+            for ref_fp, f_map in hub_referrers:
                 for alias_key, b in list(f_map.items()):
                     if b.target_file is None or b.target_file not in reexport_hub_files:
                         continue
@@ -506,6 +500,11 @@ def _pass2_imports(
                                 b.source_file, b.local_alias, b.target_expr, b.is_wildcard, b.is_reexport,
                                 b.target_file, dedup, ResolutionStatus.RESOLVED,
                             )
+                            e_idx = import_edge_idx.get((ref_fp, alias_key))
+                            if e_idx is not None:
+                                syn_edges[ref_fp][e_idx] = replace(
+                                    syn_edges[ref_fp][e_idx], resolution_status=ResolutionStatus.RESOLVED
+                                )
                             changed = True
                         continue
                     if b.resolution_status == ResolutionStatus.RESOLVED and b.target_ids:
@@ -530,6 +529,11 @@ def _pass2_imports(
                             b.source_file, b.local_alias, b.target_expr, b.is_wildcard, b.is_reexport,
                             b.target_file, tuple(dict.fromkeys(found_ids)), ResolutionStatus.RESOLVED,
                         )
+                        e_idx = import_edge_idx.get((ref_fp, alias_key))
+                        if e_idx is not None:
+                            syn_edges[ref_fp][e_idx] = replace(
+                                syn_edges[ref_fp][e_idx], resolution_status=ResolutionStatus.RESOLVED
+                            )
                         changed = True
             if not changed:
                 break
