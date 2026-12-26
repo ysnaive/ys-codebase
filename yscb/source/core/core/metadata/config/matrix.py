@@ -1649,6 +1649,55 @@ class ConfigStore:
                 if f_lock is not None:
                     f_lock.release()
 
+    def _read_and_merge_module_layers(
+        self,
+        mod_id: ModuleId,
+        *,
+        tolerate_invalid_schema: bool,
+    ) -> tuple[MutableJsonObject, Optional[JsonObject], frozenset[str]]:
+        """入 mod_id 與 schema 容錯旗標 -> 讀三層組態與磁碟 Schema 並深度合併 -> 回 (merged, disk_schema, lit_props)。"""
+        proj_doc = _cfg_read_strict_json_file(
+            self._yscb_root,
+            _CFG_PROJECT_DIRNAME,
+            mod_id.value,
+            _CFG_MOD_PROJECT_FILENAME,
+            required=False,
+        )
+        local_doc = _cfg_read_strict_json_file(
+            self._yscb_root,
+            _CFG_LOCAL_DIRNAME,
+            mod_id.value,
+            _CFG_MOD_LOCAL_FILENAME,
+            required=False,
+        )
+        if tolerate_invalid_schema:
+            try:
+                disk_schema = _cfg_read_strict_json_file(
+                    self._yscb_root,
+                    _CFG_MODULES_DIRNAME,
+                    mod_id.value,
+                    _CFG_MOD_SCHEMA_FILENAME,
+                    required=False,
+                )
+            except YscbError:
+                disk_schema = None
+        else:
+            disk_schema = _cfg_read_strict_json_file(
+                self._yscb_root,
+                _CFG_MODULES_DIRNAME,
+                mod_id.value,
+                _CFG_MOD_SCHEMA_FILENAME,
+                required=False,
+            )
+        schema_defaults, lit_props = _cfg_extract_schema_defaults_and_literals(disk_schema)
+        proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
+        local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
+        merged = cfg_deep_merge_json_objects(
+            cfg_deep_merge_json_objects(schema_defaults, proj_norm),
+            local_norm,
+        )
+        return (merged, disk_schema, lit_props)
+
     def _get_module_merged_readonly_locked(self, mod_id: ModuleId) -> JsonObject:
         """須持 _guard -> 三檔 stat 命中則回快取，否則讀檔合併並於 stat 一致時快取 -> 回 JsonObject 或拋錯。"""
         proj_path = resolve_contained_subpath(
@@ -1683,36 +1732,9 @@ class ConfigStore:
             and schema_sig.mtime_ns >= 0
         ):
             return cached.merged
-        proj_doc = _cfg_read_strict_json_file(
-            self._yscb_root,
-            _CFG_PROJECT_DIRNAME,
-            mod_id.value,
-            _CFG_MOD_PROJECT_FILENAME,
-            required=False,
-        )
-        local_doc = _cfg_read_strict_json_file(
-            self._yscb_root,
-            _CFG_LOCAL_DIRNAME,
-            mod_id.value,
-            _CFG_MOD_LOCAL_FILENAME,
-            required=False,
-        )
-        try:
-            disk_schema = _cfg_read_strict_json_file(
-                self._yscb_root,
-                _CFG_MODULES_DIRNAME,
-                mod_id.value,
-                _CFG_MOD_SCHEMA_FILENAME,
-                required=False,
-            )
-        except YscbError:
-            disk_schema = None
-        schema_defaults, lit_props = _cfg_extract_schema_defaults_and_literals(disk_schema)
-        proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
-        local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
-        merged = cfg_deep_merge_json_objects(
-            cfg_deep_merge_json_objects(schema_defaults, proj_norm),
-            local_norm,
+        merged, _disk_schema, _lit_props = self._read_and_merge_module_layers(
+            mod_id,
+            tolerate_invalid_schema=True,
         )
         post_proj_sig = _cfg_stat_signature(proj_path)
         post_local_sig = _cfg_stat_signature(local_path)
@@ -2057,33 +2079,9 @@ class ConfigStore:
         """入 module_id, schema_cls -> 持 _guard 合併遮罩 local 覆寫與機密項 -> 回 dict 或拋 YscbError。"""
         mod_id = _cfg_require_module_id(module_id)
         with self._guard:
-            proj_doc = _cfg_read_strict_json_file(
-                self._yscb_root,
-                _CFG_PROJECT_DIRNAME,
-                mod_id.value,
-                _CFG_MOD_PROJECT_FILENAME,
-                required=False,
-            ) or {}
-            local_doc = _cfg_read_strict_json_file(
-                self._yscb_root,
-                _CFG_LOCAL_DIRNAME,
-                mod_id.value,
-                _CFG_MOD_LOCAL_FILENAME,
-                required=False,
-            ) or {}
-            disk_schema = _cfg_read_strict_json_file(
-                self._yscb_root,
-                _CFG_MODULES_DIRNAME,
-                mod_id.value,
-                _CFG_MOD_SCHEMA_FILENAME,
-                required=False,
-            )
-            schema_defaults, lit_props = _cfg_extract_schema_defaults_and_literals(disk_schema)
-            proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
-            local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
-            merged = cfg_deep_merge_json_objects(
-                cfg_deep_merge_json_objects(schema_defaults, proj_norm),
-                local_norm,
+            merged, disk_schema, lit_props = self._read_and_merge_module_layers(
+                mod_id,
+                tolerate_invalid_schema=False,
             )
             secret_paths: set[_CfgSecretPath] = set()
             root_schemas: list[tuple[Mapping[str, JsonValue], JsonObject]] = []

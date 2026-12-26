@@ -725,36 +725,6 @@ _STG_READONLY_USER_ACTIONS: Final[frozenset[int]] = frozenset(
         sqlite3.SQLITE_RECURSIVE,
     }
 )
-_STG_AUTH_MUTATION_ACTIONS: Final[frozenset[int]] = frozenset(
-    {
-        sqlite3.SQLITE_CREATE_TABLE,
-        sqlite3.SQLITE_DROP_TABLE,
-        sqlite3.SQLITE_ALTER_TABLE,
-        sqlite3.SQLITE_INSERT,
-        sqlite3.SQLITE_UPDATE,
-        sqlite3.SQLITE_DELETE,
-        sqlite3.SQLITE_CREATE_INDEX,
-        sqlite3.SQLITE_DROP_INDEX,
-        sqlite3.SQLITE_CREATE_TRIGGER,
-        sqlite3.SQLITE_DROP_TRIGGER,
-        sqlite3.SQLITE_CREATE_VIEW,
-        sqlite3.SQLITE_DROP_VIEW,
-        sqlite3.SQLITE_CREATE_TEMP_TABLE,
-        sqlite3.SQLITE_CREATE_TEMP_INDEX,
-        sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
-        sqlite3.SQLITE_CREATE_TEMP_VIEW,
-        sqlite3.SQLITE_DROP_TEMP_TABLE,
-        sqlite3.SQLITE_DROP_TEMP_INDEX,
-        sqlite3.SQLITE_DROP_TEMP_TRIGGER,
-        sqlite3.SQLITE_DROP_TEMP_VIEW,
-        sqlite3.SQLITE_CREATE_VTABLE,
-        sqlite3.SQLITE_DROP_VTABLE,
-        sqlite3.SQLITE_REINDEX,
-        sqlite3.SQLITE_ANALYZE,
-    }
-)
-
-
 _STG_DDL_AUTH_ACTIONS: Final[frozenset[int]] = frozenset(
     {
         sqlite3.SQLITE_CREATE_TABLE,
@@ -776,6 +746,15 @@ _STG_DDL_AUTH_ACTIONS: Final[frozenset[int]] = frozenset(
         sqlite3.SQLITE_DROP_TEMP_VIEW,
         sqlite3.SQLITE_CREATE_VTABLE,
         sqlite3.SQLITE_DROP_VTABLE,
+    }
+)
+_STG_AUTH_MUTATION_ACTIONS: Final[frozenset[int]] = _STG_DDL_AUTH_ACTIONS | frozenset(
+    {
+        sqlite3.SQLITE_INSERT,
+        sqlite3.SQLITE_UPDATE,
+        sqlite3.SQLITE_DELETE,
+        sqlite3.SQLITE_REINDEX,
+        sqlite3.SQLITE_ANALYZE,
     }
 )
 _STG_INTERNAL_SQL_MARKER: Final[str] = "/*_yscb_int*/"
