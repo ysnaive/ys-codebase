@@ -124,14 +124,36 @@ def _is_boot_broken_pipe(exc: OSError) -> bool:
     return isinstance(exc, BrokenPipeError) or exc.errno == errno.EPIPE or (os.name == "nt" and exc.errno == errno.EINVAL)
 
 
+def _silence_boot_closed_pipe(stream: IO[str]) -> None:
+    """入輸出流->若底層fd為真實OS管道則dup2導向devnull並排空緩衝，防Py_FinalizeEx二次BrokenPipeError->回None"""
+    if not isinstance(stream, io.IOBase):
+        return
+    try:
+        fd = stream.fileno()
+        if type(fd) is not int or fd < 0 or os.isatty(fd):
+            return
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, fd)
+        finally:
+            os.close(devnull_fd)
+        stream.flush()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        return
+
+
 def _write_stream(stream: IO[str], msg: str) -> None:
-    """入串流與訊息->安全輸出並靜默處理斷管->回None"""
+    """入串流與訊息->安全輸出並靜默處理斷管（含排空緩衝防rc=120）->回None"""
     try:
         stream.write(msg if msg.endswith("\n") else f"{msg}\n")
         stream.flush()
     except OSError as exc:
-        if not _is_boot_broken_pipe(exc):
-            raise
+        if _is_boot_broken_pipe(exc):
+            _silence_boot_closed_pipe(stream)
+            return
+        raise
 
 
 def _reject_nonfinite_json_constant(token: str) -> NoReturn:

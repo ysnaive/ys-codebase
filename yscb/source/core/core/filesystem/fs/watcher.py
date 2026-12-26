@@ -476,10 +476,19 @@ class PollingDirectoryWatcher:
             with self._state_lock:
                 return self._commit_poll_diff_locked(new_snap, diff_paths, now, max_defer_sec, stop_evt)
 
+    def _next_poll_wait_sec(self, max_defer_sec: float) -> float:
+        """空閒時依 _poll_interval_sec 輪詢；已有待去抖動變更時縮短等待至剩餘去抖動視窗，避免長輪詢間隔拖慢通知。"""
+        with self._state_lock:
+            if not self._pending_paths or self._last_change_ts is None or self._first_change_ts is None:
+                return self._poll_interval_sec
+            now = time.monotonic()
+            rem = min(self._debounce_sec - (now - self._last_change_ts), max_defer_sec - (now - self._first_change_ts))
+            return min(self._poll_interval_sec, max(0.01, rem))
+
     def _run_loop(self, stop_evt: threading.Event, wake_evt: threading.Event) -> None:
-        """背景輪詢執行緒主迴圈：依 _poll_interval_sec 週期等待 stop_evt，每輪呼叫 _poll_once（吞除單輪非預期例外維持監看存活），一旦達到派發門檻即觸發 wake_evt 喚醒派發執行緒。"""
+        """背景輪詢執行緒主迴圈：空閒依 _poll_interval_sec、待派發時依剩餘去抖動期等待 stop_evt，每輪呼叫 _poll_once（吞除單輪非預期例外維持監看存活），一旦達到派發門檻即觸發 wake_evt 喚醒派發執行緒。"""
         max_defer_sec = max(self._debounce_sec * 6.0, 2.0)
-        while not stop_evt.wait(self._poll_interval_sec):
+        while not stop_evt.wait(self._next_poll_wait_sec(max_defer_sec)):
             try:
                 should_wake = self._poll_once(max_defer_sec, stop_evt)
             except (Exception, SystemExit, GeneratorExit):

@@ -1004,14 +1004,14 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
         skill_src = skill_dir / "SKILL.md"
         skill_src.write_text(
             "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v1\n"
-            "@{if.begin}(config=\"core:idle_timeout_sec\", value=300)\nDefaultTimeout\n@{if.else}()\nCustomTimeout\n@{if.end}()\n",
+            "@{if.begin}(config=\"ast:auto_sync_max_dirty_files\", value=25)\nDefaultDirtyLimit\n@{if.else}()\nCustomDirtyLimit\n@{if.end}()\n",
             encoding="utf-8",
         )
         (cfg_aw / "contribute.json").write_text(
             json.dumps({"skills": {"fast-skill": {"source": "config://agents-workflow/skills/fast-skill"}}}),
             encoding="utf-8",
         )
-        self.set_module_config("core", {"idle_timeout_sec": 300}, local=False)
+        self.set_module_config("ast", {"auto_sync_max_dirty_files": 25}, local=False)
         self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
         release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
         manifest_path = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "release_manifest.json"
@@ -1024,7 +1024,7 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertTrue(out_skill.is_file())
             manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertTrue(bool(manifest_doc.get("source_fingerprint")))
-            self.assertIn("core", manifest_doc.get("config_fingerprints", {}))
+            self.assertIn("ast", manifest_doc.get("config_fingerprints", {}))
             m1_stat = manifest_path.stat()
 
             # 2nd run with unchanged sources & outputs short-circuits with zero writes and no manifest rewrite
@@ -1035,12 +1035,12 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             self.assertEqual(manifest_path.stat().st_mtime_ns, m1_stat.st_mtime_ns)
 
             # W6-BUG-02: cross-module config.local:// override invalidates short-circuit and recompiles
-            self.assertIn("DefaultTimeout", out_skill.read_text(encoding="utf-8"))
-            self.set_module_config("core", {"idle_timeout_sec": 900}, local=True)
+            self.assertIn("DefaultDirtyLimit", out_skill.read_text(encoding="utf-8"))
+            self.set_module_config("ast", {"auto_sync_max_dirty_files": 50}, local=True)
             r2b = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
             self.assertTrue(r2b.ok)
             self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r2b.written)
-            self.assertIn("CustomTimeout", out_skill.read_text(encoding="utf-8"))
+            self.assertIn("CustomDirtyLimit", out_skill.read_text(encoding="utf-8"))
 
             # Deleting an output file bypasses short-circuit and self-heals immediately
             out_skill.chmod(0o644)
