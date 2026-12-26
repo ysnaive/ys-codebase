@@ -59,10 +59,3 @@
   - **預設威脅模型（要防什麼）**：本專案定位為本機開發者工具與受信任模組生態系，安全深度一律收斂於 **「防善意但有 Bug 之模組與 AI 誤操作」**——保留入口邊界一次性型別／Schema 校驗、基本路徑防穿越（`..` / Zip Slip / 基本 `is_symlink()`）、原子寫入（`.tmp -> os.replace`）、跨工作區與 `config.local://` / `storage.local://` / `/readonly` 基本隔離、套件 SHA-256 校驗與 `--approve=<token>` / `--allow-bootstrap-mutation` 防誤觸守門。
   - **過度防禦紅線（明確不防，嚴禁主動增補）**：**嚴禁**預設多租戶敵對沙盒威脅模型或引入不可維護的底層黑魔法（如覆寫全域直譯器／執行緒鉤子、執行期堆疊幀呼叫者攔截、對抗級檔案系統／網路微觀競態防護、系統底層權限黑盒操作、內部受信任路徑重複型別樣板與極端競態重型狀態機）；開發與重構以精簡可讀骨架為先，實戰確有真實缺陷再按需補防禦。
 <!-- === YSCB_AGENTS END === -->
-
-<!-- === YSCB_TEMP_LOOP_GOAL BEGIN === -->
-## [TEMP] 長任務閉環目標錨點（code.perf-review 收尾必刪）
-- **計畫與分支**：`plans/2026_12_26_1739_v2_vscode_perf_and_profiling_loop/`｜隔離分支 `perf/v2-vscode-profiling-loop`（UTC 17:42 啟動）
-- **階段策略**：Wave 1 `vscode-support` 單模組深審（循環至 0 P0）→ Wave 2 強制 `no-ast-kdb` 裸讀補齊全倉 Profiling 埋點 → Wave 3+ 依剖析追蹤熱點（主）＋次級 BUG 排查（全採 `wave-subagent` 五拍閉環）
-- **硬禁令與停機**：三不變（行為／Public API／既測斷言零放寬，`tests-strengthen-only`）；Wave 2 嚴禁 `ast`/`kdb`；總上限 6.5h（6.0h 停新 Wave 留 0.5h 收官）或連續 2 輪無 KEEP 即進 `code.perf-review` 並強制刪除本區段
-<!-- === YSCB_TEMP_LOOP_GOAL END === -->
