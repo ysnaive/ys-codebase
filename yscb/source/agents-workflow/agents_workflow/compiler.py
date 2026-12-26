@@ -33,6 +33,8 @@ from yscb.agents_workflow.sdk import (
 )
 from yscb.ast.sdk import SyntaxRegion
 
+from ._prof import prof_scope
+
 from ._validation_cache import (
     ValidationDiskEntry,
     build_validation_disk_entry,
@@ -364,7 +366,8 @@ def _run_stage_batch(
             region_items = tuple(
                 MarkdownRegionItem(path=did, content=txt) for txt, did in uncached_by_text.items()
             )
-            fetched = query_markdown_regions_chunked(mctx.ctx, region_items, kinds=_COMPILER_REGION_KINDS)
+            with prof_scope(mctx.ctx, "Aw/CompileQueryRegions"):
+                fetched = query_markdown_regions_chunked(mctx.ctx, region_items, kinds=_COMPILER_REGION_KINDS)
             for txt, did in uncached_by_text.items():
                 cache[txt] = fetched[did].regions if did in fetched else ()
 
@@ -1274,10 +1277,11 @@ def compile_workspace_bundle(
     diagnostics_only: bool = False,
 ) -> CompiledWorkspaceBundle:
     """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
-    aw_cfg = ctx.load_config(AwConfig)
-    compile_cache = _COMPILE_CACHE_VAR.get()
-    root_key = get_active_module_root_key() if compile_cache is not None else ""
-    base_state, base_key = _resolve_base_state_and_key(ctx, compile_cache, root_key, target_filter, aw_cfg)
+    with prof_scope(ctx, "Aw/CompileCacheAndState"):
+        aw_cfg = ctx.load_config(AwConfig)
+        compile_cache = _COMPILE_CACHE_VAR.get()
+        root_key = get_active_module_root_key() if compile_cache is not None else ""
+        base_state, base_key = _resolve_base_state_and_key(ctx, compile_cache, root_key, target_filter, aw_cfg)
 
     if (
         donor_overlay is not None
@@ -1527,47 +1531,49 @@ def _compile_all_tiers(
             skill_doc_info[did] = (sid, out_u, g_tids)
 
     region_cache: dict[str, tuple[SyntaxRegion, ...]] = {}
-    skill_after_s1, d_s1 = _run_stage_batch(
-        s1_mctx, skill_s1_docs, state.macros, stage="stage1", region_cache=region_cache
-    )
+    with prof_scope(ctx, "Aw/CompileSkillsStage1"):
+        skill_after_s1, d_s1 = _run_stage_batch(
+            s1_mctx, skill_s1_docs, state.macros, stage="stage1", region_cache=region_cache
+        )
     diags.extend(d_s1)
 
     live_skills: frozenset[str] = frozenset(eff_names.keys())
     skill_after_s2: dict[str, str] = {}
     last_s2_diags: list[MacroDiagnostic] = []
     skill_divergences: dict[str, tuple[str, ...]] = {}
-    for _pass in range(_MAX_LIVENESS_PASSES):
-        skill_divergences = {}
-        s2_mctx = replace(s1_mctx, live_skills=live_skills)
-        s2_inputs = [
-            _DocCompileInput(
-                d.doc_id,
-                skill_after_s1[d.doc_id],
-                d.source_uri,
-                d.output_uri,
-                d.active_targets,
-                shared_target_output=d.shared_target_output,
+    with prof_scope(ctx, "Aw/CompileSkillsStage2"):
+        for _pass in range(_MAX_LIVENESS_PASSES):
+            skill_divergences = {}
+            s2_mctx = replace(s1_mctx, live_skills=live_skills)
+            s2_inputs = [
+                _DocCompileInput(
+                    d.doc_id,
+                    skill_after_s1[d.doc_id],
+                    d.source_uri,
+                    d.output_uri,
+                    d.active_targets,
+                    shared_target_output=d.shared_target_output,
+                )
+                for d in skill_s1_docs
+            ]
+            skill_after_s2, last_s2_diags = _run_stage_batch(
+                s2_mctx,
+                s2_inputs,
+                state.macros,
+                stage="stage2",
+                known_standards=known_stds,
+                known_templates=known_tmpls,
+                diverged_outputs=skill_divergences,
+                region_cache=region_cache,
             )
-            for d in skill_s1_docs
-        ]
-        skill_after_s2, last_s2_diags = _run_stage_batch(
-            s2_mctx,
-            s2_inputs,
-            state.macros,
-            stage="stage2",
-            known_standards=known_stds,
-            known_templates=known_tmpls,
-            diverged_outputs=skill_divergences,
-            region_cache=region_cache,
-        )
-        next_live = frozenset(
-            skill_doc_info[did][0]
-            for did, out_txt in skill_after_s2.items()
-            if out_txt.strip() != ""
-        )
-        if next_live == live_skills:
-            break
-        live_skills = next_live
+            next_live = frozenset(
+                skill_doc_info[did][0]
+                for did, out_txt in skill_after_s2.items()
+                if out_txt.strip() != ""
+            )
+            if next_live == live_skills:
+                break
+            live_skills = next_live
     diags.extend(last_s2_diags)
 
     final_mctx = replace(s1_mctx, live_skills=live_skills)

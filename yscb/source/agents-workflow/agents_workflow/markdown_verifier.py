@@ -31,6 +31,7 @@ from .ast_adapter import (
     extract_html_comment_byte_spans,
     query_markdown_regions_chunked,
 )
+from ._prof import prof_scope
 
 _H2_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+(.+?)\s*$")
 _H3_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^###\s+(.+?)\s*$")
@@ -323,13 +324,14 @@ def verify_markdown_document(
 
     doc_text = ctx.vfs.read_text(req.file_uri)
     tmpl_text = ctx.vfs.read_text(req.template_uri)
-    regions_map = query_markdown_regions_chunked(
-        ctx,
-        (
-            MarkdownRegionItem(path="__doc__.md", content=doc_text),
-            MarkdownRegionItem(path="__tmpl__.md", content=tmpl_text),
-        ),
-    )
+    with prof_scope(ctx, "Aw/VerifyMdRegions"):
+        regions_map = query_markdown_regions_chunked(
+            ctx,
+            (
+                MarkdownRegionItem(path="__doc__.md", content=doc_text),
+                MarkdownRegionItem(path="__tmpl__.md", content=tmpl_text),
+            ),
+        )
     doc_regions = regions_map["__doc__.md"].regions
     tmpl_regions = regions_map["__tmpl__.md"].regions
 

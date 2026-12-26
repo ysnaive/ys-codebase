@@ -20,6 +20,7 @@ from core.surface.sdk.advanced import JsonValue
 from yscb.agents_workflow.sdk import AwConfig
 
 from ._cli_dtos import ReleaseReport as ReleaseReport
+from ._prof import prof_scope
 from .builtins_macros import inspect_module_config_live
 from .compiler import (
     CompiledFileArtifact,
@@ -467,14 +468,16 @@ def materialize_workspace_bundle(
 ) -> ReleaseReport:
     """Compile and incrementally materialize Tier 1, Tier 2, and Tier 3 workflow artifacts."""
     aw_cfg = ctx.load_config(AwConfig)
-    prev_doc = _load_manifest_doc(ctx)
-    state = _load_packaging_state(ctx)
-    if not force and not dry_run and prev_doc:
-        cached_report = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
-        if cached_report is not None:
-            return cached_report
+    with prof_scope(ctx, "Aw/ReleaseShortCircuit"):
+        prev_doc = _load_manifest_doc(ctx)
+        state = _load_packaging_state(ctx)
+        if not force and not dry_run and prev_doc:
+            cached_report = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
+            if cached_report is not None:
+                return cached_report
 
-    bundle = compile_workspace_bundle(ctx)
+    with prof_scope(ctx, "Aw/ReleaseCompile"):
+        bundle = compile_workspace_bundle(ctx)
     errors = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "ERROR"))
     warnings = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "WARN"))
     if errors:
@@ -499,124 +502,127 @@ def materialize_workspace_bundle(
     removed: list[str] = []
     soft_unmerged: list[str] = []
 
-    retired_entries = [
-        (uri_str, prev_entry)
-        for uri_str, prev_entry in sorted(prev_manifest.items())
-        if uri_str not in desired_by_uri
-    ]
-    retired_ro_uris = tuple(
-        u for u, e in retired_entries if str(e.get("kind", "")) != "entry_inject"
-    )
-    if not dry_run and retired_ro_uris:
-        # Ensure owner readonly tunnel covers retired readonly artifacts even if spaces.json was stale or mid-recovery.
-        _sync_dynamic_spaces(
-            ctx,
-            bundle,
-            aw_cfg,
-            extra_ro_uris=retired_ro_uris,
+    with prof_scope(ctx, "Aw/ReleaseRetireAndSyncSpaces"):
+        retired_entries = [
+            (uri_str, prev_entry)
+            for uri_str, prev_entry in sorted(prev_manifest.items())
+            if uri_str not in desired_by_uri
+        ]
+        retired_ro_uris = tuple(
+            u for u, e in retired_entries if str(e.get("kind", "")) != "entry_inject"
         )
+        if not dry_run and retired_ro_uris:
+            # Ensure owner readonly tunnel covers retired readonly artifacts even if spaces.json was stale or mid-recovery.
+            _sync_dynamic_spaces(
+                ctx,
+                bundle,
+                aw_cfg,
+                extra_ro_uris=retired_ro_uris,
+            )
 
-    for uri_str, prev_entry in retired_entries:
-        prev_kind = str(prev_entry.get("kind", ""))
-        prev_marker = str(prev_entry.get("marker", "YSCB_AGENTS"))
-        target_u = SemanticUri.parse(uri_str)
-        if prev_kind == "entry_inject":
-            if ctx.vfs.exists(target_u):
-                cur_txt = ctx.vfs.read_text(target_u)
-                remaining = _soft_unmerge_managed_block(cur_txt, prev_marker)
-                if not dry_run:
-                    if remaining is None:
+        for uri_str, prev_entry in retired_entries:
+            prev_kind = str(prev_entry.get("kind", ""))
+            prev_marker = str(prev_entry.get("marker", "YSCB_AGENTS"))
+            target_u = SemanticUri.parse(uri_str)
+            if prev_kind == "entry_inject":
+                if ctx.vfs.exists(target_u):
+                    cur_txt = ctx.vfs.read_text(target_u)
+                    remaining = _soft_unmerge_managed_block(cur_txt, prev_marker)
+                    if not dry_run:
+                        if remaining is None:
+                            ctx.vfs.delete_through_readonly(target_u, recursive=False)
+                        else:
+                            ctx.vfs.write_text(target_u, remaining)
+                    soft_unmerged.append(uri_str)
+            else:
+                if ctx.vfs.exists(target_u):
+                    if not dry_run:
                         ctx.vfs.delete_through_readonly(target_u, recursive=False)
-                    else:
-                        ctx.vfs.write_text(target_u, remaining)
-                soft_unmerged.append(uri_str)
-        else:
-            if ctx.vfs.exists(target_u):
-                if not dry_run:
-                    ctx.vfs.delete_through_readonly(target_u, recursive=False)
-                    _prune_empty_parent_dirs(ctx, target_u)
-                removed.append(uri_str)
+                        _prune_empty_parent_dirs(ctx, target_u)
+                    removed.append(uri_str)
 
-    if not dry_run:
-        _sync_dynamic_spaces(ctx, bundle, aw_cfg)
+        if not dry_run:
+            _sync_dynamic_spaces(ctx, bundle, aw_cfg)
 
     prev_written_raw = prev_doc.get("written_at_ns")
     prev_written_ns = prev_written_raw if type(prev_written_raw) is int else 0
 
-    for uri_str, art in sorted(desired_by_uri.items()):
-        digest = _sha256_hex(art.content_bytes)
-        prev_entry = prev_manifest.get(uri_str)
-        prev_sha = str(prev_entry.get("sha256", "")) if prev_entry is not None else ""
-        st_before = ctx.vfs.stat(art.output_uri)
-        exists_now = st_before.exists and not st_before.is_dir
+    with prof_scope(ctx, "Aw/ReleaseWriteArtifacts"):
+        for uri_str, art in sorted(desired_by_uri.items()):
+            digest = _sha256_hex(art.content_bytes)
+            prev_entry = prev_manifest.get(uri_str)
+            prev_sha = str(prev_entry.get("sha256", "")) if prev_entry is not None else ""
+            st_before = ctx.vfs.stat(art.output_uri)
+            exists_now = st_before.exists and not st_before.is_dir
 
-        is_unchanged = (not force) and exists_now and (prev_sha == digest)
-        disk_bytes_for_hash: Optional[bytes] = None
-        if is_unchanged and art.kind == "entry_inject":
-            eff_marker = art.marker or "YSCB_AGENTS"
-            existing_txt = ctx.vfs.read_text(art.output_uri)
-            is_unchanged = _is_managed_block_intact(
-                existing_txt,
-                art.content_bytes.decode("utf-8"),
-                eff_marker,
-            )
+            is_unchanged = (not force) and exists_now and (prev_sha == digest)
+            disk_bytes_for_hash: Optional[bytes] = None
+            if is_unchanged and art.kind == "entry_inject":
+                eff_marker = art.marker or "YSCB_AGENTS"
+                existing_txt = ctx.vfs.read_text(art.output_uri)
+                is_unchanged = _is_managed_block_intact(
+                    existing_txt,
+                    art.content_bytes.decode("utf-8"),
+                    eff_marker,
+                )
+                if is_unchanged:
+                    disk_bytes_for_hash = existing_txt.encode("utf-8")
+            elif is_unchanged and prev_entry is not None:
+                stat_match = (
+                    st_before.size_bytes == prev_entry.get("size")
+                    and st_before.mtime_ns == prev_entry.get("mtime_ns")
+                    and prev_written_ns > 0
+                    and abs(prev_written_ns - st_before.mtime_ns) >= _RACILY_CLEAN_WINDOW_NS
+                )
+                if not stat_match:
+                    cur_disk_bytes = ctx.vfs.read_bytes(art.output_uri)
+                    if _sha256_hex(cur_disk_bytes) != digest:
+                        is_unchanged = False
+                    else:
+                        disk_bytes_for_hash = cur_disk_bytes
+
             if is_unchanged:
-                disk_bytes_for_hash = existing_txt.encode("utf-8")
-        elif is_unchanged and prev_entry is not None:
-            stat_match = (
-                st_before.size_bytes == prev_entry.get("size")
-                and st_before.mtime_ns == prev_entry.get("mtime_ns")
-                and prev_written_ns > 0
-                and abs(prev_written_ns - st_before.mtime_ns) >= _RACILY_CLEAN_WINDOW_NS
-            )
-            if not stat_match:
-                cur_disk_bytes = ctx.vfs.read_bytes(art.output_uri)
-                if _sha256_hex(cur_disk_bytes) != digest:
-                    is_unchanged = False
-                else:
-                    disk_bytes_for_hash = cur_disk_bytes
-
-        if is_unchanged:
-            unchanged.append(uri_str)
-        else:
-            if not dry_run:
-                if art.kind == "entry_inject":
-                    cur_txt = ctx.vfs.read_text(art.output_uri) if exists_now else None
-                    merged = _inject_managed_block(cur_txt, art.content_bytes.decode("utf-8"), art.marker or "YSCB_AGENTS")
-                    ctx.vfs.write_text(art.output_uri, merged)
-                    disk_bytes_for_hash = merged.encode("utf-8")
-                elif art.kind in ("skill_script", "skill_asset"):
-                    ctx.vfs.write_bytes_through_readonly(
-                        art.output_uri, art.content_bytes, executable=(True if art.executable else None)
-                    )
-                    disk_bytes_for_hash = art.content_bytes
-                else:
-                    ctx.vfs.write_text_through_readonly(art.output_uri, art.content_bytes.decode("utf-8"))
-                    disk_bytes_for_hash = art.content_bytes
-            written.append(uri_str)
-
-        entry_rec: dict[str, JsonValue] = {
-            "sha256": digest,
-            "tier": art.tier,
-            "kind": art.kind,
-            "marker": art.marker,
-        }
-        if not dry_run:
-            st_after = st_before if is_unchanged else ctx.vfs.stat(art.output_uri)
-            entry_rec["size"] = st_after.size_bytes
-            entry_rec["mtime_ns"] = st_after.mtime_ns
-            if disk_bytes_for_hash is not None:
-                entry_rec["disk_sha256"] = _sha256_hex(disk_bytes_for_hash)
-            elif art.kind == "entry_inject":
-                entry_rec["disk_sha256"] = _sha256_hex(ctx.vfs.read_bytes(art.output_uri))
+                unchanged.append(uri_str)
             else:
-                entry_rec["disk_sha256"] = digest
-        next_manifest[uri_str] = entry_rec
+                if not dry_run:
+                    if art.kind == "entry_inject":
+                        cur_txt = ctx.vfs.read_text(art.output_uri) if exists_now else None
+                        merged = _inject_managed_block(cur_txt, art.content_bytes.decode("utf-8"), art.marker or "YSCB_AGENTS")
+                        ctx.vfs.write_text(art.output_uri, merged)
+                        disk_bytes_for_hash = merged.encode("utf-8")
+                    elif art.kind in ("skill_script", "skill_asset"):
+                        ctx.vfs.write_bytes_through_readonly(
+                            art.output_uri, art.content_bytes, executable=(True if art.executable else None)
+                        )
+                        disk_bytes_for_hash = art.content_bytes
+                    else:
+                        ctx.vfs.write_text_through_readonly(art.output_uri, art.content_bytes.decode("utf-8"))
+                        disk_bytes_for_hash = art.content_bytes
+                written.append(uri_str)
+
+            entry_rec: dict[str, JsonValue] = {
+                "sha256": digest,
+                "tier": art.tier,
+                "kind": art.kind,
+                "marker": art.marker,
+            }
+            if not dry_run:
+                st_after = st_before if is_unchanged else ctx.vfs.stat(art.output_uri)
+                entry_rec["size"] = st_after.size_bytes
+                entry_rec["mtime_ns"] = st_after.mtime_ns
+                if disk_bytes_for_hash is not None:
+                    entry_rec["disk_sha256"] = _sha256_hex(disk_bytes_for_hash)
+                elif art.kind == "entry_inject":
+                    entry_rec["disk_sha256"] = _sha256_hex(ctx.vfs.read_bytes(art.output_uri))
+                else:
+                    entry_rec["disk_sha256"] = digest
+            next_manifest[uri_str] = entry_rec
 
     if not dry_run:
-        source_uris = _collect_source_uris(ctx, aw_cfg, state, bundle.included_uris)
-        source_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, source_uris)
-        source_records = _build_source_file_records(ctx, source_uris)
+        with prof_scope(ctx, "Aw/ReleaseSaveManifest"):
+            source_uris = _collect_source_uris(ctx, aw_cfg, state, bundle.included_uris)
+            source_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, source_uris)
+            source_records = _build_source_file_records(ctx, source_uris)
         payload: dict[str, JsonValue] = {
             "schema_version": _MANIFEST_SCHEMA_VERSION,
             "written_at_ns": time.time_ns(),

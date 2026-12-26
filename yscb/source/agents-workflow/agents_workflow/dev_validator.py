@@ -21,6 +21,7 @@ from ._cli_dtos import (
     DevCheckValidatorOutput as DevCheckValidatorOutput,
 )
 from .compiler import DonorCompileOverlay, compile_workspace_bundle
+from ._prof import prof_scope
 from .workflow_dag import (
     STEP_OR_WORKFLOW_ID_RE,
     flatten_workflow_node,
@@ -293,7 +294,8 @@ def validate_module_aw_contributes(
     if not isinstance(raw_obj, dict):
         return DevCheckValidatorOutput()
 
-    known_tasks, donor_tasks_index = _collect_known_task_ids(ctx, req.module_id, req.source_root_uri)
+    with prof_scope(ctx, "Aw/DevValidateCollectTasks"):
+        known_tasks, donor_tasks_index = _collect_known_task_ids(ctx, req.module_id, req.source_root_uri)
     raw_skills = raw_obj.get("skills")
     if isinstance(raw_skills, Mapping):
         for sid, sval in raw_skills.items():
@@ -377,7 +379,8 @@ def validate_module_aw_contributes(
                     DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Macro '{m_name}' task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
                 )
 
-    _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings)
+    with prof_scope(ctx, "Aw/DevValidateWorkflowDag"):
+        _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings)
 
     overlay = DonorCompileOverlay(
         module_id=req.module_id,
@@ -385,7 +388,8 @@ def validate_module_aw_contributes(
         raw_contributes=raw_obj,
         donor_tasks_index=donor_tasks_index,
     )
-    bundle = compile_workspace_bundle(ctx, donor_overlay=overlay, diagnostics_only=True)
+    with prof_scope(ctx, "Aw/DevValidateDryCompile"):
+        bundle = compile_workspace_bundle(ctx, donor_overlay=overlay, diagnostics_only=True)
     for diag in bundle.diagnostics:
         sev = "WARN" if diag.severity == "WARN" else "FAIL"
         rule = "AW_ORPHAN_REFERENCE" if diag.call_id.startswith("orphan_ref:") else "AW_COMPILE_DIAGNOSTIC"

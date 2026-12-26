@@ -15,6 +15,8 @@ from core.surface.sdk import (
     YscbError,
 )
 from core.surface.sdk.advanced import TaskId
+
+from ._prof import prof_scope
 from yscb.agents_workflow.sdk import (
     AW_PLAN_ARCHIVED_EVENT,
     AW_PLAN_COMPLETED_EVENT,
@@ -504,30 +506,31 @@ def run_plan_status(ctx: TaskContext) -> PlanStatusOutput:
     known_rels: set[str] = set()
     has_open_plan = False
     closed_top_plans: list[tuple[tuple[str, str, str], str, SemanticUri, ParsedPlanLedger]] = []
-    for top_rel, top_u, subs in list_active_plan_dirs(ctx, aw_cfg):
-        known_rels.add(top_rel)
-        mark = "*" if active_rel == top_rel else " "
-        ld = _read_plan_ledger(ctx, top_u, top_rel)
-        top_state, _fid, _done, _tot = _classify_ledger_status(ld.steps, step_specs, on_resume_steps)
-        if top_state != "CLOSED":
-            has_open_plan = True
-        else:
-            last_ts = ld.audit_log[0].timestamp if ld.audit_log else ""
-            closed_top_plans.append(((last_ts, ld.created_at, top_rel), top_rel, top_u, ld))
-        bracket = _format_plan_status_bracket(ld.steps, step_specs, on_resume_steps, is_top_level=True)
-        rows.append(f"{mark} {top_rel} {bracket}")
-        sub_total = len(subs)
-        for idx, (sub_rel, sub_u) in enumerate(subs):
-            known_rels.add(sub_rel)
-            s_mark = "*" if active_rel == sub_rel else " "
-            s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
-            sub_state, _sf, _sd, _st = _classify_ledger_status(s_ld.steps, step_specs, on_resume_steps)
-            if sub_state != "CLOSED":
+    with prof_scope(ctx, "Aw/PlanStatusScan"):
+        for top_rel, top_u, subs in list_active_plan_dirs(ctx, aw_cfg):
+            known_rels.add(top_rel)
+            mark = "*" if active_rel == top_rel else " "
+            ld = _read_plan_ledger(ctx, top_u, top_rel)
+            top_state, _fid, _done, _tot = _classify_ledger_status(ld.steps, step_specs, on_resume_steps)
+            if top_state != "CLOSED":
                 has_open_plan = True
-            s_bracket = _format_plan_status_bracket(s_ld.steps, step_specs, on_resume_steps, is_top_level=False)
-            sub_name = sub_rel.rsplit("/", 1)[-1]
-            branch = "└─" if idx == sub_total - 1 else "├─"
-            rows.append(f"{s_mark}   {branch} {sub_name} {s_bracket}")
+            else:
+                last_ts = ld.audit_log[0].timestamp if ld.audit_log else ""
+                closed_top_plans.append(((last_ts, ld.created_at, top_rel), top_rel, top_u, ld))
+            bracket = _format_plan_status_bracket(ld.steps, step_specs, on_resume_steps, is_top_level=True)
+            rows.append(f"{mark} {top_rel} {bracket}")
+            sub_total = len(subs)
+            for idx, (sub_rel, sub_u) in enumerate(subs):
+                known_rels.add(sub_rel)
+                s_mark = "*" if active_rel == sub_rel else " "
+                s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
+                sub_state, _sf, _sd, _st = _classify_ledger_status(s_ld.steps, step_specs, on_resume_steps)
+                if sub_state != "CLOSED":
+                    has_open_plan = True
+                s_bracket = _format_plan_status_bracket(s_ld.steps, step_specs, on_resume_steps, is_top_level=False)
+                sub_name = sub_rel.rsplit("/", 1)[-1]
+                branch = "└─" if idx == sub_total - 1 else "├─"
+                rows.append(f"{s_mark}   {branch} {sub_name} {s_bracket}")
     warning: Optional[str] = None
     if active_rel is not None and active_rel not in known_rels:
         warning = (
@@ -816,39 +819,40 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
     # Anti-tamper re-verification of all previously passed [x] steps (skip [-] & consumed on_resume steps)
     f_idx = _active_frontier_index(cur_steps)
     reverify_limit = f_idx if f_idx is not None else len(cur_steps)
-    for idx in range(reverify_limit):
-        st = cur_steps[idx]
-        if st.state != "passed" or is_consumed_on_resume_step(st, on_resume_steps):
-            continue
-        spec = step_specs.get(st.step_id)
-        if spec is None:
-            continue
-        verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(
-            ctx, plan_u, st, spec, tuple(cur_steps), prior_state="passed", auto=req.auto
-        )
-        if verdict != "PASS":
-            cur_steps[idx] = LedgerStepSnapshot(
-                st.instance_id, st.step_id, st.param, st.instance_key, "pending", st.summary, st.files
+    with prof_scope(ctx, "Aw/PlanCheckAntiTamper"):
+        for idx in range(reverify_limit):
+            st = cur_steps[idx]
+            if st.state != "passed" or is_consumed_on_resume_step(st, on_resume_steps):
+                continue
+            spec = step_specs.get(st.step_id)
+            if spec is None:
+                continue
+            verdict, _sum, _files, issues, _lbl = _evaluate_step_gates(
+                ctx, plan_u, st, spec, tuple(cur_steps), prior_state="passed", auto=req.auto
             )
-            reverted = normalize_single_frontier(cur_steps, on_resume_steps=on_resume_steps)
-            rev_ledger = _prepend_audit(
-                ParsedPlanLedger(cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, reverted, cur_ledger.audit_log),
-                "ANTI_TAMPER",
-                model_lbl,
-                f"前置步階 `{st.instance_id}` 重驗未通過（{verdict}），前沿已退回",
-            )
-            _write_plan_ledger(ctx, plan_u, rev_ledger)
-            return PlanCheckOutput(
-                plan_rel=rel,
-                verdict="FAIL",
-                paused=False,
-                completed=False,
-                passed_steps=(),
-                frontier_step=st.instance_id,
-                issues=issues,
-                message=f"Anti-tamper re-verification failed on previously passed step '{st.instance_id}'; frontier rolled back.",
-                plan_state="ACTIVE",
-            )
+            if verdict != "PASS":
+                cur_steps[idx] = LedgerStepSnapshot(
+                    st.instance_id, st.step_id, st.param, st.instance_key, "pending", st.summary, st.files
+                )
+                reverted = normalize_single_frontier(cur_steps, on_resume_steps=on_resume_steps)
+                rev_ledger = _prepend_audit(
+                    ParsedPlanLedger(cur_ledger.plan_name, cur_ledger.created_at, cur_ledger.parent_plan, reverted, cur_ledger.audit_log),
+                    "ANTI_TAMPER",
+                    model_lbl,
+                    f"前置步階 `{st.instance_id}` 重驗未通過（{verdict}），前沿已退回",
+                )
+                _write_plan_ledger(ctx, plan_u, rev_ledger)
+                return PlanCheckOutput(
+                    plan_rel=rel,
+                    verdict="FAIL",
+                    paused=False,
+                    completed=False,
+                    passed_steps=(),
+                    frontier_step=st.instance_id,
+                    issues=issues,
+                    message=f"Anti-tamper re-verification failed on previously passed step '{st.instance_id}'; frontier rolled back.",
+                    plan_state="ACTIVE",
+                )
 
     passed_now: list[str] = []
     passed_notes: list[str] = []
@@ -1415,14 +1419,15 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
     aw_cfg = ctx.load_config(AwConfig)
     step_specs, _workflows, _wires = _load_workflow_registries(ctx)
     top_rel, top_u = resolve_plan_selector(ctx, aw_cfg, req.selector, top_level_only=True)
-    _verify_plan_ready_for_archive(ctx, top_u, top_rel, step_specs)
+    with prof_scope(ctx, "Aw/PlanArchiveVerify"):
+        _verify_plan_ready_for_archive(ctx, top_u, top_rel, step_specs)
 
-    sub_dirs: list[SemanticUri] = []
-    for ent in sorted(ctx.vfs.iter_entries(top_u, recursive=False), key=lambda u: u.name):
-        st = ctx.vfs.stat(ent)
-        if st.exists and st.is_dir and ctx.vfs.exists(ent.join(PLAN_LEDGER_FILENAME)):
-            _verify_plan_ready_for_archive(ctx, ent, f"{top_rel}/{ent.name}", step_specs)
-            sub_dirs.append(ent)
+        sub_dirs: list[SemanticUri] = []
+        for ent in sorted(ctx.vfs.iter_entries(top_u, recursive=False), key=lambda u: u.name):
+            st = ctx.vfs.stat(ent)
+            if st.exists and st.is_dir and ctx.vfs.exists(ent.join(PLAN_LEDGER_FILENAME)):
+                _verify_plan_ready_for_archive(ctx, ent, f"{top_rel}/{ent.name}", step_specs)
+                sub_dirs.append(ent)
 
     arch_root = aw_cfg.paths.archived
     if not ctx.vfs.exists(arch_root):
@@ -1443,8 +1448,9 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
     _write_plan_ledger(ctx, top_u, archived_ld)
 
     try:
-        _archive_copy_through_readonly(ctx, top_u, dst_u)
-        ctx.vfs.delete(top_u, recursive=True)
+        with prof_scope(ctx, "Aw/PlanArchiveCopyAndDelete"):
+            _archive_copy_through_readonly(ctx, top_u, dst_u)
+            ctx.vfs.delete(top_u, recursive=True)
     except Exception:
         if ctx.vfs.exists(dst_u):
             ctx.vfs.delete_through_readonly(dst_u, recursive=True)

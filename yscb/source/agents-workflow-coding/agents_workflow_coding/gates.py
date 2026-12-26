@@ -7,6 +7,8 @@ import re
 from typing import Final, Optional
 
 from core.surface.sdk import SemanticUri, TaskContext, YscbError
+
+from ._prof import prof_scope
 from yscb.agents_workflow_coding.sdk import AwCodingConfig
 from yscb.agents_workflow.sdk import (
     AW_VERIFY_MARKDOWN_REF,
@@ -151,16 +153,17 @@ def _call_verify_md(
     is_sub_plan: bool,
     section_prefix: Optional[str] = None,
 ) -> tuple[Optional[VerifyMarkdownOutput], tuple[PlanGateIssue, ...]]:
-    out = ctx.call(
-        AW_VERIFY_MARKDOWN_REF,
-        VerifyMarkdownInput(
-            file_uri=file_uri,
-            template_uri=SemanticUri("aw.template", template_name),
-            is_sub_plan=is_sub_plan,
-            section_heading_prefix=section_prefix,
-            check_portability=True,
-        ),
-    )
+    with prof_scope(ctx, "AwCoding/VerifyMarkdown"):
+        out = ctx.call(
+            AW_VERIFY_MARKDOWN_REF,
+            VerifyMarkdownInput(
+                file_uri=file_uri,
+                template_uri=SemanticUri("aw.template", template_name),
+                is_sub_plan=is_sub_plan,
+                section_heading_prefix=section_prefix,
+                check_portability=True,
+            ),
+        )
     if not out.ok or out.value is None:
         msg = out.error.message if out.error is not None else "Markdown verification failed."
         return (

@@ -1,0 +1,16 @@
+"""Zero-overhead safe profiler scope helper for agents-workflow-coding."""
+
+from __future__ import annotations
+
+from contextlib import AbstractContextManager, nullcontext
+
+from core.surface.sdk import TaskContext
+
+
+def prof_scope(ctx: TaskContext, path: str) -> AbstractContextManager[None]:
+    """Enter a relative profiler scope on ctx when available, or return nullcontext."""
+    try:
+        prof = ctx.profiler
+    except AttributeError:
+        return nullcontext()
+    return prof.scope_relative(path) if prof is not None else nullcontext()
