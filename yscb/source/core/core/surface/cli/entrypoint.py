@@ -341,10 +341,10 @@ def _read_optional_core_layer_doc(yscb_root: Optional[HostPath], *parts: str) ->
         return (True, None)
     if not os.path.lexists(str(hp)):
         return (False, None)
-    try:
-        return (False, read_json_dict(hp))
-    except (OSError, ValueError, YscbError):
+    doc = read_json_dict(hp)
+    if doc is None:
         return (True, None)
+    return (False, doc)
 
 
 def _extract_layer_gated_allow_patterns(layer_doc: Optional[Mapping[str, JsonValue]]) -> tuple[bool, tuple[str, ...]]:

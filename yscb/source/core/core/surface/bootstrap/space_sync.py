@@ -585,7 +585,9 @@ def notify_dynamic_space_mutation(
             cancel_token=CancellationToken(),
             timeout_ms=notify_timeout_ms + 250,
         )
-        if rpc_out.transport_lost or rpc_out.error_code is not None or rpc_out.result_payload is None:
+        if rpc_out is None:
+            notify_failed = probe_daemon_endpoint(cache_dir, yscb_root) is not None
+        elif rpc_out.transport_lost or rpc_out.error_code is not None or rpc_out.result_payload is None:
             notify_failed = rpc_out.error_code in (
                 ErrorCode.TASK_TIMEOUT,
                 ErrorCode.DAEMON_UNAVAILABLE,

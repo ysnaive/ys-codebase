@@ -3773,3 +3773,39 @@ class TestSurfaceSdk(LogicalTestFixture):
         # Unique single alias still uses fast path
         res_solo = cli_load_index_for_argv(cache, ["solo", "run"])
         check(res_solo is not None and len(res_solo) == 1 and res_solo[0].module_id == ModuleId("mod_a"))
+
+    def test_corrupt_security_layer_fail_closed_and_space_sync_none_rpc(self) -> None:
+        """W11-BUG-01/02: corrupt JSON layer flags fail-closed; None RPC reply in space_sync returns bool cleanly."""
+        from unittest import mock
+        from core.surface.cli.entrypoint import _read_optional_core_layer_doc
+        from core.surface.bootstrap import space_sync
+
+        ws = self.temp_dir / "w11_bug_ws"
+        yscb_root = ws / "yscb"
+        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
+        (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
+        root_hp = HostPath(yscb_root)
+        host_hp = HostPath(ws)
+        cache_hp = HostPath(yscb_root / ".cache")
+
+        # W11-BUG-01: missing file -> (False, None); corrupt JSON / non-object JSON -> (True, None)
+        check(_read_optional_core_layer_doc(root_hp, "config", "core", "missing.json") == (False, None))
+        (yscb_root / "config" / "core" / "contribute.json").write_text("{broken json", encoding="utf-8")
+        check(_read_optional_core_layer_doc(root_hp, "config", "core", "contribute.json") == (True, None))
+        (ws / "yscb.config.json").write_text("[1, 2, 3]", encoding="utf-8")
+        check(_read_optional_core_layer_doc(host_hp, "yscb.config.json") == (True, None))
+        (ws / "yscb.config.json").write_text('{"yscb_root": "./yscb"}', encoding="utf-8")
+        ok_err, ok_doc = _read_optional_core_layer_doc(host_hp, "yscb.config.json")
+        check(ok_err is False and isinstance(ok_doc, Mapping) and ok_doc.get("yscb_root") == "./yscb")
+
+        # W11-BUG-02: call_ephemeral_daemon_rpc returning None must not raise AttributeError
+        with (
+            mock.patch.object(space_sync, "probe_daemon_endpoint", side_effect=[object(), None]),
+            mock.patch.object(space_sync, "call_ephemeral_daemon_rpc", return_value=None),
+        ):
+            check(space_sync.notify_dynamic_space_mutation(cache_hp, host_hp, root_hp) is False)
+        with (
+            mock.patch.object(space_sync, "probe_daemon_endpoint", side_effect=[object(), object()]),
+            mock.patch.object(space_sync, "call_ephemeral_daemon_rpc", return_value=None),
+        ):
+            check(space_sync.notify_dynamic_space_mutation(cache_hp, host_hp, root_hp) is True)
