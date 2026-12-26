@@ -160,6 +160,8 @@ export class RefreshCoordinator {
         if (!this.disposed) {
           await runner();
         }
+      } catch {
+        // Isolate runner exceptions to prevent UnhandledPromiseRejection on fire-and-forget triggers
       } finally {
         this.releaseSlot();
       }

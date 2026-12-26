@@ -898,4 +898,84 @@ test("PerfLogCache fingerprint caching, RPC frame.meta error & dispose cleanup, 
   assert.equal(html.includes("function resolveSchema"), true);
   assert.equal(html.includes("Number.isInteger"), true);
   assert.equal(html.includes("sc ? sc.default : undefined"), true);
+  assert.equal(html.includes("function schemaContainsSecret"), true);
+  assert.equal(html.includes("function unwrapNullableSchema"), true);
+});
+
+test("TaskCliIndexCache, resolveCacheWatchTarget, nested schemaFieldContainsSecret, and newest-first mergePerfTimings", () => {
+  // 1. TaskCliIndexCache maps command_path & positional args for core vs non-core modules and rejects bad IDs
+  const tmp = mkTmpDir("yscb-cli-idx-");
+  try {
+    const coreDir = path.join(tmp, ".modules", "core");
+    const devDir = path.join(tmp, ".modules", "dev");
+    fs.mkdirSync(coreDir, { recursive: true });
+    fs.mkdirSync(devDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(coreDir, "tasks.index.json"),
+      JSON.stringify({
+        tasks: [{ task_id: "core.config.get", command_path: ["config", "get"], args: [{ field: "module" }, { field: "key" }] }],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(devDir, "tasks.index.json"),
+      JSON.stringify({
+        tasks: [{ task_id: "dev.test", command_path: ["test"], args: [{ field: "name" }] }],
+      }),
+    );
+    const realRoot = fs.realpathSync.native(tmp);
+    const cache = new safety.TaskCliIndexCache(realRoot);
+    const coreSpec = cache.lookup("core.config.get");
+    assert.deepEqual(coreSpec, { cli_command_path: ["config", "get"], cli_positional_fields: ["module", "key"] });
+    assert.deepEqual(
+      safety.buildCliArgvFromTask("core.config.get", { module: "ast", key: "max_files" }, coreSpec),
+      ["config", "get", "ast", "max_files"],
+    );
+    const devSpec = cache.lookup("dev.test");
+    assert.deepEqual(devSpec, { cli_command_path: ["dev", "test"], cli_positional_fields: ["name"] });
+    assert.deepEqual(
+      safety.buildCliArgvFromTask("dev.test", { name: "ast", strict: true }, devSpec),
+      ["dev", "test", "ast", "--strict"],
+    );
+    assert.equal(cache.lookup("../evil.run"), undefined);
+
+    // 2. resolveCacheWatchTarget anchors under .cache and falls back safely when subdir does not exist yet
+    const awTarget1 = safety.resolveCacheWatchTarget("**/.cache/agents-workflow/active_plan.json", realRoot);
+    assert.equal(awTarget1.baseDir, path.join(realRoot, ".cache"));
+    assert.equal(awTarget1.pattern, "agents-workflow/active_plan.json");
+    fs.mkdirSync(path.join(realRoot, ".cache", "agents-workflow"), { recursive: true });
+    const awTarget2 = safety.resolveCacheWatchTarget("**/.cache/agents-workflow/active_plan.json", realRoot);
+    assert.equal(awTarget2.baseDir, path.join(realRoot, ".cache", "agents-workflow"));
+    assert.equal(awTarget2.pattern, "active_plan.json");
+    assert.equal(safety.resolveCacheWatchTarget("**/.cache/../secret.json", realRoot), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. schemaFieldContainsSecret detects nested writeOnly/x-yscb-secret across $ref/properties/anyOf and handles cycles
+  const nestedSchema = {
+    $defs: {
+      AuthCfg: { type: "object", properties: { api_token: { type: "string", writeOnly: true } } },
+      SelfLoop: { $ref: "#/$defs/SelfLoop" },
+    },
+    properties: {
+      auth: { $ref: "#/$defs/AuthCfg" },
+      loop: { $ref: "#/$defs/SelfLoop" },
+      plain: { type: "object", properties: { host: { type: "string" } } },
+    },
+  };
+  assert.equal(cfgWeb.schemaFieldContainsSecret(nestedSchema, "auth"), true);
+  assert.equal(cfgWeb.schemaFieldContainsSecret(nestedSchema, "loop"), false);
+  assert.equal(cfgWeb.schemaFieldContainsSecret(nestedSchema, "plain"), false);
+
+  // 4. mergePerfTimings returns online first and disk entries newest-first
+  const rows = offline.mergePerfTimings(
+    { by_task: { "core.status": { count: 1, avg_ms: 5 } } },
+    [
+      { trace_id: "old-1", task_id: "ast.status", duration_ms: 10 },
+      { trace_id: "new-2", task_id: "kdb.docs_check", duration_ms: 20 },
+    ],
+  );
+  assert.equal(rows[0].source, "online");
+  assert.equal(rows[1].turn_id, "new-2");
+  assert.equal(rows[2].turn_id, "old-1");
 });

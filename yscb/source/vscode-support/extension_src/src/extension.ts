@@ -22,8 +22,10 @@ import {
   buildSanitizedBaseEnv,
   buildSanitizedHumanPtyEnvDelta,
   PythonExecutableResolver,
+  resolveCacheWatchTarget,
   resolveSandboxedUri,
   SandboxContext,
+  TaskCliIndexCache,
 } from "./safetyRouter";
 import {
   ActivityRecord,
@@ -56,6 +58,7 @@ import {
   generateCspNonce,
   loadModuleConfigForGui,
   saveConfigField,
+  schemaFieldContainsSecret,
 } from "./configWebview";
 
 class YscbTreeProvider implements vscode.TreeDataProvider<ViewNode> {
@@ -144,8 +147,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const loadedPkgSha = sha256File(path.join(extRoot, "package.json"));
   const loadedDistSha = sha256File(path.join(extRoot, "dist", "extension.js"));
   let lastNotifiedDriftKey = "";
-  const checkHashDrift = (): void => {
-    const fresh = readOfflineJsonFile<WorkspaceManifest>(wsManifestPath);
+  const checkHashDrift = (preloadedFresh?: WorkspaceManifest | null): void => {
+    const fresh = preloadedFresh !== undefined ? preloadedFresh : readOfflineJsonFile<WorkspaceManifest>(wsManifestPath);
     if (!fresh) return;
     const pkgSha = sha256File(path.join(extRoot, "package.json"));
     const distSha = sha256File(path.join(extRoot, "dist", "extension.js"));
@@ -217,17 +220,31 @@ export function activate(context: vscode.ExtensionContext): void {
   let hiddenSaveSeq = 0;
   let hiddenSaveChain: Promise<void> = Promise.resolve();
   const perfLogCache = new PerfLogCache(realYscbRoot);
+  const taskCliCache = new TaskCliIndexCache(realYscbRoot);
   const contribViewHandles: Array<{
     owner: string;
     viewId: string;
     treeView: vscode.TreeView<ViewNode>;
     provider: YscbTreeProvider;
+    resetDedup: () => void;
   }> = [];
   const contribStatusHandles: Array<{ owner: string; providerId: string; item: vscode.StatusBarItem }> = [];
   const contribDiagHandles: Array<{ owner: string; providerId: string; col: vscode.DiagnosticCollection }> = [];
   let applyHiddenModules = (): void => {};
 
   let latestSnap: DaemonStatusSnapshot | null = null;
+  const trackedTerminals = new Map<vscode.Terminal, string>();
+  context.subscriptions.push(
+    vscode.window.onDidCloseTerminal((closed) => {
+      const title = trackedTerminals.get(closed);
+      if (title === undefined) return;
+      trackedTerminals.delete(closed);
+      if (closed.exitStatus && closed.exitStatus.code && closed.exitStatus.code !== 0) {
+        void vscode.window.showWarningMessage(`YSCB task '${title}' exited with code ${closed.exitStatus.code}.`);
+      }
+      coordinator.triggerNow("builtin:daemon");
+    }),
+  );
   const openInTerminal = (title: string, argv: string[]): void => {
     const py = resolvePy();
     const platKey = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "osx" : "linux";
@@ -239,16 +256,8 @@ export function activate(context: vscode.ExtensionContext): void {
       cwd: realHostDir,
       env: buildSanitizedHumanPtyEnvDelta(process.env, termCfg, wsManifest.agent_env_prefixes ?? []),
     });
+    trackedTerminals.set(term, title);
     term.show(false);
-    const sub = vscode.window.onDidCloseTerminal((closed) => {
-      if (closed !== term) return;
-      sub.dispose();
-      if (closed.exitStatus && closed.exitStatus.code && closed.exitStatus.code !== 0) {
-        void vscode.window.showWarningMessage(`YSCB task '${title}' exited with code ${closed.exitStatus.code}.`);
-      }
-      coordinator.triggerNow("builtin:daemon");
-    });
-    context.subscriptions.push(sub);
   };
 
   const openConfigGui = async (modId: string): Promise<void> => {
@@ -274,6 +283,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     let panelLoadedColdLocal = initial.mode === "cold_local";
+    let latestSchema = initial.data.schema;
     const syncHiddenIfNeeded = (
       key: string,
       refreshed: Awaited<ReturnType<typeof loadModuleConfigForGui>>,
@@ -298,6 +308,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (refreshed.mode === "cold_local") {
         panelLoadedColdLocal = true;
       }
+      if (refreshed.data.schema) {
+        latestSchema = refreshed.data.schema;
+      }
       return refreshed;
     };
     panel.webview.html = buildConfigWebviewHtml(nonce, modId, initial);
@@ -308,17 +321,19 @@ export function activate(context: vscode.ExtensionContext): void {
           const loaded = await refreshPanelState(true);
           await panel.webview.postMessage({ type: "state", payload: loaded });
         } else if (msg.type === "save" && typeof msg.key === "string") {
+          const effectiveSecret = schemaFieldContainsSecret(latestSchema, msg.key) || Boolean(msg.isSecret);
+          const effectiveLocal = effectiveSecret || Boolean(msg.local);
           await saveConfigField({
             modId,
             key: msg.key,
             typedValue: msg.value as never,
-            local: Boolean(msg.local),
-            isSecret: Boolean(msg.isSecret),
+            local: effectiveLocal,
+            isSecret: effectiveSecret,
             rpc,
             headless,
             onStatus: (text) => void panel.webview.postMessage({ type: "status", text }),
           });
-          const refreshed = await refreshPanelState(Boolean(msg.local));
+          const refreshed = await refreshPanelState(effectiveLocal);
           syncHiddenIfNeeded(msg.key, refreshed);
           await panel.webview.postMessage({ type: "state", payload: refreshed });
         } else if (msg.type === "clearSecret" && typeof msg.key === "string") {
@@ -371,7 +386,8 @@ export function activate(context: vscode.ExtensionContext): void {
       } else if (cmd.kind === "open_config" && cmd.target_module) {
         await openConfigGui(cmd.target_module);
       } else if (cmd.kind === "run_task" && cmd.task_id) {
-        openInTerminal(cmd.task_id, buildCliArgvFromTask(cmd.task_id, cmd.args));
+        const cliSpec = taskCliCache.lookup(cmd.task_id);
+        openInTerminal(cmd.task_id, buildCliArgvFromTask(cmd.task_id, cmd.args, cliSpec));
       } else if (cmd.kind === "pick_and_run" && cmd.task_id && cmd.pick_arg_key && Array.isArray(cmd.pick_items)) {
         const picked = await vscode.window.showQuickPick(
           cmd.pick_items.map((i) => ({ label: i.label, description: i.description, value: i.value })),
@@ -379,7 +395,8 @@ export function activate(context: vscode.ExtensionContext): void {
         );
         if (!picked) return;
         const mergedArgs: JsonObject = { ...(cmd.args ?? {}), [cmd.pick_arg_key]: picked.value };
-        openInTerminal(cmd.task_id, buildCliArgvFromTask(cmd.task_id, mergedArgs));
+        const cliSpec = taskCliCache.lookup(cmd.task_id);
+        openInTerminal(cmd.task_id, buildCliArgvFromTask(cmd.task_id, mergedArgs, cliSpec));
       }
     } catch (err: unknown) {
       void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
@@ -530,17 +547,27 @@ export function activate(context: vscode.ExtensionContext): void {
     const prov = new YscbTreeProvider(allowed);
     const tv = vscode.window.createTreeView(vspec.view_id, { treeDataProvider: prov });
     context.subscriptions.push(prov, tv);
-    contribViewHandles.push({ owner: vspec.owner, viewId: vspec.view_id, treeView: tv, provider: prov });
+    let lastRespJson: string | null = null;
+    contribViewHandles.push({
+      owner: vspec.owner,
+      viewId: vspec.view_id,
+      treeView: tv,
+      provider: prov,
+      resetDedup: () => {
+        lastRespJson = null;
+      },
+    });
     const cacheKey = `yscb.viewCache.${vspec.view_id}`;
     const runner = async (): Promise<void> => {
       let resp: ViewTreeResponse | null = null;
+      let fromOnline = false;
       if (rpc.getState() === "ONLINE") {
         try {
           const reply = await rpc.callTask(vspec.provider_task, {}, { priority: "background", allowConditional: false });
           const raw = extractRpcRawValue(reply);
           if (raw && typeof raw === "object" && !Array.isArray(raw)) {
             resp = raw as unknown as ViewTreeResponse;
-            await context.workspaceState.update(cacheKey, resp);
+            fromOnline = true;
           }
         } catch (err: unknown) {
           output.appendLine(`[view:${vspec.view_id}] ${err instanceof Error ? err.message : String(err)}`);
@@ -556,6 +583,18 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!resp) {
         resp = context.workspaceState.get<ViewTreeResponse>(cacheKey) ?? null;
       }
+      const serialized = resp ? JSON.stringify(resp) : "";
+      if (serialized === lastRespJson) {
+        return;
+      }
+      if (fromOnline && resp) {
+        try {
+          await context.workspaceState.update(cacheKey, resp);
+        } catch (err: unknown) {
+          output.appendLine(`[view:${vspec.view_id}] cache persist failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      lastRespJson = serialized;
       const nextNodes = resp ? sanitizeViewTree(resp) : [];
       prov.setNodes(nextNodes);
       tv.message = nextNodes.length === 0 && resp?.empty_message ? resp.empty_message : undefined;
@@ -713,6 +752,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       coordinator.setSuspended(h.viewId, hidden);
       if (hidden) {
+        h.resetDedup();
         h.provider.setNodes([]);
         h.treeView.message = undefined;
       } else {
@@ -912,13 +952,19 @@ export function activate(context: vscode.ExtensionContext): void {
       const finishChild = (code: number | null, errMsg?: string) => {
         if (activeChild !== child) return;
         pidTracker.trackExit(child.pid);
-        activeChild = null;
-        if (closed) return;
+        if (closed) {
+          activeChild = null;
+          return;
+        }
         emitText(stdoutDec.end());
         emitText(stderrDec.end());
         if (errMsg) writeEmitter.fire(`\x1b[31m${errMsg}\x1b[0m\r\n`);
         else if (code && code !== 0) writeEmitter.fire(`\x1b[90m[exit ${code}]\x1b[0m\r\n`);
-        pollActivity();
+        try {
+          pollActivity();
+        } finally {
+          activeChild = null;
+        }
         flushQueuedActivity();
         writeEmitter.fire(PROMPT);
       };
@@ -1026,7 +1072,18 @@ export function activate(context: vscode.ExtensionContext): void {
       daemonBusyAction = "reloading";
       updateDaemonStatusBar();
       try {
-        await rpc.sendControl("control_reload", { modules: [] });
+        const resp = await rpc.sendControl("control_reload", { modules: [] });
+        if (resp.ok === false) {
+          const msg =
+            typeof resp.message === "string"
+              ? resp.message
+              : typeof resp.error === "string"
+                ? resp.error
+                : typeof (resp.error as JsonObject | undefined)?.message === "string"
+                  ? String((resp.error as JsonObject).message)
+                  : "Daemon reload rejected.";
+          throw new Error(msg);
+        }
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
       } finally {
@@ -1040,7 +1097,18 @@ export function activate(context: vscode.ExtensionContext): void {
       daemonBusyAction = "stopping";
       updateDaemonStatusBar();
       try {
-        await rpc.sendControl("control_stop", { force: false });
+        const resp = await rpc.sendControl("control_stop", { force: false });
+        if (resp.ok === false) {
+          const msg =
+            typeof resp.message === "string"
+              ? resp.message
+              : typeof resp.error === "string"
+                ? resp.error
+                : typeof (resp.error as JsonObject | undefined)?.message === "string"
+                  ? String((resp.error as JsonObject).message)
+                  : "Daemon stop rejected.";
+          throw new Error(msg);
+        }
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
       } finally {
@@ -1095,16 +1163,28 @@ export function activate(context: vscode.ExtensionContext): void {
   daemonWatcher.onDidDelete(onDaemonChange);
   context.subscriptions.push(daemonWatcher);
 
+  const setsEqual = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => {
+    if (a.size !== b.size) return false;
+    for (const v of a) {
+      if (!b.has(v)) return false;
+    }
+    return true;
+  };
+
   const wsWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(extRoot, "yscb-workspace.json"));
   const onWsManifestChange = () => {
     pyResolver.invalidate();
+    taskCliCache.invalidate();
     const fresh = readOfflineJsonFile<WorkspaceManifest>(wsManifestPath);
     if (hiddenSaveInFlight === 0 && fresh && Array.isArray(fresh.hidden_modules)) {
-      hiddenModules = new Set(fresh.hidden_modules.filter((x): x is string => typeof x === "string"));
-      lastPersistedHiddenModules = new Set(hiddenModules);
-      applyHiddenModules();
+      const nextSet = new Set(fresh.hidden_modules.filter((x): x is string => typeof x === "string"));
+      lastPersistedHiddenModules = new Set(nextSet);
+      if (!setsEqual(hiddenModules, nextSet)) {
+        hiddenModules = nextSet;
+        applyHiddenModules();
+      }
     }
-    checkHashDrift();
+    checkHashDrift(fresh);
   };
   wsWatcher.onDidCreate(onWsManifestChange);
   wsWatcher.onDidChange(onWsManifestChange);
@@ -1128,7 +1208,11 @@ export function activate(context: vscode.ExtensionContext): void {
       providers = new Set<string>([providerId]);
       watchedGlobs.set(glob, providers);
       const explicitCache = glob.includes(".cache");
-      const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(wsFolder, glob));
+      const cacheTarget = explicitCache ? resolveCacheWatchTarget(glob, realYscbRoot) : null;
+      const pattern = cacheTarget
+        ? new vscode.RelativePattern(cacheTarget.baseDir, cacheTarget.pattern)
+        : new vscode.RelativePattern(wsFolder, glob);
+      const w = vscode.workspace.createFileSystemWatcher(pattern);
       const notify = (uri: vscode.Uri) => {
         const rel = path.relative(realProjectRoot, uri.fsPath).replace(/\\/g, "/");
         if (!isWatchPathExcluded(rel, wsManifest.yscb_root_rel, explicitCache)) {
@@ -1154,6 +1238,31 @@ export function activate(context: vscode.ExtensionContext): void {
     for (const d of wsManifest.contributes?.diagnostics ?? []) coordinator.triggerNow(`diag:${d.id}`);
   };
 
+  const reconcileHiddenModulesFromDaemon = async (): Promise<void> => {
+    if (hiddenSaveInFlight > 0 || rpc.getState() !== "ONLINE") return;
+    const seqBefore = hiddenSaveSeq;
+    try {
+      const reply = await rpc.callTask(
+        "core.config.get",
+        { module: "vscode-support", key: "hidden_modules" },
+        { priority: "background", allowConditional: false },
+      );
+      if (hiddenSaveInFlight > 0 || hiddenSaveSeq !== seqBefore) return;
+      const raw = extractRpcRawValue(reply);
+      const val = extractJsonObjectField(raw, "data")?.value;
+      if (Array.isArray(val)) {
+        const nextSet = new Set(val.filter((x): x is string => typeof x === "string"));
+        lastPersistedHiddenModules = new Set(nextSet);
+        if (!setsEqual(hiddenModules, nextSet)) {
+          hiddenModules = nextSet;
+          applyHiddenModules();
+        }
+      }
+    } catch {
+      // Non-critical reconciliation; keep manifest-loaded hiddenModules
+    }
+  };
+
   rpc.onStateChange(() => {
     const st = rpc.getState();
     if (
@@ -1161,6 +1270,13 @@ export function activate(context: vscode.ExtensionContext): void {
       (daemonBusyAction === "stopping" && st === "SLEEPING")
     ) {
       daemonBusyAction = null;
+    }
+    if (st === "CONNECTING") {
+      updateDaemonStatusBar();
+      return;
+    }
+    if (st === "ONLINE") {
+      void reconcileHiddenModulesFromDaemon();
     }
     triggerAllContributed();
   });

@@ -190,6 +190,10 @@ def normalize_jsonc_for_validation(text: str) -> str:
             i = _skip_ws_and_comments(text, i)
             tokens.append(" ")
             continue
+        if ch == "\ufeff":
+            tokens.append(" ")
+            i += 1
+            continue
         if ch == ",":
             nxt = _skip_ws_and_comments(text, i + 1)
             if nxt < n and text[nxt] in "]}":
@@ -200,9 +204,8 @@ def normalize_jsonc_for_validation(text: str) -> str:
     return "".join(tokens)
 
 
-def parse_jsonc_object(text: str) -> dict[str, JsonValue]:
-    """Validate and parse a JSONC string whose top-level value must be a JSON object."""
-    _ = scan_top_level_properties(text)
+def _parse_normalized_jsonc_object(text: str) -> dict[str, JsonValue]:
+    """Normalize comments/BOM/trailing commas and parse top-level JSON object (caller already scanned)."""
     normalized = normalize_jsonc_for_validation(text)
     try:
         parsed = json.loads(normalized, parse_constant=_reject_nonfinite_json_constant)
@@ -211,6 +214,12 @@ def parse_jsonc_object(text: str) -> dict[str, JsonValue]:
     if not isinstance(parsed, dict):
         raise YscbError(ErrorCode.CONFIG_INVALID, "JSONC settings top-level value must be an object.")
     return parsed
+
+
+def parse_jsonc_object(text: str) -> dict[str, JsonValue]:
+    """Validate and parse a JSONC string whose top-level value must be a JSON object."""
+    _ = scan_top_level_properties(text)
+    return _parse_normalized_jsonc_object(text)
 
 
 def _detect_format(text: str, props: tuple[TopLevelPropertySpan, ...]) -> tuple[str, str]:
@@ -320,5 +329,5 @@ def patch_jsonc_top_level(
         if tail_prop.key_name in updates or (removals and (not props or tail_prop.key_name != props[-1].key_name)):
             if tail_prop.comma_span is not None:
                 raise YscbError(ErrorCode.CONFIG_INVALID, "Patched JSONC left a trailing comma on final property.")
-    _ = parse_jsonc_object(result)
+    _ = _parse_normalized_jsonc_object(result)
     return result

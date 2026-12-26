@@ -96,7 +96,7 @@ class VscodeSupportModule(Module):
         cfg = ctx.load_config(VscodeSupportConfig)
         if not cfg.auto_sync:
             return VscodeProjectionReport(ok=True)
-        return run_sync(ctx, dry_run=False)
+        return run_sync(ctx, dry_run=False, cfg=cfg)
 
     @task(
         name="on_config_changed",
@@ -110,7 +110,7 @@ class VscodeSupportModule(Module):
         cfg = ctx.load_config(VscodeSupportConfig)
         if not cfg.auto_sync:
             return VscodeProjectionReport(ok=True)
-        return run_sync(ctx, dry_run=False)
+        return run_sync(ctx, dry_run=False, cfg=cfg)
 
     @task(
         name="on_self_removing",

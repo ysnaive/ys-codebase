@@ -236,6 +236,33 @@ class TestWorkspaceProjectorAndBridge(WorkspaceTestFixture):
         finally:
             (project_root / "pyrightconfig.json").unlink(missing_ok=True)
 
+    def test_utf8_bom_jsonc_and_status_bundle_hash_check(self) -> None:
+        # 1. UTF-8 BOM at start of JSONC parses and patches cleanly
+        bom_src = '\ufeff{\n  // user comment\n  "editor.tabSize": 4\n}\n'
+        self.assertEqual(parse_jsonc_object(bom_src), {"editor.tabSize": 4})
+        patched = patch_jsonc_top_level(
+            bom_src,
+            updates={"python.analysis.stubPath": "./yscb/.cache/vscode-support/typings"},
+            managed_keys=MANAGED_SETTINGS_KEYS,
+        )
+        self.assertEqual(
+            parse_jsonc_object(patched),
+            {"editor.tabSize": 4, "python.analysis.stubPath": "./yscb/.cache/vscode-support/typings"},
+        )
+
+        # 2. run_status detects dist/extension.js hash drift against yscb-workspace.json
+        project_root = self.sandbox.project_dir
+        c = self.client()
+        self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=False)))
+        dist_path = project_root / ".vscode" / "extensions" / "yscb-vscode" / "dist" / "extension.js"
+        orig = dist_path.read_bytes()
+        try:
+            dist_path.write_bytes(orig + b"\n// drifted\n")
+            st = self.assert_outcome_ok(c.call(VSCODE_STATUS_REF, Empty()))
+            self.assertTrue(any("dist/extension.js" in w for w in st.warnings))
+        finally:
+            dist_path.write_bytes(orig)
+
 
 if __name__ == "__main__":
     unittest.main()

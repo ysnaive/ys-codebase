@@ -316,7 +316,7 @@ export class RpcConnectionFsm {
         return;
       }
       const body = this.recvBuffer.subarray(4, 4 + len).toString("utf8");
-      this.recvBuffer = this.recvBuffer.subarray(4 + len);
+      this.recvBuffer = this.recvBuffer.length === 4 + len ? Buffer.alloc(0) : this.recvBuffer.subarray(4 + len);
       let frame: WireFrame;
       try {
         frame = JSON.parse(body) as WireFrame;

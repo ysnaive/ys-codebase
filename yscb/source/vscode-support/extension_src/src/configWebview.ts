@@ -31,6 +31,72 @@ export function buildConfigUnsetLocalColdArgv(modId: string, key: string): strin
   return ["--cold", "--json", "config", "unset", "--local", "--", modId, key];
 }
 
+function _schemaContainsSecretNode(
+  node: unknown,
+  rootSchema: JsonObject,
+  depth: number,
+  seenRefs: ReadonlySet<string>,
+): boolean {
+  if (!node || typeof node !== "object" || Array.isArray(node) || depth > 16) {
+    return false;
+  }
+  const obj = node as Record<string, unknown>;
+  if (obj.writeOnly === true || obj["x-yscb-secret"] === true) {
+    return true;
+  }
+  if (typeof obj.$ref === "string") {
+    const refStr = obj.$ref;
+    if (!seenRefs.has(refStr)) {
+      const m = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(refStr);
+      const defs = (rootSchema.$defs ?? rootSchema.definitions) as Record<string, unknown> | undefined;
+      if (m && defs && typeof defs === "object" && Object.prototype.hasOwnProperty.call(defs, m[1])) {
+        const nextSeen = new Set(seenRefs);
+        nextSeen.add(refStr);
+        if (_schemaContainsSecretNode(defs[m[1]], rootSchema, depth + 1, nextSeen)) {
+          return true;
+        }
+      }
+    }
+  }
+  for (const mapKey of ["properties", "patternProperties"] as const) {
+    const sub = obj[mapKey];
+    if (sub && typeof sub === "object" && !Array.isArray(sub)) {
+      for (const child of Object.values(sub as Record<string, unknown>)) {
+        if (_schemaContainsSecretNode(child, rootSchema, depth + 1, seenRefs)) return true;
+      }
+    }
+  }
+  for (const singleKey of ["additionalProperties", "items"] as const) {
+    const sub = obj[singleKey];
+    if (sub && typeof sub === "object") {
+      if (Array.isArray(sub)) {
+        for (const child of sub) {
+          if (_schemaContainsSecretNode(child, rootSchema, depth + 1, seenRefs)) return true;
+        }
+      } else if (_schemaContainsSecretNode(sub, rootSchema, depth + 1, seenRefs)) {
+        return true;
+      }
+    }
+  }
+  for (const combKey of ["anyOf", "oneOf", "allOf"] as const) {
+    const list = obj[combKey];
+    if (Array.isArray(list)) {
+      for (const branch of list) {
+        if (_schemaContainsSecretNode(branch, rootSchema, depth + 1, seenRefs)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function schemaFieldContainsSecret(rootSchema: JsonObject | null | undefined, key: string): boolean {
+  if (!rootSchema || typeof rootSchema !== "object") return false;
+  const props = rootSchema.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return false;
+  if (!Object.prototype.hasOwnProperty.call(props, key)) return false;
+  return _schemaContainsSecretNode((props as Record<string, unknown>)[key], rootSchema, 0, new Set());
+}
+
 export interface HeadlessRunner {
   run: (argv: string[], isSecret?: boolean) => Promise<{ stdout: string; stderr: string }>;
 }
@@ -278,6 +344,76 @@ function resolveSchema(sc, rootSchema, depth) {
   }
   return cur || {};
 }
+function unwrapNullableSchema(sc, rootSchema) {
+  const branches = Array.isArray(sc && sc.anyOf) ? sc.anyOf : (Array.isArray(sc && sc.oneOf) ? sc.oneOf : null);
+  if (!branches) return { sc, nullable: false };
+  let hasNull = false;
+  const nonNull = [];
+  for (const b of branches) {
+    const rb = resolveSchema(b, rootSchema, 0);
+    if (rb && rb.type === "null") hasNull = true;
+    else nonNull.push(rb);
+  }
+  if (hasNull && nonNull.length === 1) {
+    const merged = Object.assign({}, nonNull[0], {
+      description: sc.description !== undefined ? sc.description : nonNull[0].description,
+      default: sc.default !== undefined ? sc.default : nonNull[0].default,
+      writeOnly: sc.writeOnly === true || nonNull[0].writeOnly === true,
+      "x-yscb-secret": sc["x-yscb-secret"] === true || nonNull[0]["x-yscb-secret"] === true,
+    });
+    return { sc: merged, nullable: true };
+  }
+  return { sc, nullable: hasNull };
+}
+function isDirectSecret(sc, rootSchema, depth, seen) {
+  if (!sc || typeof sc !== "object" || depth > 16) return false;
+  if (sc.writeOnly === true || sc["x-yscb-secret"] === true) return true;
+  const defs = (rootSchema && (rootSchema.$defs || rootSchema.definitions)) || {};
+  if (typeof sc.$ref === "string" && !seen[sc.$ref]) {
+    const m = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(sc.$ref);
+    if (m && Object.prototype.hasOwnProperty.call(defs, m[1])) {
+      const next = Object.assign({}, seen, { [sc.$ref]: true });
+      if (isDirectSecret(defs[m[1]], rootSchema, depth + 1, next)) return true;
+    }
+  }
+  for (const k of ["anyOf", "oneOf", "allOf"]) {
+    if (Array.isArray(sc[k])) {
+      for (const b of sc[k]) { if (isDirectSecret(b, rootSchema, depth + 1, seen)) return true; }
+    }
+  }
+  return false;
+}
+function schemaContainsSecret(sc, rootSchema, depth, seen) {
+  if (!sc || typeof sc !== "object" || depth > 16) return false;
+  if (sc.writeOnly === true || sc["x-yscb-secret"] === true) return true;
+  const defs = (rootSchema && (rootSchema.$defs || rootSchema.definitions)) || {};
+  if (typeof sc.$ref === "string" && !seen[sc.$ref]) {
+    const m = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(sc.$ref);
+    if (m && Object.prototype.hasOwnProperty.call(defs, m[1])) {
+      const next = Object.assign({}, seen, { [sc.$ref]: true });
+      if (schemaContainsSecret(defs[m[1]], rootSchema, depth + 1, next)) return true;
+    }
+  }
+  for (const mk of ["properties", "patternProperties"]) {
+    if (sc[mk] && typeof sc[mk] === "object") {
+      for (const ch of Object.values(sc[mk])) { if (schemaContainsSecret(ch, rootSchema, depth + 1, seen)) return true; }
+    }
+  }
+  for (const sk of ["additionalProperties", "items"]) {
+    const sub = sc[sk];
+    if (Array.isArray(sub)) {
+      for (const ch of sub) { if (schemaContainsSecret(ch, rootSchema, depth + 1, seen)) return true; }
+    } else if (sub && typeof sub === "object" && schemaContainsSecret(sub, rootSchema, depth + 1, seen)) {
+      return true;
+    }
+  }
+  for (const ck of ["anyOf", "oneOf", "allOf"]) {
+    if (Array.isArray(sc[ck])) {
+      for (const b of sc[ck]) { if (schemaContainsSecret(b, rootSchema, depth + 1, seen)) return true; }
+    }
+  }
+  return false;
+}
 function inferType(sc, val) {
   if (sc && typeof sc.type === "string") return sc.type;
   if (sc && sc.properties && typeof sc.properties === "object") return "object";
@@ -316,8 +452,13 @@ function render() {
   let rendered = 0;
 
   for (const key of keys) {
-    const sc = resolveSchema(schemaProps[key] || {}, data.schema, 0);
-    const isSecret = sc.writeOnly === true || sc["x-yscb-secret"] === true;
+    const rawSc = resolveSchema(schemaProps[key] || {}, data.schema, 0);
+    const unwrapped = unwrapNullableSchema(rawSc, data.schema);
+    const sc = unwrapped.sc;
+    const isNullable = unwrapped.nullable;
+    const directSecret = isDirectSecret(rawSc, data.schema, 0, {});
+    const containsNestedSecret = !directSecret && schemaContainsSecret(rawSc, data.schema, 0, {});
+    const isSecret = directSecret || containsNestedSecret;
     const desc = typeof sc.description === "string" ? sc.description : "";
     if (filterText && !key.toLowerCase().includes(filterText) && !desc.toLowerCase().includes(filterText)) continue;
     rendered += 1;
@@ -336,10 +477,13 @@ function render() {
     const head = document.createElement("div"); head.className = "row-head";
     const keyWrap = document.createElement("div"); keyWrap.className = "key-wrap";
     const nameEl = document.createElement("span"); nameEl.className = "key-name"; nameEl.textContent = key;
-    const typeEl = document.createElement("span"); typeEl.className = "type-tag"; typeEl.textContent = isSecret ? "secret" : scType;
+    const typeEl = document.createElement("span"); typeEl.className = "type-tag"; typeEl.textContent = directSecret ? "secret" : (isNullable ? scType + " | null" : scType);
     keyWrap.append(nameEl, typeEl);
-    if (isSecret) {
+    if (directSecret) {
       const sp = document.createElement("span"); sp.className = "pill secret"; sp.textContent = secrets.has(key) ? "Local Secret: Set" : "Not Set";
+      keyWrap.appendChild(sp);
+    } else if (containsNestedSecret) {
+      const sp = document.createElement("span"); sp.className = "pill secret"; sp.textContent = "Contains Secret (Local RPC)";
       keyWrap.appendChild(sp);
     } else if (hasLocal) {
       const lp = document.createElement("span"); lp.className = "pill local"; lp.textContent = "Local Override";
@@ -347,12 +491,12 @@ function render() {
     }
     const actions = document.createElement("div"); actions.className = "actions";
     const saveBtn = document.createElement("button");
-    saveBtn.textContent = isSecret ? "Set Secret" : (activeScope === "local" ? "Save Local" : "Save Project");
+    saveBtn.textContent = directSecret ? "Set Secret" : (containsNestedSecret ? "Save Local (RPC)" : (activeScope === "local" ? "Save Local" : "Save Project"));
     saveBtn.className = "sec";
-    saveBtn.disabled = !isSecret;
+    saveBtn.disabled = !directSecret;
     const markDirty = (dirty) => { saveBtn.disabled = !dirty; saveBtn.className = dirty ? "" : "sec"; };
 
-    if (isSecret) {
+    if (directSecret) {
       const clrBtn = document.createElement("button"); clrBtn.className = "ghost"; clrBtn.textContent = "Clear";
       clrBtn.disabled = !secrets.has(key);
       clrBtn.addEventListener("click", () => vscode.postMessage({ type: "clearSecret", key }));
@@ -370,7 +514,7 @@ function render() {
 
     const ctrl = document.createElement("div"); ctrl.className = "ctrl";
     let getValue;
-    if (isSecret) {
+    if (directSecret) {
       const inp = document.createElement("input"); inp.type = "password"; inp.placeholder = "Enter new secret (stored via 127.0.0.1 RPC)";
       inp.addEventListener("input", () => markDirty(inp.value.length > 0));
       ctrl.appendChild(inp);
@@ -385,9 +529,10 @@ function render() {
     } else if (Array.isArray(sc.enum) && sc.enum.length > 0) {
       const sel = document.createElement("select");
       for (const opt of sc.enum) { const o = document.createElement("option"); o.value = String(opt); o.textContent = String(opt); if (currentVal === opt) o.selected = true; sel.appendChild(o); }
-      sel.addEventListener("change", () => markDirty(sel.value !== String(currentVal)));
+      const readSelected = () => (sel.selectedIndex >= 0 && sel.selectedIndex < sc.enum.length ? sc.enum[sel.selectedIndex] : sel.value);
+      sel.addEventListener("change", () => markDirty(readSelected() !== currentVal));
       ctrl.appendChild(sel);
-      getValue = () => sel.value;
+      getValue = readSelected;
     } else if (scType === "array" && isStringArray(sc, currentVal)) {
       const arr = Array.isArray(currentVal) ? currentVal.slice() : [];
       const wrap = document.createElement("div"); wrap.className = "chips-wrap";
@@ -415,22 +560,31 @@ function render() {
       ta.value = currentVal !== undefined ? JSON.stringify(currentVal, null, 2) : (scType === "array" ? "[]" : "{}");
       ta.addEventListener("input", () => markDirty(true));
       ctrl.appendChild(ta);
-      getValue = () => JSON.parse(ta.value);
+      getValue = () => {
+        const raw = ta.value.trim();
+        if (isNullable && raw === "") return null;
+        return JSON.parse(raw);
+      };
     } else {
       const inp = document.createElement("input");
       inp.type = (scType === "integer" || scType === "number") ? "number" : "text";
       if (currentVal !== undefined && currentVal !== null) inp.value = String(currentVal);
+      if (isNullable) inp.placeholder = "null (leave empty)";
       inp.addEventListener("input", () => markDirty(true));
       ctrl.appendChild(inp);
       getValue = () => {
         if (scType === "integer" || scType === "number") {
           const raw = inp.value.trim();
-          if (raw === "") throw new Error("Value cannot be empty");
+          if (raw === "") {
+            if (isNullable) return null;
+            throw new Error("Value cannot be empty");
+          }
           const num = Number(raw);
           if (!Number.isFinite(num)) throw new Error("Invalid number");
           if (scType === "integer" && !Number.isInteger(num)) throw new Error("Must be an integer");
           return num;
         }
+        if (isNullable && inp.value === "") return null;
         return inp.value;
       };
     }

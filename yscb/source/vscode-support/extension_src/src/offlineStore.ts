@@ -182,8 +182,9 @@ export function mergePerfTimings(
       }
     }
   }
-  // 2. Disk .cache/logs/perf/*.jsonl (real Core 2.0 ExecutionTraceRecord uses trace_id)
-  for (const obj of diskEntries) {
+  // 2. Disk .cache/logs/perf/*.jsonl (newest-first so recent traces appear at the top)
+  for (let i = diskEntries.length - 1; i >= 0; i -= 1) {
+    const obj = diskEntries[i];
     const tid = typeof obj.trace_id === "string" ? obj.trace_id : typeof obj.turn_id === "string" ? obj.turn_id : "";
     if (!tid || seen.has(tid)) {
       continue;

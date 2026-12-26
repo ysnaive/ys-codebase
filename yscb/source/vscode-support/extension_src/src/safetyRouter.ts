@@ -476,3 +476,119 @@ export async function execHeadlessYscb(opts: {
     );
   });
 }
+
+export interface TaskCliSpec {
+  cli_command_path?: readonly string[];
+  cli_positional_fields?: readonly string[];
+}
+
+const VALID_MOD_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+export class TaskCliIndexCache {
+  private readonly modulesRoot: string;
+  private readonly cache = new Map<string, { mtimeMs: number; size: number; tasks: Map<string, TaskCliSpec> }>();
+
+  constructor(
+    realYscbRoot: string,
+    private readonly platform: NodeJS.Platform = process.platform,
+  ) {
+    this.modulesRoot = getPathPlatform(platform).join(realYscbRoot, ".modules");
+  }
+
+  invalidate(): void {
+    this.cache.clear();
+  }
+
+  lookup(taskId: string): TaskCliSpec | undefined {
+    const dot = taskId.indexOf(".");
+    if (dot <= 0) return undefined;
+    const modId = taskId.slice(0, dot);
+    if (!VALID_MOD_ID_RE.test(modId)) return undefined;
+    const tasks = this.loadModuleTasks(modId);
+    return tasks?.get(taskId);
+  }
+
+  private loadModuleTasks(modId: string): Map<string, TaskCliSpec> | null {
+    const pathMod = getPathPlatform(this.platform);
+    const idxPath = pathMod.join(this.modulesRoot, modId, "tasks.index.json");
+    try {
+      const st = fs.lstatSync(idxPath);
+      if (!st.isFile() || st.isSymbolicLink()) return null;
+      const realModRoot = fs.realpathSync.native(this.modulesRoot);
+      const realIdx = fs.realpathSync.native(idxPath);
+      if (!isWithinRoot(realModRoot, realIdx, this.platform)) return null;
+      const hit = this.cache.get(modId);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+        return hit.tasks;
+      }
+      const doc = JSON.parse(fs.readFileSync(realIdx, "utf8")) as Record<string, unknown>;
+      const rawTasks = Array.isArray(doc?.tasks) ? doc.tasks : [];
+      const map = new Map<string, TaskCliSpec>();
+      for (const entry of rawTasks) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        const tid = typeof rec.task_id === "string" ? rec.task_id : "";
+        if (!tid) continue;
+        const spec: { cli_command_path?: string[]; cli_positional_fields?: string[] } = {};
+        if (
+          Array.isArray(rec.command_path) &&
+          rec.command_path.length > 0 &&
+          rec.command_path.every((s): s is string => typeof s === "string" && s.length > 0)
+        ) {
+          spec.cli_command_path = modId === "core" ? [...rec.command_path] : [modId, ...rec.command_path];
+        }
+        if (Array.isArray(rec.args)) {
+          const posFields: string[] = [];
+          for (const a of rec.args) {
+            if (a && typeof a === "object" && !Array.isArray(a)) {
+              const f = (a as Record<string, unknown>).field;
+              if (typeof f === "string" && f.length > 0) posFields.push(f);
+            }
+          }
+          if (posFields.length > 0) spec.cli_positional_fields = posFields;
+        }
+        map.set(tid, spec);
+      }
+      this.cache.set(modId, { mtimeMs: st.mtimeMs, size: st.size, tasks: map });
+      return map;
+    } catch {
+      return null;
+    }
+  }
+}
+
+export function resolveCacheWatchTarget(
+  glob: string,
+  realYscbRoot: string,
+  platform: NodeJS.Platform = process.platform,
+): { baseDir: string; pattern: string } | null {
+  const norm = glob.replace(/\\/g, "/");
+  const m = /(?:^|\/)\.cache\/(.+)$/.exec(norm);
+  if (!m) return null;
+  const tailSegs = m[1].split("/");
+  if (tailSegs.length === 0) return null;
+  for (const seg of tailSegs) {
+    if (!seg || seg === "." || seg === ".." || seg.includes(":") || /[\x00-\x1f\x7f]/.test(seg)) {
+      return null;
+    }
+  }
+  const pathMod = getPathPlatform(platform);
+  const cacheRoot = pathMod.join(realYscbRoot, ".cache");
+  let staticPrefixCount = 0;
+  while (staticPrefixCount < tailSegs.length - 1 && !/[*?[\]{}]/.test(tailSegs[staticPrefixCount])) {
+    staticPrefixCount += 1;
+  }
+  if (staticPrefixCount > 0) {
+    const candidateBase = pathMod.join(cacheRoot, ...tailSegs.slice(0, staticPrefixCount));
+    if (!isWithinRoot(cacheRoot, candidateBase, platform)) return null;
+    try {
+      const st = fs.lstatSync(candidateBase);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        return { baseDir: candidateBase, pattern: tailSegs.slice(staticPrefixCount).join("/") };
+      }
+    } catch {
+      // Subdirectory does not exist yet; anchor at .cache root instead
+    }
+  }
+  return { baseDir: cacheRoot, pattern: tailSegs.join("/") };
+}

@@ -213,16 +213,21 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
         projected_schemas = len(list_files_recursive(ctx.vfs, schemas_root))
         ext_ws_uri = SemanticUri("project", f"{EXT_ROOT_REL}/yscb-workspace.json")
         ext_pkg_uri = SemanticUri("project", f"{EXT_ROOT_REL}/package.json")
-        ext_synced = ctx.vfs.exists(ext_ws_uri) and ctx.vfs.exists(ext_pkg_uri)
+        ext_dist_uri = SemanticUri("project", f"{EXT_ROOT_REL}/dist/extension.js")
+        ext_synced = ctx.vfs.exists(ext_ws_uri) and ctx.vfs.exists(ext_pkg_uri) and ctx.vfs.exists(ext_dist_uri)
         synthesized_views: tuple[str, ...] = ()
         if ext_synced:
             try:
                 ws_doc = json.loads(ctx.vfs.read_bytes(ext_ws_uri).decode("utf-8"))
                 pkg_bytes = ctx.vfs.read_bytes(ext_pkg_uri)
+                dist_bytes = ctx.vfs.read_bytes(ext_dist_uri)
                 if isinstance(ws_doc, Mapping):
                     exp_pkg_sha = ws_doc.get("package_json_sha256")
                     if isinstance(exp_pkg_sha, str) and exp_pkg_sha != sha256_hex(pkg_bytes):
                         warnings.append("Local extension package.json hash differs from yscb-workspace.json; run sync.")
+                    exp_dist_sha = ws_doc.get("extension_bundle_sha256")
+                    if isinstance(exp_dist_sha, str) and exp_dist_sha != sha256_hex(dist_bytes):
+                        warnings.append("Local extension dist/extension.js hash differs from yscb-workspace.json; run sync.")
                     ctb = ws_doc.get("contributes")
                     raw_v = ctb.get("views") if isinstance(ctb, Mapping) else None
                     if isinstance(raw_v, list):
@@ -244,11 +249,17 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
     )
 
 
-def run_sync(ctx: TaskContext, *, dry_run: bool = False) -> VscodeProjectionReport:
+def run_sync(
+    ctx: TaskContext,
+    *,
+    dry_run: bool = False,
+    cfg: Optional[VscodeSupportConfig] = None,
+) -> VscodeProjectionReport:
     """Reconcile SDK stubs, JSON schemas, .vscode/settings.json, and Route A local extension."""
     warnings: list[str] = []
     with ctx.profiler.scope_relative("Vscode/CoordsAndSettings"):
-        cfg = ctx.load_config(VscodeSupportConfig)
+        eff_cfg = cfg if cfg is not None else ctx.load_config(VscodeSupportConfig)
+        cfg = eff_cfg
         coords = _resolve_workspace_coords(ctx)
         settings_existed = ctx.vfs.exists(SETTINGS_URI)
         existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8") if settings_existed else "{}\n"
