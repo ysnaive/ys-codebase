@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -529,6 +529,21 @@ def _normalize_source_path_entry(raw_sp: str) -> tuple[str, str, str]:
     return (f"project://{rel}" if rel else "", rel, sym_anchor)
 
 
+_BYTECODE_JUNK_SUFFIXES: Final[tuple[str, ...]] = (".pyc", ".pyo")
+_ADAPTIVE_SPARSE_HASH_THRESHOLD_BYTES: Final[int] = 262_144
+
+
+def _is_bytecode_junk_rel_path(rel_path: str) -> bool:
+    """判斷 VFS 相對路徑是否為 Python 位元組碼快取（__pycache__ 目錄或 .pyc/.pyo 檔）。"""
+    clean = rel_path.strip("/")
+    if not clean:
+        return False
+    low = clean.lower()
+    if low.endswith(_BYTECODE_JUNK_SUFFIXES):
+        return True
+    return "__pycache__" in clean.split("/")
+
+
 def _list_dir_files_cached(
     vfs: ScopedVfs,
     uri: str,
@@ -539,6 +554,8 @@ def _list_dir_files_cached(
         return dir_files_cache[uri]
     found: list[str] = []
     for child_uri in vfs.iter_entries(uri, recursive=True):
+        if _is_bytecode_junk_rel_path(child_uri.rel_path):
+            continue
         try:
             c_st = vfs.stat(child_uri)
         except (YscbError, OSError):
@@ -1519,7 +1536,9 @@ class _ProbeVfs:
         except (OSError, ValueError, YscbError):
             self.vfs_read_ok = False
             raise
-        self.dir_entries[(key, bool(recursive))] = tuple(str(it) for it in items)
+        self.dir_entries[(key, bool(recursive))] = tuple(
+            str(it) for it in items if not _is_bytecode_junk_rel_path(it.rel_path)
+        )
         return iter(items)
 
 
@@ -1603,7 +1622,11 @@ def revalidate_docs_check_cache_entry(
                     if cur_h != exp_h:
                         return False
         for uri, recursive, exp_items in entry.dir_probes:
-            cur_items = tuple(str(it) for it in vfs.iter_entries(uri, recursive=recursive))
+            cur_items = tuple(
+                str(it)
+                for it in vfs.iter_entries(uri, recursive=recursive)
+                if not _is_bytecode_junk_rel_path(it.rel_path)
+            )
             if cur_items != exp_items:
                 return False
         for uri, exp_mtime, exp_size, exp_hash in entry.read_md_probes:
@@ -1790,6 +1813,7 @@ def run_docs_check_with_probes(
     ast_total_edges: int = 0,
     space_ids: tuple[str, ...] = (),
     space_merkles: tuple[tuple[str, str], ...] = (),
+    covered_space_files: Optional[Mapping[str, tuple[int, int]]] = None,
 ) -> tuple[DocsCheckOutput, Optional[DocsCheckCacheEntry]]:
     """Run D1-D4 checks while recording all VFS/AST probes for bounded instance-level caching."""
     probe_ctx = _ProbeTaskContext(ctx)
@@ -1833,8 +1857,16 @@ def run_docs_check_with_probes(
                 else:
                     m_ns = int(st.mtime_ns)
                     sz = int(st.size_bytes)
+                    is_racy = abs(now_ns - m_ns) < _RACY_CLEAN_WINDOW_NS
+                    if (
+                        not is_racy
+                        and sz <= _ADAPTIVE_SPARSE_HASH_THRESHOLD_BYTES
+                        and covered_space_files is not None
+                        and covered_space_files.get(uri) == (m_ns, sz)
+                    ):
+                        continue
                     stat_probes.append((uri, True, False, m_ns, sz))
-                    if abs(now_ns - m_ns) < _RACY_CLEAN_WINDOW_NS:
+                    if is_racy:
                         h_hex = hashlib.blake2b(ctx.vfs.read_bytes(uri), digest_size=16).hexdigest()
                         racy_hashes.append((uri, h_hex))
         except (OSError, ValueError, YscbError):
@@ -1847,6 +1879,12 @@ def run_docs_check_with_probes(
     read_md_probes = tuple(
         (uri, m_ns, sz, h_hex)
         for uri, (m_ns, sz, h_hex) in sorted(md_read_uris.items())
+        if not (
+            abs(now_ns - m_ns) >= _RACY_CLEAN_WINDOW_NS
+            and sz <= _ADAPTIVE_SPARSE_HASH_THRESHOLD_BYTES
+            and covered_space_files is not None
+            and covered_space_files.get(uri) == (m_ns, sz)
+        )
     )
     entry = DocsCheckCacheEntry(
         ast_generation=report.ast_generation,

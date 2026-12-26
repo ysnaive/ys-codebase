@@ -678,6 +678,28 @@ class KnowledgeDbModule(Module):
             )
             report = cached_entry.report
         else:
+            covered_space_files: dict[str, tuple[int, int]] = {}
+            if sync_res.ast_sync_ok and sync_res.space_merkles:
+                proj_root_hp = ctx.vfs.try_get_physical_path("project://")
+                if proj_root_hp is not None:
+                    proj_prefix = str(proj_root_hp).replace("\\", "/").rstrip("/") + "/"
+                    proj_prefix_len = len(proj_prefix)
+                    for sp_id, merkle in sync_res.space_merkles.items():
+                        if not merkle:
+                            continue
+                        try:
+                            sp_entries = ctx.spaces.list_files(sp_id)
+                        except YscbError:
+                            continue
+                        for sp_ent in sp_entries:
+                            abs_posix = str(sp_ent.abs_path).replace("\\", "/")
+                            if abs_posix.startswith(proj_prefix):
+                                rel_from_proj = abs_posix[proj_prefix_len:]
+                                if rel_from_proj:
+                                    covered_space_files[f"project://{rel_from_proj}"] = (
+                                        int(sp_ent.mtime_ns),
+                                        int(sp_ent.size_bytes),
+                                    )
             report, new_entry = run_docs_check_with_probes(
                 ctx,
                 repo,
@@ -692,6 +714,7 @@ class KnowledgeDbModule(Module):
                 ast_total_edges=sync_res.ast_total_edges,
                 space_ids=space_ids,
                 space_merkles=space_merkles,
+                covered_space_files=covered_space_files,
             )
             if new_entry is not None:
                 if len(self._docs_check_cache) >= 4 and cache_key not in self._docs_check_cache:
