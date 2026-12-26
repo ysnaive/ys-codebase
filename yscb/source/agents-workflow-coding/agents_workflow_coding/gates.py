@@ -194,6 +194,29 @@ def _verify_phase_carrier(
     return (car, md_out, None)
 
 
+def _verify_single_doc(
+    ctx: TaskContext,
+    req: PlanGateRequest,
+    filename: str,
+    template_name: str,
+) -> tuple[SemanticUri, Optional[VerifyMarkdownOutput], Optional[PlanGateResult]]:
+    """Verify a single fixed-name plan document against its template with standard NOT_STARTED/FAIL handling."""
+    doc_uri = req.plan_dir.join(filename)
+    if not ctx.vfs.exists(doc_uri):
+        return (doc_uri, None, PlanGateResult(status="NOT_STARTED"))
+    md_out, call_errs = _call_verify_md(
+        ctx,
+        doc_uri,
+        template_name,
+        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
+    )
+    if call_errs or md_out is None:
+        return (doc_uri, None, PlanGateResult(status="FAIL", files=(filename,), issues=call_errs))
+    if md_out.issues:
+        return (doc_uri, md_out, PlanGateResult(status="FAIL", files=(filename,), issues=(*md_out.issues, *md_out.warnings)))
+    return (doc_uri, md_out, None)
+
+
 def _extract_p01_text(ctx: TaskContext, req: PlanGateRequest) -> tuple[Optional[str], Optional[str]]:
     p01_files = next((s.files for s in req.ledger_steps if s.step_id == "code.p01" and s.files), ())
     if p01_files:
@@ -442,19 +465,9 @@ def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
 
 def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify P06 test matrix, §2 execution log, 1:1 traceability, and §3 binary UX sign-off."""
-    test_uri = req.plan_dir.join("P06_test_plan.md")
-    if not ctx.vfs.exists(test_uri):
-        return PlanGateResult(status="NOT_STARTED")
-    md_out, call_errs = _call_verify_md(
-        ctx,
-        test_uri,
-        "P06_test_plan.tmpl.md",
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
-    )
-    if call_errs or md_out is None:
-        return PlanGateResult(status="FAIL", files=("P06_test_plan.md",), issues=call_errs)
-    if md_out.issues:
-        return PlanGateResult(status="FAIL", files=("P06_test_plan.md",), issues=(*md_out.issues, *md_out.warnings))
+    test_uri, md_out, early = _verify_single_doc(ctx, req, "P06_test_plan.md", "P06_test_plan.tmpl.md")
+    if early is not None or md_out is None:
+        return early if early is not None else PlanGateResult(status="FAIL", files=("P06_test_plan.md",))
 
     testing_on = _is_testing_enabled(ctx)
     if testing_on:
@@ -604,19 +617,9 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 
 def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify P07 walkthrough and 2-tier documentation alignment (docs/ + Docstrings; no global CHANGELOG.md)."""
-    wt_uri = req.plan_dir.join("P07_walkthrough.md")
-    if not ctx.vfs.exists(wt_uri):
-        return PlanGateResult(status="NOT_STARTED")
-    md_out, call_errs = _call_verify_md(
-        ctx,
-        wt_uri,
-        "P07_walkthrough.tmpl.md",
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
-    )
-    if call_errs or md_out is None:
-        return PlanGateResult(status="FAIL", files=("P07_walkthrough.md",), issues=call_errs)
-    if md_out.issues:
-        return PlanGateResult(status="FAIL", files=("P07_walkthrough.md",), issues=(*md_out.issues, *md_out.warnings))
+    _wt_uri, md_out, early = _verify_single_doc(ctx, req, "P07_walkthrough.md", "P07_walkthrough.tmpl.md")
+    if early is not None or md_out is None:
+        return early if early is not None else PlanGateResult(status="FAIL", files=("P07_walkthrough.md",))
     if md_out.unchecked_count > 0:
         return PlanGateResult(
             status="IN_PROGRESS",
@@ -722,19 +725,9 @@ def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
 
 def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify code.iterate-dev revision_log.md short-cycle records and §2 developer handoff gate."""
-    rev_uri = req.plan_dir.join("revision_log.md")
-    if not ctx.vfs.exists(rev_uri):
-        return PlanGateResult(status="NOT_STARTED")
-    md_out, call_errs = _call_verify_md(
-        ctx,
-        rev_uri,
-        "iterate_revision_log.tmpl.md",
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
-    )
-    if call_errs or md_out is None:
-        return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=call_errs)
-    if md_out.issues:
-        return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*md_out.issues, *md_out.warnings))
+    _rev_uri, md_out, early = _verify_single_doc(ctx, req, "revision_log.md", "iterate_revision_log.tmpl.md")
+    if early is not None or md_out is None:
+        return early if early is not None else PlanGateResult(status="FAIL", files=("revision_log.md",))
 
     rev_issues = _verify_iterate_rev_sections(md_out.section_bodies.get("1", ""))
     if rev_issues:
@@ -941,19 +934,9 @@ def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateR
                 ),
             ),
         )
-    charter_uri = req.plan_dir.join("perf_charter.md")
-    if not ctx.vfs.exists(charter_uri):
-        return PlanGateResult(status="NOT_STARTED")
-    md_out, call_errs = _call_verify_md(
-        ctx,
-        charter_uri,
-        "perf_charter.tmpl.md",
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
-    )
-    if call_errs or md_out is None:
-        return PlanGateResult(status="FAIL", files=("perf_charter.md",), issues=call_errs)
-    if md_out.issues:
-        return PlanGateResult(status="FAIL", files=("perf_charter.md",), issues=(*md_out.issues, *md_out.warnings))
+    _charter_uri, md_out, early = _verify_single_doc(ctx, req, "perf_charter.md", "perf_charter.tmpl.md")
+    if early is not None or md_out is None:
+        return early if early is not None else PlanGateResult(status="FAIL", files=("perf_charter.md",))
 
     sec1_clean = _strip_fences_and_comments(md_out.section_bodies.get("1", ""))
     sec3_clean = _strip_fences_and_comments(md_out.section_bodies.get("3", ""))
@@ -1250,19 +1233,9 @@ def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:
 
 def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify code.perf-review perf_summary.md regression evidence, gains summary, and §4 sign-off."""
-    summary_uri = req.plan_dir.join("perf_summary.md")
-    if not ctx.vfs.exists(summary_uri):
-        return PlanGateResult(status="NOT_STARTED")
-    md_out, call_errs = _call_verify_md(
-        ctx,
-        summary_uri,
-        "perf_summary.tmpl.md",
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
-    )
-    if call_errs or md_out is None:
-        return PlanGateResult(status="FAIL", files=("perf_summary.md",), issues=call_errs)
-    if md_out.issues:
-        return PlanGateResult(status="FAIL", files=("perf_summary.md",), issues=(*md_out.issues, *md_out.warnings))
+    _summary_uri, md_out, early = _verify_single_doc(ctx, req, "perf_summary.md", "perf_summary.tmpl.md")
+    if early is not None or md_out is None:
+        return early if early is not None else PlanGateResult(status="FAIL", files=("perf_summary.md",))
 
     sec1_err = _verify_perf_review_sec1(md_out.section_bodies.get("1", ""))
     if sec1_err is not None:
