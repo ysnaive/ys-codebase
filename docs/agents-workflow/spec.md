@@ -1,0 +1,83 @@
+---
+doc_type: "coding.spec"
+status: "active"
+source_paths:
+  - "yscb/source/agents-workflow/module_entry.py"
+  - "yscb/source/agents-workflow/agents_workflow/packaging_cli.py"
+  - "yscb/source/agents-workflow/agents_workflow/compiler.py"
+  - "yscb/source/agents-workflow/agents_workflow/releaser.py"
+  - "yscb/source/agents-workflow/agents_workflow/plan_engine.py"
+  - "yscb/source/agents-workflow/agents_workflow/builtins_plan_hooks.py"
+  - "yscb/source/agents-workflow/agents_workflow/backlog.py"
+related_docs:
+  - "./README.md"
+  - "./compiler.md"
+  - "./plan_engine.md"
+  - "./reference.md"
+  - "./DESIGN_NOTES.md"
+last_updated: "2026-12-26"
+---
+
+# `agents-workflow` 下游使用端行為規格書 (`spec`)
+
+本文件為 `agents-workflow`（`aw`）微內核之**外部可觀測行為唯一真理（SSOT）**，定義下游專案與模組在編譯發布、巨集求值、計畫狀態機與儲備排程上的預期契約，以及可據以判定缺陷（Bug）的明確邊界。精確旗標與 DTO 簽名請查 [reference.md](./reference.md)。
+
+## 1. 編譯乾跑、三層發布與多宿主投影契約
+
+- **純乾跑零副作用（`aw compile`）**：`aw compile [--target <id>]` 於記憶體執行完整雙階段編譯與靜態檢核，**絕不改寫磁碟**；任一 `ERROR` 皆回傳 `EXIT 1`，僅有 `WARN` 或全綠時回傳 `EXIT 0`。
+- **差量物化與短迴路（`aw release`）**：`aw release [--dry-run] [--force]` 依活躍 `release_targets` 投影三層產物：
+  1. **Tier 1（宿主入口）**：於 `enable_entry_projection=true` 時將規範注入對應入口檔（如 `AGENTS.md`、`CLAUDE.md`）之 `<!-- === YSCB_AGENTS BEGIN/END === -->` 受託管區塊；區塊外手寫內容必須原樣保留。停用目標或自我卸載時僅**軟剝離**託管區塊，唯獨整檔內容歸零時才刪除入口檔。
+  2. **Tier 2（宿主技能目錄）**：每顆存活技能投影為 `<skills_dir>/<eff_name>/`；非受管自訂技能必須完全保留不受干擾。
+  3. **Tier 3（工作區單例）**：所有規範與模板物化至 `aw.standard://` 與 `aw.template://`。
+- **動態空間保護**：發布完成後，受管技能子目錄（**絕非**整個 `skills_dir`）、`entry_copy` 與 Tier 3／已封存計畫自動納入動態 `agents-workflow/readonly` 與 `agents-workflow/gitignore`；組態變更或工作區重載事件觸發自動差量重發布。
+- **目標切換（`aw target`）**：`target add|remove|set` 預設寫入個人層 `config.local.json`，帶 `--project` 改寫團隊層 `config.project.json`，並立即執行差量物化；傳入未註冊目標 ID 必須報錯拒收。
+- **前後綴正規化與碰撞**：設定 `skill_prefix` / `skill_postfix` 時僅套用於 `apply_affix=true` 之技能，自動正規化為單連字號並防疊字；非小寫 kebab-case 或任兩顆技能展開為相同生效名時，必須於編譯期硬阻斷報錯。
+
+## 2. 巨集編譯與錯誤／警告契約
+
+- **純字面量語法與 HTML 註解豁免**：所有巨集採 `@{fn}(args...)` 或 `@{fn.begin}(...) ... @{fn.end}()`，僅接受 `str` / `int` / `bool` 純字面量；未註冊巨集、參數型別不符、未閉合區間或殘留未知引數一律報 `ERROR`。位於 `<!-- ... -->` HTML 註解或 `@{literal}` 內之巨集必原樣保留不展開。
+- **所見即所得與獨佔行剝除**：巨集展開不得吞噬外圍反引號或 Markdown 括號；若區間控制標籤或求值為空字串之巨集獨佔整行，整行含換行符必須無痕剝除。
+- **條件編譯與靜態連結守門**：
+  - `@{if}` 的 `config` 參數必須為 `"<module>:<dotted.key>"` 並通過 `core.config` Schema 與型別校驗；鍵名不存在或型別不符報 `ERROR`，目標模組未安裝則安全判 `false`（不報錯），未命中分支內之巨集短路不求值。
+  - `@{path}` 驗證 `skill://<id>/<subpath>` 目標真實存在；`@{locale}` 驗證鍵名存在；`@{skill}` 驗證目標技能存活；`@{task}` 讀取目標模組 `tasks.index.json` 驗證 Task 存在且非 `sdk_only`（未裝模組未包 `@{if}` 守門必報 `ERROR`）。
+  - 技能 `SKILL.md` 展開後若全空，整顆技能不落盤且不觸發 Frontmatter 錯誤；非空 `SKILL.md` 必須含有效 YAML Frontmatter（`name == skill_id`、無重複鍵、非空 `description`），物化時 `name:` 自動同步改寫為生效名。
+  - `references/*.md` 強制單層檔名，未於所屬 `SKILL.md` 出現引用時發出 `WARN`（不阻斷編譯）。
+- **多宿主共用輸出並聯**：多個活躍目標共用同一實體檔（如 `antigravity` + `codex` 共用 `AGENTS.md`）且巨集產出異值時，一般內文以 ` | ` 並聯、表格列轉義為 ` \| ` 防破表、連結目標取首位宿主防死鏈。
+
+## 3. Axiom-0 計畫帳本、焦點與四態狀態機契約
+
+- **Axiom-0 識別準則**：工作區僅將同時具備目錄與 `plan.md` 之節點視為計畫；子計畫限 2 層（`sub_{NN}_{slug}/plan.md`），禁止於子計畫下再建立子計畫或加入 `aw.sub-plan`。
+- **步階實例語法**：正規格式為 `<step_id>[@<param>][#<key>]`。`step_id` 與 `workflow_id` 須為小寫 `<ns>.<name>` 且命名空間互斥；使用者於 CLI 手動傳入 `#key` 必須直接拒收（`#key` 專供 `prepare` 鉤子自動配號）。
+- **單一前沿與四態判定**：
+  - 由上往下首個非 `[x]` / `[-]` 步階必為唯一前沿 `[/]`，其後未豁免步階為 `[ ]`。
+  - 計畫四態：前沿存在且宣告 `on_resume` $\to$ `PAUSED`；其餘前沿存在 $\to$ `ACTIVE`；無前沿且末步為 `[x] aw.close` $\to$ `CLOSED`；無前沿但未以 `aw.close` 封口 $\to$ `IDLE`。
+- **顯式本機焦點不盲猜**：`plan current` 恆回 `EXIT 0`（未綁定時輸出 `none`）。除顯式傳入選擇器或 `-p <plan>`（**不改寫**本機快取）外，操作指令嚴格以本機焦點為準，未設定焦點時直接報錯提示而非猜測目錄。
+- **`plan status` 摘要與 `Recent closed`**：列示全體未封存頂層與子計畫狀態框；當開放中（非 `CLOSED`）計畫為 0 筆但存在未封存 `CLOSED` 計畫時，額外顯示最近結案之 `Recent closed` 指標。
+
+## 4. 門禁裁決、防偽重驗、覆寫與封存契約
+
+| `plan check`（別名 `verify`）裁決 | 退出碼 | 可觀測外部行為 |
+| :--- | :---: | :--- |
+| **`PASS`** | `0` | 步階轉 `[x]`、寫入 `§2 Changelog`、派發 `aw.step_passed`，貪婪續檢下一關；若步階含 `on_resume` 則停駐 `PAUSED`（`EXIT 0`）；全體達 `CLOSED` 時派發 `aw.plan_completed`。 |
+| **`IN_PROGRESS`** | `0` | 平穩停駐當前前沿；若門禁附帶 `status_label`（如 `WAITING_APPROVAL`、`WAITING_SUB_PLAN`），徽章顯示該語意標籤。 |
+| **`NOT_STARTED`** | `0` 或 `1` | 本次呼叫已推進 $\ge 1$ 步時顯示 `[ADVANCE]` 與下一關指引並回 `EXIT 0`；一步未進則回 `EXIT 1`。 |
+| **`FAIL`** | `1` | 保留先前已增量通過之 `[x]`，停於違規步階輸出結構化 `Fix:` 提示。 |
+
+- **前置防偽重驗（`ANTI_TAMPER`）**：每次 `plan check` 先重驗前沿前全體 `[x]` 步階（跳過 `[-]` 與已消費之 `on_resume` 步階）；任一歷史步階重驗非 `PASS` 時，強制退回該步為唯一前沿 `[/]`、後續重置 `[ ]`、寫入 `ANTI_TAMPER` 審計列並回 `EXIT 1`。
+- **`plan override`（`[GATED]`）**：僅提供互斥二元 `--skip`（標記 `[-]`，可搭 `--step <instance_id>`）與 `--truncate`（截除前沿與尾巴），並強制必填 `-m "<理由>"`；**絕不提供**強制打勾 `[x]` 的選項。
+- **`plan archive`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（傳子計畫報錯）；必須確認母計畫與全體 `sub_XX` 均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md` 後搬移至 `aw.archived://` 並按需清空失效本機焦點。
+- **`plan search <query>`（`[SAFE]`）**：跨活躍與封存計畫不分大小寫檢索，支援 `--dr` 僅篩選決策列、`--plan` 路徑子字串篩選與 `--limit`。
+
+## 5. `--auto`、內建工作流與儲備排程契約
+
+- **`--auto` 透傳**：`plan new|add|insert|check` 傳入 `--auto` 時，向鉤子傳遞 `auto=true`；凡步階宣告 `auto_refs` / `auto_outputs`，輸出指引自動切換為精實合併模式並過濾已被條件編譯裁剪之技能。
+- **內建 11 步階與 2 工作流**：
+  - `aw.discuss[@topic]`：驗證 `discuss_{param}.md` 模板與勾選項（未勾選停駐 `WAITING_APPROVAL`）。
+  - `aw.revision[@topic]`：於 `revision_log.md` 追加 `### [REV-NN]`，驗證非空欄位與勾選項。
+  - `aw.handoff`：驗證 `handoff.md` 後停駐 `PAUSED`；執行 `plan resume` 印出全文並物理刪除快照（閱後即焚）；非 `PAUSED` 狀態呼叫 `plan resume` 則回傳確定性恢復膠囊。
+  - `aw.todo@TODO-XX`：驗證 `aw.roadmap://TODO.md` 對應項目已勾選 `[x]`。
+  - `aw.sub-plan@slug`：前沿抵達時 JIT 建立 `sub_{NN}_{slug}/plan.md`；停駐 `WAITING_SUB_PLAN` 至子計畫 `CLOSED`；經 `plan new --parent <top>` 建子計畫時自動同步父帳本。
+  - `aw.close`：驗證前置 $\ge 1$ 筆非 close 步階完結且無殘留 `handoff.md`；重開計畫後再次結案自動配號 `#02` 等。
+  - `aw.research[@topic]`：3 步（`frame` $\to$ `analyze` $\to$ `conclude`）共寫單一 `R{NN}_{topic}.md`，§3 未勾選停駐 `WAITING_APPROVAL`。
+  - `aw.batch`：雙錨點（`aw.batch-plan` $\to$ 動態 `plan insert aw.sub-plan@<slug>` $\to$ `aw.batch-review`），驗證 `batch_blueprint.md`、非空 `deferred_issues.md` 之全部 `DI-XX` 處置與 `batch_summary.md` §4 簽核。
+- **儲備排程（`roadmap` / `todo` / `queue`）**：`roadmap promote` 實體搬移提案為 `roadmap.md`（拒收保留檔名 `TODO.md`/`QUEUE.md`）；`todo add` 單調配號 `TODO-XX`，`todo promote` 拒收已勾選 `[x]` 項；`queue` 嚴守零足跡原則（`list` 不建檔，取空時自動刪除 `QUEUE.md`）。

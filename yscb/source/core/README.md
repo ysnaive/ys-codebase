@@ -4,23 +4,31 @@
 
 - **Zero external runtime dependencies**: Runs on stock Python 3.11+ with no third-party packages required for Tier 0 modules.
 - **Two-tier execution model**: Pure-stdlib modules execute in the shared Tier 0 interpreter; modules declaring `pip_dependencies` execute inside content-addressed, isolated Tier 1 virtual environments over full-duplex loopback RPC.
-- **Zero-import CLI**: Command routing, validation, spelling suggestions, and `-h`/`--help` read compiled `tasks.index.json` metadata without importing module code.
+- **Zero-import CLI**: Command routing, argument validation, spelling suggestions, and `-h`/`--help` read compiled `tasks.index.json` metadata without importing module code.
 
 ---
 
-## Built-in CLI Quick Reference
+## Quickstart & Built-in CLI Reference
 
-Invoke through the workspace launcher (`python3 yscb.py ...` or `python yscb.py ...`). Global flags (`-h`/`--help`, `--json`, `--cold`, `--approve=<token>`, `--host-dir=<path>`, `--profile`, `--profile-mem`) apply across all commands.
+Invoke through the workspace launcher (`python yscb.py ...` or `python3 yscb.py ...`). Global flags (`-h`/`--help`, `--json`, `--cold`, `--approve=<token>`, `--host-dir=<path>`, `--profile`, `--profile-mem`) apply across all commands.
+
+```bash
+# 1. Initialize a workspace and materialize core
+python yscb.py init --provider=<url_or_local_path> --yscb-root=./yscb
+
+# 2. Check workspace, daemon, module, and virtual environment health
+python yscb.py status
+```
 
 | Command | Tier | Description |
 | :--- | :---: | :--- |
-| `yscb init [--provider=...] [--yscb-root=...] [--fix]` | Bootstrap | Initialize or repair `yscb.config.json` and materialize `core` (launcher primitive). |
-| `yscb self-update [--url=...] [--sha256=...]` | Bootstrap | Verify SHA-256 and AST, then atomically update `yscb.py` (launcher primitive). |
+| `yscb init [--provider=...] [--yscb-root=...] [--offline] [--fix]` | Bootstrap | Initialize or repair `yscb.config.json` and materialize `core` (launcher primitive). |
+| `yscb self-update [--url=...] [--sha256=...] [--offline]` | Bootstrap | Verify SHA-256 and AST, then atomically update `yscb.py` (launcher primitive). |
 | `yscb status` | `SAFE` | Inspect workspace, daemon, module drift, snapshot, and virtual environment health. |
 | `yscb list [--remote]` | `SAFE` | List installed modules, versions, execution tiers, and optional remote availability. |
 | `yscb install <spec>...` | `GATED` | Transactionally install or upgrade modules with dependency solving and `@on_migrate`. |
 | `yscb update [mod...]` | `GATED` | Upgrade installed modules within major-version bounds (core-first ordering). |
-| `yscb remove <mod>...` (`rm`) | `GATED` | Uninstall module(s) while preserving `config/` and `storage/` data. |
+| `yscb remove <mod>...` (`rm`) | `GATED` | Uninstall module(s) while preserving `config/` and `storage/` data (`--clean` clears local cache/storage). |
 | `yscb restore` | `GATED` | Re-materialize all modules declared in `yscb.config.json` from provider/mirror. |
 | `yscb reload` | `CONDITIONAL` | Re-materialize installed modules from local mirror and resynchronize workspace state. |
 | `yscb rollback [snapshot_id]` | `CRITICAL` | Restore a `SnapshotVault` backup and re-materialize modules (human TTY only). |
@@ -34,6 +42,18 @@ Invoke through the workspace launcher (`python3 yscb.py ...` or `python yscb.py 
 | `yscb contributes list\|check\|inspect` | `SAFE` | Inspect and validate Contributes 2.0 extension points and provenance. |
 | `yscb uri list\|resolve\|to-uri\|check` | `SAFE` | Inspect and resolve Scheme B semantic URI mounts. |
 | `yscb fs spaces\|match\|ls\|hash\|status\|diff\|ack-cursor\|scan\|clean` | `SAFE` / `CONDITIONAL` | Query, scan, diff, and manage compiled logical file spaces and WAL cursors. |
+
+### Exit Codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Success (or `-h`/`--help` rendered) |
+| `1` | General or business error |
+| `2` | Argument, option, or schema validation failure (`codec_validation_failed`) |
+| `3` | Unknown command or task (`task_not_found`) |
+| `4` | Security gate, permission, or TTY denial (`security_gated`, `access_denied`, `tty_required`) |
+| `124` | Execution or lock timeout (`task_timeout`) |
+| `130` | Cancellation signal (`task_cancelled`) |
 
 ---
 
@@ -57,8 +77,6 @@ A workspace host directory contains `yscb.py`, `yscb.config.json` (and optional 
     └── .venv/                      # Content-addressed Tier 1 virtual environments
 ```
 
-### 2×2 Configuration Matrix
-
 | Scope | Team-Tracked (Git) | Machine-Local (Gitignored) |
 | :--- | :--- | :--- |
 | **Host** | `yscb.config.json` | `yscb.config.local.json` |
@@ -66,19 +84,9 @@ A workspace host directory contains `yscb.py`, `yscb.config.json` (and optional 
 
 Effective values merge in order: **module defaults -> `config.project.json` -> `config.local.json`** (objects merge recursively; lists and scalars replace cleanly).
 
-### Controlled `GATED` Allowlists
-
-Specific deterministic CLI invocations can be pre-authorized for `GATED` commands (never `CRITICAL`) via two sources under `core` configuration and contributes:
-
-- `security.gated_allow_patterns`: List of Python regular expressions matched with `re.fullmatch()` against the canonicalized CLI command string (evaluated across host and module config layers).
-- `security.allow_contributed_gated_rules` (default `true`): Enables workspace-installed modules to contribute named allow rules via the `gated_allow_rules` extension point (`config/core/contribute.json` can override or set `enabled: false` per rule).
-- Additional security switches: `security.allow_noninteractive_approve` (default `true`), `security.ci_approve_gated` (default `false`; falls back to `YSCB_CI_APPROVE_GATED=1`), and `security.agent_env_prefixes`.
-
-Any malformed or symlinked security configuration fails closed, clearing all allowlists and disabling non-interactive approvals.
-
 ---
 
-## 4-Tier Security Model
+## 4-Tier Security Model & Controlled Allowlists
 
 Every task declares a `SecurityTier` enforced against the detected `CallerMode` (`HUMAN_TTY`, `AGENT`, `NON_TTY`, or `CI_PIPELINE`):
 
@@ -86,10 +94,12 @@ Every task declares a `SecurityTier` enforced against the detected `CallerMode` 
 | :--- | :--- | :--- | :--- |
 | **`SAFE`** | Executes directly | Executes directly | Executes directly |
 | **`CONDITIONAL`** | Executes directly | Executes directly in foreground workspace | Executes directly in foreground workspace |
-| **`GATED`** | Interactive `[y/N]` prompt (unless allowlisted) | Requires two-step single-use `--approve=<token>` bound to task & arguments (unless allowlisted) | Blocked by default unless allowlisted, `--approve=<token>`, or `security.ci_approve_gated=true` |
+| **`GATED`** | Interactive `[y/N]` prompt (unless allowlisted) | Two-step single-use `--approve=<token>` bound to task & arguments (unless allowlisted) | Blocked unless allowlisted, `--approve=<token>`, or `security.ci_approve_gated=true` |
 | **`CRITICAL`** | Interactive explicit confirmation word; `--approve` forbidden | **Always hard-blocked** (human terminal required) | **Always hard-blocked** |
 
-Single-use approval tokens expire after 300 seconds and are immediately burned on first consumption or argument mismatch. Non-interactive launcher mutations (`yscb init --fix`, `yscb self-update`) require `--allow-bootstrap-mutation`.
+- **Allowlists (`GATED` only — never `CRITICAL`)**: Configure `security.gated_allow_patterns` (Python regexes matched with `re.fullmatch()` against the canonical CLI string) or rely on installed module `gated_allow_rules` (`security.allow_contributed_gated_rules`, default `true`; disable specific rules in `config/core/contribute.json` with `"enabled": false`).
+- **Additional switches**: `security.allow_noninteractive_approve` (default `true`), `security.ci_approve_gated` (default `false`; falls back to `YSCB_CI_APPROVE_GATED=1`), and `security.agent_env_prefixes`.
+- **Fail-closed guarantee**: Any malformed or symlinked security config clears all allowlists and disables non-interactive approvals. Single-use approval tokens expire after 300 seconds and burn on first use or mismatch. Non-interactive launcher mutations (`yscb init --fix`, `yscb self-update`) require `--allow-bootstrap-mutation`.
 
 ---
 
@@ -99,7 +109,7 @@ Core exposes two strictly disjoint public SDK facades with zero reflection overh
 
 - **`core.surface.sdk`** (57 symbols — primary module authoring surface):
   - Declarative module & task DSL: `Module`, `TaskGroup`, `ModuleEnv`, `@task`, `@on_event`, `@periodic`, `@on_migrate`, `Arg`, `Option`, `define_event`, `MigrationRequest`.
-  - Execution & runtime primitives: `TaskContext`, `TaskOutcome`, `TaskRef`, `SpaceClient`, `SecurityTier`, `DispatchMode`, `ConcurrencyMode`, `ProcessResult`, `CancellationToken`, `ProgressEvent`, `HumanRenderable`, `ExitCodeProvider`.
+  - Execution & runtime primitives: `TaskContext`, `TaskOutcome`, `TaskRef`, `SpaceClient`, `SecurityTier`, `DispatchMode`, `ConcurrencyMode`, `ProcessResult`, `CancellationToken`, `ProgressEvent`, `HumanRenderable`, `ExitCodeProvider`, `Empty`.
   - Storage, VFS, spaces, contributes & errors: `ScopedVfs`, `ModuleDatabase`, `BlobVault`, `SchemaMigration`, `SpaceSpec`, `SpaceDiffBatch`, `SpaceFileEntry`, `SpaceStatusSnapshot`, `ExtensionPointSpec`, `ContribField`, `MergeStrategy`, `HostPath`, `SemanticUri`, `SpaceId`, `SpacePath`, `compile_dag`, `secret_field`, `YscbError`, `ErrorCode`.
   - Standard system events: `CONFIG_CHANGED_EVENT`, `MODULE_INSTALLED_EVENT`, `MODULE_REMOVING_EVENT`, `SPACE_REGISTRY_CHANGED_EVENT`, `SPACE_UPDATED_EVENT`, `WORKSPACE_RELOADED_EVENT`.
 - **`core.surface.sdk.advanced`** (44 symbols — host integration, embedding & diagnostics):

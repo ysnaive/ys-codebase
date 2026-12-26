@@ -39,6 +39,12 @@
 | **透過終端執行任何 `yscb` CLI 指令前，或查詢指令四級權限（`[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`）** *(調用 `run_command` 執行 `yscb` 前)* | `/manual-yscb-cli` |
 | **領域詞典釋義與維護（`kdb means/lexicon`）、託管文檔清冊盤點（`kdb docs list`）或 `D1`~`D4` 文檔連結與錨點檢核（`kdb docs check`）** *(查詢專有名詞定義、盤點受波及託管文檔或檢核 Markdown 標頭／死鏈前)* | `/manual-kdb` |
 | **跨檔多字面值／常數／文檔關鍵詞批次搜尋（`ast grep`）、符號定義定位（`ast find`）、大檔結構大綱（`ast outline`）、無損切片與呼叫／引用影響面追蹤** *(跨檔搜尋或調用 `read_file` 盲讀大檔前；原生 `grep_search` 僅限單檔局部查證)* | `/manual-ast` |
+| **修改 `core` 微內核或根目錄 `yscb.py` 源碼（六域單向 DAG、設定開關耦合、`SemanticUri` 雙參、`virtiofs`、鎖序、Fail-Closed 與唯讀鎖陷阱）** *(修改 yscb/source/core/ 前)* | `/dev-mod-core` |
+| **修改 `dev` 工具鏈源碼、`dev/testing/`、`contributes/*.json` 或組態範本（`manifest.json` 唯讀鎖、三契約零殘留、`gated_allow_rules` 正則與 `-W error::ResourceWarning` 守門）** *(修改 yscb/source/dev/ 前)* | `/dev-mod-dev` |
+| **修改 `ast` 語法樹與符號圖譜源碼、`.scm` 查詢、`contributes/*.json` 或測試（Tier 1 `venv_group: ast`、L0/L1 鎖邊界、`AST_INDEX_UPDATED_EVENT` 與 `scanned_spaces` 去重契約）** *(修改 yscb/source/ast/ 前)* | `/dev-mod-ast` |
+| **修改 `knowledge-db` 源碼、組態、`contributes`、`assets` 技能或測試（純標準庫隔離、選配 `agents-workflow` 降級、`means` 零退出碼、探針快取與 `checkers` 防死鎖、雙水位指紋與 `standards-docs` 純度）** *(修改 yscb/source/knowledge-db/ 前)* | `/dev-mod-kdb` |
+| **修改 `agents-workflow` 微內核源碼、巨集、計畫引擎或資產（零 `kdb` 硬依賴、雙階段巨集轉義、`aw.*` 協定、防偽重驗與熱部署順序）** *(修改 yscb/source/agents-workflow/ 前)* | `/dev-mod-aw` |
+| **修改 `agents-workflow-coding` 能力包門禁、檢測器或資產（`subagents` 三態／`testing` 雙態條件編譯、純 SDK 隔離、`check_coding_docs` 無鎖與暫態目標錨點守門）** *(修改 yscb/source/agents-workflow-coding/ 前)* | `/dev-mod-aw-coding` |
 
 > [!NOTE]
 > 專案需擴充強制路由請於 `config://agents-workflow/contribute.json` 注入 `AGENTS_SKILL_ROUTING` 並執行 `python yscb.py aw release`。

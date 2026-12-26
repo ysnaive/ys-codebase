@@ -40,6 +40,7 @@ graph TD
     AWC --> Core
     AWC --> AST
     AWC --> AW
+    AWC --> KDB
 ```
 
 ---
@@ -53,13 +54,12 @@ graph TD
 | **`core`** | Tier 0 | 無 | 六域微內核：Scheme B 語意 VFS、三層 SQLite WAL 邏輯空間、2×2 組態矩陣、`Contributes` 2.0、不可變 `.venv` 池、單點派發、每工作區常駐 Daemon、零匯入 CLI 與雙層 SDK | `module://core/README.md` | [docs/core/README.md](./docs/core/README.md) |
 | **`dev`** | Tier 0 | `core` | 模組研發工具鏈：腳手架生成（`create`）、靜態與契約檢查（`check`）、隔離兩層沙盒測試（`test`）、`@build` 確定性打包與變更集發布（`change` / `release`） | `module://dev/README.md` | [docs/dev/README.md](./docs/dev/README.md) |
 | **`ast`** | Tier 1 | `core` | 10 語言 Tree-sitter 引擎：L0 零鎖大綱（`outline`）與無損切片（`slice`）、跨空間多字面值掃描（`grep`）、確定性 SQLite WAL L1 符號圖譜與拓撲追蹤（`find` / `refs` / `callers` / `callees` / `impact` / `hierarchy` / `traverse`） | `module://ast/README.md` | [docs/ast/README.md](./docs/ast/README.md) |
-| **`knowledge-db`** | Tier 0 | `core`、`ast` | 純標準庫文檔治理與詞典引擎：託管／未託管雙表清冊（`docs list`）、`D1`–`D4` 標頭與源碼錨點靜態檢核（`docs check`）、雙向領域詞典（`means` / `lexicon`）與 `kdb.sync-docs` 工作流門禁 | `module://knowledge-db/README.md` | [docs/knowledge-db/README.md](./docs/knowledge-db/README.md) |
-| **`agents-workflow`** | Tier 0 | `core`、`ast` | 領域無關多代理工作流微內核：兩階段巨集編譯器（`compile` / `release`）、4 宿主投影（`antigravity`、`claude`、`opencode`、`codex`）、Axiom-0 計畫 DAG 帳本（`plan`）與 `todo` / `roadmap` / `queue` | `module://agents-workflow/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
-| **`agents-workflow-coding`** | Tier 0 | `core`、`ast`、`agents-workflow` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁與品質審計技能（`manual-ast`、`standards-testing`、`code-audit`、`test-audit`） | `module://agents-workflow-coding/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
+| **`knowledge-db`** | Tier 0 | `core`、`ast` | 純標準庫 `kdb.docs://` 文檔治理與詞典引擎：開放標籤託管／未託管雙表清冊（`docs list`）、`D1`–`D4`＋下游 `checkers` 靜態檢核（`docs check`）、領域無關 `standards-docs`、雙向領域詞典（`means` / `lexicon`）與 `kdb.sync-docs` 門禁 | `module://knowledge-db/README.md` | [docs/knowledge-db/README.md](./docs/knowledge-db/README.md) |
+| **`agents-workflow`** | Tier 0 | `core`、`ast` | 領域無關多代理工作流微內核：統一 `aw.*` 語意空間、兩階段巨集編譯器（`compile` / `release`）、4 宿主投影（`antigravity`、`claude`、`opencode`、`codex`）、Axiom-0 計畫 DAG 帳本（`plan`）與 `todo` / `roadmap` / `queue` | `module://agents-workflow/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
+| **`agents-workflow-coding`** | Tier 0 | `core`、`ast`、`agents-workflow`、`knowledge-db` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁、7 類 `coding.*` 文檔分類與 `check_coding_docs` 伴生檢核，以及品質審計技能（`manual-ast`、`standards-testing`、`code-audit`、`test-audit`） | `module://agents-workflow-coding/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
 
 > [!NOTE]
-> - 隨時可透過 `python3 yscb.py uri resolve module://<mod>/README.md` 取得任一已安裝模組隨包手冊的實體路徑。
-> - `vscode-support` 與 `gdrive-support` 將於後續 2.0 獨立計畫陸續遷移併入。
+> 隨時可透過 `python yscb.py uri resolve module://<mod>/README.md`（或查看 `assets/usage_guide.md`、`assets/config_guide.md`）取得任一已安裝模組隨包手冊的實體路徑。
 
 ---
 
@@ -78,6 +78,8 @@ graph TD
 | `yscb/.venv/` | `yscb.venv://` | 不入版控 | Tier 1 模組之不可變雜湊隔離虛擬環境池（`<group>_<hash>`） |
 | `yscb/.cache/` | `cache://` | 不入版控 | 常駐 Daemon 端點、預編譯 `tasks.index.json`、飛行日誌與可重建暫存快取 |
 | `yscb/.build/`、`.mirror/`、`.snapshots/` | `module.build://` 等 | 不入版控 | `@build` 打包暫存、離線套件鏡像與部署前組態快照（`SnapshotVault`） |
+
+> 模組貢獻之語意空間涵蓋知識庫 `kdb.docs://`（預設 `project://docs`）、工作流 `aw.plans://` / `aw.archived://` / `aw.roadmap://` / `aw.standard://` / `aw.template://`，以及本地發布倉 `module.release://`；完整清單可透過 `python yscb.py uri list` 檢視。
 
 ---
 
@@ -160,5 +162,7 @@ python3 yscb.py aw release
   - [知識庫總入口 (`docs/README.md`)](./docs/README.md)
   - [2.0 生態系總覽 (`docs/_project/OVERVIEW.md`)](./docs/_project/OVERVIEW.md)
   - [宏觀系統架構與跨領域不變量 (`docs/_project/ARCHITECTURE.md`)](./docs/_project/ARCHITECTURE.md)
+  - [全域 CLI 介面規格 (`docs/_project/CLI_SPECIFICATION.md`)](./docs/_project/CLI_SPECIFICATION.md)
+  - [母倉研發與維運操作指南 (`docs/_project/GUIDE.md`)](./docs/_project/GUIDE.md)
 - **版本演進**：[CHANGELOG.md](./CHANGELOG.md)
 - **1.x 歷史封存**：YS-Codebase 1.x 完整終版源碼、文檔與變更日誌永久保存於 `legacy/1.x` 分支。

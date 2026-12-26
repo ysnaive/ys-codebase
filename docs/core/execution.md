@@ -9,6 +9,8 @@ source_paths:
   - "yscb/source/core/core/execution/daemon"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
   - "./surface.md"
   - "./DESIGN_NOTES.md"
 last_updated: "2026-12-26"

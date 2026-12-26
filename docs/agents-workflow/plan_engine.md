@@ -4,95 +4,62 @@ status: "active"
 source_paths:
   - "yscb/source/agents-workflow/agents_workflow/plan_engine.py"
   - "yscb/source/agents-workflow/agents_workflow/plan_ledger.py"
-  - "yscb/source/agents-workflow/agents_workflow/plan_groups.py"
   - "yscb/source/agents-workflow/agents_workflow/workflow_dag.py"
   - "yscb/source/agents-workflow/agents_workflow/builtins_plan_hooks.py"
   - "yscb/source/agents-workflow/agents_workflow/markdown_verifier.py"
   - "yscb/source/agents-workflow/agents_workflow/backlog.py"
-  - "yscb/source/agents-workflow/sdk.py"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
   - "./compiler.md"
-  - "./coding_pack.md"
   - "./DESIGN_NOTES.md"
 last_updated: "2026-12-26"
 ---
 
-# Axiom-0 計畫狀態機、門禁引擎與儲備排程 (`plan_engine`)
+# 計畫狀態機、DAG 展平與檢核引擎內部設計 (`plan_engine`)
 
-`agents-workflow` 的計畫引擎將長時程 AI Agent 任務建模為可由 CLI 機械驗證的有狀態工作流。整個子系統建立在 **Axiom-0 唯一結構不變量** 之上，並透過純宣告式 `steps` / `workflows` / `wires` 與三鉤子 `@task` 協定維持零領域偏見。
+本文件聚焦 `agents-workflow` 計畫與儲備引擎之**內部帳本模型、DAG 展平演算法、防偽重驗與貪婪推進流程、以及 AST Markdown 檢核服務設計**；外部行為規格與 CLI 查表請參閱 [spec.md](./spec.md) 與 [reference.md](./reference.md)。
 
-## 1. Axiom-0 不變量、實例語法與四態帳本
+## 1. 帳本結構、單一前沿正規化與狀態分類（`plan_ledger.py`）
 
-- **第零公理（Axiom-0）**：`Plan <=> 目錄 + plan.md`。引擎不硬編碼計畫目錄內應有哪些產物檔；子目錄唯當自身包含 `plan.md` 時才被識別為子計畫（`sub_{NN}_{slug}/`，嚴格限制最多 2 層，禁止三層嵌套）。
-- **帳本格式（`plan_ledger.py`）**：`plan.md` 包含三部分——頂部不可變封套（`計畫名稱`、`建立日期`、選配 `所屬主計畫`）、`## 1. Timeline` 步階清單（`- [state] \`instance_id\` — [file](./file)`）與 `## 2. Changelog` 四欄時間倒序不可變審計表。
-- **步階實例語法（`workflow_dag.py`）**：正規格式為 `<step_id>[@<param>][#<key>]`。`step_id` 與 `workflow_id` 嚴格遵循小寫 kebab-case `<namespace>.<name>` 且命名空間互斥；`@<param>` 由使用者輸入或複合流 `Workflow@{param}` 向下廣播鎖定（`param_locked=true` 時禁止 `prepare` 靜默改寫）；`#<key>` 僅能由 `prepare` 自動配號（如 `#01`、`#TODO-01`），使用者手動傳入 `#` 直接拒收。
-- **單一前沿不變量與計畫四態**：
-  - 步階外框狀態：`[ ]`（`pending`）、`[/]`（唯一活躍前沿 `active`）、`[x]`（`passed`）、`[-]`（人類強制豁免 `skipped`）。`normalize_single_frontier` 強制由上往下首個非 `[x]`/`[-]` 步階為唯一 `[/]`，其後未豁免步階歸為 `[ ]`（但保留已消費之 `on_resume` 步階為 `[x]`）。
-  - 計畫狀態（`classify_plan_state`）：存在 `[/]` 時為 `ACTIVE`（若前沿屬 `on_resume` 步階則為 `PAUSED`）；無 `[/]` 且末步為 `[x] aw.close` 時為 `CLOSED`；無 `[/]` 但尚未封口時為 `IDLE`（可持續 `plan add` 或補掛 `aw.close`）。
+- **`ParsedPlanLedger` 雙向解析**：`parse_plan_ledger` 與 `render_plan_ledger` 負責 `plan.md`（頂部不可變封套、`§1 Timeline` 步階列與 `§2 Changelog` 倒序四欄表）之無損往返；表內儲存格經 `_escape_table_cell`/`_unescape_table_cell` 轉義管線符避免破表。
+- **單一前沿不變量（`normalize_single_frontier`）**：掃描 `steps` 將首個非 `passed` (`[x]`) 且非 `skipped` (`[-]`) 之步階標為唯一 `active` (`[/]`)，其後未豁免步階統一收斂為 `pending` (`[ ]`)；凡經 `is_consumed_on_resume_step` 判定為已消費之 `on_resume` 步階（如已閱後即焚且 `files=()` 之 `aw.handoff`）維持 `passed`，免疫上游退回波及。
+- **四態分類與本機焦點**：`classify_plan_state` 依是否存在 `active` 前沿、前沿是否屬 `on_resume` 步階、以及末步是否為 `[x] aw.close` 決定 `ACTIVE` / `PAUSED` / `IDLE` / `CLOSED`。本機焦點存於 `ACTIVE_PLAN_CACHE_URI`（`cache://agents-workflow/active_plan.json`），由 `resolve_plan_selector` 負責精確／唯一前綴匹配。
+
+## 2. 宣告式 DAG 展平與跨模組織入（`workflow_dag.py`）
+
+- **節點引用解析與命名互斥**：`validate_workflow_registries` 檢核 `steps` 與 `workflows` ID 均符合 `STEP_OR_WORKFLOW_ID_RE` 且命名空間互斥、無循環引用；`split_step_ref` 拆分 `<node_id>[@<param>]` 並於輸入層直接攔截使用者手填 `#key`。
+- **遞迴展平與 `wires` 拓撲排序**：`flatten_workflow_node` 經 `_expand_workflow_recursive` 將巢狀工作流展平為 `FlattenedStepRef` 序列（將外層 `@param` 廣播並設 `param_locked=true` 防 `prepare` 覆寫），再由 `_apply_wires_and_compile_dag` 篩選符合 `active_scopes`（`"*"` 或命中之 `workflow_id`）的 `WireSpec`，依 `after`/`before` 錨點建構邊集合並執行 Kahn 拓撲排序，偵測環形依賴時即刻阻斷。
+
+## 3. 防偽重驗、貪婪推進與三鉤子派發（`plan_engine.py`）
 
 ```mermaid
-stateDiagram-v2
-    [*] --> ACTIVE: plan new / add / insert
-    ACTIVE --> PAUSED: 前沿通過門禁且含 on_resume (如 aw.handoff)
-    PAUSED --> ACTIVE: plan resume 消費交接並推進前沿
-    ACTIVE --> IDLE: 全體已排程步階達 [x] / [-]
-    IDLE --> ACTIVE: plan add <step|workflow>
-    IDLE --> CLOSED: plan add aw.close + plan check 過關
-    CLOSED --> ACTIVE: plan add 追加新迭代 (重開計畫)
-    CLOSED --> [*]: plan archive (CONDITIONAL 封存至 aw.archived://)
+flowchart TD
+    Start["_run_plan_check_scoped"] --> Reverify["階段 1：前置防偽重驗\n逐一重跑前沿前 [x] 步階 gates\n(跳過 [-] 與已消費 on_resume)"]
+    Reverify -- "任一非 PASS" --> Rewind["退回該步為唯一 [/]\n後續重設 [ ] + 寫入 ANTI_TAMPER\n回傳 FAIL (EXIT 1)"]
+    Reverify -- "全數 PASS" --> Eval["階段 2：評估當前前沿全部 gates\n依 _VERDICT_SEVERITY 聚合\nFAIL > NOT_STARTED > IN_PROGRESS > PASS"]
+    Eval -- "PASS + on_resume" --> Pause["停駐 PAUSED (EXIT 0)"]
+    Eval -- "PASS (一般步階)" --> Advance["轉 [x] + 寫入 Changelog\n派發 AW_STEP_PASSED_EVENT\nJIT 建置新前沿 (如 aw.sub-plan)"]
+    Advance -- "尚有下一前沿" --> Eval
+    Advance -- "全體完結達 CLOSED" --> Done["派發 AW_PLAN_COMPLETED_EVENT\n回傳 PASS (EXIT 0)"]
+    Eval -- "IN_PROGRESS / NOT_STARTED / FAIL" --> Hold["保留已過站 [x] 並輸出\nstatus_label / Fix Hint / 指引"]
 ```
 
-## 2. 防偽重驗、貪婪推進與三鉤子 `@task` 契約
+- **三鉤子委派**：`_invoke_prepare`（於 `plan new`/`add`/`insert` 呼叫，未指定時預設回退 `agents-workflow.scaffold_outputs`）、`_invoke_gate`（於 `plan check`/`archive` 呼叫，未指定時回退 `agents-workflow.check_outputs`）、`_invoke_on_resume`（於 `plan resume` 命中 `PAUSED` 前沿時呼叫；非 `PAUSED` 則由 `_build_recovery_capsule` 彙整最近討論決策與進行中項目）。
+- **JIT 子計畫腳手架與雙向同步**：`aw.sub-plan` 於 `prepare` 階段僅分配單調 `NN` 不預建子目錄；待前沿抵達該步時由 `_ensure_frontier_scaffolded` 延遲建立 `sub_{NN}_{slug}/plan.md`。若使用者直接呼叫 `plan new --parent <top>`，則由 `_sync_parent_for_new_sub_plan` 雙向對齊父帳本並寫入 `SUB_PLAN_LINK` 審計列。
+- **`--auto` 透傳與指引裁剪**：`auto` 布林旗標貫穿 `PlanPrepareRequest` / `PlanGateRequest`；`_resolve_frontier_guidance` 依 `auto=True` 優先套用 `StepSpec.auto_refs` / `auto_outputs`，並經 `_filter_live_skill_hints` 剔除已被條件編譯裁剪之技能（避免輸出死技能名稱）。
+- **`Recent closed` 與封存原子回滾**：`run_plan_status` 遇 0 筆開放計畫時由 `_resolve_closed_plan_summary_rel` 解析最近結案計畫之摘要指標檔（`P07_walkthrough.md` $\to$ 末步 `.md` $\to$ `plan.md`）；`_run_plan_archive_scoped` 經 `_verify_plan_ready_for_archive` 確認母子計畫全數終局重驗通過後，透過 `_archive_copy_through_readonly` 搬移並在異常時清理殘留目標。
 
-每次執行 `python yscb.py aw plan check`（別名 `verify`）時，`plan_engine._run_plan_check_scoped` 執行確定性兩階段流程：
+## 4. `AW_VERIFY_MARKDOWN_REF` 檢核引擎（`markdown_verifier.py`）
 
-1. **前置防偽重驗（Anti-Tamper Re-verification）**：依序重跑前沿之前每一個 `[x]` 步階之 `gates`（跳過 `[-]` 與已消費 `on_resume` 步階）。任一歷史步階重驗非 `PASS` 時，立即將該步退回為唯一前沿 `[/]`、其後步階重置為 `[ ]`、於 `§2` 寫入 `ANTI_TAMPER` 審計列並回傳 `EXIT 1`。
-2. **前沿貪婪推進（Greedy Frontier Cascade）**：依嚴重度晶格 `FAIL > NOT_STARTED > IN_PROGRESS > PASS` 聚合該步全部 `gates`：
-   - **`PASS`**：若步階宣告 `on_resume` 則停駐 `PAUSED`（`EXIT 0`）；否則轉 `[x]`、寫入審計列、發送 `AW_STEP_PASSED_EVENT`（`aw.step_passed`），若新前沿落於 `aw.sub-plan` 則 JIT 初始化子目錄帳本，繼續往後探測。全部完結達 `CLOSED` 時發送 `AW_PLAN_COMPLETED_EVENT`（`aw.plan_completed`）。
-   - **`IN_PROGRESS`**（可附下游語意標籤如 `WAITING_APPROVAL` / `WAITING_SUB_PLAN`）：平穩停駐並回傳 `EXIT 0`。
-   - **`NOT_STARTED`**：若本次呼叫已推進至少 1 步，顯示 `[ADVANCE]` 與下一關指引並回傳 `EXIT 0`；若一步未進則回傳 `EXIT 1`。
-   - **`FAIL`**：保留先前已增量落盤的 `[x]`，停於違規步階輸出 `Fix Hint` 並回傳 `EXIT 1`。
+`verify_markdown_document` 作為跨模組公開服務供內建鉤子與 `agents-workflow-coding` 共用：
 
-### 三鉤子生命週期與 `AW_VERIFY_MARKDOWN_REF`
+1. **AST 排除區間**：透過 `ast` Markdown 區段查詢取得所有程式碼區塊與行內碼位元組區間（`_collect_excluded_code_spans`），避免將範例內之註解或 `[...]` 誤判為佔位符。
+2. **模板結構與否定詞防誤判對齊**：`_extract_h2_sections` 與 `_extract_template_placeholders` 解析模板章節與佔位符清單；`_heading_matches` 比對語意權杖並特別排除否定詞誤配（`_NEGATION_HEADING_RE`）。章節缺漏比例 `< 50%` 標記 `QUICK_PATCH`，`>= 50%` 標記 `FULL_REWRITE`。
+3. **單區段前綴切片與可攜性掃描**：支援 `section_heading_prefix`（供 `P{XX}-{YY}_auto.md` 僅切檢單一 H2 子樹），按章節彙總 `unchecked_by_section` 與 `section_bodies`，並可選啟用本機絕對路徑可攜性警告（`_PORTABILITY_RE`）。
 
-- **`prepare`**（`PlanPrepareRequest -> PlanPrepareResult`）：於 `plan new`/`add`/`insert` 呼叫，負責配號 `instance_key`、補全 `resolved_param` 或建立初始檔；通用內建版為 `agents-workflow.scaffold_outputs`。
-- **`gates`**（`PlanGateRequest -> PlanGateResult`）：純唯讀門禁，回傳四態裁決、`status_label`、`files` 與 `PlanGateIssue`；通用內建版為 `agents-workflow.check_outputs`。
-- **`on_resume`**（`PlanResumeRequest -> PlanResumeResult`）：於 `plan resume` 命中 `PAUSED` 前沿時執行（如 `aw.handoff` 印出並刪除瞬態檔）；若當前非 `PAUSED`，`plan resume` 自動萃取確定性恢復膠囊（含 `plan.md` 摘要、最近討論決策與進行中清單）。
-- **`AW_VERIFY_MARKDOWN_REF`**（`markdown_verifier.py`）：公開跨模組 AST 2.0 Markdown CST 檢核服務，比對 `aw.template://*.tmpl.md` 檢核標題、殘留 HTML 註解與動態 `[...]` 佔位符（自動排除程式碼區塊與行內反引號）、防否定詞誤判之章節對齊（缺漏 `<50%` 標 `QUICK_PATCH`、`>=50%` 標 `FULL_REWRITE`）、選配 H2 前綴切片（`section_heading_prefix`）、按章節未勾選計數（`unchecked_by_section`）與本機絕對路徑可攜性警告。
+## 5. 內建鉤子與儲備排程（`builtins_plan_hooks.py` / `backlog.py`）
 
-## 3. `--auto` 旗標透傳與前沿指引切換
-
-`plan new`、`plan add`、`plan insert` 與 `plan check` 皆支援 `--auto` 旗標，貫穿整條執行鏈路：
-
-1. **DTO 透傳**：`PlanNewInput.auto`、`PlanMutateStepsInput.auto`、`PlanSelectorInput.auto` 向下傳入 `PlanPrepareRequest.auto` 與 `PlanGateRequest.auto`，使下游鉤子感知當前是否處於 `/auto` 連續巡航模式。
-2. **指引與產物自動切換**：`_resolve_frontier_guidance`、`_prepare_steps_for_plan` 與 `_evaluate_step_gates` 在 `auto=True` 且 `StepSpec` 宣告了 `auto_refs` / `auto_outputs` 時，自動以精簡合併指引取代分步指引（例如 `code.p01`–`code.p04` 改投影 `P{XX}-05_auto.md` + `aw.template://PXX-YY_auto.tmpl.md` 與 `skill://auto/references/code_auto_fastpath.md`），並以 `_filter_live_skill_hints` 過濾掉已被條件編譯裁剪之技能。
-
-## 4. 內建領域無關步階與雙工作流（`builtins_plan_hooks.py`）
-
-`agents-workflow` 內建 11 顆步階、2 條工作流與 20 支專用鉤子（外加 2 支通用 `scaffold_outputs`/`check_outputs`）：
-
-| 節點 / 工作流 | 參數 (`@param`) | 核心載體與門禁行為 |
-| :--- | :---: | :--- |
-| **`aw.discuss`** | 可選 (`@topic`) | 預設 `param="init"` 建 `discuss_{param}.md`，驗證模板與全數清單勾選；未勾選時停駐 `WAITING_APPROVAL`。 |
-| **`aw.revision`** | 可選 (`@topic`) | 自動配號 `#01`/`#02` 並於 `revision_log.md` 追加 `### [REV-NN]`；驗證非空欄位與勾選項。 |
-| **`aw.handoff`** | 無 | 自動配號 `#01`/`#02` 建 `handoff.md`；過關後停駐 `PAUSED`，經 `plan resume` 呼叫 `resume_handoff` 閱後即焚並清空 `files=()`。 |
-| **`aw.todo`** | 必填 (`@TODO-XX`) | 正規化 `#TODO-XX`，檢核 `aw.roadmap://TODO.md` 中對應條目是否已勾選 `- [x]`（未勾選回 `IN_PROGRESS`）。 |
-| **`aw.sub-plan`** | 必填 (`@slug`) | 嚴格 2 層嵌套上限（子計畫內禁止再加 `aw.sub-plan`）；`prepare` 分配單調 `NN` 延遲建檔，待前沿抵達時由 `_ensure_frontier_scaffolded` JIT 初始化 `sub_{NN}_{slug}/plan.md`；門禁停駐 `WAITING_SUB_PLAN` 直至子計畫達 `CLOSED`。透過 `plan new --parent <top>` 建子計畫時自動雙向同步父帳本 `SUB_PLAN_LINK`。 |
-| **`aw.close`** | 無 | 0 檔結案守門：首個結案無 `#key`，重開後再次結案自動配號 `#02`/`#03`；要求前置至少 1 筆非 close 步階全數完結且無殘留 `handoff.md`。 |
-| **`aw.research`** | 可選 (`@topic`) | 3 步通用調研流（`aw.research-frame` $\to$ `aw.research-analyze` $\to$ `aw.research-conclude`），共寫單一 3 節自由正文 `R{NN}_{topic}.md`（§1 問題界定、§2 探索剖析與反詰、§3 結論收斂並於未勾選確認項時停駐 `WAITING_APPROVAL`）。 |
-| **`aw.batch`** | 無 | 雙錨點長任務批次流（`aw.batch-plan` $\to$ 動態 `plan insert aw.sub-plan@<slug>` $\to$ `aw.batch-review`）：`batch_blueprint.md` 須含 $\ge 1$ 筆子計畫表列與 §4 簽核；`batch_summary.md` 驗證前置 $\ge 1$ 顆 `aw.sub-plan`、若存在非空 `deferred_issues.md` 則強制 §2 覆蓋全部 `DI-XX` 延後項並取得 §4 簽核。 |
-
-## 5. 本機焦點、`Recent closed` 指標、`override` 與 `archive`
-
-- **本機顯式焦點（`cache://agents-workflow/active_plan.json`）**：`plan current` 永遠回傳 `EXIT 0`（未綁定輸出 `none`）。除顯式 `-p <plan>`（不改寫快取）外，操作指令嚴格讀取本機焦點、絕不盲猜目錄。
-- **`aw plan status` 與 `Recent closed` 指標**：列示全部頂層計畫與 `sub_XX` 子計畫狀態框（`[ACTIVE]`、`[PAUSED]`、`[IDLE]`、`[CLOSED]`）；子計畫列以縮排樹狀符號（`├─`/`└─`）省略父計畫目錄前綴以提升可讀性，頂部 `Active plan:` 與 `PlanStatusOutput.active_plan` 仍保留完整相對路徑。當工作區**存在 0 筆開放中（非 `CLOSED`）計畫**但尚有未封存之 `CLOSED` 頂層計畫時，`PlanStatusOutput.recent_closed` 自動計算最近一筆已結案頂層計畫並解析其摘要指標檔（優先序：`P07_walkthrough.md` $\to$ 最後一筆非 `aw.close` 步階之 `.md` 產物 $\to$ `plan.md`）。
-- **`plan override`（`[GATED]`）**：二元人工干預——必填 `--skip`（標記 `[-]`，可搭配 `--step` 指定實例）或 `--truncate`（截除當前前沿與後方全部尾巴步階），並強制填寫 `-m "<理由>"`（見 [DESIGN_NOTES.md](./DESIGN_NOTES.md) `DN-03`）。
-- **`plan archive <selector>`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（指涉子計畫直接拒絕）；強制確認母計畫與全部 `sub_XX` 子計畫均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md`、寫入 `ARCHIVE` 審計列，經 `write_bytes_through_readonly` 搬移至 `aw.archived://<plan_rel>`（失敗時自動清理殘留目標），若焦點指向該案或其子計畫則清空為 `none` 並發送 `AW_PLAN_ARCHIVED_EVENT`。
-- **`plan search <query>`（`[SAFE]`）**：支援跨活躍與封存計畫（含平鋪與歷史 `YYYY/MM` 目錄）全文檢索與 `--dr` 決策紀錄過濾。
-
-## 6. 儲備與排程子引擎（`backlog.py`）
-
-- **`roadmap`**（`aw.roadmap://*.md`）：`roadmap list` 解析提案標題／狀態／日期；`roadmap promote <topic>` 將提案實體搬移為計畫內 `roadmap.md`（預設建新計畫掛載 `aw.discuss`，傳 `-p <plan>` 則附加至既有計畫；拒收保留名 `TODO.md`/`QUEUE.md`）。
-- **`todo`**（`aw.roadmap://TODO.md`）：`todo add` 免讀盲寫追加單調遞增 `TODO-XX`（支援 `--tag`）；`todo list` 過濾未完成項（`-a` 含已完成）；`todo promote <ids...>` 拒收已勾選 `[x]` 項，傳 `--slug` 建新案掛載 `aw.discuss` + `aw.todo@TODO-XX`，省略則排入當前活躍（或 `-p`）計畫尾端。
-- **`queue`**（`aw.roadmap://QUEUE.md`）：**零足跡選配有序佇列**（`list` 不建檔、`add` 排隊尾、`insert [--index N]` 預設插第 1 位、`pop` 取隊首、`remove <index>` 刪指定項），當佇列取空時自動物理刪除 `QUEUE.md`。
+- **專用鉤子群**：20 支專用鉤子加上 2 支通用 `run_scaffold_outputs` / `run_check_outputs`，涵蓋 `aw.discuss`、`aw.revision`、`aw.handoff`（閱後即焚清空 `files=()`）、`aw.todo`、`aw.sub-plan`（2 層上限）、`aw.close`（重開自動配號 `#02`）、`aw.research`（3 步共用單檔 `R{NN}_{topic}.md`）與 `aw.batch`（`_inspect_deferred_issues_file` 解析 `DI-XX` 並核驗 `batch_summary.md` 全覆蓋）。
+- **儲備子引擎（`backlog.py`）**：`roadmap` 以實體搬移避免雙份草案並阻斷保留檔名 `TODO.md`/`QUEUE.md`；`todo` 以單調最大號遞增寫入避免序號回收衝突；`queue` 嚴守零足跡，取空即刪除檔案。

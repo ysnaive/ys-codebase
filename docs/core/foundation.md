@@ -5,6 +5,8 @@ source_paths:
   - "yscb/source/core/core/foundation"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "./filesystem.md"
   - "./metadata.md"
@@ -78,18 +80,18 @@ flowchart TD
 
 ### 2.2 環境變數命名與存取邊界
 
-| 分類 | 命名慣例 | 受控清冊與存取規範 |
+| 分類 | 命名慣例 | 內部存取與消毒機制 |
 | :--- | :--- | :--- |
-| **公開環境覆寫旗標** | `YSCB_*`（無前導底線） | 僅限讀取組態前即須生效之極少數開關，集中登記於 `PUBLIC_ENV_ALLOWLIST`（11 項：`YSCB_NO_DAEMON`、`YSCB_FORCE_DAEMON`、`YSCB_LOG_LEVEL`、`YSCB_NO_UPDATE_CHECK`、`YSCB_LOCALE`、`YSCB_OFFLINE`、`YSCB_CALLER_MODE`、`YSCB_CI_APPROVE_GATED`、`YSCB_PROFILE_MEM`、`YSCB_TEST_SANDBOX`、`YSCB_AGENT_MODEL`），統一經 `read_public_env_value` / `is_public_env_truthy` 讀取。 |
-| **內核／工具私有變數** | `_YSCB_*`（前導底線） | 僅供內核與工具鏈跨進程傳遞內部訊號、沙盒標記或憑證（`PRIVATE_ENV_PREFIX = "_YSCB_"`，涵蓋 `HOST_DIR_ENV_KEY`、`ROOT_DIR_ENV_KEY`、`TREE_ID_ENV_KEY`、`TEST_SANDBOX_ENV_KEY`、`FORCE_FLIGHT_LOGS_ENV_KEY` 等）；呼叫端環境消毒層依前綴整批封殺外部注入。 |
-| **開發工具鏈透傳變數** | `TOOLCHAIN_ENV_ALLOWLIST` | 由 `extract_toolchain_env` 與 `build_isolated_python_env` 受控篩選（含代理、CA 憑證、Git/SSH/Cargo/Go/NPM/HF/XDG 等 23 項），同時剝除內嵌憑證、命令注入字元與 `PYTHON_LAUNCHER_HIJACK_ENV_KEYS` 劫持鍵。 |
+| **公開環境覆寫旗標** | `YSCB_*`（無前導底線） | 集中登記於 `PUBLIC_ENV_ALLOWLIST`（11 項完整清冊見 [reference.md](./reference.md)），統一經 `read_public_env_value` / `is_public_env_truthy` 讀取。 |
+| **內核／工具私有變數** | `_YSCB_*`（前導底線） | 僅供內核跨進程傳遞內部訊號、沙盒標記或憑證（`PRIVATE_ENV_PREFIX = "_YSCB_"`）；呼叫端環境消毒層依前綴整批封殺外部注入。 |
+| **開發工具鏈透傳變數** | `TOOLCHAIN_ENV_ALLOWLIST` | 由 `extract_toolchain_env` 與 `build_isolated_python_env` 受控篩選（23 項），同時剝除內嵌憑證、命令注入字元與 `PYTHON_LAUNCHER_HIJACK_ENV_KEYS` 劫持鍵。 |
 
 ---
 
 ## 3. 錯誤階層、編解碼器與確定性 DAG
 
 ### 3.1 結構化錯誤體系（`errors.py`）
-`ErrorCode` 定義 33 項跨子系統正規錯誤碼，涵蓋執行期與安全守門（如 `TASK_NOT_FOUND`、`SECURITY_GATED`、`TTY_REQUIRED`、`COLD_DISPATCH_FORBIDDEN`、`HOT_MUTATION_FORBIDDEN`、`CALL_CYCLE_DETECTED`、`EVENT_CYCLE_DETECTED`、`ILLEGAL_LOCK_REENTRANCY`、`TASK_CANCELLED`、`TASK_PREEMPTED`、`TASK_TIMEOUT`）、傳輸與編解碼（`TRANSPORT_LOST`、`PAYLOAD_TOO_LARGE`、`CODEC_VALIDATION_FAILED`、`WORKER_CRASHED`、`MODULE_DEGRADED`、`TEARDOWN_ERROR`）、檔案與儲存（`URI_UNDEFINED`、`URI_CYCLE`、`ACCESS_DENIED`、`READONLY_VIOLATION`、`SPACE_CYCLE`、`SPACE_NOT_FOUND`、`STORAGE_CORRUPT`、`SCHEMA_MIGRATION_ERROR`）以及組態與封裝（`CONFIG_INVALID`、`CONTRIBUTES_INVALID`、`DEPENDENCY_CONFLICT`、`PACKAGE_INTEGRITY_ERROR`、`ENV_BUILD_FAILED`）。
+`ErrorCode` 定義 33 項跨子系統正規錯誤碼（完整清單與退出碼對照見 [reference.md](./reference.md)）：
 
 - `ErrorDetail` 承載 `(code, message, remediation, source_task)`，透過 `ErrorDetail.raise_as_exception` 還原對應例外（`CallCycleError`、`EventCycleError`、`TaskCancelledException` 或 `YscbError`）。
 - `is_fatal_error_code` 標記會強制中止單輪事件級聯與同步呼叫鏈的致命錯誤碼；所有診斷文字與例外摘要皆經 `sanitize_utf8_text` / `safe_exception_summary` 清除孤立代理字元。

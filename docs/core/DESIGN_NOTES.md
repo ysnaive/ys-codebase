@@ -5,6 +5,7 @@ source_paths:
   - "yscb.py"
   - "yscb/source/core/core/filesystem/storage/database.py"
   - "yscb/source/core/core/packaging/env/pool.py"
+  - "yscb/source/core/core/packaging/installer/deployer.py"
   - "yscb/source/core/core/execution/rpc/channel.py"
   - "yscb/source/core/core/execution/daemon/service.py"
   - "yscb/source/core/core/execution/runtime/module_slot.py"
@@ -12,7 +13,11 @@ source_paths:
   - "yscb/source/core/core/surface/cli/entrypoint.py"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
+  - "./guide.md"
   - "./execution.md"
+  - "./packaging.md"
   - "./surface.md"
   - "../_project/OVERVIEW.md"
 last_updated: "2026-12-26"
@@ -137,3 +142,15 @@ last_updated: "2026-12-26"
 
 - **工程根因**：`core` 承載執行中的 `RuntimeDispatcher`、鎖物件、類別指標與執行緒迴圈，原地 `importlib.reload` 會導致新舊類別 `isinstance` 失效、殘留執行緒與不可預期狀態撕裂。
 - **實作對策（`core/execution/daemon/service.py`）**：`WorkspaceDaemon` 於 `__init__` 擷取記憶體載入當下 `.modules/core` 之純記憶體內容 SHA-256 基線（正規化 `manifest.json` 預設欄位防回滾誤報）；一旦重載或靜默恢復偵測 `core` 實質變動，嚴格執行 `DRAINING` 排空在途請求 -> 關閉監聽、刪除自身 `daemon.json` -> 釋放 `daemon.lock` 後乾淨退出，由後續呼叫自動經 `auto_spawn` 拉起新版進程。
+
+---
+
+## `DN-11`：`AtomicPackageDeployer` 目錄替換鎖重試與就地原子同步降級
+
+> [!CAUTION]
+> **切勿將 `.modules/<mod>` 換版簡化為單次裸 `os.replace(staging, target)`！在 Windows NTFS 與 Linux `virtiofs` 上，已載入模組之短暫目錄句柄鎖會直接觸發 `PermissionError` / `EBUSY` 導致安裝失敗或半殘目錄。**
+
+- **工程根因**：即使已先對線上 Daemon 送出 `QUIESCE`，Windows 索引器、防毒掃描或容器 `virtiofs` 宿主管線仍可能在短暫時間窗內持有 `.modules/<mod>` 目錄句柄，使原子目錄更名失敗。
+- **實作對策（`core/packaging/installer/deployer.py`）**：
+  1. 雙向目錄更名均透過 `_replace_dir_with_lock_retry` 對 `PermissionError` / `EACCES` / `EBUSY` / `EPERM` 執行有界退避重試。
+  2. 若重試仍受鎖阻擋，無論於 `target -> old` 或 `staging -> target` 階段，皆先以 `.yscb_probe` 確認目標目錄可寫後降級至逐檔備份原子同步（`_inplace_atomic_sync_directory` + `_precompile_staged_bytecode`），任一檔失敗即全量還原原檔案，換版完成後清理死行程 `.old_*` / `.staging_*` 殘留。

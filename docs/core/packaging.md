@@ -6,6 +6,8 @@ source_paths:
   - "yscb/source/core/core/packaging/installer"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "./foundation.md"
   - "./filesystem.md"

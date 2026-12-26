@@ -6,6 +6,8 @@ source_paths:
   - "yscb/source/core/core/metadata/contributes"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "./foundation.md"
   - "./filesystem.md"
@@ -65,12 +67,9 @@ flowchart TD
 > [!NOTE]
 > `metadata.config.manifest` 另透過弱引用旁路表提供 `register_compiled_module_surface_meta` 與 `lookup_compiled_module_*` 輔助函式，供編譯期安全掛載模組別名、描述、根預設任務與指令群組摘要而不阻礙模組 GC。
 
-### 2.2 2×2 組態矩陣與覆疊規則（`ConfigStore` & `DeepInfiller`）
+### 2.2 2×2 組態合併、型別載入與原地補齊（`ConfigStore` & `DeepInfiller`）
 
-| 層級 | 團隊版控（Git Tracked） | 本機個人（Git Ignored） |
-| :--- | :--- | :--- |
-| **全域宿主** | `{host_dir}/yscb.config.json`（`yscb_root`、`default_provider`、`installed_modules`） | `{host_dir}/yscb.config.local.json`（本機覆寫設定） |
-| **模組層級** | `{yscb_root}/config/<mod>/config.project.json` | `{yscb_root}/config.local/<mod>/config.local.json`（私密憑證與本機覆寫） |
+2×2 檔案落點與 `core` 組態鍵清單見 [reference.md](./reference.md)；內部處理管線遵循以下不變量：
 
 - **有效值合併優先序**：`模組 @dataclass 預設值` -> `config.project.json` -> `config.local.json`（雙邊皆為 JSON 物件時遞迴合併；串列與純量由後層整筆取代）。
 - **型別載入與寫前驗證**：`ConfigStore.load_typed` 透過 `DataclassCodec` 還原強型別設定物件；`ConfigStore.set_value` 若傳入 `schema_cls` 會於寫盤前先執行型別／Schema 驗證，非法即拋 `CONFIG_INVALID`。
@@ -131,28 +130,16 @@ flowchart TD
 
 ---
 
-## 5. Core 內建四大擴充點與雙重驗證契約
+## 5. Core 內建擴充點驗證管線與雙重模式
 
-`core_builtin_extension_points()` 註冊 `core` 自身的四項強型別擴充點：
+`core_builtin_extension_points()` 註冊 `uri_schemes`、`spaces`、`locales` 與 `gated_allow_rules` 四項內建擴充點（完整 Payload 與合併策略查表見 [reference.md](./reference.md)），各點於聚合期掛接專屬守門：
 
-| 擴充點 | `MergeStrategy` | 項目契約（Payload） | 職責與核心檢核規則 |
-| :--- | :---: | :--- | :--- |
-| **`uri_schemes`** | `UNIQUE` | `dict[str, CoreUriSchemeContribution]` | 宣告模組自訂語意協議（`token`、`target_uri` / `config_binding`、`provider_module`、`description`）。禁止非 `core` 覆寫內建 14 組標準掛載與控制面保留協議；`extract_validated_uri_schemes` 驗證專案外 `config_binding` 必須來自 `config.local` 並經 `is_permitted_contributed_mount_root` 守門。 |
-| **`spaces`** | `BUCKET_BY_DONOR` | `dict[str, CoreSpaceContribution]` | 宣告各模組靜態邏輯空間（`entries`、`include`、`exclude`、`presets`、`compose`、`watch`、`hash_policy`、`description`）。禁止專案覆寫 `core/*` 空間或經由 `spaces`/`readonly` 越權掛載受保護子樹；由 `extract_parsed_space_contributions` 轉換為 `ParsedSpaceContribution`。 |
-| **`locales`** | `BUCKET_BY_DONOR` | `dict[str, str]` | 宣告各模組語系基準檔 `definition` 與各 `<lang-id>` 相對路徑。經 `validate_locale_bundle` 檢查無符號連結圍欄、孤兒鍵與 `{placeholder}` 一致性（扣除合法名詞參照），由 `load_workspace_locale_catalog` 組裝為 `LocaleCatalog`。 |
-| **`gated_allow_rules`** | `UNIQUE` | `dict[str, CoreGatedAllowRule]` | 宣告正規化 Canonical CLI 正則白名單規則，使匹配之 `GATED` 呼叫於 CLI 安全閘門條件式降級視同 `CONDITIONAL` 直通（`CRITICAL` 紅線永不受此白名單放行）。 |
+- **`uri_schemes`**：由 `extract_validated_uri_schemes` 驗證專案外 `config_binding` 必須來自 `config.local` 並經 `is_permitted_contributed_mount_root` 守門，禁覆寫 14 組標準協議與控制面保留路徑。
+- **`spaces`**：由 `extract_parsed_space_contributions` 轉為 `ParsedSpaceContribution`，禁止專案覆寫 `core/*` 空間或經由 `spaces`/`readonly` 越權鎖定受保護子樹。
+- **`locales`**：經 `validate_locale_bundle` 驗證無符號連結圍欄、孤兒鍵與 `{placeholder}` 一致性，由 `load_workspace_locale_catalog` 組裝為 `LocaleCatalog`。
+- **`gated_allow_rules`（`CoreGatedAllowRule`）**：新建規則必填非空純字串 `pattern`（專案覆寫既有 `rule_key` 可省略 `pattern` 僅設 `enabled: false`）；所有非空 `pattern` 皆以 `re.compile` 預檢，非法正則或非布林 `enabled` 產出 `ValidationIssue` 並過濾剔除。
 
-### 5.1 `CoreGatedAllowRule` 與 `gated_allow_rules` 契約細節
-- **資料模型（`CoreGatedAllowRule`）**：不可變 `@dataclass(frozen=True, slots=True)`，具三項欄位：
-  - `pattern: Optional[str] = None`：匹配正規化 Canonical CLI 命令字串之 Python 正則表達式。
-  - `description: str = ""`：規則用途與審計說明。
-  - `enabled: bool = True`：布林啟用開關（專案覆寫可僅覆寫既有規則之 `enabled: false` 停用上游模組規則，無須重複填寫 `pattern`）。
-- **聚合期附加校驗不變量（`ContributesAggregator`）**：
-  - 新建規則必須提供非空純字串 `pattern`（僅專案覆寫已存在之 `rule_key` 時允許省略 `pattern` 沿用上游原值）。
-  - 所有非空 `pattern` 皆以 `re.compile` 預檢合法性，無效正則、空白字串或非布林 `enabled` 皆產出 `ValidationIssue` 並過濾剔除該違規項目。
-  - 因採 `UNIQUE` 合併策略，不同模組不可宣告同名規則鍵，專案層 `config/core/contribute.json` 則可安全覆蓋或停用任一規則。
-
-### 5.2 雙重驗證模式與工作區內建輔助
+### 5.1 雙重驗證模式與工作區內建輔助
 - **Strict Egress（`strict=True`）**：供 `yscb contributes check` 與 `dev check` 使用；未知擴充點、未知欄位、型別錯誤、`UNIQUE` 跨模組衝突、`gated_allow_rules` 非法正則與 `locales` 契約違規皆產出 `ValidationSeverity.ERROR`，並透過近似匹配提供 `Did you mean` 修正建議。
 - **Tolerant Ingress（`strict=False`）**：執行期 `ContributesAggregator.aggregate` 遇非致命欄位瑕疵記錄 `ValidationSeverity.WARNING` 於 `AggregatedContributes.warnings`，隔離單一壞欄位而不拖垮其餘合法模組。
 - **工作區內建輔助 API**：`discover_installed_manifests_map`、`probe_workspace_host_dir`、`resolve_workspace_project_root`、`is_control_plane_reserved_path`、`hash_json_dir_shallow` 與 `hash_workspace_surface_trees` 提供給上層執行期與 CLI 表面複用，確保工作區控制面邊界與快取指紋判定全倉唯一口徑。

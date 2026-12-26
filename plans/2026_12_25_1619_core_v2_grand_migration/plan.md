@@ -14,11 +14,17 @@
 - [x] `aw.sub-plan@exit_b_polish_and_cleanup#05` — [sub_05_exit_b_polish_and_cleanup/](./sub_05_exit_b_polish_and_cleanup/plan.md)
 - [x] `aw.sub-plan@opt_loop_retrospective#06` — [sub_06_opt_loop_retrospective/](./sub_06_opt_loop_retrospective/plan.md)
 - [x] `aw.sub-plan@docs_governance_unification#07` — [sub_07_docs_governance_unification/](./sub_07_docs_governance_unification/plan.md)
+- [x] `aw.sub-plan@docs_overhaul_and_dev_manuals#08` — [sub_08_docs_overhaul_and_dev_manuals/](./sub_08_docs_overhaul_and_dev_manuals/plan.md)
+- [x] `aw.close#02`
 
 ## 2. Changelog
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-26 12:53 | PASS aw.close#02 | Unknown | 完成計畫結案守門 |
+| 2026-12-26 12:53 | PLAN_ADD | Unknown | 追加步階：aw.close#02 |
+| 2026-12-26 12:53 | PASS aw.sub-plan@docs_overhaul_and_dev_manuals#08 | Unknown | 子計畫 sub_08_docs_overhaul_and_dev_manuals 已結案 |
+| 2026-12-26 12:21 | PLAN_ADD | Unknown | 追加步階：aw.sub-plan@docs_overhaul_and_dev_manuals#08 |
 | 2026-12-26 12:16 | PASS aw.sub-plan@docs_governance_unification#07 | Unknown | 子計畫 sub_07_docs_governance_unification 已結案 |
 | 2026-12-26 12:16 | PASS aw.sub-plan@opt_loop_retrospective#06 | Unknown | 子計畫 sub_06_opt_loop_retrospective 已結案 |
 | 2026-12-26 12:16 | PASS aw.sub-plan@exit_b_polish_and_cleanup#05 | Unknown | 子計畫 sub_05_exit_b_polish_and_cleanup 已結案 |

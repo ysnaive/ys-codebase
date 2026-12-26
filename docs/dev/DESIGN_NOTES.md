@@ -3,6 +3,7 @@ doc_type: "coding.adr"
 status: "active"
 source_paths:
   - "yscb/source/dev/sdk.py"
+  - "yscb/source/dev/contributes/core.json"
   - "yscb/source/dev/dev/builder.py"
   - "yscb/source/dev/dev/checker.py"
   - "yscb/source/dev/dev/tester.py"
@@ -14,14 +15,16 @@ source_paths:
   - "yscb/config/dev/config.project.json"
 related_docs:
   - "./README.md"
+  - "./spec.md"
   - "./toolchain.md"
+  - "./reference.md"
   - "../core/README.md"
 last_updated: "2026-12-26"
 ---
 
 # `dev 2.0` 設計備忘與防坑邊界 (`DESIGN_NOTES`)
 
-本文件僅收錄 `dev 2.0` 工具鏈中反直覺的工程取捨、跨平台限制與不可打破之不變量；架構與流程細節請見 [工具鏈內部設計手冊](./toolchain.md)。
+本文件僅收錄 `dev 2.0` 工具鏈中反直覺的工程取捨、跨平台限制與不可打破之不變量；下游行為契約見 [下游規格書](./spec.md)，內部流程見 [工具鏈內部設計](./toolchain.md)。
 
 ---
 
@@ -49,7 +52,7 @@ last_updated: "2026-12-26"
   - `FORBIDDEN_DYNAMIC_REFLECTION`：`dev/testing/fixtures.py`
   - `FORBIDDEN_SYS_PATH_MUTATION`：`dev/testing/worker.py`
   - `FORBIDDEN_UNMANAGED_THREAD`：`dev/tester.py`、`dev/testing/requirements.py`
-- **覆寫陷阱**：Core 組態覆寫會以專案檔之 `check.rule_overrides["dev"]` 取代預設映射；若只複製舊範本或漏列 `FORBIDDEN_UNMANAGED_THREAD`，會導致 `dev check dev` 誤報。
+- **覆寫陷阱**：Core 組態覆寫會以專案檔之 `check.rule_overrides["dev"]` 取代預設映射；若漏列 `FORBIDDEN_UNMANAGED_THREAD`，將導致 `dev check dev` 誤報。
 
 ---
 
@@ -80,7 +83,7 @@ last_updated: "2026-12-26"
 ## DN-05：Linux 容器 `virtiofs` 並發測試 `-j 2` 與 Symlink 驗證限制
 
 > [!CAUTION]
-> 於 Windows 宿主透過 `virtiofs` 掛載 `/workspace` 的 Linux Dev Container 中執行全量 `dev test` 時，請優先附加 `-j 2`（而非依賴預設自動並發數 `min(cpu_count, 8)`），以避免高並發沙盒複製與 SQLite WAL 造成檔案系統 `stat` 競態或逾時；此外，需真實驗證 `TestRequirement.SYMLINK` 行為時，應在 Windows NTFS（已啟用 Developer Mode）或容器本地 `tmpfs` 環境執行。
+> 於 Windows 宿主透過 `virtiofs` 掛載 `/workspace` 的 Linux Dev Container 中執行全量 `dev test` 時，應優先附加 `-j 2`（而非依賴預設自動並發數 `min(cpu_count, 8)`），以避免高並發沙盒複製與 SQLite WAL 造成檔案系統 `stat` 競態或逾時；此外，需真實驗證 `TestRequirement.SYMLINK` 行為時，應在 Windows NTFS（已啟用 Developer Mode）或容器本地 `tmpfs` 環境執行。
 
 - **原因**：`dev/tester.py` 的 `_compute_effective_jobs()` 在 `default_jobs = 0` 時會自動擴展至最多 8 個平行 Worker，每個 `WorkspaceTestFixture` 單元皆會複製模板沙盒並啟動獨立 Python 子行程；在跨宿主虛擬化檔案系統 `virtiofs` 上，高扇出目錄走訪與並行 WAL 寫入延遲會顯著放大。同時 `TestRequirementGate` 會於 `temp_root` 實測 `os.symlink()`，無權限環境下自動轉為 `SKIP`（若併用 `--perf` 則因 0-skip 門禁而失敗）。
 
@@ -103,7 +106,6 @@ last_updated: "2026-12-26"
 - **提交點不變量**（見 `dev/releaser.py` `_release_single_module`）：`manifest.json` 穿隧升版、`<ver>.zip` 打包寫入與 `index.json` 穿隧更新三者皆完成後即進入不可逆提交點（`committed = True`）。提交前任一步驟失敗，於 `finally` 刪除半成品 `.zip` 並還原 `manifest.json` 原文，同時完整保留 `.changes/*.json`；提交後才清理 `.changes/`、移除超窗舊 `.zip` 並發射事件，絕不回滾已落帳之正式發布。
 - **`yanked` 與淘汰視窗互動**（見 `_update_release_index_tunneled`）：`versions` 陣列僅收錄 `status == "active"` 且 `yanked == false` 之升冪版本；但計算 `max_triplets` × `max_revisions_per_triplet` 淘汰視窗時必須先納入所有 `status == "active"`（含 `yanked: true`）版本，確保已撤回版本的實體 `.zip` 仍能正常超窗轉為 `pruned` 並回收磁碟空間，裁剪後再由 `versions` 剔除 `yanked: true`。
 
-
 ---
 
 ## DN-08：工作區級啟動器靜態守門必須掛於 `dev check --all` 且禁止硬編碼模組名
@@ -112,3 +114,15 @@ last_updated: "2026-12-26"
 > 切勿在 `dev/checker.py` 中以 `if mod_id == "core":` 綁定 `yscb.py` 或 `scripts/bootstrap_cabin.py` 的靜態稽核，也不可使用裸 `pathlib.Path` 讀取工作區根目錄。
 
 - **原因**：根啟動器 `yscb.py` 位於宿主工作區 `yscb.host://yscb.py`（並非任何單一 `module.source://<mod>/` 內部檔案）。`check_workspace_launcher()` 透過 `ScopedVfs` 探測 `yscb.host://yscb.py` 與 `project://scripts/bootstrap_cabin.py`，僅於檔案存在時在 `dev check --all` 產出獨立的 `workspace-launcher` 報告（使用 `LAUNCHER_STATIC_VIOLATION` 與 `PY311_FSTRING_BACKSLASH`），同時維持 DN-02 零模組特判原則，並允許下游工作區透過 `config://dev` 宣告式調整嚴重度或豁免。
+
+---
+
+## DN-09：`gated_allow_rules` Fail-Closed 正則邊界與稽核磁碟快取引擎指紋
+
+> [!CAUTION]
+> 修改 `contributes/core.json` 中之 `dev.install_local_build` 或 `dev.release_dry_run` 正則時，嚴禁以寬鬆萬用匹配（如 `.*`）放行任意旗標，否則可能意外繞過 `--provider`、`--ignore-sha256`、遠端安裝或正式 `dev release` 之 `[GATED]` 授權守門；同樣，變更靜態規則邏輯若未納入 `_PY_AUDIT_ENGINE_URIS` 指紋，可能導致 `cache://dev/py_audit_cache.json` 重播過時快取結果。
+
+- **Fail-Closed 正則邊界**：
+  - `dev.install_local_build`：`^install(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$`（僅允許純 `@build` 規格與選配 `--force` / `--offline`）。
+  - `dev.release_dry_run`：`^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$`（必含 `--dry-run` 且嚴格限制旗標集合與順序）。
+- **引擎指紋不變量**：`_compute_py_audit_engine_fp()` 針對 `KNOWN_RULE_IDS` 數量與 `module://dev/dev/{ast_rules,checker,discovery}.py` 位元組雜湊產生 `engine_fp`；若未來將規則邏輯拆分至新檔案，必須同步加入 `_PY_AUDIT_ENGINE_URIS`。

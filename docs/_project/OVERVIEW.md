@@ -13,6 +13,8 @@ source_paths:
 related_docs:
   - "../README.md"
   - "./ARCHITECTURE.md"
+  - "./CLI_SPECIFICATION.md"
+  - "./GUIDE.md"
 last_updated: "2026-12-26"
 ---
 
@@ -92,7 +94,7 @@ flowchart TD
 
 | 載體系統 | 語意定位與納管空間 | 生命週期 | 適用內容 | 禁止混入 |
 | :--- | :--- | :--- | :--- | :--- |
-| **系統知識庫 (`docs/`)** | 現況唯一真理（SSOT），由 `kdb` 透過 `/docs` 空間納管並執行 `D1`–`D4` 靜態檢核 | 隨源碼與架構持續演進（Living Spec） | 全域定位、宏觀不變量、模組契約、中觀動態機制、`DESIGN_NOTES.md` 防坑邊界 | 歷史爭辯、修訂流水帳、未落地假設、大段原始碼貼文 |
+| **系統知識庫 (`docs/`)** | 現況唯一真理（SSOT），由 `kdb` 透過 `kdb.docs://`（`/docs` 空間）納管並執行 `D1`–`D4`＋下游 `checkers` 靜態檢核，依 7 類典範 `coding.*`（`overview`/`architecture`/`spec`/`design`/`reference`/`guide`/`adr`）分層維護 | 隨源碼與架構持續演進（Living Spec） | 全域定位、宏觀不變量、下游行為規格（`coding.spec`）、中觀設計、查表參考、操作指南與 `DESIGN_NOTES.md` 防坑邊界 | 歷史爭辯、修訂流水帳、未落地假設、大段原始碼貼文 |
 | **領域詞典 (`kdb lexicon`)** | 雙源合併（模組 `contributes` + `storage://knowledge-db/lexicon.json`）雙向術語表 | 持續維護 | 專案專有名詞、縮寫、同義詞與關聯概念 | `DN-XX` 防坑編號、`DR-XX` 決策編號（引擎硬性拒收） |
-| **計畫帳本 (`plans/`)** | 過程導向任務容器，由 `agents-workflow` 透過 `/plans` 空間與 Axiom-0 帳本驅動 | 執行期動態推進；歸檔至 `plans/archived/` 後**永久凍結唯讀** | 需求釐清、實作規格、測試紀錄、階段驗收與歷史決策脈絡 | 作為現行系統架構的唯一查詢入口 |
-| **隨包使用者文檔** | `yscb/source/*/README.md`、`assets/usage_guide.md`、倉庫根 `README.md` | 隨套件發布同步 | 下游安裝者面向之操作指南與入門介紹 | 母倉內部設計備忘或未公開實作細節 |
+| **計畫帳本 (`plans/`)** | 過程導向任務容器，由 `agents-workflow` 透過 `aw.plans://` / `aw.archived://` / `aw.roadmap://`（`/plans` 空間）與 Axiom-0 帳本驅動 | 執行期動態推進；歸檔至 `aw.archived://` 後**永久凍結唯讀** | 需求釐清、實作規格、測試紀錄、階段驗收與歷史決策脈絡 | 作為現行系統架構的唯一查詢入口 |
+| **隨包使用者文檔** | `yscb/source/*/README.md`、`assets/*_guide.md`、倉庫根 `README.md` | 隨套件發布同步 | 下游安裝者面向之操作指南、組態說明與入門介紹 | 母倉內部設計備忘或未公開實作細節 |

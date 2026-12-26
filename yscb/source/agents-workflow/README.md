@@ -1,66 +1,64 @@
 # YS-Codebase `agents-workflow` 2.0 Module (`aw`)
 
-Pure-stdlib Tier 0 domain-agnostic AI Agent workflow microkernel providing a 2-stage stateless macro compiler, 3-tier multi-host publisher, and Axiom-0 Plan DAG engine (`dependencies: core >=2.0.0.0, ast >=2.0.0.0`; optional `dev >=2.0.0.0`).
+Pure-stdlib Tier 0 domain-agnostic AI Agent workflow microkernel providing a 2-stage stateless macro compiler, 3-tier multi-host publisher, Axiom-0 Plan DAG engine, and backlog schedulers (`dependencies: core >=2.0.0.0, ast >=2.0.0.0`; optional `dev >=2.0.0.0`; zero dependency on `knowledge-db`).
 
-## Architecture Overview
+## Core Capabilities
 
-- **2-Stage Stateless Macro Compiler (`aw compile` / `aw release`)**:
-  - **Stage 1 (Static Composition)**: Resolves `@{ignore}`, `@{slot}`, and `@{include}` across installed modules and `config://agents-workflow/contribute.json` in dependency topology order.
-  - **Stage 2 (Semantic Rendering)**: Evaluates `@{literal}`, `@{if}`, `@{path}`, `@{locale}`, `@{skill}`, `@{task}`, `@{aw.workflows_catalog}`, and custom macros, runs 9 static integrity gates, and materializes 3 tiers: workspace singletons (`aw.standard://`, `aw.template://`), host-specific skill directories, and injected host entry files (`AGENTS.md` / `CLAUDE.md`) with manifest diffing and readonly protection.
+- **2-Stage Stateless Macro Compiler & 3-Tier Publisher (`aw compile` / `aw release`)**:
+  - **Stage 1 (Static Composition)**: Resolves `@{ignore}`, `@{slot}` (15 domain-agnostic base slots), and `@{include}` across installed modules and `config://agents-workflow/contribute.json`.
+  - **Stage 2 (Semantic Rendering)**: Evaluates `@{literal}`, `@{if}`, `@{path}`, `@{locale}`, `@{skill}`, `@{task}`, `@{aw.workflows_catalog}`, and custom macros with static integrity gates, then materializes Tier 3 singletons (`aw.standard://`, `aw.template://`), Tier 2 host skills (17 built-in skills), and Tier 1 injected host entries (`AGENTS.md` / `CLAUDE.md`) with manifest diffing, soft-unmerge, and readonly protection.
 - **4 Built-in Host Targets (`aw target`)**:
 
-| Target ID | Dialect | Skills Directory | Entry File (`mode: inject`) |
-| :--- | :--- | :--- | :--- |
-| `antigravity` *(default)* | `nouns-antigravity` | `.agents/skills` | `AGENTS.md` |
-| `claude` | `nouns-claude` | `.claude/skills` | `CLAUDE.md` |
-| `opencode` | `nouns-opencode` | `.opencode/skills` | `AGENTS.md` |
-| `codex` | `nouns-codex` | `.agents/skills` | `AGENTS.md` |
+| Target ID | Dialect | Skills Directory | Entry File (`mode: inject`) | Trigger |
+| :--- | :--- | :--- | :--- | :---: |
+| `antigravity` *(default)* | `nouns-antigravity` | `.agents/skills` | `AGENTS.md` | `/{name}` |
+| `claude` | `nouns-claude` | `.claude/skills` | `CLAUDE.md` | `/{name}` |
+| `opencode` | `nouns-opencode` | `.opencode/skills` | `AGENTS.md` | `@{name}` |
+| `codex` | `nouns-codex` | `.agents/skills` | `AGENTS.md` | `${name}` |
 
-- **Axiom-0 Plan DAG Engine (`aw plan`)**: Every active plan stores its entire state in a Git-trackable `plan.md` single-frontier ledger under `aw.plans://`. Gate verification (`aw plan check`) re-validates passed steps and greedily advances frontier gates. Built-in workflows include `aw.research` (3-step research report) and `aw.batch` (multi-sub-plan orchestration), alongside standalone steps (`aw.discuss`, `aw.revision`, `aw.handoff`, `aw.todo`, `aw.sub-plan`, `aw.close`).
+- **Axiom-0 Plan DAG Engine (`aw plan`)**: Every active plan stores its state in a Git-trackable single-frontier `plan.md` under `aw.plans://`. `aw plan check` re-verifies previously passed steps before greedily advancing frontier gates. Includes 2 workflows (`aw.research`, `aw.batch`), 6 standalone steps (`aw.discuss`, `aw.revision`, `aw.handoff`, `aw.todo`, `aw.sub-plan`, `aw.close`), `--auto` mode guidance switching, and backlog tools (`roadmap`, `todo`, zero-footprint `queue`).
 
-## CLI Reference
+## CLI Reference (`python yscb.py aw ...`)
 
-| Command Group / Subcommand | Security | Description |
-| :--- | :--- | :--- |
-| `aw compile [--target <id>]` | `[SAFE]` | Dry-run compile all workflow assets and run 9 static validation gates. |
+| Command | Security | Description |
+| :--- | :---: | :--- |
+| `aw compile [--target <id>]` | `[SAFE]` | Pure-memory dry-run compilation and static validation gates. |
 | `aw release [--dry-run] [-f/--force]` | `[SAFE]` | Materialize compiled standards, templates, skills, and host entry blocks. |
 | `aw list [skills\|standards\|templates\|slots\|macros\|targets]` | `[SAFE]` | Inspect aggregated workflow assets and registries. |
-| `aw target list` / `add` / `remove` / `set` | `[SAFE]` / `[CONDITIONAL]` | Inspect or update active IDE/CLI projection targets (`add`/`remove`/`set` materialize delta). |
-| `aw workflow list` / `show <id>` | `[SAFE]` | List registered workflows/steps/wires or preview a flattened workflow DAG. |
-| `aw plan new` / `add` / `insert` / `check` (`verify`) / `status` / `current` / `set-active` / `resume` / `search` | `[SAFE]` | Create, extend, verify, inspect, resume, and search Axiom-0 plan ledgers. |
-| `aw plan archive <plan>` | `[CONDITIONAL]` | Verify completion and archive a top-level plan into `aw.archived://`. |
-| `aw plan override <plan> [--skip \| --truncate]` | `[GATED]` | Override ledger frontier by skipping (`[-]`) or truncating trailing steps. |
-| `aw todo list` / `add` / `promote` | `[SAFE]` | Manage monotonically numbered `TODO-XX` backlog items. |
-| `aw roadmap list` / `promote` | `[SAFE]` | List long-term roadmap proposals and promote them into active plans. |
-| `aw queue list` / `add` / `insert` / `pop` / `remove` | `[SAFE]` | Manage optional zero-footprint `QUEUE.md` (auto-deleted when emptied). |
+| `aw target list` / `add\|remove\|set [--project]` | `[SAFE]` / `[CONDITIONAL]` | Inspect or update active host targets (`add`/`remove`/`set` write `config.local.json` by default and materialize deltas). |
+| `aw workflow list` / `show <node>` | `[SAFE]` | List registered workflows/steps/wires or preview a flattened DAG. |
+| `aw plan status\|current\|set-active\|new\|add\|insert\|check\|resume\|search` | `[SAFE]` | Inspect, create, extend, verify (`check`/`verify`), resume, and search plans. |
+| `aw plan archive [plan]` | `[CONDITIONAL]` | Verify full completion (including all `sub_XX`) and archive into `aw.archived://`. |
+| `aw plan override (--skip\|--truncate) -m "<reason>"` | `[GATED]` | Skip a step (`[-]`) or truncate trailing pending steps with audit reason. |
+| `aw roadmap list\|promote`, `aw todo add\|list\|promote`, `aw queue list\|add\|insert\|pop\|remove` | `[SAFE]` | Manage long-term proposals, monotonic `TODO-XX` items, and zero-footprint `QUEUE.md`. |
 
 ## Quickstart
 
 ```bash
-python3 yscb.py aw target list
-python3 yscb.py aw target add claude
-python3 yscb.py aw compile
-python3 yscb.py aw release
-python3 yscb.py aw workflow list
-python3 yscb.py aw plan status
+python yscb.py aw target list
+python yscb.py aw target add claude
+python yscb.py aw compile
+python yscb.py aw release
+python yscb.py aw workflow list
+python yscb.py aw plan status
 ```
 
 ## Configuration (`config://agents-workflow`)
 
-Supports team defaults in `config.project.json` and per-developer overrides in `config.local.json`:
+Supports shared defaults in `config.project.json` and developer overrides in `config.local.json`:
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `release_targets` | `["antigravity"]` | Active host projection target IDs. |
 | `language` | `"zh"` | Active locale for compiled standards and skills. |
-| `skill_prefix` / `skill_postfix` | `""` / `""` | Optional naming affixes applied to projected skill IDs. |
+| `skill_prefix` / `skill_postfix` | `""` / `""` | Optional kebab-case affixes applied to `apply_affix: true` skills. |
 | `enable_entry_projection` | `true` | Toggle managed block injection into host entry files (`AGENTS.md` / `CLAUDE.md`). |
 | `cli_prefix` | `"auto"` | CLI invocation prefix resolved by `@{task}` macros (`"auto"` detects host launcher). |
-| `paths.{plans,archived,roadmap}` | `project://plans`, `.../archived`, `.../roadmap` | Semantic URI bindings for `aw.{plans,archived,roadmap}://`. |
+| `paths.{plans,archived,roadmap}` | `project://plans`, `.../archived`, `.../roadmap` | Semantic URI bindings for `aw.plans://`, `aw.archived://`, `aw.roadmap://`. |
 
 ## Extension Points & Public SDK
 
 - **Contributes (`contributes/agents-workflow.json` or `config://agents-workflow/contribute.json`)**:
-  - **Packaging**: `skills`, `standards`, `templates`, `tokens`, `inserts`, `macros`, `targets`.
-  - **Workflow DAG**: `steps`, `workflows`, `wires` (global `"*"` or workflow-scoped `after`/`before` wiring).
-- **Public SDK (`yscb.agents_workflow.sdk`)**: Exposes `AW_VERIFY_MARKDOWN_REF`, plan hook DTOs (`PlanPrepareRequest`/`Result`, `PlanGateRequest`/`Result`, `PlanResumeRequest`/`Result`), macro DTOs (`MacroEvalRequest`/`Result`), and events `AW_STEP_PASSED_EVENT`, `AW_PLAN_COMPLETED_EVENT`, `AW_PLAN_ARCHIVED_EVENT`.
+  - **Packaging (7)**: `skills`, `standards`, `templates`, `tokens`, `inserts`, `macros`, `targets`.
+  - **Workflow DAG (3)**: `steps`, `workflows`, `wires` (global `"*"` or workflow-scoped `after`/`before` wiring).
+- **Public SDK (`yscb.agents_workflow.sdk`)**: Exposes `AwConfig`, `AW_VERIFY_MARKDOWN_REF`, macro & plan hook DTOs (`MacroEvalRequest`/`Result`, `PlanPrepareRequest`/`Result`, `PlanGateRequest`/`Result`, `PlanResumeRequest`/`Result`), lifecycle events (`AW_STEP_PASSED_EVENT`, `AW_PLAN_COMPLETED_EVENT`, `AW_PLAN_ARCHIVED_EVENT`), and `extract_active_requirement_ids`.

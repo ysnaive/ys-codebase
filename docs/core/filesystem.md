@@ -8,6 +8,8 @@ source_paths:
   - "yscb/source/core/core/filesystem/space"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "./foundation.md"
   - "./metadata.md"
@@ -62,29 +64,12 @@ flowchart TD
 
 `core.filesystem.vfs` 以顯式 DI 注入之 `VfsHub` / `UriMountTable` / `ScopedVfs` 取代任何全域路徑單例，並以 `VfsCapabilities` 位元遮罩（`READABLE`、`WRITABLE`、`PERSISTENT`、`GIT_TRACKED`、`ENUMERABLE`、`PHYSICAL_PATH`）驅動上層權限與儲存落點判定。
 
-### 3.1 Scheme B 14 組標準語意協議與預設能力矩陣
+### 3.1 掛載解析與能力交集編譯（`UriMountTable`）
 
-`build_standard_mount_rules` 依顯式傳入之 `host_dir`、`yscb_root` 與選配 `project_root` 建置 14 組標準掛載規則；當 `project_root` 未設定（`None`）時，存取 `project://` 確定性拋出 `YscbError(ErrorCode.URI_UNDEFINED)` 並附帶修復指引，嚴禁隱式回退 `os.getcwd()`。
+`build_standard_mount_rules` 依顯式傳入之 `host_dir`、`yscb_root` 與選配 `project_root` 建置 Scheme B 14 組標準掛載規則（完整協議清單與能力查表見 [reference.md](./reference.md)，隔離預期見 [spec.md](./spec.md)）：
 
-| 協議 Token | 預設物理路徑 | `READABLE` | `WRITABLE` | `PERSISTENT` | `GIT_TRACKED` | `ENUMERABLE` | `PHYSICAL_PATH` | 一般業務模組寫入權（`ScopedVfs`） |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `yscb://` | `{yscb_root}` | Y | N | Y | Y | Y | Y | 唯讀 |
-| `yscb.host://` | `{host_dir}` | Y | N | Y | Y | Y | Y | 唯讀 |
-| `project://` | `config.project_root` | Y | Y | Y | Y | Y | Y | 允許（受 `ReadonlyPolicy` 與全覆蓋掛載約束） |
-| `module://` | `yscb://.modules/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
-| `module.source://` | `yscb://source/` | Y | Y | Y | Y | Y | Y | 預設唯讀（經 `AccessPolicy` 授權可寫） |
-| `module.build://` | `yscb://.build/` | Y | Y | N | N | Y | Y | 預設唯讀（經 `AccessPolicy` 授權可寫） |
-| `module.mirror://` | `yscb://.mirror/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
-| `config://` | `yscb://config/` | Y | Y | Y | Y | Y | Y | 預設唯讀（可經 `AccessPolicy` 授權，但非 `core` 永不可寫 `config://core/`） |
-| `config.local://` | `yscb://config.local/` | Y | Y | Y | N | Y | Y | 僅自身 `@/` 可寫（強制私密權限） |
-| `cache://` | `yscb://.cache/` | Y | Y | **N** | N | Y | Y | 僅自身 `@/` 可寫 |
-| `storage://` | `yscb://storage/` | Y | Y | Y | **Y** | Y | Y | 預設僅自身 `@/` 可寫（可授權跨模組，但非 `core` 永不可寫 `storage://core/`） |
-| `storage.local://` | `yscb://storage.local/` | Y | Y | **Y** | **N** | Y | Y | 僅自身 `@/` 可寫（SQLite / `BlobVault` 唯一合法落點） |
-| `snapshot://` | `yscb://.snapshots/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
-| `yscb.venv://` | `yscb://.venv/` | Y | N | Y | N | Y | Y | 唯讀（僅 `KernelVfs` 可寫） |
-
-> [!NOTE]
-> 模組自訂協議由 `MountRule` 宣告（支援指向 `project://...` 或非保留 `yscb://<subdir>`），`UriMountTable` 於建構期展開別名鏈並以位元交集（`&`）僅允許收緊能力、不可越權放大；若偵測到循環引用立即拋出 `YscbError(ErrorCode.URI_CYCLE)`。
+- 當 `project_root` 為 `None` 時，解析 `project://` 確定性拋出 `YscbError(ErrorCode.URI_UNDEFINED)`，嚴禁隱式回退 `os.getcwd()`。
+- 模組自訂協議由 `MountRule` 宣告（支援指向 `project://...` 或非保留 `yscb://<subdir>`），`UriMountTable` 於建構期展開別名鏈並以位元交集（`&`）僅允許收緊能力、不可越權放大；若偵測到循環引用立即拋出 `YscbError(ErrorCode.URI_CYCLE)`。
 
 ### 3.2 Provider、雙層唯讀、免回音與隔離不變量
 - **可抽換 `VfsProvider`**：生產環境使用 `PhysicalDirectoryProvider`（全程委派 `filesystem.fs` 原子寫入與無符號連結圍欄，且 `write_text` 預設將純文字正規化為 UTF-8 LF）；單元測試可注入純記憶體 `MemoryVfsProvider` 達成零磁碟等價驗證。

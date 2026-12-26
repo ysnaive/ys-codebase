@@ -7,9 +7,12 @@ source_paths:
   - "yscb/config/core/config.project.json"
   - "yscb/config/core/contribute.json"
   - "yscb/config/knowledge-db/contribute.json"
+  - "yscb/config/agents-workflow/contribute.json"
 related_docs:
   - "./_project/OVERVIEW.md"
   - "./_project/ARCHITECTURE.md"
+  - "./_project/CLI_SPECIFICATION.md"
+  - "./_project/GUIDE.md"
   - "./core/README.md"
   - "./dev/README.md"
   - "./ast/README.md"
@@ -20,37 +23,55 @@ last_updated: "2026-12-26"
 
 # YS-Codebase 2.0 系統知識庫 (`docs/`)
 
-本目錄為 **YS-Codebase 2.0 (`ys-codebase`)** 生態系母倉之**現況單一真理（SSOT）內部架構與模組知識庫**，由 `knowledge-db` 2.0 納管（空間 `/docs`）並受 `D1`–`D4` 靜態一致性檢核守護。
+本目錄為 **YS-Codebase 2.0 (`ys-codebase`)** 生態系母倉之**現況單一真理（SSOT）內部架構與模組知識庫**，由 `knowledge-db` 2.0 透過 `kdb.docs://`（空間 `/docs`）納管，並受 `D1`–`D4`＋`agents-workflow-coding.check_coding_docs` 靜態檢核守護。
 
 > [!IMPORTANT]
-> 本知識庫僅記載當前客觀系統事實、架構不變量與模組契約；任務推進紀錄、決策脈絡與歷史稽核留存於 `plans/` 與唯讀歸檔 `plans/archived/`；下游使用者入門手冊維護於各模組隨包 `README.md` 與 `assets/usage_guide.md`。
+> 本知識庫僅記載當前客觀系統事實、外部行為契約與架構不變量；任務推進帳本與歷史決策脈絡留存於 `aw.plans://` 與唯讀歸檔 `aw.archived://`；下游使用者入門手冊維護於根目錄 `README.md` 及各模組隨包 `README.md` 與 `assets/*_guide.md`。
 
 ---
 
-## 1. 全域總覽與跨領域架構 (`_project/`)
+## 1. 專案全域文檔 (`_project/`)
 
-| 文檔 | 定位與涵蓋主題 |
-| :--- | :--- |
-| [生態系總覽 (`OVERVIEW.md`)](./_project/OVERVIEW.md) | 2.0 生態系定位、6 大核心模組依賴 DAG、工作區 `./yscb/` 拓撲，以及 `docs/`（`kdb`）與 `plans/` 之 SSOT 邊界 |
-| [系統架構與跨領域不變量 (`ARCHITECTURE.md`)](./_project/ARCHITECTURE.md) | 6 域單向依賴、三層邏輯空間與 Scheme B 語意 VFS、2×2 組態矩陣、Warm Daemon / Cold CLI 派發、四級權限守門（含 `gated_allow_rules`）與 `Honest-but-Buggy` 威脅基準 |
-
----
-
-## 2. 領域與模組知識庫導覽
-
-| 領域目錄 | 涵蓋模組與核心職責 | 執行分層 |
+| `doc_type` | 文檔 | 定位與涵蓋主題 |
 | :--- | :--- | :--- |
-| [`core/`](./core/README.md) | `core` — 純標準庫六大正交功能域微內核（`foundation` / `filesystem` / `metadata` / `packaging` / `execution` / `surface`） | Tier 0 |
-| [`dev/`](./dev/README.md) | `dev` — 2.0 模組研發工具鏈（骨架、靜態紅線檢核、契約建置、隔離測試沙盒與變更集發布） | Tier 0 |
-| [`ast/`](./ast/README.md) | `ast` — 多語言 L0 Tree-sitter 結構切片與確定性 SQLite WAL L1 符號圖譜、多字面值掃描 | Tier 1 (`venv_group: ast`) |
-| [`knowledge-db/`](./knowledge-db/README.md) | `knowledge-db` — 純標準庫 Frontmatter 驅動文檔治理（`D1`–`D4` 檢核）與雙向領域詞典 | Tier 0 |
-| [`agents-workflow/`](./agents-workflow/README.md) | `agents-workflow` + `agents-workflow-coding` — 領域無關多代理工作流微內核、編譯發布器、Axiom-0 計畫 DAG 引擎與軟體工程工作流能力包 | Tier 0 |
+| `coding.overview` | [生態系總覽 (`OVERVIEW.md`)](./_project/OVERVIEW.md) | 2.0 生態系定位、6 大核心模組依賴 DAG、工作區 `./yscb/` 拓撲與 `kdb.docs://` / `aw.plans://` SSOT 邊界 |
+| `coding.architecture` | [系統架構與跨領域不變量 (`ARCHITECTURE.md`)](./_project/ARCHITECTURE.md) | 6 域單向依賴、三層邏輯空間與 Scheme B VFS、2×2 組態、`Contributes` 2.0、Warm/Cold 派發、4×3 權限守門與 `Honest-but-Buggy` 基準 |
+| `coding.reference` | [全域 CLI 介面規格 (`CLI_SPECIFICATION.md`)](./_project/CLI_SPECIFICATION.md) | 頂層命令拓撲、全域旗標、`--json` `TaskOutcome` 封包、標準退出碼矩陣與 `CallerMode` 環境變數契約 |
+| `coding.guide` | [母倉研發與維運操作指南 (`GUIDE.md`)](./_project/GUIDE.md) | Day-0 冷自舉、Track A `@build` 熱部署、多宿主工作流編譯發布、`kdb` 治理閉環與常見排錯處置 |
 
 ---
 
-## 3. 知識庫查閱與治理速查
+## 2. 六大核心模組 7 類文檔全景矩陣
 
-- **盤點託管／未託管清冊**：`python3 -O -B yscb.py kdb docs list docs`
-- **執行 `D1`–`D4` 嚴格檢核**：`python3 -O -B yscb.py kdb docs check docs --strict --cold`
-- **查詢雙向領域詞典**：`python3 -O -B yscb.py kdb means <term...>`
-- **維護規範**：異動既有複雜領域前先查該分類 `DESIGN_NOTES.md`；新增或修訂文檔須遵循 YAML Frontmatter 契約並以相對 POSIX 路徑互連。
+全倉系統知識庫依 7 類 `coding.*` 讀者視角拆分（`agents-workflow` 與 `agents-workflow-coding` 同歸 `docs/agents-workflow/`）：
+
+| 領域／模組（層級） | `coding.overview` | `coding.spec` | `coding.design` | `coding.reference` | `coding.guide` | `coding.adr` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`core`**（Tier 0） | [README](./core/README.md) | [spec](./core/spec.md) | [foundation](./core/foundation.md)<br>[filesystem](./core/filesystem.md)<br>[metadata](./core/metadata.md)<br>[packaging](./core/packaging.md)<br>[execution](./core/execution.md)<br>[surface](./core/surface.md) | [reference](./core/reference.md) | [guide](./core/guide.md) | [DESIGN_NOTES](./core/DESIGN_NOTES.md) |
+| **`dev`**（Tier 0） | [README](./dev/README.md) | [spec](./dev/spec.md) | [toolchain](./dev/toolchain.md) | [reference](./dev/reference.md) | 見 [_project/GUIDE](./_project/GUIDE.md) | [DESIGN_NOTES](./dev/DESIGN_NOTES.md) |
+| **`ast`**（Tier 1） | [README](./ast/README.md) | [spec](./ast/spec.md) | [engine](./ast/engine.md) | [reference](./ast/reference.md) | — | [DESIGN_NOTES](./ast/DESIGN_NOTES.md) |
+| **`knowledge-db`**（Tier 0） | [README](./knowledge-db/README.md) | [spec](./knowledge-db/spec.md) | [governance](./knowledge-db/governance.md) | [reference](./knowledge-db/reference.md) | — | [DESIGN_NOTES](./knowledge-db/DESIGN_NOTES.md) |
+| **`agents-workflow`** + **`agents-workflow-coding`**（Tier 0） | [README](./agents-workflow/README.md) | [spec](./agents-workflow/spec.md)<br>[coding_pack_spec](./agents-workflow/coding_pack_spec.md) | [compiler](./agents-workflow/compiler.md)<br>[plan_engine](./agents-workflow/plan_engine.md)<br>[coding_pack](./agents-workflow/coding_pack.md) | [reference](./agents-workflow/reference.md) | 見 [_project/GUIDE](./_project/GUIDE.md) | [DESIGN_NOTES](./agents-workflow/DESIGN_NOTES.md) |
+
+---
+
+## 3. 7 類 `coding.*` 讀者視角導航
+
+| `doc_type` | 讀者視角 | 何時查閱或維護 |
+| :--- | :--- | :--- |
+| **`coding.overview`** | 入口導覽 | 了解模組職責、依賴位置與子文檔地圖 |
+| **`coding.architecture`** | 系統架構師 | 核對跨模組單向依賴、語意空間與安全不變量 |
+| **`coding.spec`** | 下游使用者／驗收者 | 判定外部可觀測行為、預期契約與非預期 BUG 邊界 |
+| **`coding.design`** | 模組維護者 | 理解內部資料結構、管線狀態機與跨實體協同機制 |
+| **`coding.reference`** | 精確查表者 | 查詢 CLI 旗標、組態欄位、擴充點 Schema、錯誤碼與 SDK 簽名 |
+| **`coding.guide`** | 操作／維運者 | 執行自舉、安裝部署、熱更新或故障排除標準步驟 |
+| **`coding.adr`** | 改碼防坑審查者 | 修改既有模組前必讀 `DESIGN_NOTES.md`（`DN-XX` + `[!CAUTION]`） |
+
+---
+
+## 4. 知識庫治理與查閱速查
+
+- **盤點託管清冊**：`python yscb.py kdb docs list --scope=managed --full --cold`
+- **執行嚴格靜態檢核（`D1`–`D4` + `coding.missing_spec`）**：`python yscb.py kdb docs check --strict --cold`
+- **查詢雙向領域詞典**：`python yscb.py kdb means <term...>`
+- **母倉改碼前置攔截**：修改任一 `yscb/source/<mod>/` 前，依 `AGENTS.md` §2 路由載入對應 `dev-mod-*` 技能並核對該模組 `spec.md` 與 `DESIGN_NOTES.md`。

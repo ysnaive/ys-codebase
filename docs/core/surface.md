@@ -8,6 +8,9 @@ source_paths:
   - "yscb.py"
 related_docs:
   - "./README.md"
+  - "./spec.md"
+  - "./reference.md"
+  - "./guide.md"
   - "./execution.md"
   - "./DESIGN_NOTES.md"
 last_updated: "2026-12-26"
@@ -19,14 +22,9 @@ last_updated: "2026-12-26"
 
 ---
 
-## 1. 兩層零反射 SDK 門面（`core.surface.sdk` & `sdk.advanced`）
+## 1. 兩層零反射 SDK 編譯架構（`core.surface.sdk` & `sdk.advanced`）
 
-SDK 公開符號嚴格分為兩層且 `__all__` 交集為空，讓下游業務模組主入口維持精簡高信噪比：
-
-| 入口層級 | 匯出數量 | 定位與代表符號 |
-| :--- | :---: | :--- |
-| **`core.surface.sdk`** | 57 | 下游業務模組主入口：`Module`、`TaskGroup`、`ModuleEnv`、`@task`、`@on_event`、`@periodic`、`@on_migrate`、`Arg`、`Option`、`define_event`、`TaskContext`、`SpaceClient`、`TaskRef`、`ProcessResult`、6 組強型別系統事件常數、VFS／Storage／Space 模型、`compile_dag`、`secret_field` |
-| **`core.surface.sdk.advanced`** | 44 | 外部宿主與進階轉接：`YscbClient`（`YscbClient.local` / `YscbClient.connect`）、`InMemoryModule`、`format_output`、階層式 `Profiler` / `ProfilerSession` / `render_profiler_tree`、低階 VFS／Storage 契約、宿主組裝 IoC 註冊函式（`register_sdk_core_session_factory`、`register_sdk_child_dispatcher_factory`） |
+SDK 公開門面分為完全互斥之兩層（`core.surface.sdk` 57 符號與 `core.surface.sdk.advanced` 44 符號，完整匯出查表見 [reference.md](./reference.md)），前者經 PEP 562 `__getattr__` 按需延遲載入以維持零執行期 I/O。
 
 ### 宣告式 DSL 編譯與生命週期規則
 - **類別定義期零反射編譯**：`Module` 與協變泛型 `TaskGroup` 透過內部 Metaclass 於定義期收集裝飾器並編譯為強型別 `TaskMetadata` 與 `YscbModule`；模組入口若未定義 `create_module()`，載入器自動偵測唯一具象 `Module` 子類。
@@ -39,21 +37,15 @@ SDK 公開符號嚴格分為兩層且 `__all__` 交集為空，讓下游業務�
 
 `core.surface.cli` 直讀隨包 `.modules/<mod>/tasks.index.json`（並依各模組索引檔、`manifest.json` 與宿主組態之 `(mtime_ns, size)` 指紋按需重建 `.cache/tasks.index.json`），於零載入任何業務模組源碼下完成路由、參數預檢、`--help` 渲染與 `Did you mean` 建議。
 
-### 2.1 全域保留旗標與語境感知萃取
+### 2.1 語境感知全域旗標萃取與共享別名樹
 
-| 旗標 | 行為契約 |
-| :--- | :--- |
-| `--help` / `-h` | 零匯入渲染 1.x 風格說明卡並以退出碼 `0` 結束（`AGENT`/`NON_TTY` 採純 ASCII 緊湊排版，`HUMAN_TTY` 採視覺對齊） |
-| `--json` | `stdout` 僅輸出單一嚴格 JSON（`TaskOutcome`），抑制人類排版與更新提示 |
-| `--cold` | 注入 `ClientRoutingPolicy.FORCE_COLD` 強制本地冷派發 |
-| `--approve=<token>` | 消費 `ApprovalTokenStore` 單次確認碼以授權單次 `GATED` 任務 |
-| `--profile` / `--profile-mem` | 於 `stderr` 輸出跨進程耗時瀑布樹（`--profile-mem` 另啟用 `tracemalloc` 記憶體追蹤），絕不污染 `stdout` |
+全域旗標與退出碼查表見 [reference.md](./reference.md)；內部解析引擎包含三項關鍵設計：
 
-- **語境感知雙階段萃取**：`extract_global_flags` 搭配靜態命令樹區分中間位置選項值（如 `--pattern --json`）與尾端純全域保留旗標，避免誤攔截子命令參數或在漏填選項值時失去 `--json` 錯誤封套。
+- **語境感知雙階段萃取**：`extract_global_flags` 與 `extract_contextual_global_flags` 搭配靜態命令樹區分中間位置選項值（如 `--pattern --json`）與尾端純全域保留旗標，避免誤攔截子命令參數或在漏填選項值時失去 `--json` 錯誤封套。
 - **命令樹、互斥群組與共用模組別名**：
   - 同一 `Option.group` 下傳入 2 個以上選項於解析期直接拒絕；群組具預設任務時無參數執行預設動作，若遇未知子命令且預設任務不收位置參數則回報拼寫建議。
   - 2 個以上外掛模組宣告相同頂層 `module_aliases`（非 `core` 或正式 `ModuleId`）時自動合成 Prefix-Trie 虛擬聚合節點；無衝突子命令直通目標模組，命中跨模組碰撞時惰性拋出 `ErrorCode.CODEC_VALIDATION_FAILED` 提示改用正式模組名。
-- **退出碼映射與非阻塞更新提示**：`0` 成功、`1` 一般錯誤、`2` 編解碼／參數驗證失敗（`CODEC_VALIDATION_FAILED`）、`3` 未找到任務（`TASK_NOT_FOUND`）、`4` 安全／權限／TTY 阻斷（`SECURITY_GATED` / `ACCESS_DENIED` / `TTY_REQUIRED`）、`124` 逾時（`TASK_TIMEOUT`）、`130` 取消（`TASK_CANCELLED`）；非 `--json`、非沙盒且未設 `YSCB_NO_UPDATE_CHECK` 時執行 12 小時節流更新檢查（僅輸出至 `stderr`）。
+- **非阻塞更新提示**：非 `--json`、非沙盒且未設 `YSCB_NO_UPDATE_CHECK` 時執行 12 小時節流更新檢查（僅寫入 `stderr`）。
 
 ---
 
@@ -83,16 +75,12 @@ SDK 公開符號嚴格分為兩層且 `__all__` 交集為空，讓下游業務�
    - **比對與降級語意**：僅適用於 `SecurityTier.GATED`（**絕不作用於 `CRITICAL`**）；未攜帶 `--approve` 且 `re.fullmatch(pat, canonical_command)` 命中時，直接簽發 `approval_scope={task_id}` 放行（視同 `CONDITIONAL` 直通）。
    - **Fail-Closed 守門**：任一安全組態層 JSON 損毀、非合法型別、含無效正則或為符號連結時，立即清空所有白名單、關閉 `allow_noninteractive_approve`／`ci_approve_gated`／`allow_contributed_gated_rules`，並將 `HUMAN_TTY` 降級為 `NON_TTY`。
 
-### 3.3 4×3 安全守門矩陣與兩段式 `--approve=<token>`
+### 3.3 `ApprovalTokenStore` 即焚權杖與守門管線
 
-| `SecurityTier` | `HUMAN_TTY` | `AGENT` / `NON_TTY` | `CI_PIPELINE` |
-| :---: | :--- | :--- | :--- |
-| `SecurityTier.SAFE` | 直接執行 | 直接執行 | 直接執行 |
-| `SecurityTier.CONDITIONAL` | 直接執行 | 前景本倉直接執行 | 前景本倉直接執行 |
-| `SecurityTier.GATED` | 未命中白名單時印出摘要並互動 `[y/N]` 確認 | 未命中白名單時**嚴禁 `-y`**，強制兩段式單次 `--approve=<token>`（若 `security.allow_noninteractive_approve=false` 則全面阻斷） | 未命中白名單時預設阻斷；僅當 `security.ci_approve_gated=true`（顯式組態優先於 `YSCB_CI_APPROVE_GATED=1`）或走 `--approve` 放行 |
-| `SecurityTier.CRITICAL` | 清空輸入緩衝並要求**輸入明確確認詞**（單一目標模組名或 `CONFIRM`，Enter 取消）；**明文禁止 `--approve`** | **一律硬阻斷**（不簽發權杖、不套用任何白名單，須由人類開發者於互動終端親自執行） | **一律硬阻斷** |
+4×3 權限行為矩陣見 [spec.md](./spec.md)；內部實作以 `evaluate_security_gate` 與 `ApprovalTokenStore` 保障單次即焚與 Fail-Closed：
 
 - **`ApprovalTokenStore` 即焚契約**：權杖以 8 碼十六進位隨機字串寫入 `.cache/core/pending_approvals.json`（`0o600` + `FileLock`，有效 300 秒），透過 `compute_approval_args_hash` 綁定 `(task_id, normalized_input)` 之 SHA-256。`ApprovalTokenStore.consume_token` 使用常數時間 `hmac.compare_digest` 驗證；無論驗證成功或參數錯配均立即自磁碟焚毀，杜絕跨任務沿用或重放。
+- **`CRITICAL` 雙重硬牆**：`evaluate_security_gate` 遇 `SecurityTier.CRITICAL` 時若收到 `--approve` 仍會焚毀權杖並明確拒收；`HUMAN_TTY` 確認前先清空終端輸入緩衝（POSIX `tcflush` / Windows `FlushConsoleInputBuffer`）防預輸入誤確認。
 
 ---
 
@@ -119,30 +107,13 @@ flowchart TD
 - `WorkspaceKernelFactory.open_cli_session` 回傳延遲會期 `LazyCliKernelSession`，在零匯入 `--help` 或直連線上 Daemon 時避免過早建立完整 `WorkspaceKernel`。
 - `LazyCliKernelSession.try_fast_hot_invoke` 在滿足以下前置條件時，直接編碼 `DaemonRpcInvokeEnvelope` 經 `call_ephemeral_daemon_rpc` 送往線上 Daemon：未指定 `--cold`、尚未建核、同工作區頂層非事件鏈／非巢狀／非 `core.daemon.start`、`.cache/daemon/daemon.json` 存在、未啟用需客戶端自持之飛航日誌寫手，且靜態索引驗證目標任務非 `COLD_ONLY`、`SelfMutationScope.NONE` 且非 `interactive_tty`。若於 `CALL_ACCEPTED` 之後斷線，嚴格 Fail-Closed 回報 `ErrorCode.TRANSPORT_LOST` 絕不重跑；受理前失敗則無縫退回完整 `ensure_kernel()`。
 
-### 4.2 內建系統管理 `Task` 清冊（`CoreSystemModule`）
+### 4.2 `CoreSystemModule` 內部任務群組與 `SelfMutationScope` 標記
 
-所有系統指令 100% 實作為宣告式 `TaskGroup` 並受同一派發與安全矩陣約束：
+所有對外系統 CLI 指令清冊與旗標見 [reference.md](./reference.md)；在內部架構上，`CoreSystemModule` 以 6 組宣告式 `TaskGroup`（`DaemonTaskGroup`、`PackageTaskGroup`、`ConfigContributesTaskGroup`、`VfsReadonlyTaskGroup`、`SpaceGitignoreTaskGroup`、`EnvTaskGroup`）加上內建 SDK／Daemon 回呼任務構成，並透過 `MUTATION_SCOPE_BY_TASK` 標記突變邊界：
 
-| 指令群 | 代表指令／Task | `SecurityTier` | `DispatchMode` | `SelfMutationScope` | 職責摘要 |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Daemon** | `daemon status` | `SAFE` | `COLD_ONLY` | `NONE` | 查詢線上狀態（不續命 TTL） |
-| | `daemon start\|stop\|reload` | `CONDITIONAL` | `COLD_ONLY` | `NONE` | 啟動（`--console`/`-d`）、排空停機或熱重載 |
-| **套件管理** | `list [--remote]` | `SAFE` | `HYBRID` | `NONE` | 列出已安裝模組與遠端最新可用版本 |
-| | `status` | `SAFE` | `COLD_ONLY` | `NONE` | 工作區、Daemon、模組漂移與近期快照總檢 |
-| | `reload` | `CONDITIONAL` | `COLD_ONLY` | `MUTATES_MODULES` | `QUIESCE -> reload -> RESUME` 重物化同步 |
-| | `restore` / `remove` (`rm`) | `GATED` | `COLD_ONLY` | `MUTATES_MODULES` | 依設定還原模組／卸載模組（保留設定與資料） |
-| | `install` / `update` | `GATED` | `COLD_ONLY` | `MUTATES_CORE` | 交易式安裝或同 Major 鎖定升級（`core` 先行） |
-| | `purge` / `rollback` | **`CRITICAL`** | `COLD_ONLY` | `MUTATES_MODULES` / `MUTATES_CORE` | 永久清除五大資料空間／快照回滾（限人類終端） |
-| **組態與擴充** | `config list\|get\|inspect`、`schema inspect`、`contributes list\|check\|inspect` | `SAFE` | `HYBRID` | `NONE` | 唯讀查詢 2×2 組態、公開 Schema 與擴充溯源 |
-| | `config set\|unset\|reload` | `CONDITIONAL` | `HYBRID` | `NONE` | Schema 校驗後原子寫入並發射 `core.config_changed` |
-| **URI／唯讀** | `uri list\|resolve\|to-uri\|check`、`file-lock status` | `SAFE` | `HYBRID` | `NONE` | Scheme B 協議解析與 `/readonly` 唯讀鎖診斷 |
-| | `file-lock sync\|lock` | `CONDITIONAL` | `HYBRID` | `NONE` | 同步或施加受管 OS 唯讀鎖 |
-| | `file-lock unlock` | `GATED` | `HYBRID` | `NONE` | 緊急維護解除單檔受管唯讀鎖 |
-| **空間與忽略** | `fs spaces\|match\|ls\|hash\|status\|diff\|ack-cursor`、`gitignore status` | `SAFE` | `HYBRID` | `NONE` | SQLite WAL 唯讀空間查詢、CAS 游標確認與忽略預覽 |
-| | `fs scan\|clean`、`gitignore sync` | `CONDITIONAL` | `HYBRID` | `NONE` | 增量掃描、清游標與 Zero-Touch `.gitignore` 同步 |
-| **虛擬環境** | `env list\|check [--deep]` | `SAFE` | `HYBRID` | `NONE` | Tier 1 `.venv` 池盤點與快檢／子進程深檢 |
-| | `env repair\|gc [--all]` | `CONDITIONAL` | `COLD_ONLY` | `MUTATES_MODULES` | 修復損毀環境或回收孤兒／過期環境 |
-| **SDK / 內部** | `core.compile_contracts`、`core.tasks.list`、`core.space.*`、`core.watcher`、`core.config.on_changed`、`core.space.on_dynamic_mutated` | `SAFE` | `HYBRID` | `NONE` | 模組契約編譯、`SpaceClient` 後端與 Daemon 監視／組態／動態空間內部重載回呼 |
+- **`SelfMutationScope.MUTATES_CORE`**：`install`、`update`、`rollback`（需防範線上 Daemon 原地重載，強制走 `COLD_ONLY` + `QUIESCE` 排空退出）。
+- **`SelfMutationScope.MUTATES_MODULES`**：`reload`、`restore`、`remove`、`purge`、`env repair`、`env gc`（強制走 `COLD_ONLY` 並於受鎖交易中同步工作區中繼狀態）。
+- **SDK 與內部排程回呼任務（`SelfMutationScope.NONE`）**：`core.compile_contracts`、`core.tasks.list`、`core.space.*`（`SpaceClient` 後端）與 `core.watcher`、`core.config.on_changed`、`core.space.on_dynamic_mutated`（Daemon 監視與熱同步內部回呼）。
 
 ### 4.3 套件交易防撕裂編排時序
 1. **單向跨進程鎖序**：依序持有外層 `.cache/locks/installer.lock` -> 中層 `.cache/locks/tx_orchestrator.lock` -> 內層 `.cache/locks/package_engine.lock`。

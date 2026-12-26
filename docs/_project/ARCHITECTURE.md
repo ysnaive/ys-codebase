@@ -14,6 +14,8 @@ source_paths:
 related_docs:
   - "../README.md"
   - "./OVERVIEW.md"
+  - "./CLI_SPECIFICATION.md"
+  - "./GUIDE.md"
 last_updated: "2026-12-26"
 ---
 
@@ -97,6 +99,8 @@ flowchart TD
 ### 3.2 `Contributes` 2.0 宣告式擴充
 
 模組可於 `contributes/<host>.json`、專案可於 `config://<host>/contribute.json` 進行免改源碼之 JSON 擴充。宿主模組以 Python `@dataclass` 定義 `ExtensionPointSpec` 作為唯一真理來源（如 `core` 內建 `uri_schemes`、`spaces`、`locales`、`gated_allow_rules`），編譯階段自動產出 JSON Schema 並提供不可變強型別聚合結果與離帶來源追蹤（`ProvenanceGraph`）。
+
+跨領域能力亦採同等宣告式組合：例如 `agents-workflow-coding` 透過 `contributes/knowledge-db.json` 向領域無關之 `knowledge-db` 註冊 7 類 `coding.*` 文檔分類與 `check_coding_docs` 檢核器，並透過 `contributes/agents-workflow.json` 向 `agents-workflow` 掛載軟體研發工作流與技能，無需在底層引擎寫入任何軟體領域耦合邏輯。
 
 ---
 

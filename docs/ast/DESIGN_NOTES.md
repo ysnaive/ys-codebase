@@ -13,7 +13,9 @@ source_paths:
   - "yscb/source/ast/ast_engine/models.py"
 related_docs:
   - "./README.md"
+  - "./spec.md"
   - "./engine.md"
+  - "./reference.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
 last_updated: "2026-12-26"
@@ -44,7 +46,7 @@ last_updated: "2026-12-26"
 - **懶載與重用不變量**：
   - `GrammarRegistry.probe_grammars` 僅以 `importlib.util.find_spec` 檢查套件是否存在並快取結果，確保 `ast status` 與冷啟動零原生載入開銷。
   - `load_ts_language` 延遲匯入並透過 `inspect.getattr_static` 靜態解析入口函式（免觸發描述符副作用）；每個執行緒透過 `_ThreadParserStore` 重用 `ts.Parser`，已編譯 `ts.Query` 依 `(grammar_ref, blake2b_16)` 快取。
-  - 已正式移除 `networkx` 與 `pickle`，圖譜計算完全由 Python 標準集合與 SQLite 索引承擔。
+  - 已正式排除 `networkx` 與 `pickle`，圖譜計算完全由 Python 標準集合與 SQLite 索引承擔。
 
 ---
 
@@ -57,7 +59,7 @@ last_updated: "2026-12-26"
   - L1 查詢任務本身宣告 `lock=None`，避免持鎖重入（`ILLEGAL_LOCK_REENTRANCY`）。前置 `_ensure_snapshot_ready` 依髒檔數分流：`1..auto_sync_max_dirty_files`（預設 `5`）或 `--sync` 時呼叫 `ast.catch_up_sync`（`SAFE` + `SERIALIZE`）排隊微秒追平；髒檔 `> 5` 且未帶 `--sync` 時直接零等待讀取既有 SQLite WAL 快照並標註 `is_stale=True`。
   - 若讀路徑呼叫 `PREEMPT` 寫鎖，多個並發查詢會彼此搶占取消；採 `SERIALIZE` 後同儕查詢可共享第一次追平成果，而前景顯式 `ast.sync`（`PREEMPT`）若搶占之，查詢端攔截 `TASK_PREEMPTED` 優雅降級回陳舊快照。
 - **雙層背景同步防活鎖與因果迴圈**：
-  - `ast.bg_sync`（`DAEMON_ONLY`、`lock=None`、`PARALLEL`）先無鎖過濾非納管空間事件（如 `plans/` 寫檔不碰 `ast:db`），僅納管空間再委派 `ast.bg_sync_exec`（`lock="ast:db"`、`SERIALIZE`、`skip_scan=True`）。
+  - `ast.bg_sync`（`DAEMON_ONLY`、`lock=None`、`PARALLEL`）先無鎖過濾非納管空間事件（如未追蹤空間寫檔不碰 `ast:db`），僅納管空間再委派 `ast.bg_sync_exec`（`lock="ast:db"`、`SERIALIZE`、`skip_scan=True`）。
   - 若於背景事件鏈內執行 `ctx.spaces.scan`，會再次觸發 `SPACE_UPDATED_EVENT` 造成無限事件迴圈；故 `skip_scan=True` 為不可破壞之不變量。
 - **數學等價兩段式重連與非程式碼快路徑**：
   - 淘汰易遺漏「斷鏈癒合（`UNRESOLVED -> RESOLVED`）」與「歧義解除（`AMBIGUOUS -> RESOLVED`）」之局部反向閉包猜測：僅於零增刪檔且全部修改檔 `decl_sig_hash` 不變時走 `body_only`（透過 `load_body_only_context` 零全表掃描）；契約變更則免重解析未改檔而於記憶體執行完整 4-Pass 並透過 `edge_fingerprint` 差量寫回。
@@ -96,7 +98,7 @@ last_updated: "2026-12-26"
 > 嚴禁將 `ast.clean` 的 `dispatch_mode` 改為 `HYBRID` 或在刪檔前略過 `self._store.close()`。
 
 - **為何如此設計**：
-  - **權限降級為 `CONDITIONAL`**：AST 索引屬可完全再生之衍生快取，經由授權流程或工具維護清理不構成不可逆資料損失，故由 `GATED` 降級為 `CONDITIONAL`（仍須滿足任務授權條件）。
+  - **權限降級為 `CONDITIONAL`**：AST 索引屬可完全再生之衍生快取，經由授權流程或工具維護清理不構成不可逆資料損失，故定位為 `CONDITIONAL`（仍須滿足任務授權條件）。
   - **強制 `COLD_ONLY` 與顯式關庫**：SQLite WAL 模式在常駐 Daemon 行程內持有 `index.db`、`index.db-wal`、`index.db-shm` 檔案句柄；若於 Daemon 熱執行刪庫，Windows 環境會立即觸發檔鎖錯誤或留下殘破 WAL 側檔。`COLD_ONLY` 確保由短命冷行程隔離執行，且全庫清除前顯式呼叫 `store.close()` 再依序刪除主檔與 `-wal`/`-shm` 並重設空間游標。
   - **按空間清理之 M:N 保護**：帶 `-s <space>` 時僅刪除 `file_spaces` 歸屬列，並僅實體清除剩餘歸屬數為 `0` 之孤兒檔案，防止跨多空間共享之檔案遭連坐刪除。
 
@@ -119,3 +121,12 @@ last_updated: "2026-12-26"
 
 - **為何如此設計**：所有語法差異必須收斂至 `LanguageSpec` 宣告欄位（`visibility_rules`、`scope_rules`、`receiver_aliases`、`symbol_folding`、`inline`、`parser_task`、`post_parse_tasks`），確保外部模組與內建 10 格式平權。`L0Service` 僅對三支內建 `parser_task` 與 `ast.refine_markdown` 做同行程直調最佳化（外部 `TaskId` 走相同 DTO 經 `ctx.call` 派發），契約語意完全等價。
 - **`query_regions` 快路徑隔離**：下游如 `knowledge-db` 需高頻提取 Markdown 圍欄代碼塊、連結目標或 Frontmatter，若 `query_regions` 觸發符號樹建構或 `post_parse_tasks` 將導致無謂解析與循環耦合，故在 `L0Service.query_regions` 中硬性隔離。
+
+---
+
+## `DN-09`：`SyncOutput.scanned_spaces` 精確鍵去重與事件零空轉契約
+
+> [!CAUTION]
+> `SyncOutput.scanned_spaces` 僅得收錄本次 `sync_index` 中實際成功執行 `ctx.spaces.scan(sp_id)` 之正規化精確空間鍵；嚴禁填入未掃描、掃描失敗或透過 `skip_scan=True` 略過之空間，亦嚴禁於 `relink_mode == "noop"` 時遞增 `ast_generation` 或發射 `AST_INDEX_UPDATED_EVENT`。
+
+- **為何如此設計**：下游 `knowledge-db` 於 `sync_docs_workspace` 先呼叫 `AST_CATCH_UP_SYNC_REF`，隨後以精確成員測試 `sp.space_id not in ast_scanned_spaces` 決定是否跳過重複 `ctx.spaces.scan`。若 `ast` 誤將未掃描空間或非精確展開鍵混入 `scanned_spaces`，將導致下游漏掃異動文檔；反之若 `noop` 仍發射 `AST_INDEX_UPDATED_EVENT`，將觸發下游無效背景重算風暴。
