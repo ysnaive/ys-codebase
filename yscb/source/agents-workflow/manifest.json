@@ -12,6 +12,10 @@
     "dev": {
       "version": ">=2.0.0.0",
       "hint": "Register agents-workflow static contributes validator into dev check when dev toolchain is installed"
+    },
+    "vscode-support": {
+      "version": ">=2.0.0.0",
+      "hint": "Enables native VS Code Workflow & Plans TreeView and Active Plan Gates diagnostics."
     }
   },
   "pip_dependencies": {},

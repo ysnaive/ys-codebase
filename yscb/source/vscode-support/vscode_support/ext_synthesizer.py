@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import sys
 from typing import Final
 
-from core.surface.sdk import SemanticUri, TaskContext
+from core.surface.sdk import SemanticUri, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue
 
 from sdk import (
@@ -28,8 +29,10 @@ from vscode_support._paths import (
 )
 
 EXT_ROOT_REL: Final[str] = ".vscode/extensions/yscb-vscode"
-_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
+_TOP_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
     {"id": "yscb.daemonRuntime", "name": "Daemon & Runtime"},
+)
+_BOTTOM_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
     {"id": "yscb.modulesConfig", "name": "Modules & Config"},
 )
 
@@ -100,7 +103,37 @@ def _read_core_agent_env_prefixes(ctx: TaskContext) -> list[str]:
     return []
 
 
-def _serialize_action_spec(act: ViewActionSpec) -> dict[str, JsonValue]:
+def _load_module_tasks_by_id(
+    ctx: TaskContext,
+    mod_id: str,
+    cache: dict[str, dict[str, Mapping[str, object]]],
+) -> dict[str, Mapping[str, object]]:
+    """Read and cache module://<mod_id>/tasks.index.json entries keyed by task_id."""
+    cached = cache.get(mod_id)
+    if cached is not None:
+        return cached
+    by_id: dict[str, Mapping[str, object]] = {}
+    idx_uri = SemanticUri("module", f"{mod_id}/tasks.index.json")
+    if ctx.vfs.exists(idx_uri):
+        try:
+            raw_doc = json.loads(ctx.vfs.read_text(idx_uri))
+        except (ValueError, YscbError):
+            raw_doc = None
+        if isinstance(raw_doc, Mapping) and isinstance(raw_doc.get("tasks"), list):
+            for entry in raw_doc["tasks"]:
+                if isinstance(entry, Mapping):
+                    tid = entry.get("task_id")
+                    if isinstance(tid, str) and tid:
+                        by_id[tid] = entry
+    cache[mod_id] = by_id
+    return by_id
+
+
+def _serialize_action_spec(
+    act: ViewActionSpec,
+    ctx: TaskContext,
+    tasks_cache: dict[str, dict[str, Mapping[str, object]]],
+) -> dict[str, JsonValue]:
     out: dict[str, JsonValue] = {
         "id": act.id,
         "title": act.title,
@@ -111,6 +144,26 @@ def _serialize_action_spec(act: ViewActionSpec) -> dict[str, JsonValue]:
     }
     if act.confirm_message is not None:
         out["confirm_message"] = act.confirm_message
+    mod_id = act.task_id.module_id.value
+    meta = _load_module_tasks_by_id(ctx, mod_id, tasks_cache).get(str(act.task_id))
+    if isinstance(meta, Mapping):
+        raw_path = meta.get("command_path")
+        if isinstance(raw_path, list) and all(isinstance(s, str) and s for s in raw_path) and raw_path:
+            cmd_path: list[JsonValue] = list(raw_path) if mod_id == "core" else [mod_id, *raw_path]
+            out["cli_command_path"] = cmd_path
+        raw_args = meta.get("args")
+        if isinstance(raw_args, list):
+            pos_fields: list[JsonValue] = [
+                str(a["field"])
+                for a in raw_args
+                if isinstance(a, Mapping) and isinstance(a.get("field"), str) and a["field"]
+            ]
+            if pos_fields:
+                out["cli_positional_fields"] = pos_fields
+        raw_sec = meta.get("security_tier")
+        if isinstance(raw_sec, str) and raw_sec.strip():
+            out["security_tier"] = raw_sec.strip().lower()
+        out["interactive_tty"] = bool(meta.get("interactive_tty", False))
     return out
 
 
@@ -137,12 +190,13 @@ def _build_package_json_and_manifest(
         ordered_views.append((vspec.order, owner, vid, vspec))
     ordered_views.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    views_list: list[dict[str, str]] = [dict(v) for v in _BUILTIN_VIEWS]
+    views_list: list[dict[str, str]] = [dict(v) for v in _TOP_BUILTIN_VIEWS]
     commands_list: list[dict[str, str]] = [
         {"command": "yscb.startDaemon", "title": "YSCB: Start Daemon", "icon": "$(play)"},
         {"command": "yscb.reloadDaemon", "title": "YSCB: Reload Daemon", "icon": "$(refresh)"},
         {"command": "yscb.stopDaemon", "title": "YSCB: Stop Daemon", "icon": "$(debug-stop)"},
         {"command": "yscb.refreshAll", "title": "YSCB: Refresh All Views", "icon": "$(sync)"},
+        {"command": "yscb.openConsole", "title": "YSCB: Open Console & Activity Stream", "icon": "$(terminal)"},
         {"command": "yscb.openConfigGui", "title": "YSCB: Open Module Config GUI", "icon": "$(settings-gear)"},
         {"command": "yscb.syncWorkspace", "title": "YSCB: Sync VS Code Projection", "icon": "$(tools)"},
         {"command": "yscb.daemonStatusBarMenu", "title": "YSCB: Daemon Quick Actions", "icon": "$(pulse)"},
@@ -154,7 +208,8 @@ def _build_package_json_and_manifest(
         {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime && !yscb.daemonOnline", "group": "navigation@1"},
         {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline", "group": "navigation@1"},
         {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline", "group": "navigation@2"},
-        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime", "group": "navigation@3"},
+        {"command": "yscb.openConsole", "when": "view == yscb.daemonRuntime", "group": "navigation@3"},
+        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime", "group": "navigation@4"},
         {"command": "yscb.openConfigGui", "when": "view == yscb.modulesConfig", "group": "navigation@1"},
         {"command": "yscb.syncWorkspace", "when": "view == yscb.modulesConfig", "group": "navigation@2"},
     ]
@@ -172,10 +227,15 @@ def _build_package_json_and_manifest(
     ]
     synthesized_view_ids: list[str] = []
     runtime_views: list[dict[str, object]] = []
+    command_palette_menus: list[dict[str, str]] = [
+        {"command": "yscb.hideModule", "when": "false"},
+        {"command": "yscb.unhideModule", "when": "false"},
+    ]
+    tasks_cache: dict[str, dict[str, Mapping[str, object]]] = {}
     for _order, owner, vid, vspec in ordered_views:
         full_view_id = f"yscb.contrib.{owner}.{vid}"
         synthesized_view_ids.append(full_view_id)
-        views_list.append({"id": full_view_id, "name": vspec.title})
+        views_list.append({"id": full_view_id, "name": vspec.title, "when": f"!yscb.hidden.{owner}"})
         for idx, act in enumerate(vspec.header_actions):
             cmd_id = f"yscb.action.{owner}.{vid}.hdr.{act.id}"
             commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
@@ -196,6 +256,7 @@ def _build_package_json_and_manifest(
                     "group": f"{'inline' if act.inline else '1_actions'}@{idx + 1}",
                 }
             )
+            command_palette_menus.append({"command": cmd_id, "when": "false"})
         runtime_views.append(
             {
                 "view_id": full_view_id,
@@ -206,10 +267,12 @@ def _build_package_json_and_manifest(
                 "watch_globs": list(vspec.watch_globs),
                 "order": vspec.order,
                 "offline_snapshot_uri": str(vspec.offline_snapshot_uri) if vspec.offline_snapshot_uri is not None else None,
-                "header_actions": [_serialize_action_spec(a) for a in vspec.header_actions],
-                "item_actions": [_serialize_action_spec(a) for a in vspec.item_actions],
+                "header_actions": [_serialize_action_spec(a, ctx, tasks_cache) for a in vspec.header_actions],
+                "item_actions": [_serialize_action_spec(a, ctx, tasks_cache) for a in vspec.item_actions],
             }
         )
+
+    views_list.extend(dict(v) for v in _BOTTOM_BUILTIN_VIEWS)
 
     runtime_status_bars: list[dict[str, object]] = []
     for sb_id in sorted(raw_status_bar.keys()):
@@ -271,10 +334,7 @@ def _build_package_json_and_manifest(
             "menus": {
                 "view/title": view_title_menus,
                 "view/item/context": view_item_menus,
-                "commandPalette": [
-                    {"command": "yscb.hideModule", "when": "false"},
-                    {"command": "yscb.unhideModule", "when": "false"},
-                ],
+                "commandPalette": command_palette_menus,
             },
         },
     }

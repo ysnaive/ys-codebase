@@ -65,5 +65,5 @@ last_updated: "2026-12-26"
 ## 4. `yscb.vscode_support.sdk` 公開常數與 DTO
 
 - **常數與驗證器**：`VIEW_PROTOCOL_VERSION = 1`、`MAX_VIEW_TREE_DEPTH = 12`、`MAX_VIEW_TOTAL_NODES = 1000`、`CONTRIB_ID_PATTERN`、`MODULE_ID_PATTERN`、`validate_contrib_identifier`。
-- **ViewProtocol v1 回傳 DTO**：`ViewTreeResponse`、`ViewNode`、`ViewNodeCommand`（`open_file` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
+- **ViewProtocol v1 回傳 DTO**：`ViewTreeResponse`、`ViewNode`、`ViewNodeCommand`（`open_file` 支援選配 `preview: bool = False` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
 - **任務輸入輸出與 `TaskRef`**：`VscodeSyncInput`、`VscodeProjectionReport`（繼承 `HumanRenderable`）、`VSCODE_STATUS_REF`、`VSCODE_SYNC_REF`、`VSCODE_REVERT_REF`。

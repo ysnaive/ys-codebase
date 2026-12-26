@@ -1,0 +1,132 @@
+"""Headless-safe ViewProtocol v1 DTO adapter for optional vscode-support integration.
+
+Uses canonical DTOs from ``yscb.vscode_support.sdk`` when ``vscode-support`` is
+installed, and falls back to structurally identical frozen dataclasses when
+running in headless workspaces without ``vscode-support``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Final, Literal, Optional, TypeAlias
+
+from core.surface.sdk import SemanticUri
+from core.surface.sdk.advanced import JsonValue, TaskId
+
+JsonObject: TypeAlias = Mapping[str, JsonValue]
+
+
+def _empty_json_object() -> JsonObject:
+    return {}
+
+
+def _empty_nested_args() -> Mapping[str, JsonObject]:
+    return {}
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackQuickPickItemSpec:
+    """Fallback option entry for pick_and_run quick-pick menus."""
+
+    label: str
+    value: str
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackViewNodeCommand:
+    """Fallback sandboxed primary click command attached to a ViewNode."""
+
+    kind: Literal["open_file", "open_diff", "run_task", "pick_and_run", "open_config"]
+    target_uri: Optional[SemanticUri] = None
+    left_uri: Optional[SemanticUri] = None
+    right_uri: Optional[SemanticUri] = None
+    line: Optional[int] = None
+    preview: bool = False
+    task_id: Optional[TaskId] = None
+    args: JsonObject = field(default_factory=_empty_json_object)
+    pick_placeholder: str = ""
+    pick_arg_key: Optional[str] = None
+    pick_items: tuple[_FallbackQuickPickItemSpec, ...] = ()
+    target_module: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackViewNode:
+    """Fallback recursive tree node DTO for ViewProtocol v1."""
+
+    id: str
+    label: str
+    description: str = ""
+    tooltip: str = ""
+    icon: str = ""
+    icon_color: Literal["", "green", "yellow", "red", "blue", "muted"] = ""
+    expanded: bool = False
+    command: Optional[_FallbackViewNodeCommand] = None
+    action_ids: tuple[str, ...] = ()
+    action_args: Mapping[str, JsonObject] = field(default_factory=_empty_nested_args)
+    children: tuple[_FallbackViewNode, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackViewTreeResponse:
+    """Fallback root response returned by a views provider_task or offline snapshot."""
+
+    protocol_version: int = 1
+    nodes: tuple[_FallbackViewNode, ...] = ()
+    empty_message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackWorkspaceDiagnosticItem:
+    """Fallback single diagnostic entry projected to VS Code Problems panel."""
+
+    file_uri: SemanticUri
+    message: str
+    line: int = 1
+    column: int = 1
+    severity: Literal["error", "warning", "info"] = "error"
+    code: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackWorkspaceDiagnosticsResponse:
+    """Fallback batch diagnostic snapshot returned by a diagnostics provider_task."""
+
+    items: tuple[_FallbackWorkspaceDiagnosticItem, ...] = ()
+
+
+try:
+    from yscb.vscode_support.sdk import (
+        VIEW_PROTOCOL_VERSION,
+        QuickPickItemSpec,
+        ViewNode,
+        ViewNodeCommand,
+        ViewTreeResponse,
+        WorkspaceDiagnosticItem,
+        WorkspaceDiagnosticsResponse,
+    )
+
+    HAS_VSCODE_SUPPORT_SDK: Final[bool] = True
+except ImportError:
+    HAS_VSCODE_SUPPORT_SDK = False
+    VIEW_PROTOCOL_VERSION = 1
+    QuickPickItemSpec = _FallbackQuickPickItemSpec
+    ViewNode = _FallbackViewNode
+    ViewNodeCommand = _FallbackViewNodeCommand
+    ViewTreeResponse = _FallbackViewTreeResponse
+    WorkspaceDiagnosticItem = _FallbackWorkspaceDiagnosticItem
+    WorkspaceDiagnosticsResponse = _FallbackWorkspaceDiagnosticsResponse
+
+
+__all__ = [
+    "HAS_VSCODE_SUPPORT_SDK",
+    "VIEW_PROTOCOL_VERSION",
+    "QuickPickItemSpec",
+    "ViewNode",
+    "ViewNodeCommand",
+    "ViewTreeResponse",
+    "WorkspaceDiagnosticItem",
+    "WorkspaceDiagnosticsResponse",
+]

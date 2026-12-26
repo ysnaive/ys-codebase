@@ -298,12 +298,10 @@ export function buildDaemonStatusBarState(
   snap: DaemonStatusSnapshot | null,
   busyAction: "starting" | "stopping" | "reloading" | null = null,
 ): DaemonStatusBarState {
-  // Pad READY / RELOAD with figure spaces (\u2007) to match RUNNING / OFFLINE visual width and avoid jitter.
-  const READY_PAD = "READY\u2007\u2007";
-  const RELOAD_PAD = "RELOAD\u2007";
+  // Keep status bar text fixed to "YSCB" (only changing icon and background tint) to achieve 0px zero-jitter.
   if (busyAction === "reloading") {
     return {
-      text: `$(sync~spin) YSCB: ${RELOAD_PAD}`,
+      text: "$(sync~spin) YSCB",
       collapsedTitle: "Daemon · RELOADING",
       tooltip: "**YS-Codebase Daemon** — Reloading workspace modules...\n\nClick to open the YS-Codebase panel.",
       severity: "normal",
@@ -311,7 +309,7 @@ export function buildDaemonStatusBarState(
   }
   if (busyAction === "starting" || connectionState === "CONNECTING") {
     return {
-      text: "$(sync~spin) YSCB: RUNNING",
+      text: "$(sync~spin) YSCB",
       collapsedTitle: "Daemon · STARTING",
       tooltip: "**YS-Codebase Daemon** — Connecting...\n\nClick to open the YS-Codebase panel.",
       severity: "normal",
@@ -319,7 +317,7 @@ export function buildDaemonStatusBarState(
   }
   if (busyAction === "stopping" || connectionState === "STOPPING") {
     return {
-      text: "$(sync~spin) YSCB: OFFLINE",
+      text: "$(sync~spin) YSCB",
       collapsedTitle: "Daemon · STOPPING",
       tooltip: "**YS-Codebase Daemon** — Stopping...\n\nClick to open the YS-Codebase panel.",
       severity: "warning",
@@ -327,7 +325,7 @@ export function buildDaemonStatusBarState(
   }
   if (!snap || connectionState !== "ONLINE") {
     return {
-      text: "$(circle-slash) YSCB: OFFLINE",
+      text: "$(circle-slash) YSCB",
       collapsedTitle: "Daemon · OFFLINE",
       tooltip: [
         "**YS-Codebase Daemon** — `OFFLINE`",
@@ -354,13 +352,15 @@ export function buildDaemonStatusBarState(
   const activeTurns = safeNum(snap.active_foreground_calls) + safeNum(snap.active_background_turns);
   const quiesce = formatQuiesceSummary(snap.quiesce_state);
   const rawQ = snap.quiesce_state;
-  const isReloading = Boolean(
-    rawQ &&
-      typeof rawQ === "object" &&
-      !Array.isArray(rawQ) &&
-      (rawQ.reloading_all === true || (Array.isArray(rawQ.reloading_modules) && rawQ.reloading_modules.length > 0)),
-  );
   const stateUpper = String(snap.state || "UNKNOWN").toUpperCase();
+  const isReloading =
+    stateUpper === "RELOADING" ||
+    Boolean(
+      rawQ &&
+        typeof rawQ === "object" &&
+        !Array.isArray(rawQ) &&
+        (rawQ.reloading_all === true || (Array.isArray(rawQ.reloading_modules) && rawQ.reloading_modules.length > 0)),
+    );
   const isRunning = !isReloading && (inFlightCount > 0 || activeTurns > 0 || stateUpper !== "READY");
 
   const alerts: string[] = [];
@@ -377,8 +377,7 @@ export function buildDaemonStatusBarState(
     icon = "$(debug-pause)";
   }
 
-  const label = isReloading ? RELOAD_PAD : isRunning ? "RUNNING" : READY_PAD;
-  const text = `${icon} YSCB: ${label}`;
+  const text = `${icon} YSCB`;
   const collapsedTitle = isReloading
     ? `Daemon · RELOADING (${rssInt}M)`
     : isRunning

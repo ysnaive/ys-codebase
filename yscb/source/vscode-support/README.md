@@ -11,7 +11,7 @@
 2. **單檔級 JSON Schema 投影與無損 JSONC 修補**：
    - 消費 `core.schema.inspect` 與 `json_schemas` 擴充點物化 `project://.vscode/schemas/`，並以 Token-Preserving 局部修補引擎維護 `.vscode/settings.json` 之 6 個託管頂層鍵，100% 保留手寫註解、非託管設定與既有非託管尾逗號。
 3. **路線 A 本地擴充（`project://.vscode/extensions/yscb-vscode/`）**：
-   - 隨工作區動態合成含 `"extensionKind": ["workspace"]` 與品牌圖示之 `package.json`，提供單一固定寬度底部狀態列（`READY` / `RUNNING` / `RELOAD` / `OFFLINE`）、`Daemon & Runtime`（全遙測、日誌／Perf 直開與折疊 `URI Spaces`）與 `Modules & Config`（VS Code Settings 風格雙層 Config GUI 與本機 `hidden_modules` 隱藏開關）兩大內建視圖，以及 `Contributes 2.0` 宣告式業務視圖／狀態列／Problems 診斷底座。
+   - 隨工作區動態合成含 `"extensionKind": ["workspace"]` 與品牌圖示之 `package.json`，提供 0px 固定寬度底部狀態列（`<icon> YSCB`＋Hover 遙測與快捷動作）、`Daemon & Runtime`（全遙測、日誌／Perf 直開、折疊 `URI Spaces` 與 **`YSCB Console` 互動指令／全域活動串流終端**）、居中之貢獻模組視圖與置底 `Modules & Config`（VS Code Settings 風格雙層 Config GUI 與本機 `hidden_modules` 零重載折疊隱藏開關），以及 `Contributes 2.0` 宣告式業務視圖（支援 Markdown Preview）／狀態列／Problems 診斷底座。
    - 嚴格休眠零喚醒、在線背景觀測零 Idle TTL 污染、機密欄位零 `argv` 暴露與免 Shell 真實 PTY 執行。
 4. **完全可逆拆卸**：
    - 執行 `yscb vscode revert` 或移除 `vscode-support` 自身時，完整還原 2.0 託管設定並清除 `.vscode/schemas/`、`.vscode/extensions/yscb-vscode/` 與 `cache://@/typings/`。

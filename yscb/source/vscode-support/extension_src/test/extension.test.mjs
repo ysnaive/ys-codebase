@@ -12,6 +12,7 @@ const rpcMod = require("../out/rpcClient.js");
 const offline = require("../out/offlineStore.js");
 const views = require("../out/viewCoordinator.js");
 const cfgWeb = require("../out/configWebview.js");
+const consoleMod = require("../out/activityConsole.js");
 
 function mkTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -395,7 +396,7 @@ test("RefreshCoordinator coalesces 1000 events, respects visibility gate, and ca
 });
 
 test("Core CLI TaskOutcome unwrap, buildCliArgvFromTask core.* strip, perf by_task/trace_id merge, and Config GUI HTML", async () => {
-  // 1. buildCliArgvFromTask strips leading 'core.' prefix for root-mounted Core CLI tasks
+  // 1. buildCliArgvFromTask strips leading 'core.' prefix and honors tasks.index.json CLI metadata
   assert.deepEqual(safety.buildCliArgvFromTask("core.config.reload", { dry_run: true }), [
     "config",
     "reload",
@@ -405,6 +406,14 @@ test("Core CLI TaskOutcome unwrap, buildCliArgvFromTask core.* strip, perf by_ta
     "vscode-support",
     "sync",
   ]);
+  assert.deepEqual(
+    safety.buildCliArgvFromTask(
+      "agents-workflow.plan_set_active",
+      { selector: "2026_12_26_demo/sub_03_aw" },
+      { cli_command_path: ["agents-workflow", "plan", "set-active"], cli_positional_fields: ["selector"] },
+    ),
+    ["agents-workflow", "plan", "set-active", "2026_12_26_demo/sub_03_aw"],
+  );
 
   // 2. loadModuleConfigForGui unwraps Core CLI --cold --json TaskOutcome {ok, value: {data: ...}}
   const fakeFsm = { getState: () => "SLEEPING" };
@@ -476,16 +485,17 @@ test("Core CLI TaskOutcome unwrap, buildCliArgvFromTask core.* strip, perf by_ta
 });
 
 test("Core Daemon full telemetry nodes, status bar states, latest log discovery, and hidden_modules suspension", async () => {
-  // 1. Offline / Connecting / Stopping status bar (fixed-width 3-state + headerDescription) and offline log/spaces
+  // 1. Offline / Connecting / Stopping / Reloading status bar (0px fixed-width "YSCB" text, icon+color only)
   const sleepSb = views.buildDaemonStatusBarState("SLEEPING", null);
-  assert.equal(sleepSb.text, "$(circle-slash) YSCB: OFFLINE");
+  assert.equal(sleepSb.text, "$(circle-slash) YSCB");
   assert.equal(sleepSb.collapsedTitle, "Daemon · OFFLINE");
   assert.equal(sleepSb.tooltip.includes("command:yscb.startDaemon"), true);
   assert.equal(sleepSb.severity, "normal");
-  assert.equal(views.buildDaemonStatusBarState("CONNECTING", null).text, "$(sync~spin) YSCB: RUNNING");
+  assert.equal(views.buildDaemonStatusBarState("CONNECTING", null).text, "$(sync~spin) YSCB");
+  assert.equal(views.buildDaemonStatusBarState("CONNECTING", null, "reloading").collapsedTitle, "Daemon · RELOADING");
   assert.equal(views.buildDaemonStatusBarState("STOPPING", null).severity, "warning");
   assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "stopping").collapsedTitle, "Daemon · STOPPING");
-  assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").text, "$(sync~spin) YSCB: RELOAD\u2007");
+  assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").text, "$(sync~spin) YSCB");
   assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").collapsedTitle, "Daemon · RELOADING");
   const sleepNodes = views.buildDaemonRuntimeNodes(
     "SLEEPING",
@@ -527,10 +537,21 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
 
   const alertSb = views.buildDaemonStatusBarState("ONLINE", richSnap);
   assert.equal(alertSb.severity, "error");
-  assert.equal(alertSb.text, "$(warning) YSCB: RELOAD\u2007");
+  assert.equal(alertSb.text, "$(warning) YSCB");
   assert.equal(alertSb.collapsedTitle, "Daemon · RELOADING (64M)");
   assert.equal(alertSb.tooltip.includes("1h 2m"), true);
   assert.equal(alertSb.tooltip.includes("command:yscb.stopDaemon"), true);
+
+  const stateReloadingSb = views.buildDaemonStatusBarState("ONLINE", {
+    ...richSnap,
+    state: "reloading",
+    degraded_modules: [],
+    background_error_count: 0,
+    quiesce_state: {},
+  });
+  assert.equal(stateReloadingSb.text, "$(sync~spin) YSCB");
+  assert.equal(stateReloadingSb.collapsedTitle, "Daemon · RELOADING (64M)");
+  assert.equal(stateReloadingSb.tooltip.includes("`RELOAD`"), true);
 
   const runningSb = views.buildDaemonStatusBarState("ONLINE", {
     ...richSnap,
@@ -538,8 +559,9 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
     background_error_count: 0,
     quiesce_state: {},
   });
-  assert.equal(runningSb.text, "$(sync~spin) YSCB: RUNNING");
+  assert.equal(runningSb.text, "$(sync~spin) YSCB");
   assert.equal(runningSb.collapsedTitle, "Daemon · RUNNING (64M)");
+  assert.equal(runningSb.tooltip.includes("`RUNNING`"), true);
 
   const healthySnap = {
     ...richSnap,
@@ -554,7 +576,7 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
   };
   const healthySb = views.buildDaemonStatusBarState("ONLINE", healthySnap);
   assert.equal(healthySb.severity, "normal");
-  assert.equal(healthySb.text, "$(pulse) YSCB: READY\u2007\u2007");
+  assert.equal(healthySb.text, "$(pulse) YSCB");
   assert.equal(healthySb.collapsedTitle, "Daemon · READY (64M)");
   assert.equal(healthySb.tooltip.includes("TTL**: `~4m`"), true);
   // Tooltip stability across 2-second TTL/uptime ticks (prevents hover flicker)
@@ -658,4 +680,112 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(ran, 1);
   coord.dispose();
+});
+
+test("YSCB Console tokenizer, EOF-seeded PerfLogTailer with UTF-8 split & rotation, PID dedup, and ANSI formatting", () => {
+  // 1. Tokenizer: prefix-less, leading yscb strip, quotes, escapes, and error guards
+  assert.deepEqual(consoleMod.tokenizeConsoleCommand("aw plan status"), { argv: ["aw", "plan", "status"] });
+  assert.deepEqual(consoleMod.tokenizeConsoleCommand('yscb ast grep "hello world" \'a b\''), {
+    argv: ["ast", "grep", "hello world", "a b"],
+  });
+  assert.deepEqual(consoleMod.tokenizeConsoleCommand('aw todo add "say \\"hi\\""'), {
+    argv: ["aw", "todo", "add", 'say "hi"'],
+  });
+  assert.equal(Boolean(consoleMod.tokenizeConsoleCommand('ast grep "unclosed').error), true);
+  assert.equal(Boolean(consoleMod.tokenizeConsoleCommand("aw\0bad").error), true);
+
+  // 2. PerfLogTailer: starts blank at EOF, handles split UTF-8 CJK chunks, new rotated files, and skips symlinks
+  const tmp = mkTmpDir("yscb-console-tail-");
+  try {
+    const perfDir = path.join(tmp, ".cache", "logs", "perf");
+    fs.mkdirSync(perfDir, { recursive: true });
+    const f1 = path.join(perfDir, "perf_001.jsonl");
+    fs.writeFileSync(
+      f1,
+      JSON.stringify({
+        ts_utc: "2026-12-26T17:00:00Z",
+        pid: 1001,
+        task_id: "core.status",
+        args: ["status"],
+        caller_mode: "agent",
+        executed_hot: true,
+        ok: true,
+        duration_ms: 12,
+      }) + "\n",
+    );
+
+    const tailer = new consoleMod.PerfLogTailer(tmp);
+    tailer.seedToCurrentEof();
+    assert.equal(tailer.pollNewRecords().length, 0);
+
+    // Append a line with CJK characters split mid-UTF8 across two writes
+    const cjkLine = Buffer.from(
+      JSON.stringify({
+        ts_utc: "2026-12-26T17:12:34Z",
+        pid: 2002,
+        task_id: "ast.grep",
+        args: ["ast", "grep", "中文測試"],
+        caller_mode: "agent",
+        executed_hot: true,
+        ok: true,
+        duration_ms: 88.4,
+      }) + "\n",
+      "utf8",
+    );
+    const splitAt = cjkLine.indexOf(Buffer.from("中文", "utf8")) + 2;
+    fs.appendFileSync(f1, cjkLine.subarray(0, splitAt));
+    assert.equal(tailer.pollNewRecords().length, 0);
+    fs.appendFileSync(f1, cjkLine.subarray(splitAt));
+    const batch1 = tailer.pollNewRecords();
+    assert.equal(batch1.length, 1);
+    assert.deepEqual(batch1[0].args, ["ast", "grep", "中文測試"]);
+    const fmt1 = consoleMod.formatActivityRecord(batch1[0]);
+    assert.equal(fmt1.includes("[AGENT]"), true);
+    assert.equal(fmt1.includes("[HOT]"), true);
+    assert.equal(fmt1.includes("ast grep 中文測試"), true);
+    assert.equal(fmt1.includes("(88ms)"), true);
+
+    // New rotated file is read from offset 0; symlinked file is ignored
+    const f2 = path.join(perfDir, "perf_002.jsonl");
+    fs.writeFileSync(
+      f2,
+      JSON.stringify({
+        ts_utc: "2026-12-26T17:13:00Z",
+        pid: 3003,
+        task_id: "agents-workflow.plan_check",
+        args: ["aw", "plan", "check"],
+        caller_mode: "human",
+        executed_hot: false,
+        exit_code: 1,
+        ok: false,
+        error_code: "GATE_FAILED",
+        duration_ms: 420,
+      }) + "\n",
+    );
+    fs.symlinkSync(f2, path.join(perfDir, "perf_999_link.jsonl"));
+    const batch2 = tailer.pollNewRecords();
+    assert.equal(batch2.length, 1);
+    assert.equal(batch2[0].ok, false);
+    const fmt2 = consoleMod.formatActivityRecord(batch2[0]);
+    assert.equal(fmt2.includes("[HUMAN]"), true);
+    assert.equal(fmt2.includes("[COLD]"), true);
+    assert.equal(fmt2.includes("[GATE_FAILED]"), true);
+    const fmtSdk = consoleMod.formatActivityRecord({
+      ...batch1[0],
+      caller_mode: "sdk",
+    });
+    assert.equal(fmtSdk.includes("[ SDK ]"), true);
+    assert.equal(fmtSdk.includes("[HOT]\x1b[0m "), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. ConsolePidTracker self-PID deduplication and grace window expiry
+  const tracker = new consoleMod.ConsolePidTracker();
+  tracker.trackStart(5555);
+  assert.equal(tracker.isSelfPid(5555, 1000), true);
+  assert.equal(tracker.isSelfPid(9999, 1000), false);
+  tracker.trackExit(5555, 2000);
+  assert.equal(tracker.isSelfPid(5555, 10000), true);
+  assert.equal(tracker.isSelfPid(5555, 40000), false);
 });

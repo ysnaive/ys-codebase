@@ -552,11 +552,19 @@ def run_plan_current(ctx: TaskContext) -> PlanCurrentOutput:
     return PlanCurrentOutput(active_plan=read_active_plan_rel(ctx) or "none")
 
 
+def _sync_vscode_plans_snapshot(ctx: TaskContext) -> None:
+    """Refresh cache://agents-workflow/vscode_plans_view.json after plan state mutations."""
+    from .vscode_providers import refresh_vscode_plans_snapshot
+
+    refresh_vscode_plans_snapshot(ctx)
+
+
 def run_plan_set_active(ctx: TaskContext, req: PlanSetActiveInput) -> PlanMutationOutput:
     """Set or clear local active_plan.json pointer."""
     raw = req.selector.strip()
     if raw.lower() == "none":
         write_active_plan_rel(ctx, None)
+        _sync_vscode_plans_snapshot(ctx)
         return PlanMutationOutput(plan_rel="none", active_step=None, added_or_changed=(), message="Cleared active plan focus.")
     aw_cfg = ctx.load_config(AwConfig)
     rel, plan_u = resolve_plan_selector(ctx, aw_cfg, raw)
@@ -564,6 +572,7 @@ def run_plan_set_active(ctx: TaskContext, req: PlanSetActiveInput) -> PlanMutati
     ld = _read_plan_ledger(ctx, plan_u, rel)
     norm_steps = normalize_single_frontier(ld.steps)
     f_idx = _active_frontier_index(norm_steps)
+    _sync_vscode_plans_snapshot(ctx)
     return PlanMutationOutput(
         plan_rel=rel,
         active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
@@ -697,6 +706,7 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
         _write_plan_ledger(ctx, parent_uri, pending_parent_ledger)
     if not req.no_active:
         write_active_plan_rel(ctx, plan_rel)
+    _sync_vscode_plans_snapshot(ctx)
     f_idx = _active_frontier_index(norm_steps)
     out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
         ctx, aw_cfg, norm_steps, f_idx, step_specs, auto=req.auto
@@ -751,6 +761,7 @@ def _mutate_plan_steps(
         f"{audit_prefix}：{', '.join(s.instance_id for s in prepared)}",
     )
     _write_plan_ledger(ctx, plan_u, updated)
+    _sync_vscode_plans_snapshot(ctx)
     next_f = _active_frontier_index(norm_steps)
     out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
         ctx, aw_cfg, norm_steps, next_f, step_specs, auto=req.auto
@@ -779,7 +790,9 @@ def run_plan_insert(ctx: TaskContext, req: PlanMutateStepsInput) -> PlanMutation
 def run_plan_check(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
     """Verify prior passed steps (anti-tamper) and greedily advance frontier with incremental persistence."""
     with begin_region_cache_scope():
-        return _run_plan_check_scoped(ctx, req)
+        out = _run_plan_check_scoped(ctx, req)
+    _sync_vscode_plans_snapshot(ctx)
+    return out
 
 
 def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanCheckOutput:
@@ -1028,6 +1041,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
             reason,
         )
         _write_plan_ledger(ctx, plan_u, updated)
+        _sync_vscode_plans_snapshot(ctx)
         f_idx = _active_frontier_index(norm)
         return PlanMutationOutput(
             plan_rel=rel,
@@ -1048,6 +1062,7 @@ def run_plan_override(ctx: TaskContext, req: PlanOverrideInput) -> PlanMutationO
         f"{reason} (截斷 {len(dropped)} 步)",
     )
     _write_plan_ledger(ctx, plan_u, updated)
+    _sync_vscode_plans_snapshot(ctx)
     return PlanMutationOutput(
         plan_rel=rel,
         active_step=None,
@@ -1191,6 +1206,7 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
                 eff_sum or "恢復執行並消費暫停交接點",
             )
             _write_plan_ledger(ctx, plan_u, updated)
+            _sync_vscode_plans_snapshot(ctx)
             ctx.emit(
                 AW_STEP_PASSED_EVENT,
                 AwStepPassedPayload(plan_dir=str(plan_u), instance_id=st.instance_id, step_id=st.step_id, files=res.files),
@@ -1378,7 +1394,9 @@ def _verify_plan_ready_for_archive(
 def run_plan_archive(ctx: TaskContext, req: PlanArchiveInput) -> PlanArchiveOutput:
     """Verify top-level plan & all sub_XX children are CLOSED, clean dangling handoff.md, record ARCHIVE audit, and move to archived://."""
     with begin_region_cache_scope():
-        return _run_plan_archive_scoped(ctx, req)
+        out = _run_plan_archive_scoped(ctx, req)
+    _sync_vscode_plans_snapshot(ctx)
+    return out
 
 
 _ARCHIVE_DATE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{4})_(\d{2})_")

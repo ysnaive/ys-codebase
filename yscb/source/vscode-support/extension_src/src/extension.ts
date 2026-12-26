@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -17,11 +18,19 @@ import {
 import { extractRpcRawValue, RpcConnectionFsm } from "./rpcClient";
 import {
   buildCliArgvFromTask,
+  buildSanitizedBaseEnv,
   buildSanitizedHumanPtyEnvDelta,
   PythonExecutableResolver,
   resolveSandboxedUri,
   SandboxContext,
 } from "./safetyRouter";
+import {
+  ActivityRecord,
+  ConsolePidTracker,
+  formatActivityRecord,
+  PerfLogTailer,
+  tokenizeConsoleCommand,
+} from "./activityConsole";
 import {
   extractJsonObjectField,
   findLatestLogUri,
@@ -331,6 +340,10 @@ export function activate(context: vscode.ExtensionContext): void {
           void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
           return;
         }
+        if (cmd.preview === true && r.realPath.toLowerCase().endsWith(".md")) {
+          await vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.file(r.realPath));
+          return;
+        }
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(r.realPath));
         const ed = await vscode.window.showTextDocument(doc);
         if (typeof cmd.line === "number" && cmd.line >= 1) {
@@ -532,7 +545,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!resp) {
         resp = context.workspaceState.get<ViewTreeResponse>(cacheKey) ?? null;
       }
-      prov.setNodes(resp ? sanitizeViewTree(resp) : []);
+      const nextNodes = resp ? sanitizeViewTree(resp) : [];
+      prov.setNodes(nextNodes);
+      tv.message = nextNodes.length === 0 && resp?.empty_message ? resp.empty_message : undefined;
     };
     coordinator.register(vspec.view_id, runner, tv.visible);
     tv.onDidChangeVisibility((e) => coordinator.setVisible(vspec.view_id, e.visible));
@@ -545,7 +560,32 @@ export function activate(context: vscode.ExtensionContext): void {
             if (ans !== "Confirm") return;
           }
           const merged: JsonObject = { ...act.default_args, ...(node?.action_args?.[act.id] ?? {}) };
-          openInTerminal(act.task_id, buildCliArgvFromTask(act.task_id, merged));
+          if (act.security_tier === "safe" && !act.interactive_tty && !act.confirm_message && rpc.getState() === "ONLINE") {
+            try {
+              const reply = await rpc.callTask(act.task_id, merged, {
+                priority: "foreground",
+                allowConditional: false,
+              });
+              if (reply.ok !== true) {
+                const errObj = reply.error && typeof reply.error === "object" && !Array.isArray(reply.error)
+                  ? (reply.error as JsonObject)
+                  : null;
+                throw new Error(typeof errObj?.message === "string" ? errObj.message : `Action '${act.title}' failed.`);
+              }
+              coordinator.triggerNow(vspec.view_id);
+              for (const d of contribDiagHandles) {
+                if (d.owner === vspec.owner) coordinator.triggerNow(d.providerId);
+              }
+              for (const s of contribStatusHandles) {
+                if (s.owner === vspec.owner) coordinator.triggerNow(s.providerId);
+              }
+              return;
+            } catch (err: unknown) {
+              void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+              return;
+            }
+          }
+          openInTerminal(act.task_id, buildCliArgvFromTask(act.task_id, merged, act));
         }),
       );
     };
@@ -637,12 +677,17 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   applyHiddenModules = (): void => {
+    const updatedOwners = new Set<string>();
     for (const h of contribViewHandles) {
       const hidden = !isProtectedBuiltinModule(h.owner) && hiddenModules.has(h.owner);
+      if (!updatedOwners.has(h.owner)) {
+        updatedOwners.add(h.owner);
+        void vscode.commands.executeCommand("setContext", `yscb.hidden.${h.owner}`, hidden);
+      }
       coordinator.setSuspended(h.viewId, hidden);
       if (hidden) {
         h.provider.setNodes([]);
-        h.treeView.message = `Hidden via local config (vscode-support.hidden_modules: ${h.owner})`;
+        h.treeView.message = undefined;
       } else {
         h.treeView.message = undefined;
       }
@@ -720,6 +765,213 @@ export function activate(context: vscode.ExtensionContext): void {
     await dispatchCommand({ kind: "open_file", target_uri: uri });
   };
 
+  let consoleTerminal: vscode.Terminal | null = null;
+  const openYscbConsole = (): void => {
+    if (consoleTerminal) {
+      consoleTerminal.show(false);
+      return;
+    }
+    const PROMPT = "\x1b[36myscb>\x1b[0m ";
+    const writeEmitter = new vscode.EventEmitter<string>();
+    const tailer = new PerfLogTailer(realYscbRoot);
+    const pidTracker = new ConsolePidTracker();
+    const history: string[] = [];
+    let histIdx = 0;
+    let inputBuf = "";
+    let showEvents = false;
+    let activeChild: childProcess.ChildProcess | null = null;
+    let queuedActivity: ActivityRecord[] = [];
+    let perfWatcher: vscode.FileSystemWatcher | null = null;
+    let pollTimer: NodeJS.Timeout | null = null;
+    let closed = false;
+
+    const redrawPrompt = (): void => {
+      writeEmitter.fire(`\r\x1b[2K${PROMPT}${inputBuf}`);
+    };
+    const emitExternalRecord = (rec: ActivityRecord): void => {
+      if (pidTracker.isSelfPid(rec.pid)) return;
+      if (!showEvents && rec.caller_mode === "event") return;
+      if (activeChild) {
+        queuedActivity.push(rec);
+        return;
+      }
+      writeEmitter.fire(`\r\x1b[2K${formatActivityRecord(rec)}${PROMPT}${inputBuf}`);
+    };
+    const flushQueuedActivity = (): void => {
+      if (queuedActivity.length === 0) return;
+      const batch = queuedActivity;
+      queuedActivity = [];
+      for (const rec of batch) {
+        if (!pidTracker.isSelfPid(rec.pid) && (showEvents || rec.caller_mode !== "event")) {
+          writeEmitter.fire(formatActivityRecord(rec));
+        }
+      }
+    };
+    const pollActivity = (): void => {
+      if (closed) return;
+      pidTracker.prune();
+      for (const rec of tailer.pollNewRecords()) {
+        emitExternalRecord(rec);
+      }
+    };
+    const runConsoleLine = (rawLine: string): void => {
+      const trimmed = rawLine.trim();
+      writeEmitter.fire("\r\n");
+      if (!trimmed) {
+        writeEmitter.fire(PROMPT);
+        return;
+      }
+      if (history.length === 0 || history[history.length - 1] !== trimmed) {
+        history.push(trimmed);
+        if (history.length > 100) history.shift();
+      }
+      histIdx = history.length;
+      if (trimmed === "clear" || trimmed === ":clear") {
+        writeEmitter.fire(`\x1b[2J\x1b[H${PROMPT}`);
+        return;
+      }
+      if (trimmed === ":events") {
+        showEvents = !showEvents;
+        writeEmitter.fire(`\x1b[90mBackground [EVENT] logs: ${showEvents ? "ON" : "OFF"}\x1b[0m\r\n${PROMPT}`);
+        return;
+      }
+      if (trimmed === ":help") {
+        writeEmitter.fire(
+          [
+            "\x1b[1mYSCB Console Commands:\x1b[0m",
+            "  <mod> <cmd> [args...]   Run any yscb command directly (e.g. 'aw plan status', 'ast grep \"foo\"')",
+            "  :events                 Toggle background [EVENT] activity lines (currently " + (showEvents ? "ON" : "OFF") + ")",
+            "  clear / :clear / Ctrl+L Clear screen",
+            "  Ctrl+C                  Cancel running command or clear line",
+            "",
+          ].join("\r\n") + PROMPT,
+        );
+        return;
+      }
+      const tok = tokenizeConsoleCommand(trimmed);
+      if (tok.error) {
+        writeEmitter.fire(`\x1b[31m${tok.error}\x1b[0m\r\n${PROMPT}`);
+        return;
+      }
+      if (tok.argv.length === 0) {
+        writeEmitter.fire(PROMPT);
+        return;
+      }
+      let py: { executable: string; launcherFlags: string[] };
+      try {
+        py = resolvePy();
+      } catch (err: unknown) {
+        writeEmitter.fire(`\x1b[31m${err instanceof Error ? err.message : String(err)}\x1b[0m\r\n${PROMPT}`);
+        return;
+      }
+      const childEnv = buildSanitizedBaseEnv(process.env, wsManifest.agent_env_prefixes ?? []);
+      childEnv.TERM = "xterm-256color";
+      const child = childProcess.spawn(py.executable, [...py.launcherFlags, realYscbEntryPath, ...tok.argv], {
+        cwd: realHostDir,
+        shell: false,
+        windowsHide: true,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      activeChild = child;
+      pidTracker.trackStart(child.pid);
+      const writeChunk = (buf: Buffer) => writeEmitter.fire(buf.toString("utf8").replace(/\r?\n/g, "\r\n"));
+      child.stdout?.on("data", writeChunk);
+      child.stderr?.on("data", writeChunk);
+      const finishChild = (code: number | null, errMsg?: string) => {
+        if (activeChild !== child) return;
+        pidTracker.trackExit(child.pid);
+        activeChild = null;
+        if (closed) return;
+        if (errMsg) writeEmitter.fire(`\x1b[31m${errMsg}\x1b[0m\r\n`);
+        else if (code && code !== 0) writeEmitter.fire(`\x1b[90m[exit ${code}]\x1b[0m\r\n`);
+        pollActivity();
+        flushQueuedActivity();
+        writeEmitter.fire(PROMPT);
+      };
+      child.on("error", (e) => finishChild(1, `Spawn error: ${e.message}`));
+      child.on("close", (code) => finishChild(code));
+    };
+
+    const pty: vscode.Pseudoterminal = {
+      onDidWrite: writeEmitter.event,
+      open: () => {
+        tailer.seedToCurrentEof();
+        const perfDir = path.join(realYscbRoot, ".cache", "logs", "perf");
+        perfWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(perfDir, "*.jsonl"));
+        perfWatcher.onDidCreate(pollActivity);
+        perfWatcher.onDidChange(pollActivity);
+        pollTimer = setInterval(pollActivity, 500);
+        writeEmitter.fire(
+          `\x1b[1mYS-Codebase Console & Live Activity Stream\x1b[0m \x1b[90m(type '<mod> <cmd>' or ':help')\x1b[0m\r\n${PROMPT}`,
+        );
+      },
+      close: () => {
+        closed = true;
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = null;
+        perfWatcher?.dispose();
+        perfWatcher = null;
+        if (activeChild) {
+          activeChild.kill();
+          activeChild = null;
+        }
+        writeEmitter.dispose();
+        consoleTerminal = null;
+      },
+      handleInput: (data: string) => {
+        if (activeChild) {
+          if (data === "\x03") {
+            writeEmitter.fire("^C\r\n");
+            activeChild.kill("SIGINT");
+          }
+          return;
+        }
+        if (data === "\r") {
+          const line = inputBuf;
+          inputBuf = "";
+          runConsoleLine(line);
+        } else if (data === "\x03") {
+          inputBuf = "";
+          writeEmitter.fire(`^C\r\n${PROMPT}`);
+        } else if (data === "\x0c") {
+          writeEmitter.fire(`\x1b[2J\x1b[H${PROMPT}${inputBuf}`);
+        } else if (data === "\x7f" || data === "\b") {
+          const chars = Array.from(inputBuf);
+          if (chars.length > 0) {
+            chars.pop();
+            inputBuf = chars.join("");
+            redrawPrompt();
+          }
+        } else if (data === "\x1b[A") {
+          if (history.length > 0 && histIdx > 0) {
+            histIdx -= 1;
+            inputBuf = history[histIdx];
+            redrawPrompt();
+          }
+        } else if (data === "\x1b[B") {
+          if (histIdx < history.length - 1) {
+            histIdx += 1;
+            inputBuf = history[histIdx];
+          } else {
+            histIdx = history.length;
+            inputBuf = "";
+          }
+          redrawPrompt();
+        } else if (!data.startsWith("\x1b")) {
+          const clean = data.replace(/[\r\n\x00-\x1f\x7f]/g, "");
+          if (clean) {
+            inputBuf += clean;
+            writeEmitter.fire(clean);
+          }
+        }
+      },
+    };
+    consoleTerminal = vscode.window.createTerminal({ name: "YSCB Console", pty });
+    consoleTerminal.show(false);
+  };
+  context.subscriptions.push({ dispose: () => consoleTerminal?.dispose() });
+
   // Built-in commands
   context.subscriptions.push(
     vscode.commands.registerCommand("yscb.startDaemon", async () => {
@@ -742,12 +994,12 @@ export function activate(context: vscode.ExtensionContext): void {
       updateDaemonStatusBar();
       try {
         await rpc.sendControl("control_reload", { modules: [] });
-        coordinator.triggerNow("builtin:daemon");
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
       } finally {
         daemonBusyAction = null;
         updateDaemonStatusBar();
+        coordinator.triggerNow("builtin:daemon");
       }
     }),
     vscode.commands.registerCommand("yscb.stopDaemon", async () => {
@@ -774,6 +1026,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const mod = await vscode.window.showInputBox({ prompt: "Module ID to configure", value: "core" });
       if (mod && mod.trim()) await openConfigGui(mod.trim());
     }),
+    vscode.commands.registerCommand("yscb.openConsole", openYscbConsole),
     vscode.commands.registerCommand("yscb.syncWorkspace", () => openInTerminal("vscode.sync", ["vscode", "sync"])),
     vscode.commands.registerCommand("yscb.openLatestDaemonLog", () => openLatestLog("daemon")),
     vscode.commands.registerCommand("yscb.hideModule", (node?: ViewNode) => setModuleHidden(node, true)),
@@ -855,7 +1108,13 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   rpc.onStateChange(() => {
-    daemonBusyAction = null;
+    const st = rpc.getState();
+    if (
+      (daemonBusyAction === "starting" && st === "ONLINE") ||
+      (daemonBusyAction === "stopping" && st === "SLEEPING")
+    ) {
+      daemonBusyAction = null;
+    }
     triggerAllContributed();
   });
 

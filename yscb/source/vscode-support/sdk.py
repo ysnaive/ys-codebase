@@ -180,6 +180,7 @@ class ViewNodeCommand:
     left_uri: Optional[SemanticUri] = None
     right_uri: Optional[SemanticUri] = None
     line: Optional[int] = None
+    preview: bool = False
     task_id: Optional[TaskId] = None
     args: JsonObject = field(default_factory=_empty_json_object)
     pick_placeholder: str = ""

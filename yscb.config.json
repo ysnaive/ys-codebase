@@ -19,7 +19,7 @@
     },
     "agents-workflow": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-26T13:15:58Z",
+      "installed_at": "2026-12-26T17:32:34Z",
       "provider": "./yscb/release"
     },
     "agents-workflow-coding": {
@@ -34,7 +34,7 @@
     },
     "vscode-support": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-26T16:12:33Z",
+      "installed_at": "2026-12-26T17:32:20Z",
       "provider": "./yscb/release"
     }
   }

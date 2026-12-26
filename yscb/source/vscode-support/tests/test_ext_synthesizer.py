@@ -95,6 +95,89 @@ class TestSdkContractsAndWhitelist(LogicalTestFixture):
         with self.assertRaises(ValueError):
             VscodeSupportConfig(hidden_modules=["dev"])  # type: ignore[arg-type]
 
+    def test_action_spec_serializes_tasks_index_cli_metadata(self) -> None:
+        from vscode_support.ext_synthesizer import _serialize_action_spec
+
+        idx_json = json.dumps(
+            {
+                "tasks": [
+                    {
+                        "task_id": "agents-workflow.plan_set_active",
+                        "command_path": ["plan", "set-active"],
+                        "args": [{"field": "selector", "name": "plan", "required": True}],
+                        "security_tier": "safe",
+                    }
+                ]
+            }
+        )
+
+        class _FakeVfs:
+            def exists(self, uri: SemanticUri) -> bool:
+                return str(uri) == "module://agents-workflow/tasks.index.json"
+
+            def read_text(self, _uri: SemanticUri) -> str:
+                return idx_json
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+        act = ViewActionSpec(
+            id="set_active",
+            title="Set as Active Plan",
+            task_id=TaskId("agents-workflow.plan_set_active"),
+            icon="pin",
+            inline=True,
+        )
+        serialized = _serialize_action_spec(act, _FakeCtx(), {})  # type: ignore[arg-type]
+        self.assertEqual(serialized["cli_command_path"], ["agents-workflow", "plan", "set-active"])
+        self.assertEqual(serialized["cli_positional_fields"], ["selector"])
+        self.assertEqual(serialized["security_tier"], "safe")
+        self.assertEqual(serialized["interactive_tty"], False)
+
+    def test_synthesized_views_place_modules_config_last_and_attach_hidden_when(self) -> None:
+        from vscode_support.ext_synthesizer import _build_package_json_and_manifest
+
+        spec = ContributedViewSpec(
+            title="Workflow & Plans",
+            provider_task=TaskId("agents-workflow.vscode_plans_view"),
+            order=10,
+        )
+
+        class _FakeOrigin:
+            final_owner = "module:agents-workflow"
+
+        class _FakeProv:
+            def origin_for(self, _ptr: str) -> _FakeOrigin:
+                return _FakeOrigin()
+
+        class _FakeAgg:
+            provenance = _FakeProv()
+
+            def has_point(self, name: str) -> bool:
+                return name == "views"
+
+            def decode_point(self, name: str, _tp: object) -> dict[str, ContributedViewSpec]:
+                return {"plans": spec} if name == "views" else {}
+
+        class _FakeVfs:
+            def exists(self, _uri: SemanticUri) -> bool:
+                return False
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+            def load_contributes(self) -> _FakeAgg:
+                return _FakeAgg()
+
+        pkg_doc, _rt, view_ids, _warns = _build_package_json_and_manifest(_FakeCtx())  # type: ignore[arg-type]
+        self.assertEqual(view_ids, ("yscb.contrib.agents-workflow.plans",))
+        explorer_views = pkg_doc["contributes"]["views"]["yscb-explorer"]  # type: ignore[index]
+        self.assertEqual(
+            [v["id"] for v in explorer_views],
+            ["yscb.daemonRuntime", "yscb.contrib.agents-workflow.plans", "yscb.modulesConfig"],
+        )
+        self.assertEqual(explorer_views[1]["when"], "!yscb.hidden.agents-workflow")
+
 
 class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
     """Verify Route A package.json synthesis, extensionKind, reverse cleanup, and dev validator."""
@@ -127,7 +210,8 @@ class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
         containers = pkg["contributes"]["viewsContainers"]["activitybar"]
         self.assertEqual(containers[0]["id"], "yscb-explorer")
         view_ids = [v["id"] for v in pkg["contributes"]["views"]["yscb-explorer"]]
-        self.assertEqual(view_ids[:2], ["yscb.daemonRuntime", "yscb.modulesConfig"])
+        self.assertEqual(view_ids[0], "yscb.daemonRuntime")
+        self.assertEqual(view_ids[-1], "yscb.modulesConfig")
         self.assertNotIn("yscb.tasksAndSpaces", view_ids)
         self.assertEqual(ws_doc.get("protocol_version"), 1)
         self.assertEqual(ws_doc.get("hidden_modules"), [])
@@ -138,7 +222,13 @@ class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
         self.assertTrue((ext_dir / "dist" / "extension.js").is_file())
         cmd_ids = {cmd["command"] for cmd in pkg["contributes"]["commands"]}
         self.assertTrue(
-            {"yscb.daemonStatusBarMenu", "yscb.openLatestDaemonLog", "yscb.hideModule", "yscb.unhideModule"}
+            {
+                "yscb.daemonStatusBarMenu",
+                "yscb.openLatestDaemonLog",
+                "yscb.openConsole",
+                "yscb.hideModule",
+                "yscb.unhideModule",
+            }
             <= cmd_ids
         )
         item_menus = pkg["contributes"]["menus"]["view/item/context"]

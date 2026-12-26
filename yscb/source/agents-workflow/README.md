@@ -1,6 +1,6 @@
 # YS-Codebase `agents-workflow` 2.0 Module (`aw`)
 
-Pure-stdlib Tier 0 domain-agnostic AI Agent workflow microkernel providing a 2-stage stateless macro compiler, 3-tier multi-host publisher, Axiom-0 Plan DAG engine, and backlog schedulers (`dependencies: core >=2.0.0.0, ast >=2.0.0.0`; optional `dev >=2.0.0.0`; zero dependency on `knowledge-db`).
+Pure-stdlib Tier 0 domain-agnostic AI Agent workflow microkernel providing a 2-stage stateless macro compiler, 3-tier multi-host publisher, Axiom-0 Plan DAG engine, optional VS Code read-only `Workflow & Plans` view + active-frontier Problems diagnostics, and backlog schedulers (`dependencies: core >=2.0.0.0, ast >=2.0.0.0`; optional `dev >=2.0.0.0, vscode-support >=2.0.0.0`; zero dependency on `knowledge-db`).
 
 ## Core Capabilities
 

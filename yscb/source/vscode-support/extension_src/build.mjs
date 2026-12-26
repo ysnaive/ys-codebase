@@ -40,6 +40,7 @@ async function main() {
       "offlineStore.ts",
       "viewCoordinator.ts",
       "configWebview.ts",
+      "activityConsole.ts",
     ].map((f) => path.join(srcDir, f));
     await esbuild.build({
       entryPoints: pureEntries,

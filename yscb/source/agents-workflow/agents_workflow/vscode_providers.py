@@ -1,0 +1,549 @@
+"""Read-only VS Code ViewProtocol v1 providers and offline snapshot sync for agents-workflow."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import json
+import re
+from typing import Final, Literal, Optional
+
+from core.surface.sdk import SemanticUri, TaskContext, YscbError
+from core.surface.sdk.advanced import TaskId
+from yscb.agents_workflow.sdk import AwConfig, StepSpec
+
+from .ast_adapter import begin_region_cache_scope
+from .backlog import _parse_roadmap_summary
+from .plan_engine import (
+    _active_frontier_index,
+    _classify_ledger_status,
+    _evaluate_step_gates,
+    _load_workflow_registries,
+    _on_resume_step_ids,
+    _read_plan_ledger,
+)
+from .plan_ledger import (
+    PLAN_LEDGER_FILENAME,
+    PlanState,
+    list_active_plan_dirs,
+    normalize_single_frontier,
+    read_active_plan_rel,
+)
+from .vscode_dtos import (
+    ViewNode,
+    ViewNodeCommand,
+    ViewTreeResponse,
+    WorkspaceDiagnosticItem,
+    WorkspaceDiagnosticsResponse,
+)
+
+VSCODE_PLANS_SNAPSHOT_URI: Final[SemanticUri] = SemanticUri("cache", "agents-workflow/vscode_plans_view.json")
+_TODO_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^\s*-\s+\[\s\]\s+\*\*(TODO-\d+)\*\*(.*)$")
+_QUEUE_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+)\.\s+(.*)$")
+_DATE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}_\d{2}_\d{2}(?:_\d{4})?_")
+_ICON_COLOR = Literal["", "green", "yellow", "red", "blue", "muted"]
+
+
+def _strip_date_prefix(name: str) -> str:
+    stripped = _DATE_PREFIX_RE.sub("", name, count=1)
+    return stripped or name
+
+
+def _truncate(text: str, limit: int = 64) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _plan_visual(state: PlanState) -> tuple[str, _ICON_COLOR]:
+    if state == "ACTIVE":
+        return ("play-circle", "blue")
+    if state == "PAUSED":
+        return ("debug-pause", "yellow")
+    if state == "CLOSED":
+        return ("pass-filled", "green")
+    return ("circle-outline", "muted")
+
+
+def _build_plan_file_nodes(
+    ctx: TaskContext,
+    plan_rel: str,
+    plan_u: SemanticUri,
+) -> tuple[ViewNode, ...]:
+    """List real document files inside plan_u with plan.md pinned first; .md opens in Markdown Preview."""
+    entries: list[SemanticUri] = []
+    for ent in ctx.vfs.iter_entries(plan_u, recursive=False):
+        st = ctx.vfs.stat(ent)
+        if not st.exists or st.is_dir or ent.name.startswith("."):
+            continue
+        entries.append(ent)
+    entries.sort(key=lambda u: (0 if u.name == PLAN_LEDGER_FILENAME else 1, u.name.lower(), u.name))
+
+    nodes: list[ViewNode] = []
+    for ent in entries:
+        is_md = ent.name.lower().endswith(".md")
+        is_ledger = ent.name == PLAN_LEDGER_FILENAME
+        icon = "book" if is_ledger else ("markdown" if is_md else "file")
+        icon_color: _ICON_COLOR = "blue" if is_ledger else "muted"
+        tip = f"Open {ent} (Markdown Preview)" if is_md else f"Open {ent}"
+        nodes.append(
+            ViewNode(
+                id=f"aw:file:{plan_rel}:{ent.name}",
+                label=ent.name,
+                tooltip=tip,
+                icon=icon,
+                icon_color=icon_color,
+                command=ViewNodeCommand(kind="open_file", target_uri=ent, preview=is_md),
+            )
+        )
+    return tuple(nodes)
+
+
+def _safe_plan_file_uri(plan_u: SemanticUri, raw_file: str) -> SemanticUri:
+    """Resolve an issue file reference inside plan_u, falling back to plan.md on invalid paths."""
+    fallback = plan_u.join(PLAN_LEDGER_FILENAME)
+    clean = raw_file.strip()
+    if not clean:
+        return fallback
+    if "://" in clean:
+        try:
+            return SemanticUri.parse(clean)
+        except (ValueError, YscbError):
+            return fallback
+    if clean.startswith("./"):
+        clean = clean[2:]
+    if not clean or clean.startswith("/") or "\\" in clean or ":" in clean:
+        return fallback
+    segs = [s for s in clean.split("/") if s]
+    if not segs or any(s in (".", "..") for s in segs):
+        return fallback
+    try:
+        return plan_u.join("/".join(segs))
+    except (ValueError, YscbError):
+        return fallback
+
+
+def _build_plan_node(
+    ctx: TaskContext,
+    plan_rel: str,
+    plan_u: SemanticUri,
+    step_specs: Mapping[str, StepSpec],
+    on_resume_steps: frozenset[str],
+    *,
+    display_name: str,
+    is_focused: bool,
+    expanded: bool,
+    sub_nodes: tuple[ViewNode, ...] = (),
+) -> ViewNode:
+    ld = _read_plan_ledger(ctx, plan_u, plan_rel)
+    norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+    p_state, f_id, done, total = _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
+    icon, color = _plan_visual(p_state)
+    desc = f"{p_state} · {f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+    file_nodes = _build_plan_file_nodes(ctx, plan_rel, plan_u)
+    children = (*file_nodes, *sub_nodes)
+    label = f"★ {display_name}" if is_focused else display_name
+    return ViewNode(
+        id=f"aw:plan:{plan_rel}",
+        label=label,
+        description=desc,
+        tooltip=f"{plan_rel}\n{desc}",
+        icon=icon,
+        icon_color=color,
+        expanded=expanded,
+        command=None,
+        children=children,
+    )
+
+
+def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewNode]:
+    rm_dir = aw_cfg.paths.roadmap
+    if not ctx.vfs.exists(rm_dir):
+        return None
+    groups: list[ViewNode] = []
+    total_items = 0
+
+    q_uri = rm_dir.join("QUEUE.md")
+    if ctx.vfs.exists(q_uri):
+        q_children: list[ViewNode] = []
+        for line_no, raw_ln in enumerate(ctx.vfs.read_text(q_uri).splitlines(), start=1):
+            m = _QUEUE_ITEM_RE.match(raw_ln)
+            if m is not None and m.group(2).strip():
+                entry = m.group(2).strip()
+                q_children.append(
+                    ViewNode(
+                        id=f"aw:queue:{line_no}",
+                        label=f"{m.group(1)}. {_truncate(entry, 56)}",
+                        tooltip=entry,
+                        icon="list-ordered",
+                        icon_color="blue",
+                        command=ViewNodeCommand(kind="open_file", target_uri=q_uri, line=line_no),
+                    )
+                )
+        if q_children:
+            total_items += len(q_children)
+            groups.append(
+                ViewNode(
+                    id="aw:backlog:queue",
+                    label=f"Queue ({len(q_children)})",
+                    icon="list-ordered",
+                    icon_color="blue",
+                    expanded=False,
+                    command=ViewNodeCommand(kind="open_file", target_uri=q_uri),
+                    children=tuple(q_children),
+                )
+            )
+
+    todo_uri = rm_dir.join("TODO.md")
+    if ctx.vfs.exists(todo_uri):
+        todo_children: list[ViewNode] = []
+        for line_no, raw_ln in enumerate(ctx.vfs.read_text(todo_uri).splitlines(), start=1):
+            m = _TODO_OPEN_RE.match(raw_ln)
+            if m is None:
+                continue
+            tid = m.group(1)
+            rest = m.group(2).strip()
+            todo_children.append(
+                ViewNode(
+                    id=f"aw:todo:{line_no}:{tid}",
+                    label=tid,
+                    description=_truncate(rest, 56),
+                    tooltip=f"{tid} {rest}",
+                    icon="checklist",
+                    icon_color="yellow",
+                    command=ViewNodeCommand(kind="open_file", target_uri=todo_uri, line=line_no),
+                )
+            )
+        if todo_children:
+            total_items += len(todo_children)
+            groups.append(
+                ViewNode(
+                    id="aw:backlog:todo",
+                    label=f"Open TODOs ({len(todo_children)})",
+                    icon="checklist",
+                    icon_color="yellow",
+                    expanded=False,
+                    command=ViewNodeCommand(kind="open_file", target_uri=todo_uri),
+                    children=tuple(todo_children),
+                )
+            )
+
+    rm_children: list[ViewNode] = []
+    for ent in sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name):
+        st = ctx.vfs.stat(ent)
+        if not (st.exists and not st.is_dir and ent.name.endswith(".md")):
+            continue
+        if ent.name.lower() in ("todo.md", "queue.md"):
+            continue
+        title, doc_status, created_date = _parse_roadmap_summary(ctx.vfs.read_text(ent))
+        meta = " | ".join(p for p in (doc_status, created_date) if p)
+        rm_children.append(
+            ViewNode(
+                id=f"aw:roadmap:{ent.name}",
+                label=ent.name,
+                description=_truncate(title or meta, 56),
+                tooltip="\n".join(p for p in (ent.name, title, meta) if p),
+                icon="milestone",
+                icon_color="muted",
+                command=ViewNodeCommand(kind="open_file", target_uri=ent, preview=True),
+            )
+        )
+    if rm_children:
+        total_items += len(rm_children)
+        groups.append(
+            ViewNode(
+                id="aw:backlog:roadmap",
+                label=f"Roadmap ({len(rm_children)})",
+                icon="milestone",
+                icon_color="muted",
+                expanded=False,
+                children=tuple(rm_children),
+            )
+        )
+
+    if not groups:
+        return None
+    return ViewNode(
+        id="aw:backlog",
+        label=f"Backlog & Queue ({total_items})",
+        icon="inbox",
+        expanded=False,
+        children=tuple(groups),
+    )
+
+
+def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
+    """Build the read-only Workflow & Plans TreeView payload (ViewProtocol v1)."""
+    aw_cfg = ctx.load_config(AwConfig)
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
+    active_rel = read_active_plan_rel(ctx)
+    all_plans = list_active_plan_dirs(ctx, aw_cfg)
+
+    active_section: Optional[ViewNode] = None
+    other_children: list[ViewNode] = []
+    for top_rel, top_u, subs in all_plans:
+        short_top = _strip_date_prefix(top_rel)
+        matched_sub = next(((sr, su) for sr, su in subs if sr == active_rel), None)
+        if active_rel == top_rel:
+            ld = _read_plan_ledger(ctx, top_u, top_rel)
+            norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+            p_state, f_id, done, total = _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
+            status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+            sub_nodes = tuple(
+                _build_plan_node(
+                    ctx,
+                    sub_rel,
+                    sub_u,
+                    step_specs,
+                    on_resume_steps,
+                    display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
+                    is_focused=False,
+                    expanded=False,
+                )
+                for sub_rel, sub_u in subs
+            )
+            active_section = ViewNode(
+                id="aw:section:active",
+                label="Active Plan",
+                description=f"{short_top} · {status_part}",
+                tooltip=f"{top_rel}\n{p_state} · {status_part}",
+                icon="star-full",
+                icon_color="blue",
+                expanded=True,
+                children=(*_build_plan_file_nodes(ctx, top_rel, top_u), *sub_nodes),
+            )
+            continue
+
+        if matched_sub is not None:
+            sub_rel, sub_u = matched_sub
+            short_sub = _strip_date_prefix(sub_rel.rsplit("/", 1)[-1])
+            s_ld = _read_plan_ledger(ctx, sub_u, sub_rel)
+            s_norm = normalize_single_frontier(s_ld.steps, on_resume_steps=on_resume_steps)
+            p_state, f_id, done, total = _classify_ledger_status(s_norm, step_specs, on_resume_steps)
+            status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+            parent_ledger_uri = top_u.join(PLAN_LEDGER_FILENAME)
+            parent_link = ViewNode(
+                id=f"aw:active:parent:{top_rel}",
+                label=f"Parent: {short_top}",
+                description=PLAN_LEDGER_FILENAME,
+                tooltip=f"Open parent plan {parent_ledger_uri} (Markdown Preview)",
+                icon="arrow-up",
+                icon_color="muted",
+                command=ViewNodeCommand(kind="open_file", target_uri=parent_ledger_uri, preview=True),
+            )
+            active_section = ViewNode(
+                id="aw:section:active",
+                label="Active Plan",
+                description=f"{short_sub} · {status_part}",
+                tooltip=f"{sub_rel}\n{p_state} · {status_part}",
+                icon="star-full",
+                icon_color="blue",
+                expanded=True,
+                children=(parent_link, *_build_plan_file_nodes(ctx, sub_rel, sub_u)),
+            )
+            sibling_nodes = tuple(
+                _build_plan_node(
+                    ctx,
+                    sr,
+                    su,
+                    step_specs,
+                    on_resume_steps,
+                    display_name=_strip_date_prefix(sr.rsplit("/", 1)[-1]),
+                    is_focused=False,
+                    expanded=False,
+                )
+                for sr, su in subs
+                if sr != sub_rel
+            )
+            if sibling_nodes:
+                other_children.append(
+                    _build_plan_node(
+                        ctx,
+                        top_rel,
+                        top_u,
+                        step_specs,
+                        on_resume_steps,
+                        display_name=short_top,
+                        is_focused=False,
+                        expanded=False,
+                        sub_nodes=sibling_nodes,
+                    )
+                )
+            continue
+
+        sub_nodes = tuple(
+            _build_plan_node(
+                ctx,
+                sub_rel,
+                sub_u,
+                step_specs,
+                on_resume_steps,
+                display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
+                is_focused=False,
+                expanded=False,
+            )
+            for sub_rel, sub_u in subs
+        )
+        other_children.append(
+            _build_plan_node(
+                ctx,
+                top_rel,
+                top_u,
+                step_specs,
+                on_resume_steps,
+                display_name=short_top,
+                is_focused=False,
+                expanded=False,
+                sub_nodes=sub_nodes,
+            )
+        )
+
+    sections: list[ViewNode] = []
+    if active_section is not None:
+        sections.append(active_section)
+    if other_children:
+        sections.append(
+            ViewNode(
+                id="aw:section:other",
+                label=f"Other Open Plans ({len(other_children)})",
+                icon="folder",
+                icon_color="muted",
+                expanded=False,
+                children=tuple(other_children),
+            )
+        )
+    backlog_node = _build_backlog_section(ctx, aw_cfg)
+    if backlog_node is not None:
+        sections.append(backlog_node)
+
+    if not sections:
+        return ViewTreeResponse(nodes=(), empty_message="No active plans or backlog items yet.")
+    return ViewTreeResponse(nodes=tuple(sections), empty_message="")
+
+
+def build_plan_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsResponse:
+    """Evaluate active frontier gates strictly read-only and map issues to VS Code Problems."""
+    active_rel = read_active_plan_rel(ctx)
+    if active_rel is None:
+        return WorkspaceDiagnosticsResponse(items=())
+    aw_cfg = ctx.load_config(AwConfig)
+    plan_u = aw_cfg.paths.plans.join(active_rel)
+    if not ctx.vfs.exists(plan_u.join(PLAN_LEDGER_FILENAME)):
+        return WorkspaceDiagnosticsResponse(items=())
+
+    step_specs, _workflows, _wires = _load_workflow_registries(ctx)
+    on_resume_steps = _on_resume_step_ids(step_specs)
+    ld = _read_plan_ledger(ctx, plan_u, active_rel)
+    norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
+    p_state, _f_id, _done, _total = _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
+    if p_state in ("IDLE", "CLOSED"):
+        return WorkspaceDiagnosticsResponse(items=())
+
+    f_idx = _active_frontier_index(norm_steps)
+    if f_idx is None:
+        return WorkspaceDiagnosticsResponse(items=())
+    frontier = norm_steps[f_idx]
+    spec = step_specs.get(frontier.step_id)
+    if spec is None or not spec.gates:
+        return WorkspaceDiagnosticsResponse(items=())
+
+    with begin_region_cache_scope():
+        _verdict, _summary, _files, issues, _label = _evaluate_step_gates(
+            ctx,
+            plan_u,
+            frontier,
+            spec,
+            norm_steps,
+            prior_state="active",
+            auto=False,
+        )
+
+    diag_items: list[WorkspaceDiagnosticItem] = []
+    roadmap_todo_uri = aw_cfg.paths.roadmap.join("TODO.md")
+    for issue in issues:
+        raw_issue_file = issue.file.strip()
+        norm_issue_file = raw_issue_file[2:] if raw_issue_file.startswith("./") else raw_issue_file
+        if (
+            norm_issue_file == "TODO.md"
+            and (frontier.step_id == "aw.todo" or (not ctx.vfs.exists(plan_u.join("TODO.md")) and ctx.vfs.exists(roadmap_todo_uri)))
+        ):
+            file_uri = roadmap_todo_uri
+        else:
+            file_uri = _safe_plan_file_uri(plan_u, raw_issue_file)
+        line_no = issue.line if isinstance(issue.line, int) and issue.line >= 1 else 1
+        sev: Literal["error", "warning", "info"] = (
+            "warning" if issue.severity == "WARN" else "info" if issue.severity == "INFO" else "error"
+        )
+        msg = f"{issue.message} — {issue.fix_hint}" if issue.fix_hint else issue.message
+        diag_items.append(
+            WorkspaceDiagnosticItem(
+                file_uri=file_uri,
+                message=msg,
+                line=line_no,
+                column=1,
+                severity=sev,
+                code=f"{frontier.instance_id}:{issue.category}",
+            )
+        )
+    return WorkspaceDiagnosticsResponse(items=tuple(diag_items))
+
+
+def _encode_wire_value(val: object) -> object:
+    if isinstance(val, (SemanticUri, TaskId)):
+        return str(val)
+    if isinstance(val, Mapping):
+        return {str(k): _encode_wire_value(v) for k, v in val.items()}
+    if isinstance(val, (tuple, list)):
+        return [_encode_wire_value(x) for x in val]
+    return val
+
+
+def _encode_command(cmd: Optional[ViewNodeCommand]) -> Optional[dict[str, object]]:
+    if cmd is None:
+        return None
+    return {
+        "kind": cmd.kind,
+        "target_uri": str(cmd.target_uri) if cmd.target_uri is not None else None,
+        "left_uri": str(cmd.left_uri) if cmd.left_uri is not None else None,
+        "right_uri": str(cmd.right_uri) if cmd.right_uri is not None else None,
+        "line": cmd.line,
+        "preview": cmd.preview,
+        "task_id": str(cmd.task_id) if cmd.task_id is not None else None,
+        "args": _encode_wire_value(cmd.args),
+        "pick_placeholder": cmd.pick_placeholder,
+        "pick_arg_key": cmd.pick_arg_key,
+        "pick_items": [
+            {"label": it.label, "value": it.value, "description": it.description}
+            for it in cmd.pick_items
+        ],
+        "target_module": cmd.target_module,
+    }
+
+
+def _encode_node(node: ViewNode) -> dict[str, object]:
+    return {
+        "id": node.id,
+        "label": node.label,
+        "description": node.description,
+        "tooltip": node.tooltip,
+        "icon": node.icon,
+        "icon_color": node.icon_color,
+        "expanded": node.expanded,
+        "command": _encode_command(node.command),
+        "action_ids": list(node.action_ids),
+        "action_args": _encode_wire_value(node.action_args),
+        "children": [_encode_node(ch) for ch in node.children],
+    }
+
+
+def refresh_vscode_plans_snapshot(ctx: TaskContext) -> None:
+    """Persist the latest Workflow & Plans snapshot to cache:// for sleeping VS Code zero-wake reads."""
+    resp = build_plans_view_response(ctx)
+    doc = {
+        "protocol_version": resp.protocol_version,
+        "nodes": [_encode_node(n) for n in resp.nodes],
+        "empty_message": resp.empty_message,
+    }
+    payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ctx.vfs.write_text(VSCODE_PLANS_SNAPSHOT_URI, payload)

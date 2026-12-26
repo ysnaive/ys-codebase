@@ -411,6 +411,41 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         self.assertEqual(len(written_ledgers), 2)
         self.assertEqual(written_ledgers[-1], orig_ld)
 
+    def test_vscode_dtos_headless_fallback_and_safe_plan_file_uri(self) -> None:
+        """Headless fallback DTOs work without vscode-support and _safe_plan_file_uri rejects unsafe paths."""
+        import importlib
+        import sys
+        from core.surface.sdk import SemanticUri
+        from agents_workflow import vscode_dtos
+        from agents_workflow.vscode_providers import _safe_plan_file_uri
+
+        plan_u = SemanticUri("aw.plans", "2026_12_26_demo/sub_01_ui")
+        self.assertEqual(str(_safe_plan_file_uri(plan_u, "./P01_requirements_spec.md")), "aw.plans://2026_12_26_demo/sub_01_ui/P01_requirements_spec.md")
+        self.assertEqual(str(_safe_plan_file_uri(plan_u, "aw.plans://2026_12_26_demo/plan.md")), "aw.plans://2026_12_26_demo/plan.md")
+        for bad in ("", "  ", "../secret.md", "/etc/passwd", "sub\\evil.md", "bad:colon.md"):
+            self.assertEqual(str(_safe_plan_file_uri(plan_u, bad)), "aw.plans://2026_12_26_demo/sub_01_ui/plan.md")
+
+        orig_mod = sys.modules.get("yscb.vscode_support.sdk", ...)
+        sys.modules["yscb.vscode_support.sdk"] = None  # type: ignore[assignment]
+        try:
+            reloaded = importlib.reload(vscode_dtos)
+            self.assertFalse(reloaded.HAS_VSCODE_SUPPORT_SDK)
+            resp = reloaded.ViewTreeResponse(
+                nodes=(reloaded.ViewNode(id="n1", label="Plan", command=reloaded.ViewNodeCommand(kind="open_file", target_uri=plan_u)),),
+                empty_message="",
+            )
+            diag = reloaded.WorkspaceDiagnosticsResponse(
+                items=(reloaded.WorkspaceDiagnosticItem(file_uri=plan_u.join("plan.md"), message="missing", line=3, severity="warning", code="aw.discuss:EMPTY"),)
+            )
+            self.assertEqual(resp.protocol_version, 1)
+            self.assertEqual(diag.items[0].line, 3)
+        finally:
+            if orig_mod is ...:
+                sys.modules.pop("yscb.vscode_support.sdk", None)
+            else:
+                sys.modules["yscb.vscode_support.sdk"] = orig_mod  # type: ignore[assignment]
+            importlib.reload(vscode_dtos)
+
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
@@ -1330,3 +1365,103 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         ):
             _verify_plan_ready_for_archive(_FakeCtx(), plan_uri, "2026_12_26_0000_resume_demo", step_specs)  # type: ignore[arg-type]
         self.assertNotIn("demo.transient", seen_gate_steps)
+
+    @e2e_test
+    @test_timeout(90000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_vscode_plans_view_diagnostics_readonly_and_offline_snapshot(self) -> None:
+        """VS Code providers render 3-section tree without archived, diagnose read-only, and sync offline snapshot."""
+        import json
+        from agents_workflow.vscode_dtos import ViewTreeResponse, WorkspaceDiagnosticsResponse
+
+        view_ref = TaskRef(TaskId("agents-workflow.vscode_plans_view"), Empty, ViewTreeResponse)
+        diag_ref = TaskRef(TaskId("agents-workflow.vscode_plan_diagnostics"), Empty, WorkspaceDiagnosticsResponse)
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        act_ref = TaskRef(TaskId("agents-workflow.plan_set_active"), PlanSetActiveInput, PlanMutationOutput)
+        todo_add_ref = TaskRef(TaskId("agents-workflow.todo_add"), TodoAddInput, TodoAddOutput)
+        queue_add_ref = TaskRef(TaskId("agents-workflow.queue_add"), QueueAddInput, QueueStateOutput)
+
+        with self.client() as cli:
+            # 1. Empty workspace returns friendly empty_message & O(1) empty diagnostics
+            empty_view = assert_outcome_ok(self, cli.call(view_ref, Empty()))
+            self.assertEqual(empty_view.nodes, ())
+            self.assertTrue(bool(empty_view.empty_message))
+            empty_diag = assert_outcome_ok(self, cli.call(diag_ref, Empty()))
+            self.assertEqual(empty_diag.items, ())
+
+            # 2. Populate active umbrella + sub-plan (starts IDLE) + pending 2nd sub-plan, other open plan, archived noise, and backlog
+            p_other = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="other_open", steps=("aw.discuss@init",))))
+            p_main = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="umbrella_main", steps=("aw.sub-plan@ui", "aw.sub-plan@next"))))
+            sub_rel = f"{p_main.plan_rel}/sub_01_ui"
+            assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector=sub_rel)))
+            # IDLE sub-plan returns O(1) empty diagnostics before any steps are added
+            self.assertEqual(assert_outcome_ok(self, cli.call(diag_ref, Empty())).items, ())
+            add_ref = TaskRef(TaskId("agents-workflow.plan_add"), PlanMutateStepsInput, PlanMutationOutput)
+            assert_outcome_ok(self, cli.call(add_ref, PlanMutateStepsInput(nodes=("aw.discuss@init",), plan=sub_rel)))
+
+            archived_dir = self.sandbox.project_dir / "plans" / "archived" / "2026_01" / "2026_01_01_old"
+            archived_dir.mkdir(parents=True, exist_ok=True)
+            (archived_dir / "plan.md").write_text("# Old\n", encoding="utf-8")
+
+            rm_dir = self.sandbox.project_dir / "plans" / "roadmap"
+            rm_dir.mkdir(parents=True, exist_ok=True)
+            (rm_dir / "future_idea.md").write_text("# Future Idea\n", encoding="utf-8")
+            assert_outcome_ok(self, cli.call(todo_add_ref, TodoAddInput(text="Clean dead helper", tag="tech-debt")))
+            assert_outcome_ok(self, cli.call(queue_add_ref, QueueAddInput(entry="Run nightly perf audit")))
+
+            # 3. Verify 3-section focused Active Plan (Layout B), date-prefix stripping, Markdown preview, and zero archived
+            tree = assert_outcome_ok(self, cli.call(view_ref, Empty()))
+            sec_ids = [n.id for n in tree.nodes]
+            self.assertEqual(sec_ids, ["aw:section:active", "aw:section:other", "aw:backlog"])
+            active_sec, other_sec, backlog_sec = tree.nodes
+            self.assertTrue(active_sec.expanded)
+            self.assertIn("sub_01_ui", active_sec.description)
+            self.assertIn("aw.discuss@init", active_sec.description)
+            self.assertFalse(other_sec.expanded)
+            self.assertFalse(backlog_sec.expanded)
+            # Date prefix stripped in display labels
+            self.assertEqual(other_sec.children[0].label, "other_open")
+            self.assertIsNone(other_sec.children[0].command)
+            self.assertEqual(other_sec.children[0].action_ids, ())
+            self.assertEqual(other_sec.children[0].action_args, {})
+            # Active Plan directly lists Parent link + focused sub-plan real files (no extra wrapper, all .md preview=True)
+            self.assertEqual(active_sec.children[0].label, "Parent: umbrella_main")
+            self.assertTrue(active_sec.children[0].command is not None and active_sec.children[0].command.preview)
+            active_file_nodes = active_sec.children[1:]
+            active_file_labels = [c.label for c in active_file_nodes]
+            self.assertEqual(active_file_labels[0], "plan.md")
+            self.assertIn("discuss_init.md", active_file_labels)
+            self.assertTrue(all(c.command is not None and c.command.preview for c in active_file_nodes))
+            serialized_tree = json.dumps(str(tree))
+            self.assertNotIn("2026_01_01_old", serialized_tree)
+            backlog_by_id = {c.id: c for c in backlog_sec.children}
+            self.assertEqual(set(backlog_by_id.keys()), {"aw:backlog:queue", "aw:backlog:todo", "aw:backlog:roadmap"})
+            self.assertFalse(backlog_by_id["aw:backlog:queue"].children[0].command.preview)  # type: ignore[union-attr]
+            self.assertFalse(backlog_by_id["aw:backlog:todo"].children[0].command.preview)  # type: ignore[union-attr]
+            self.assertTrue(backlog_by_id["aw:backlog:roadmap"].children[0].command.preview)  # type: ignore[union-attr]
+
+            # 4. Verify offline snapshot was written automatically to cache://agents-workflow/vscode_plans_view.json
+            snap_path = self.sandbox.yscb_root / ".cache" / "agents-workflow" / "vscode_plans_view.json"
+            self.assertTrue(snap_path.is_file())
+            snap_doc = json.loads(snap_path.read_text(encoding="utf-8"))
+            self.assertEqual(snap_doc["protocol_version"], 1)
+            self.assertEqual([n["id"] for n in snap_doc["nodes"]], sec_ids)
+
+            # 5. Verify diagnostics are strictly read-only and point to aw.plans://<sub_rel>/discuss_init.md
+            sub_dir = self.sandbox.project_dir / "plans" / sub_rel
+            before_plan_md = (sub_dir / "plan.md").read_text(encoding="utf-8")
+            before_discuss_md = (sub_dir / "discuss_init.md").read_text(encoding="utf-8")
+            diag_out = assert_outcome_ok(self, cli.call(diag_ref, Empty()))
+            self.assertGreater(len(diag_out.items), 0)
+            self.assertTrue(any(str(it.file_uri).endswith(f"{sub_rel}/discuss_init.md") for it in diag_out.items))
+            self.assertEqual((sub_dir / "plan.md").read_text(encoding="utf-8"), before_plan_md)
+            self.assertEqual((sub_dir / "discuss_init.md").read_text(encoding="utf-8"), before_discuss_md)
+
+            # 5b. Verify aw.todo frontier diagnostics resolve TODO.md to aw.roadmap://TODO.md (not plan dir)
+            p_todo = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="todo_diag", steps=("aw.todo@TODO-01",))))
+            todo_diags = assert_outcome_ok(self, cli.call(diag_ref, Empty()))
+            self.assertTrue(any(str(it.file_uri).endswith("TODO.md") and p_todo.plan_rel not in str(it.file_uri) for it in todo_diags.items))
+
+            # 6. Verify cleared active plan returns O(1) empty diagnostics
+            assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
+            self.assertEqual(assert_outcome_ok(self, cli.call(diag_ref, Empty())).items, ())

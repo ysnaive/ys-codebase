@@ -9,6 +9,9 @@ source_paths:
   - "yscb/source/agents-workflow/agents_workflow/plan_engine.py"
   - "yscb/source/agents-workflow/agents_workflow/builtins_plan_hooks.py"
   - "yscb/source/agents-workflow/agents_workflow/backlog.py"
+  - "yscb/source/agents-workflow/agents_workflow/vscode_dtos.py"
+  - "yscb/source/agents-workflow/agents_workflow/vscode_providers.py"
+  - "yscb/source/agents-workflow/contributes/vscode-support.json"
 related_docs:
   - "./README.md"
   - "./compiler.md"
@@ -81,3 +84,9 @@ last_updated: "2026-12-26"
   - `aw.research[@topic]`：3 步（`frame` $\to$ `analyze` $\to$ `conclude`）共寫單一 `R{NN}_{topic}.md`，§3 未勾選停駐 `WAITING_APPROVAL`。
   - `aw.batch`：雙錨點（`aw.batch-plan` $\to$ 動態 `plan insert aw.sub-plan@<slug>` $\to$ `aw.batch-review`），驗證 `batch_blueprint.md`、非空 `deferred_issues.md` 之全部 `DI-XX` 處置與 `batch_summary.md` §4 簽核。
 - **儲備排程（`roadmap` / `todo` / `queue`）**：`roadmap promote` 實體搬移提案為 `roadmap.md`（拒收保留檔名 `TODO.md`/`QUEUE.md`）；`todo add` 單調配號 `TODO-XX`，`todo promote` 拒收已勾選 `[x]` 項；`queue` 嚴守零足跡原則（`list` 不建檔，取空時自動刪除 `QUEUE.md`）。
+
+## 6. 選配 VS Code 整合契約 (`contributes/vscode-support.json`)
+
+- **零硬依賴無頭隔離**：`manifest.json` 僅宣告 `"optional"` 依賴 `vscode-support >= 2.0.0.0`；私有 `agents_workflow/vscode_dtos.py` 透過 `try/except ImportError` 於無頭環境回退等價冷凍 dataclass（`sdk.py` 嚴禁匯入 `vscode-support`）。
+- **`Workflow & Plans` 唯讀文件結構視圖（`agents-workflow.vscode_plans_view`）**：無鎖 `SAFE` provider，自動裁剪 `YYYY_MM_DD_HHMM_` 日期前綴；包含三段：① `Active Plan`（預設展開，標題摘要呈現當前前沿步階，直接平鋪 `Parent:` 連結與當前焦點真實檔案，`plan.md` 置頂且 `.md` 採 Markdown Preview 開啟）；② `Other Open Plans`（預設摺疊，絕不含 `aw.archived://`）；③ `Backlog & Queue`（非空時出現，`Roadmap` 開 Preview，`QUEUE.md`/`TODO.md` 開原始碼編輯器支援跳行）。不宣告 `status_bar` 或工作流轉態按鈕；計畫與儲備異動完成時自動刷新離線快照 `cache://agents-workflow/vscode_plans_view.json`。
+- **`YSCB Active Plan Gates` 純唯讀診斷（`agents-workflow.vscode_plan_diagnostics`）**：無鎖 `SAFE` provider，僅針對當前聚焦之 Active Plan 單一前沿步階執行唯讀門禁檢核（嚴禁呼叫 `prepare`、改寫 `plan.md` 或推進步階），`aw.todo` 問題自動導向 `aw.roadmap://TODO.md`；無聚焦計畫或計畫處於 `IDLE`/`CLOSED` 時 `O(1)` 回傳空清單。

@@ -381,14 +381,45 @@ export function defaultPythonProbe(executable: string, launcherFlags: string[]):
   }
 }
 
+export interface TaskCliActionSpec {
+  cli_command_path?: readonly string[];
+  cli_positional_fields?: readonly string[];
+}
+
 export function buildCliArgvFromTask(
   taskId: string,
   args: Record<string, unknown> = {},
+  cliSpec?: TaskCliActionSpec,
 ): string[] {
-  const parts = taskId.split(".").filter(Boolean);
-  // Core CLI mounts core.* tasks at root without the 'core' prefix (e.g. core.config.reload -> config reload)
-  const argv = parts[0] === "core" && parts.length > 1 ? parts.slice(1) : parts;
+  let argv: string[];
+  if (Array.isArray(cliSpec?.cli_command_path) && cliSpec.cli_command_path.length > 0) {
+    argv = cliSpec.cli_command_path.map((seg) => String(seg));
+  } else {
+    const parts = taskId.split(".").filter(Boolean);
+    // Core CLI mounts core.* tasks at root without the 'core' prefix (e.g. core.config.reload -> config reload)
+    argv = parts[0] === "core" && parts.length > 1 ? parts.slice(1) : parts;
+  }
+  const consumed = new Set<string>();
+  if (Array.isArray(cliSpec?.cli_positional_fields)) {
+    for (const fieldName of cliSpec.cli_positional_fields) {
+      if (Object.prototype.hasOwnProperty.call(args, fieldName)) {
+        const val = args[fieldName];
+        if (Array.isArray(val)) {
+          for (const elem of val) {
+            if (elem !== null && elem !== undefined) {
+              argv.push(typeof elem === "string" ? elem : JSON.stringify(elem));
+            }
+          }
+          consumed.add(fieldName);
+        } else if (val !== null && val !== undefined) {
+          argv.push(typeof val === "string" ? val : JSON.stringify(val));
+          consumed.add(fieldName);
+        }
+      }
+    }
+  }
   for (const [k, v] of Object.entries(args)) {
+    if (consumed.has(k)) continue;
     const flag = `--${k.replace(/_/g, "-")}`;
     if (typeof v === "boolean") {
       if (v) argv.push(flag);

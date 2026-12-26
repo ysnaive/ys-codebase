@@ -10,6 +10,10 @@ export interface ViewActionSpec {
   inline: boolean;
   default_args: JsonObject;
   confirm_message?: string;
+  cli_command_path?: string[];
+  cli_positional_fields?: string[];
+  security_tier?: string;
+  interactive_tty?: boolean;
 }
 
 export interface ContributedViewRuntimeSpec {
@@ -116,6 +120,7 @@ export interface ViewNodeCommand {
   left_uri?: string | null;
   right_uri?: string | null;
   line?: number | null;
+  preview?: boolean;
   task_id?: string | null;
   args?: JsonObject;
   pick_placeholder?: string;

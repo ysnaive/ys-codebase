@@ -1,0 +1,44 @@
+{
+  "views": {
+    "plans": {
+      "title": "Workflow & Plans",
+      "provider_task": "agents-workflow.vscode_plans_view",
+      "order": 10,
+      "offline_snapshot_uri": "cache://agents-workflow/vscode_plans_view.json",
+      "watch_globs": [
+        "**/plan.md",
+        "**/P*.md",
+        "**/R*.md",
+        "**/discuss_*.md",
+        "**/revision_log.md",
+        "**/handoff.md",
+        "**/batch_*.md",
+        "**/deferred_issues.md",
+        "**/QUEUE.md",
+        "**/TODO.md",
+        "**/roadmap/*.md",
+        "**/.cache/agents-workflow/active_plan.json"
+      ],
+      "header_actions": [],
+      "item_actions": []
+    }
+  },
+  "diagnostics": {
+    "active_plan_gates": {
+      "title": "YSCB Active Plan Gates",
+      "provider_task": "agents-workflow.vscode_plan_diagnostics",
+      "watch_globs": [
+        "**/plan.md",
+        "**/TODO.md",
+        "**/P*.md",
+        "**/R*.md",
+        "**/discuss_*.md",
+        "**/revision_log.md",
+        "**/handoff.md",
+        "**/batch_*.md",
+        "**/deferred_issues.md",
+        "**/.cache/agents-workflow/active_plan.json"
+      ]
+    }
+  }
+}

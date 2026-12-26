@@ -183,6 +183,9 @@ def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPr
                 remediation="Remove or merge the existing roadmap.md before attaching another proposal.",
             )
         ctx.vfs.move(src_u, dst_u)
+        from .vscode_providers import refresh_vscode_plans_snapshot
+
+        refresh_vscode_plans_snapshot(ctx)
         return RoadmapPromoteOutput(source_file=fname, plan_rel=plan_rel, moved_to=str(dst_u))
 
     slug = _clean_slug(req.slug or fname[:-3])
@@ -193,6 +196,9 @@ def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPr
     )
     dst_u = aw_cfg.paths.plans.join(created.plan_rel).join("roadmap.md")
     ctx.vfs.move(src_u, dst_u)
+    from .vscode_providers import refresh_vscode_plans_snapshot
+
+    refresh_vscode_plans_snapshot(ctx)
     return RoadmapPromoteOutput(source_file=fname, plan_rel=created.plan_rel, moved_to=str(dst_u))
 
 
@@ -215,6 +221,9 @@ def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
     line = f"- [ ] **{next_id}**{tag_part} {text}\n"
     sep = "" if (not existing or existing.endswith("\n")) else "\n"
     ctx.vfs.write_text(todo_u, existing + sep + line)
+    from .vscode_providers import refresh_vscode_plans_snapshot
+
+    refresh_vscode_plans_snapshot(ctx)
     return TodoAddOutput(todo_id=next_id, file_uri=str(todo_u))
 
 
@@ -308,11 +317,14 @@ def _write_queue_items(ctx: TaskContext, q_uri: SemanticUri, items: list[str]) -
     if not items:
         if ctx.vfs.exists(q_uri):
             ctx.vfs.delete(q_uri, recursive=False)
-        return
-    lines = ["# 任務排程佇列 (Task Queue)", ""]
-    for idx, it in enumerate(items, start=1):
-        lines.append(f"{idx}. {it}")
-    ctx.vfs.write_text(q_uri, "\n".join(lines) + "\n")
+    else:
+        lines = ["# 任務排程佇列 (Task Queue)", ""]
+        for idx, it in enumerate(items, start=1):
+            lines.append(f"{idx}. {it}")
+        ctx.vfs.write_text(q_uri, "\n".join(lines) + "\n")
+    from .vscode_providers import refresh_vscode_plans_snapshot
+
+    refresh_vscode_plans_snapshot(ctx)
 
 
 def run_queue_list(ctx: TaskContext) -> QueueStateOutput:

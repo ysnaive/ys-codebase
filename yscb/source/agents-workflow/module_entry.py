@@ -56,6 +56,10 @@ from agents_workflow.plan_groups import (
     TodoTaskGroup,
     WorkflowTaskGroup,
 )
+from agents_workflow.vscode_dtos import (
+    ViewTreeResponse,
+    WorkspaceDiagnosticsResponse,
+)
 
 if TYPE_CHECKING:
     from agents_workflow._vfs_cache import ModuleVfsCache
@@ -409,6 +413,32 @@ class AgentsWorkflowModule(Module):
         from agents_workflow.builtins_plan_hooks import run_check_batch_review
 
         return run_check_batch_review(ctx, req)
+
+    @task(
+        cli=None,
+        name="vscode_plans_view",
+        summary="Build read-only Workflow & Plans TreeView payload for VS Code",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        interactive_tty=False,
+    )
+    def vscode_plans_view(self, ctx: TaskContext) -> ViewTreeResponse:
+        from agents_workflow.vscode_providers import build_plans_view_response
+
+        return build_plans_view_response(ctx)
+
+    @task(
+        cli=None,
+        name="vscode_plan_diagnostics",
+        summary="Evaluate active plan frontier gates read-only for VS Code Problems panel",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        interactive_tty=False,
+    )
+    def vscode_plan_diagnostics(self, ctx: TaskContext) -> WorkspaceDiagnosticsResponse:
+        from agents_workflow.vscode_providers import build_plan_diagnostics_response
+
+        return build_plan_diagnostics_response(ctx)
 
     @on_event(CONFIG_CHANGED_EVENT)
     @task(name="on_config_changed", summary="Re-materialize workflow assets after config change", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
