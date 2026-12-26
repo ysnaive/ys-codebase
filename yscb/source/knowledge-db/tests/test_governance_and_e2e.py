@@ -1340,3 +1340,82 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             self.assertEqual(len(g4.issues), 26)
             st_out = assert_outcome_ok(self, cli.call(KDB_STATUS_REF, KdbStatusInput()))
             self.assertTrue(st_out.db_exists)
+
+    def test_url_encoded_doc_link_fallback_and_fallback_gate_dto_parity(self) -> None:
+        import dataclasses
+        import importlib
+        import importlib.util
+        from types import ModuleType
+        from unittest.mock import patch
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_url_parity_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        existing = {"project://docs/my guide.md"}
+
+        class _Vfs:
+            def exists(self, u: str) -> bool:
+                return u in existing
+
+        class _Ctx:
+            vfs = _Vfs()
+
+        row = models_mod.ManagedDocRow(
+            file_path="docs/index.md",
+            doc_type="topic",
+            status="active",
+            source_paths_json="[]",
+            related_docs_json="[]",
+            last_updated="2026-12-26",
+            header_issues_json="[]",
+            doc_refs_json=json.dumps(
+                [
+                    {"target_expr": "./my%20guide.md", "line": 3, "snippet": "[g](./my%20guide.md)"},
+                    {"target_expr": "%2Fetc%2Fpasswd", "line": 4, "snippet": "[bad](%2Fetc%2Fpasswd)"},
+                    {"target_expr": "..%2F..%2Foutside.md", "line": 5, "snippet": "[esc](..%2F..%2Foutside.md)"},
+                ]
+            ),
+            content_hash="h1",
+        )
+        issues = checker_mod._validate_doc_links_and_members(
+            _Ctx(),
+            row,
+            strict=False,
+            slug_cache={},
+            file_sym_cache={},
+            ancestor_cache={},
+            vfs_exists_cache={},
+            dir_files_cache={},
+        )
+        self.assertEqual([i.line for i in issues], [4, 5])
+        self.assertTrue(all(i.category.value == "D3_BROKEN_LINK_OR_ANCHOR" for i in issues))
+
+        # Verify fallback PlanGateRequest field parity with real agents-workflow PlanGateRequest
+        from yscb.agents_workflow.sdk import PlanGateRequest as RealPlanGateRequest
+
+        saved = sys.modules.get("yscb.agents_workflow.sdk")
+        fb_mod_name = f"{pkg_name}.knowledge_db.entry_dtos_fb_check"
+        sys.modules.pop(fb_mod_name, None)
+        with patch.dict(sys.modules, {"yscb.agents_workflow.sdk": None}):
+            spec = importlib.util.spec_from_file_location(
+                fb_mod_name, str(kdb_root / "knowledge_db" / "entry_dtos.py")
+            )
+            assert spec is not None and spec.loader is not None
+            fb_mod = importlib.util.module_from_spec(spec)
+            fb_mod.__package__ = f"{pkg_name}.knowledge_db"
+            sys.modules[fb_mod_name] = fb_mod
+            try:
+                spec.loader.exec_module(fb_mod)
+            finally:
+                sys.modules.pop(fb_mod_name, None)
+        if saved is not None:
+            sys.modules["yscb.agents_workflow.sdk"] = saved
+        real_fields = [f.name for f in dataclasses.fields(RealPlanGateRequest)]
+        fb_fields = [f.name for f in dataclasses.fields(fb_mod.AwPlanGateRequest)]
+        self.assertEqual(fb_fields, real_fields)

@@ -1107,3 +1107,31 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             None, DocCheckHookRequest(escape_docs, (), ("./", "/"), False, (), "docs")  # type: ignore[arg-type]
         )
         self.assertEqual([i.file_path for i in res_esc.issues], ["docs/esc/README.md"])
+
+    def test_perf_review_w_flag_scrub_and_fenced_backprop_ignore(self) -> None:
+        from agents_workflow_coding import gates
+
+        # -W error::ResourceWarning in perf_summary §2 must not trigger false-positive FAIL/ERROR detection
+        sec2_clean = "| `dev test dev -j 2` (`-W error::ResourceWarning`) | 74/74 Passed |\n"
+        scrubbed = gates._PYTHON_W_FLAG_RE.sub("", sec2_clean)
+        self.assertIsNone(gates._SEC2_BAD_STATUS_RE.search(scrubbed))
+        self.assertIsNotNone(gates._SEC2_BAD_STATUS_RE.search("| `dev test` | FAIL (1 failed) |\n"))
+        self.assertIsNotNone(gates._SEC2_BAD_STATUS_RE.search("| `dev test` | ERROR |\n"))
+
+        # Fenced Major deviation example must be ignored; real unfenced Major without 已回寫 must fail
+        fenced_only = (
+            "## 2. 實作偏差紀錄表\n\n"
+            "```markdown\n"
+            "| TASK-01 | Major | Example only | 待補 |\n"
+            "```\n"
+        )
+        self.assertEqual(gates._check_backprop_deviations("P05_task.md", fenced_only), ())
+        real_major = (
+            "## 2. 實作偏差紀錄表\n\n"
+            "| 任務編號 | 偏差等級 | 偏離描述與決策理由 | 處置方式與同步狀態 |\n"
+            "| :--- | :---: | :--- | :--- |\n"
+            "| TASK-01 | Major | Changed signature | 待補 |\n"
+        )
+        issues = gates._check_backprop_deviations("P05_task.md", real_major)
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].category, "BACKPROP")

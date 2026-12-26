@@ -2573,3 +2573,114 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
                 ),
             )
             self.assertEqual([n.name for n in q_both_chunked.nodes], ["UnionCheck"])
+
+    def test_url_encoded_markdown_link_and_cpp_using_namespace_linking(self) -> None:
+        from ast_engine.grammar_registry import GrammarRegistry
+        from ast_engine.link_types import LinkFileRecord, LinkRawEdge, LinkSymbolHeader
+        from ast_engine.linker import run_full_4pass_link
+
+        reg = GrammarRegistry.from_contributes(ast_sdk.AstContributesSpec())
+        sp = ast_sdk.Span(0, 10, 1, 0, 1, 10)
+        f_idx = LinkFileRecord(
+            file_path="docs/index.md",
+            space_key="/docs",
+            language="markdown",
+            is_code_domain=False,
+            is_barrel=False,
+            decl_sig_hash="d1",
+            symbols=(
+                LinkSymbolHeader(
+                    symbol_id="docs/index.md::__file__",
+                    file_path="docs/index.md",
+                    parent_id=None,
+                    name="index.md",
+                    fqn="index.md",
+                    scope_path=(),
+                    kind="file",
+                    language="markdown",
+                    is_code_domain=False,
+                    visibility="public",
+                    is_exported=True,
+                    is_partial=False,
+                    span=sp,
+                ),
+            ),
+            imports=(),
+            raw_edges=(
+                LinkRawEdge(
+                    edge_ord=0,
+                    source_id="docs/index.md::__file__",
+                    target_expr="./my%20doc.md",
+                    kind=ast_sdk.EdgeKind.REFERENCES,
+                    is_code_edge=False,
+                    span=sp,
+                    snippet="[link]",
+                ),
+            ),
+            exported_names=(),
+        )
+        f_doc = LinkFileRecord(
+            file_path="docs/my doc.md",
+            space_key="/docs",
+            language="markdown",
+            is_code_domain=False,
+            is_barrel=False,
+            decl_sig_hash="d2",
+            symbols=(
+                LinkSymbolHeader(
+                    symbol_id="docs/my doc.md::__file__",
+                    file_path="docs/my doc.md",
+                    parent_id=None,
+                    name="my doc.md",
+                    fqn="my doc.md",
+                    scope_path=(),
+                    kind="file",
+                    language="markdown",
+                    is_code_domain=False,
+                    visibility="public",
+                    is_exported=True,
+                    is_partial=False,
+                    span=sp,
+                ),
+            ),
+            imports=(),
+            raw_edges=(),
+            exported_names=(),
+        )
+        f_cpp = LinkFileRecord(
+            file_path="src/main.cpp",
+            space_key="/code",
+            language="cpp",
+            is_code_domain=True,
+            is_barrel=False,
+            decl_sig_hash="d3",
+            symbols=(
+                LinkSymbolHeader(
+                    symbol_id="src/main.cpp::__file__",
+                    file_path="src/main.cpp",
+                    parent_id=None,
+                    name="main.cpp",
+                    fqn="main.cpp",
+                    scope_path=(),
+                    kind="file",
+                    language="cpp",
+                    is_code_domain=True,
+                    visibility="public",
+                    is_exported=True,
+                    is_partial=False,
+                    span=sp,
+                ),
+            ),
+            imports=(ast_sdk.ImportSpec("*:a::b", "a::b", sp, flags=("wildcard",)),),
+            raw_edges=(),
+            exported_names=(),
+        )
+        out = run_full_4pass_link({"docs/index.md": f_idx, "docs/my doc.md": f_doc, "src/main.cpp": f_cpp}, reg)
+        idx_edges = out.edges_by_file["docs/index.md"]
+        self.assertEqual(len(idx_edges), 1)
+        self.assertEqual(idx_edges[0].resolution_status, ast_sdk.ResolutionStatus.RESOLVED)
+        self.assertEqual(idx_edges[0].target_id, "docs/my doc.md::__file__")
+        cpp_bind = [b for b in out.import_bindings if b.source_file == "src/main.cpp"]
+        self.assertEqual(len(cpp_bind), 1)
+        self.assertEqual(cpp_bind[0].local_alias, "*:a::b")
+        self.assertEqual(cpp_bind[0].target_expr, "a::b")

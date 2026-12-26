@@ -313,3 +313,64 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
                 ast_sdk.OutlineInput(files=("core/Props.cs",), kind="bogus")
             with self.assertRaises(ValueError):
                 ast_sdk.OutlineInput(files=("core/Props.cs",), kind=" , ")
+
+    def test_parenthesized_section_selector_and_docstring_only_skeleton(self) -> None:
+        from ast_engine.selector import _apply_ordinal_and_params
+        from ast_engine.slicer import _build_skeleton, find_symbols_in_graph
+
+        sp_sec = ast_sdk.Span(0, 20, 1, 0, 2, 0)
+        sec_node = ast_sdk.SymbolNode(
+            id="docs/guide.md::Overview (v2)",
+            name="Overview (v2)",
+            scope_path=(),
+            fqn="Overview (v2)",
+            kind="section",
+            language="markdown",
+            span=sp_sec,
+            detail=ast_sdk.SectionDetail(level=2),
+        )
+        graph = ast_sdk.FileSymbolGraph(
+            file_path="docs/guide.md",
+            language="markdown",
+            content_hash="h1",
+            decl_sig_hash="h2",
+            semantic_hash="h3",
+            root_nodes=(sec_node,),
+            total_lines=2,
+        )
+        sel = ast_sdk.parse_selector("docs/guide.md::Overview (v2)")
+        self.assertEqual(sel.param_types, ("v2",))
+        matched = find_symbols_in_graph(graph, sel)
+        self.assertEqual([n.id for n in matched], ["docs/guide.md::Overview (v2)"])
+        res = _apply_ordinal_and_params([(sec_node, "docs/guide.md", None)], sel)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0][0].id, "docs/guide.md::Overview (v2)")
+
+        # Docstring-only method skeleton must not emit duplicate line numbers
+        src = b'class Box:\n    def doc_only(self) -> None:\n        """Only doc."""\n'
+        doc_sp = ast_sdk.Span(48, 63, 3, 8, 3, 23)
+        meth_node = ast_sdk.SymbolNode(
+            id="box.py::Box.doc_only",
+            name="doc_only",
+            scope_path=("Box",),
+            fqn="Box.doc_only",
+            kind="method",
+            language="python",
+            span=ast_sdk.Span(11, 63, 2, 4, 3, 23),
+            parts={"body": doc_sp, "doc": doc_sp, "signature": ast_sdk.Span(15, 39, 2, 4, 2, 31)},
+            detail=ast_sdk.CallableDetail(signature="def doc_only(self) -> None:", arg_count=0),
+        )
+        cls_node = ast_sdk.SymbolNode(
+            id="box.py::Box",
+            name="Box",
+            scope_path=(),
+            fqn="Box",
+            kind="class",
+            language="python",
+            span=ast_sdk.Span(0, 63, 1, 0, 3, 23),
+            children=(meth_node,),
+            detail=ast_sdk.TypeDetail(signature="class Box:"),
+        )
+        _skel, _sp, line_nums = _build_skeleton(src, cls_node)
+        self.assertEqual(line_nums, (1, 2, 3))
+        self.assertEqual(len(line_nums), len(set(line_nums)))

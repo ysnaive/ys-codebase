@@ -777,3 +777,73 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         with begin_region_cache_scope(state):
             query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
         self.assertEqual(rpc_calls, 2)
+
+    def test_commonmark_fence_stripping_and_backlog_newline_sanitization(self) -> None:
+        from yscb.agents_workflow.sdk import AwConfig, _strip_fenced_blocks
+        from agents_workflow.backlog import QueueAddInput, TodoAddInput, run_queue_add, run_todo_add
+
+        md_crlf = (
+            "## 1. Real Heading\r\n"
+            "````markdown\r\n"
+            "### [REV-01] Fake inside 4-backtick fence\r\n"
+            "```\r\n"
+            "still inside\r\n"
+            "````\r\n"
+            "~~~\r\n"
+            "### [REV-02] Fake inside tilde fence\r\n"
+            "~~~\r\n"
+            "### [REV-03] Real revision\r\n"
+        )
+        stripped = _strip_fenced_blocks(md_crlf)
+        self.assertIn("## 1. Real Heading", stripped)
+        self.assertIn("### [REV-03] Real revision", stripped)
+        self.assertNotIn("[REV-01]", stripped)
+        self.assertNotIn("[REV-02]", stripped)
+
+        files: dict[str, str] = {}
+
+        class _Vfs:
+            def exists(self, u: object) -> bool:
+                return str(u) in files
+
+            def read_text(self, u: object) -> str:
+                return files[str(u)]
+
+            def write_text(self, u: object, text: str) -> None:
+                files[str(u)] = text
+
+            def read_bytes(self, u: object) -> bytes:
+                return files[str(u)].encode("utf-8")
+
+            def write_bytes(self, u: object, data: bytes) -> None:
+                files[str(u)] = data.decode("utf-8")
+
+            def iter_entries(self, *_a: object, **_kw: object) -> tuple[object, ...]:
+                return ()
+
+        class _Agg:
+            def has_point(self, _p: str) -> bool:
+                return False
+
+        from core.surface.sdk.advanced import NullProfiler
+
+        class _Ctx:
+            vfs = _Vfs()
+            profiler = NullProfiler()
+
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+            def load_contributes(self) -> _Agg:
+                return _Agg()
+
+        todo_out = run_todo_add(_Ctx(), TodoAddInput(text="line1\nline2\r\nline3", tag="bug\nfix"))  # type: ignore[arg-type]
+        todo_lines = [ln for ln in files[todo_out.file_uri].splitlines() if ln.startswith("- [ ]")]
+        self.assertEqual(len(todo_lines), 1)
+        self.assertIn("`[bug fix]` line1 line2 line3", todo_lines[0])
+
+        q_out = run_queue_add(_Ctx(), QueueAddInput(entry="step A\r\nstep B"))  # type: ignore[arg-type]
+        self.assertEqual(q_out.items, ("step A step B",))
+        q_uri_str = str(AwConfig().paths.roadmap.join("QUEUE.md"))
+        q_lines = [ln for ln in files[q_uri_str].splitlines() if ln.startswith("1.")]
+        self.assertEqual(q_lines, ["1. step A step B"])

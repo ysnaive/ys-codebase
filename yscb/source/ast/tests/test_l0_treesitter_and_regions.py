@@ -439,3 +439,50 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertEqual(roots["__PRIVATE_FLAG"].detail.visibility, "private")
             self.assertEqual(roots["UserId"].kind, "type_alias")
             self.assertEqual(roots["Box"].kind, "type_alias")
+
+    def test_ts_inline_type_mixed_imports_csharp_using_and_multiline_doc_chain(self) -> None:
+        ts_src = "import DefaultComp, { type Alpha as AlphaT, type as TypeAlias, Beta } from './dep';\n"
+        cs_src = (
+            "using System.IO;\n"
+            "using MyApp.IO;\n"
+            "/// <summary>\n"
+            "/// Multi-line doc summary\n"
+            "/// </summary>\n"
+            "public class Widget {\n"
+            "    public void Run() {}\n"
+            "}\n"
+        )
+        cpp_src = "using namespace a::b;\nint main() { return 0; }\n"
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    ast_sdk.AST_PARSE_FILES_REF,
+                    ast_sdk.ParseFilesInput(
+                        items=(
+                            ast_sdk.FileParseItem("web/app.ts", inline_content=ts_src),
+                            ast_sdk.FileParseItem("cs/Widget.cs", inline_content=cs_src),
+                            ast_sdk.FileParseItem("cpp/main.cpp", inline_content=cpp_src),
+                        )
+                    ),
+                ),
+            )
+            self.assertEqual(out.errors, {})
+            by_fp = {g.file_path: g for g in out.graphs}
+            ts_imps = {(i.local_alias, i.target_expr) for i in by_fp["web/app.ts"].imports}
+            self.assertEqual(
+                ts_imps,
+                {
+                    ("DefaultComp", "./dep:default"),
+                    ("AlphaT", "./dep:Alpha"),
+                    ("TypeAlias", "./dep:type"),
+                    ("Beta", "./dep:Beta"),
+                },
+            )
+            cs_g = by_fp["cs/Widget.cs"]
+            cs_imps = {(i.local_alias, i.target_expr) for i in cs_g.imports}
+            self.assertEqual(cs_imps, {("*:System.IO", "System.IO"), ("*:MyApp.IO", "MyApp.IO")})
+            widget = next(n for n in cs_g.root_nodes if n.name == "Widget")
+            self.assertEqual(widget.doc_summary, "Multi-line doc summary")
+            cpp_imps = {(i.local_alias, i.target_expr) for i in by_fp["cpp/main.cpp"].imports}
+            self.assertEqual(cpp_imps, {("*:a::b", "a::b")})

@@ -959,3 +959,29 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 ErrorCode.BUSINESS_FAILURE,
                 contains="missing",
             )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_manifest_set_entry_rejects_dot_and_empty_segments(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="entry_chk")))
+            for bad_entry in ("./module_entry.py", "pkg//entry.py", "pkg/./entry.py"):
+                assert_outcome_error(
+                    self,
+                    cli.call(
+                        dev_sdk.DEV_MANIFEST_SET_REF,
+                        dev_sdk.ManifestSetInput(name="entry_chk", entry=bad_entry),
+                    ),
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                )
+            ok_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_SET_REF,
+                    dev_sdk.ManifestSetInput(name="entry_chk", entry="module_entry.py"),
+                ),
+            )
+            self.assertEqual(ok_out.module_id, "entry_chk")
+            mf_doc = json.loads(
+                (self.sandbox.yscb_root / "source" / "entry_chk" / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(mf_doc.get("entry"), "module_entry.py")
