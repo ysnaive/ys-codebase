@@ -17,7 +17,12 @@ from core.surface.sdk.advanced import JsonValue, ModuleId
 
 from ._prof import prof_scope
 
-from .checker import _walk_source_files_pruned, check_single_module, validate_check_config
+from .checker import (
+    _LazyPyAuditDiskCache,
+    _walk_source_files_pruned,
+    check_single_module,
+    validate_check_config,
+)
 from .discovery import discover_source_modules, parse_ignore_patterns
 from .models import (
     CORE_COMPILE_CONTRACTS_REF,
@@ -79,6 +84,7 @@ def package_module_zip_bytes(
     report_sub_stages: bool = False,
     py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
     py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+    lazy_disk_cache: Optional[_LazyPyAuditDiskCache] = None,
 ) -> tuple[bytes, CompileContractsReply, str, tuple[str, ...], int]:
     """編譯模組三契約並於記憶體組裝確定性 Zip（for_release=True 時排除 tests/ 並強制 ≤ 20 MiB）。"""
     src_root = f"module.source://{mod_id}"
@@ -102,6 +108,7 @@ def package_module_zip_bytes(
                 check_config=check_config,
                 py_audit_cache=py_audit_cache,
                 py_stat_memo=py_stat_memo,
+                lazy_disk_cache=lazy_disk_cache,
             )
         if not report.ok:
             first_msg = report.issues[0].message if report.issues else "static compliance check failed"
@@ -183,6 +190,7 @@ def _build_single_module(
     report_sub_stages: bool = False,
     py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
     py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+    lazy_disk_cache: Optional[_LazyPyAuditDiskCache] = None,
 ) -> BuiltModuleRecord:
     """建置單一源碼模組為 module.build://<mod>/<ver>.build.zip（預檢或編譯失敗時不清除既有產物）。"""
     zip_bytes, compiled, digest, emitted_contracts, file_count = package_module_zip_bytes(
@@ -195,6 +203,7 @@ def _build_single_module(
         report_sub_stages=report_sub_stages,
         py_audit_cache=py_audit_cache,
         py_stat_memo=py_stat_memo,
+        lazy_disk_cache=lazy_disk_cache,
     )
 
     build_dir_uri = f"module.build://{mod_id}"
@@ -250,26 +259,32 @@ def build_modules(
             )
         total_mods = len(discovered)
         records: list[BuiltModuleRecord] = []
-        for idx, mod_id in enumerate(discovered):
-            ctx.report_progress(
-                ProgressEvent(phase="build", completed=idx, total=total_mods, message=f"building {mod_id}")
-            )
-            try:
-                records.append(
-                    _build_single_module(
-                        ctx,
-                        mod_id,
-                        clean=not req.no_clean,
-                        run_check=run_check,
-                        sibling_modules=sibling_set,
-                        check_config=check_cfg,
-                        report_sub_stages=(total_mods == 1),
-                        py_audit_cache=py_audit_cache,
-                        py_stat_memo=py_stat_memo,
-                    )
+        shared_lazy_disk = _LazyPyAuditDiskCache() if (run_check and py_audit_cache is not None) else None
+        try:
+            for idx, mod_id in enumerate(discovered):
+                ctx.report_progress(
+                    ProgressEvent(phase="build", completed=idx, total=total_mods, message=f"building {mod_id}")
                 )
-            except YscbError as exc:
-                records.append(BuiltModuleRecord(module_id=mod_id, ok=False, error=exc.detail.message))
+                try:
+                    records.append(
+                        _build_single_module(
+                            ctx,
+                            mod_id,
+                            clean=not req.no_clean,
+                            run_check=run_check,
+                            sibling_modules=sibling_set,
+                            check_config=check_cfg,
+                            report_sub_stages=(total_mods == 1),
+                            py_audit_cache=py_audit_cache,
+                            py_stat_memo=py_stat_memo,
+                            lazy_disk_cache=shared_lazy_disk,
+                        )
+                    )
+                except YscbError as exc:
+                    records.append(BuiltModuleRecord(module_id=mod_id, ok=False, error=exc.detail.message))
+        finally:
+            if shared_lazy_disk is not None:
+                shared_lazy_disk.flush(ctx)
         ctx.report_progress(
             ProgressEvent(phase="build", completed=total_mods, total=total_mods, message=f"built {total_mods} module(s)")
         )

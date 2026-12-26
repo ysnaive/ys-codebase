@@ -422,7 +422,7 @@ def set_manifest(ctx: TaskContext, req: ManifestSetInput) -> ManifestUpdateOutpu
 
     if req.entry is not None:
         ent = req.entry.strip().replace("\\", "/")
-        if not ent or ent.startswith("/") or ".." in ent.split("/") or has_control_chars(ent):
+        if not ent or ent.startswith("/") or any(seg in ("", ".", "..") for seg in ent.split("/")) or has_control_chars(ent):
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Invalid manifest entry path: {req.entry!r}")
         entry_uri = f"module.source://{mid.value}/{ent}"
         if not ctx.vfs.exists(entry_uri) or ctx.vfs.stat(entry_uri).is_dir:

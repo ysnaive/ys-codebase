@@ -28,10 +28,11 @@ from core.surface.sdk.advanced import JsonValue, ModuleId
 from ._prof import prof_scope
 
 from .builder import _build_single_module
-from .checker import validate_check_config
+from .checker import _LazyPyAuditDiskCache, validate_check_config
 from .discovery import discover_source_modules
 from .models import (
     CheckConfig,
+    CheckFinding,
     DevConfig,
     ModuleTestReport,
     TestCaseRecord,
@@ -485,6 +486,9 @@ def _run_single_module_tests(
     selected_tracks: tuple[str, ...],
     eff_jobs: int,
     eff_timeout_sec: float,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+    lazy_disk_cache: Optional[_LazyPyAuditDiskCache] = None,
 ) -> tuple[ModuleTestReport, str, list[str], list[str]]:
     """執行單一模組完整四階段測試流程，回傳 `(report, run_id, passed_worker_uris, failed_worker_uris)`。"""
     t0 = time.monotonic()
@@ -503,6 +507,9 @@ def _run_single_module_tests(
             run_check=not req.no_check,
             sibling_modules=sibling_modules,
             check_config=check_cfg,
+            py_audit_cache=py_audit_cache,
+            py_stat_memo=py_stat_memo,
+            lazy_disk_cache=lazy_disk_cache,
         )
         archive_uri = built.archive_uri
     run_root_uri = f"{SANDBOX_BASE_URI}/{run_id}"
@@ -873,7 +880,13 @@ def _execute_module_stages(
         )
 
 
-def run_tests(ctx: TaskContext, req: TestModuleInput) -> TestModuleOutput:
+def run_tests(
+    ctx: TaskContext,
+    req: TestModuleInput,
+    *,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+) -> TestModuleOutput:
     """入 TaskContext 與 TestModuleInput -> 執行單一或全量模組測試 -> 回 TestModuleOutput。"""
     clean_name = req.name.strip() if isinstance(req.name, str) else ""
     if bool(clean_name) == bool(req.all):
@@ -921,28 +934,40 @@ def run_tests(ctx: TaskContext, req: TestModuleInput) -> TestModuleOutput:
         targets = (mid.value,)
 
     raw_results: list[tuple[ModuleTestReport, str, list[str], list[str]]] = []
-    for mod_id in targets:
-        try:
-            raw_results.append(
-                _run_single_module_tests(
-                    ctx,
-                    mod_id,
-                    req,
-                    worker_hp=worker_hp,
-                    dev_root_hp=dev_root_hp,
-                    sibling_modules=sibling_set,
-                    check_cfg=check_cfg,
-                    selected_tracks=selected_tracks,
-                    eff_jobs=eff_jobs,
-                    eff_timeout_sec=eff_timeout_sec,
+    shared_lazy_disk = (
+        _LazyPyAuditDiskCache()
+        if (not req.no_build and not req.no_check and py_audit_cache is not None)
+        else None
+    )
+    try:
+        for mod_id in targets:
+            try:
+                raw_results.append(
+                    _run_single_module_tests(
+                        ctx,
+                        mod_id,
+                        req,
+                        worker_hp=worker_hp,
+                        dev_root_hp=dev_root_hp,
+                        sibling_modules=sibling_set,
+                        check_cfg=check_cfg,
+                        selected_tracks=selected_tracks,
+                        eff_jobs=eff_jobs,
+                        eff_timeout_sec=eff_timeout_sec,
+                        py_audit_cache=py_audit_cache,
+                        py_stat_memo=py_stat_memo,
+                        lazy_disk_cache=shared_lazy_disk,
+                    )
                 )
-            )
-        except YscbError as exc:
-            if not req.all:
-                raise
-            raw_results.append(
-                (ModuleTestReport(module_id=mod_id, ok=False, errors=1, error=exc.detail.message), "", [], [])
-            )
+            except YscbError as exc:
+                if not req.all:
+                    raise
+                raw_results.append(
+                    (ModuleTestReport(module_id=mod_id, ok=False, errors=1, error=exc.detail.message), "", [], [])
+                )
+    finally:
+        if shared_lazy_disk is not None:
+            shared_lazy_disk.flush(ctx)
 
     all_passed = bool(raw_results) and all(item[0].ok for item in raw_results)
     flush_history = req.all and all_passed and (not req.list_only) and (not req.keep_sandbox)

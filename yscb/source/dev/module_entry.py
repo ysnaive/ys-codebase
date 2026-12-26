@@ -134,7 +134,12 @@ class TestGroup(TaskGroup["DevModule"]):
         """執行單一或全量源碼模組之隔離沙盒測試與 Auto-Contract 2.0 驗證。"""
         from .dev.tester import run_tests
 
-        return run_tests(ctx, req)
+        return run_tests(
+            ctx,
+            req,
+            py_audit_cache=self.module._py_audit_cache,
+            py_stat_memo=self.module._py_stat_memo,
+        )
 
 
 class ChangeGroup(TaskGroup["DevModule"]):
