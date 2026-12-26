@@ -72,6 +72,7 @@ from .store import (
     AstStore,
     build_space_filter_clause,
     decode_detail_json,
+    expand_union_target_spaces,
     iter_chunks,
     space_key_matches_targets,
 )
@@ -146,7 +147,11 @@ def _ensure_snapshot_ready_impl(
     force_sync: bool,
 ) -> tuple[tuple[str, ...], bool, int]:
     """Internal implementation of lock-free tri-state snapshot catch-up."""
-    target_spaces = normalize_space_ids(req_spaces, fallback=registry.spaces or cfg.default_spaces)
+    configured_spaces = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
+    target_spaces = expand_union_target_spaces(
+        normalize_space_ids(req_spaces, fallback=configured_spaces),
+        configured_spaces,
+    )
     if not target_spaces:
         return ((), False, 0)
 
@@ -194,7 +199,6 @@ def _ensure_snapshot_ready_impl(
 
     pending_dirty = sum(dirty_counts.values())
     if config_drifted:
-        configured_spaces = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
         total_configured_files = 0
         for sp_id in configured_spaces:
             if sp_id in space_files:
@@ -268,6 +272,11 @@ def _resolve_file_filters(
         ph = ",".join("?" for _ in chunk)
         for r in reader.query_all(f"SELECT file_path FROM files WHERE file_path IN ({ph})", chunk):
             exact_hits.add(str(r[0]))
+    fallback_tokens = [tok for tok in norm_files if tok not in exact_hits]
+    all_fps: Optional[list[tuple[str, str]]] = None
+    if len(fallback_tokens) > 1:
+        all_rows = reader.query_all("SELECT file_path FROM files ORDER BY file_path")
+        all_fps = [(str(r[0]), str(r[0]).lower()) for r in all_rows]
     resolved: list[str] = []
     seen: set[str] = set()
     unmatched: list[str] = []
@@ -276,6 +285,17 @@ def _resolve_file_filters(
             if tok not in seen:
                 seen.add(tok)
                 resolved.append(tok)
+            continue
+        if all_fps is not None:
+            tok_low = tok.lower()
+            matched_fps = [fp for fp, fp_low in all_fps if tok_low in fp_low]
+            if matched_fps:
+                for fp in matched_fps:
+                    if fp not in seen:
+                        seen.add(fp)
+                        resolved.append(fp)
+            else:
+                unmatched.append(tok)
             continue
         pat = f"%{_escape_sql_like(tok.lower())}%"
         sub_rows = reader.query_all(

@@ -417,15 +417,16 @@ def _apply_ordinal_and_params(
 ) -> list[tuple[SymbolNode, str, Optional[str]]]:
     items = list(cands)
     if parsed.param_types is not None and items:
-        strict: list[tuple[SymbolNode, str, Optional[str]]] = []
-        loose: list[tuple[SymbolNode, str, Optional[str]]] = []
-        for c in items:
-            arg_ok, type_ok = _matches_param_types(c[0], parsed.param_types)
-            if type_ok:
-                strict.append(c)
-            elif arg_ok:
-                loose.append(c)
-        items = strict if strict else loose
+        if not all(c[0].id == parsed.raw and not isinstance(c[0].detail, CallableDetail) for c in items):
+            strict: list[tuple[SymbolNode, str, Optional[str]]] = []
+            loose: list[tuple[SymbolNode, str, Optional[str]]] = []
+            for c in items:
+                arg_ok, type_ok = _matches_param_types(c[0], parsed.param_types)
+                if type_ok:
+                    strict.append(c)
+                elif arg_ok:
+                    loose.append(c)
+            items = strict if strict else loose
     if parsed.ordinal is not None and items:
         explicit = [c for c in items if c[0].id.endswith(f"#{parsed.ordinal}")]
         if explicit:

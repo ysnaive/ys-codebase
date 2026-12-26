@@ -67,7 +67,7 @@ from .ast_engine.parsers.custom_parsers import (
     parse_spice_items,
     refine_markdown_items,
 )
-from .ast_engine.store import AST_SCHEMA_MIGRATIONS, DB_FILENAME, AstStore
+from .ast_engine.store import AST_SCHEMA_MIGRATIONS, DB_FILENAME, AstStore, expand_union_target_spaces
 from .ast_engine.sync_engine import collect_status_stats, compute_ast_config_hash, sync_index
 
 
@@ -300,7 +300,11 @@ class AstModule(Module):
         cfg = ctx.load_config(AstConfig)
         reg = self._get_registry(ctx)
         store = self._require_store()
-        target_spaces = normalize_space_ids(req.spaces, fallback=reg.spaces or cfg.default_spaces)
+        configured_spaces = normalize_space_ids((), fallback=reg.spaces or cfg.default_spaces)
+        target_spaces = expand_union_target_spaces(
+            normalize_space_ids(req.spaces, fallback=configured_spaces),
+            configured_spaces,
+        )
         with prof_scope(ctx, "Ast/ProbeGrammars"):
             avail, missing = reg.probe_grammars()
         with prof_scope(ctx, "Ast/StatusDirtyProbe"):
@@ -592,7 +596,11 @@ class AstModule(Module):
             if sp in tracked_set:
                 if sp not in relevant_list:
                     relevant_list.append(sp)
-            elif "/" in sp and not sp.startswith("/"):
+            elif sp.startswith("/"):
+                for t in tracked:
+                    if t.endswith(sp) and t not in relevant_list:
+                        relevant_list.append(t)
+            elif "/" in sp:
                 union_sp = f"/{sp.split('/', 1)[1]}"
                 if union_sp in tracked_set and union_sp not in relevant_list:
                     relevant_list.append(union_sp)

@@ -168,6 +168,24 @@ def _build_signature_line(def_node: object, body_node: object, source_bytes: byt
     return joined[:260] if joined else fallback_name
 
 
+def _comment_prefix_class(text: str) -> str:
+    stripped = text.lstrip()
+    if stripped.startswith("/*"):
+        return ""
+    if stripped.startswith("///"):
+        return "///"
+    if stripped.startswith("//"):
+        return "//"
+    if stripped.startswith("#"):
+        return "#"
+    return ""
+
+
+def _is_standalone_line_start(start_byte: int, source_bytes: bytes) -> bool:
+    line_start = source_bytes.rfind(b"\n", 0, start_byte) + 1
+    return not source_bytes[line_start:start_byte].strip()
+
+
 def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple[str, Optional[Span]]:
     ts = _get_ts()
     if not isinstance(def_node, ts.Node):
@@ -185,7 +203,25 @@ def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple
         return ("", None)
     if anchor.start_point[0] - prev.end_point[0] > 1:
         return ("", None)
-    return (clean_doc_summary(_node_text(prev, source_bytes)), _node_span(prev, source_bytes))
+    first = prev
+    prefix_cls = _comment_prefix_class(_node_text(prev, source_bytes))
+    if prefix_cls and _is_standalone_line_start(prev.start_byte, source_bytes):
+        while True:
+            cand = first.prev_named_sibling
+            if cand is None or "comment" not in cand.type:
+                break
+            if first.start_point[0] - cand.end_point[0] > 1:
+                break
+            if not _is_standalone_line_start(cand.start_byte, source_bytes):
+                break
+            if _comment_prefix_class(_node_text(cand, source_bytes)) != prefix_cls:
+                break
+            first = cand
+    if first is prev:
+        return (clean_doc_summary(_node_text(prev, source_bytes)), _node_span(prev, source_bytes))
+    raw_block = source_bytes[first.start_byte : prev.end_byte].decode("utf-8", errors="replace")
+    block_span = make_span_from_points(first.start_byte, prev.end_byte, first.start_point, prev.end_point, source_bytes)
+    return (clean_doc_summary(raw_block), block_span)
 
 
 def _extract_module_doc(root_node: object, source_bytes: bytes) -> str:
@@ -443,7 +479,6 @@ class TreeSitterDriver:
     def __init__(self, registry: GrammarRegistry, query_loader: Callable[[str], str]) -> None:
         self._registry = registry
         self._query_loader = query_loader
-        self._combined_query_cache: dict[tuple[str, str], Optional[tuple[object, int, int, int]]] = {}
 
     def _get_combined_query_bundle(
         self,
@@ -452,24 +487,7 @@ class TreeSitterDriver:
         q_src: str,
         span_spec: tuple[tuple[str, ...], int, int],
     ) -> Optional[tuple[object, int, int, int]]:
-        key = (grammar_ref, q_src)
-        if key in self._combined_query_cache:
-            return self._combined_query_cache[key]
-        ts = _get_ts()
-        base_q = self._registry.get_compiled_query(grammar_ref, q_src)
-        patterns, n_ign, n_str = span_spec
-        if not isinstance(base_q, ts.Query) or not isinstance(ts_lang, ts.Language):
-            return self._combined_query_cache.setdefault(key, None)
-        base_pat_cnt = base_q.pattern_count
-        combined_src = f"{q_src}\n" + "\n".join(patterns)
-        try:
-            comb_q = ts.Query(ts_lang, combined_src)
-        except Exception:
-            comb_q = None
-        if comb_q is None or comb_q.pattern_count != base_pat_cnt + len(patterns):
-            return self._combined_query_cache.setdefault(key, None)
-        bundle = (comb_q, base_pat_cnt, base_pat_cnt + n_ign, base_pat_cnt + n_ign + n_str)
-        return self._combined_query_cache.setdefault(key, bundle)
+        return self._registry.get_combined_query_bundle(grammar_ref, ts_lang, q_src, span_spec)
 
     def _primary_grammar_ref(self, lang: RegisteredLanguage, file_path: str) -> str:
         ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()

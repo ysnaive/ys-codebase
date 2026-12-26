@@ -8,6 +8,7 @@ import json
 from pathlib import PurePosixPath
 import time
 from typing import Final, Optional
+from urllib.parse import unquote
 
 from core.surface.sdk import ModuleDatabase, SchemaMigration, ScopedVfs
 from core.surface.sdk.advanced import SnapshotReader, WriteTransaction
@@ -1399,9 +1400,20 @@ class AstStore:
                         raw_ref = p_part.lstrip("/")
                         ref_files.add(norm_ref)
                         ref_files.add(raw_ref)
-                        if anchor and not anchor.lstrip("L").split("-", 1)[0].isdigit():
+                        is_sym_anchor = bool(anchor and not anchor.lstrip("L").split("-", 1)[0].isdigit())
+                        if is_sym_anchor:
                             ref_anchor_targets.add(norm_ref)
                             ref_anchor_targets.add(raw_ref)
+                        if "%" in p_part:
+                            dec_p = unquote(p_part)
+                            if dec_p != p_part:
+                                dec_norm = normalize_rel_ref_path(fp, dec_p)
+                                dec_raw = dec_p.lstrip("/")
+                                ref_files.add(dec_norm)
+                                ref_files.add(dec_raw)
+                                if is_sym_anchor:
+                                    ref_anchor_targets.add(dec_norm)
+                                    ref_anchor_targets.add(dec_raw)
                 norm = cl.replace("::", ".")
                 parts = [p.strip() for p in norm.split(".") if p.strip()]
                 if parts:

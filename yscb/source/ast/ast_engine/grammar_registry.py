@@ -28,6 +28,7 @@ class _ThreadParserStore(threading.local):
 
 _THREAD_PARSERS = _ThreadParserStore()
 _GLOBAL_QUERY_CACHE: dict[tuple[str, str], object] = {}
+_COMBINED_CACHE_MISSING: object = object()
 _TS_CACHE: list[ModuleType] = []
 
 
@@ -113,6 +114,10 @@ class GrammarRegistry:
         self._by_ext: dict[str, list[RegisteredLanguage]] = {}
         self._ts_lang_cache: dict[str, object] = {}
         self._ts_query_cache: dict[tuple[str, str], object] = {}
+        self._combined_query_cache: dict[
+            tuple[str, str, tuple[str, ...]],
+            Optional[tuple[object, int, int, int]],
+        ] = {}
         self._thread_parsers = _ThreadParserStore()
         self._probe_cache: Optional[tuple[tuple[str, ...], tuple[str, ...]]] = None
 
@@ -278,6 +283,37 @@ class GrammarRegistry:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
         compiled = ts.Query(ts_lang, query_src)
         return self._ts_query_cache.setdefault(key, compiled)
+
+    def get_combined_query_bundle(
+        self,
+        grammar_ref: str,
+        ts_lang: object,
+        query_src: str,
+        span_spec: tuple[tuple[str, ...], int, int],
+    ) -> Optional[tuple[object, int, int, int]]:
+        """Compile and persist a combined base+span Tree-sitter query bundle across L0 calls."""
+        ref = grammar_ref.strip()
+        patterns, n_ign, n_str = span_spec
+        key = (ref, _hash_query_source(query_src), patterns)
+        cached = self._combined_query_cache.get(key, _COMBINED_CACHE_MISSING)
+        if cached is None:
+            return None
+        if isinstance(cached, tuple):
+            return cached
+        ts = _get_ts()
+        base_q = self.get_compiled_query(ref, query_src)
+        if not isinstance(base_q, ts.Query) or not isinstance(ts_lang, ts.Language):
+            return self._combined_query_cache.setdefault(key, None)
+        base_pat_cnt = base_q.pattern_count
+        combined_src = f"{query_src}\n" + "\n".join(patterns)
+        try:
+            comb_q = ts.Query(ts_lang, combined_src)
+        except Exception:
+            comb_q = None
+        if comb_q is None or comb_q.pattern_count != base_pat_cnt + len(patterns):
+            return self._combined_query_cache.setdefault(key, None)
+        bundle = (comb_q, base_pat_cnt, base_pat_cnt + n_ign, base_pat_cnt + n_ign + n_str)
+        return self._combined_query_cache.setdefault(key, bundle)
 
     def query_cache_size(self) -> int:
         """Return the number of compiled Tree-sitter queries currently cached in this registry."""

@@ -38,7 +38,8 @@ _CPP_INCLUDE_RE = re.compile(r'#include\s*[<"]([^>"]+)[>"]')
 _USING_ALIAS_RE = re.compile(r"using\s+([A-Za-z0-9_]+)\s*=\s*([A-Za-z0-9_.:]+)")
 _USING_NS_RE = re.compile(r"using\s+(?:namespace\s+|static\s+)?([A-Za-z0-9_.:]+)")
 _JS_FROM_RE = re.compile(r"""from\s+['"]([^'"]+)['"]""")
-_JS_SPEC_RE = re.compile(r"([A-Za-z0-9_$*]+)(?:\s+as\s+([A-Za-z0-9_$]+))?")
+_JS_SPEC_RE = re.compile(r"^(?:type\s+(?!as\s+[A-Za-z0-9_$]+\s*$))?([A-Za-z0-9_$*]+)(?:\s+as\s+([A-Za-z0-9_$]+))?$")
+_JS_DEFAULT_MIXED_RE = re.compile(r"^import\s+(?:type\s+(?=[A-Za-z0-9_$]+\s*,))?([A-Za-z0-9_$]+)\s*,")
 _CJS_REQ_RE = re.compile(r"""require\s*\(\s*['"]([^'"]+)['"]\s*\)""")
 _WRAPPER_ANCESTORS: frozenset[str] = frozenset(
     {"decorated_definition", "lexical_declaration", "variable_declaration", "export_statement"}
@@ -354,8 +355,7 @@ def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[
         m_ns = _USING_NS_RE.search(text)
         if m_ns is not None:
             ns = m_ns.group(1).strip()
-            alias = ns.split("::")[-1].split(".")[-1]
-            out.append(ImportSpec(alias, ns, span, flags=("wildcard",)))
+            out.append(ImportSpec(f"*:{ns}", ns, span, flags=("wildcard",)))
         return out
 
     m_from = _JS_FROM_RE.search(text)
@@ -364,10 +364,16 @@ def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[
         is_reexport = ntype == "export_statement" or text.startswith("export ")
         rel_lvl = 1 if mod_spec.startswith("./") else (2 if mod_spec.startswith("../") else 0)
         base_flags: tuple[str, ...] = ("reexport",) if is_reexport else ()
+        if not is_reexport and ("{" in text or "*" in text):
+            m_mix_def = _JS_DEFAULT_MIXED_RE.match(text)
+            if m_mix_def is not None:
+                out.append(
+                    ImportSpec(m_mix_def.group(1), f"{mod_spec}:default", span, relative_level=rel_lvl, flags=base_flags)
+                )
         if "{" in text and "}" in text:
             inner = text[text.find("{") + 1 : text.find("}")]
             for part in inner.split(","):
-                m_sp = _JS_SPEC_RE.search(part.strip())
+                m_sp = _JS_SPEC_RE.match(part.strip())
                 if m_sp is not None:
                     orig = m_sp.group(1)
                     alias = m_sp.group(2) or orig

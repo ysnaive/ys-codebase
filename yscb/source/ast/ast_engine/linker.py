@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Optional
+from urllib.parse import unquote
 
 from core.surface.sdk import CancellationToken
 from core.surface.sdk.advanced import Profiler
@@ -463,7 +464,7 @@ def _pass2_imports(
             t_expr = imp.target_expr.strip()
             sym_part: Optional[str] = None
             mod_part = t_expr
-            if ":" in t_expr and not t_expr.startswith(":"):
+            if ":" in t_expr and "::" not in t_expr and not t_expr.startswith(":"):
                 mod_part, sym_part = t_expr.split(":", 1)
             elif is_wild and mod_part.endswith(".*"):
                 mod_part = mod_part[:-1]
@@ -888,6 +889,12 @@ def _resolve_single_edge(
                 cand_f = _resolve_module_file(
                     file_rec.file_path, path_part, 1, idx, (), (), resolve_cache=ref_resolve_cache
                 )
+                if cand_f is None and "%" in path_part:
+                    dec_path = unquote(path_part)
+                    if dec_path != path_part:
+                        cand_f = _resolve_module_file(
+                            file_rec.file_path, dec_path, 1, idx, (), (), resolve_cache=ref_resolve_cache
+                        )
                 if cand_f is not None:
                     if anchor and not anchor.lstrip("L").split("-", 1)[0].isdigit():
                         by_f = idx.syms_by_file_fqn.get((cand_f, anchor)) or idx.syms_by_file_name.get((cand_f, anchor))
@@ -1151,7 +1158,11 @@ def run_full_4pass_link(
 
 
 def _binding_alias_for_import(t_expr: str, local_alias: str, is_wild: bool) -> str:
-    mod_part = t_expr.split(":", 1)[0] if (":" in t_expr and not t_expr.startswith(":")) else t_expr
+    mod_part = (
+        t_expr.split(":", 1)[0]
+        if (":" in t_expr and "::" not in t_expr and not t_expr.startswith(":"))
+        else t_expr
+    )
     if is_wild and mod_part.endswith(".*"):
         mod_part = mod_part[:-1]
     if is_wild and (not local_alias or local_alias == "*"):

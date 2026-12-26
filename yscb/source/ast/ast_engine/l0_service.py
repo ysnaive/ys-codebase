@@ -531,10 +531,11 @@ class L0Service:
                 parsed = self.parse_files(
                     ctx,
                     ParseFilesInput(
-                        items=(FileParseItem(target=norm_path, inline_content=source_bytes.decode("utf-8", errors="replace")),),
+                        items=(FileParseItem(target=norm_path),),
                         include_parts=True,
                     ),
                     cfg,
+                    raw_bytes_by_target={norm_path: source_bytes},
                 )
                 if parsed.graphs:
                     cached_graph = (parsed.graphs[0], "")

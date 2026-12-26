@@ -230,6 +230,33 @@ def find_symbols_in_graph(graph: FileSymbolGraph, sel: ParsedSelector) -> list[S
         elif node.name == qname or node.fqn.endswith(f".{qname}") or node.fqn.endswith(f"::{qname}"):
             suffix.append(node)
     candidates = exact if exact else suffix
+    if not candidates and sel.param_types is not None and sel.kind_filter != "callable":
+        raw_qname = sel.raw.strip()
+        if sel.kind_filter is not None and " " in raw_qname:
+            raw_qname = raw_qname.split(None, 1)[1].strip()
+        if sel.ordinal is not None:
+            hash_pos = raw_qname.rfind("#")
+            if hash_pos > 0:
+                raw_qname = raw_qname[:hash_pos].strip()
+        if sel.file_prefix is not None and "::" in raw_qname:
+            raw_qname = raw_qname.split("::", 1)[1].strip()
+        if raw_qname:
+            fb_exact: list[SymbolNode] = []
+            fb_suffix: list[SymbolNode] = []
+            for node in all_nodes:
+                if node.kind in _METHOD_KINDS:
+                    continue
+                if sel.kind_filter is not None and node.kind != sel.kind_filter:
+                    continue
+                if node.fqn == raw_qname:
+                    fb_exact.append(node)
+                elif (
+                    node.name == raw_qname
+                    or node.fqn.endswith(f".{raw_qname}")
+                    or node.fqn.endswith(f"::{raw_qname}")
+                ):
+                    fb_suffix.append(node)
+            candidates = fb_exact if fb_exact else fb_suffix
     if sel.ordinal is not None:
         idx = sel.ordinal - 1
         return [candidates[idx]] if 0 <= idx < len(candidates) else []
@@ -347,11 +374,12 @@ def _build_skeleton(source_bytes: bytes, node: SymbolNode) -> tuple[str, Span, t
                 for k in range(ln, min(anchor_ln, c_end) + 1):
                     out_lines.append(all_lines[k - 1])
                     out_nums.append(k)
-                doc_line = all_lines[min(anchor_ln, c_end) - 1]
-                indent = doc_line[: len(doc_line) - len(doc_line.lstrip())]
-                ellipsis_ln = min(anchor_ln + 1, c_end)
-                out_lines.append(f"{indent}...")
-                out_nums.append(ellipsis_ln)
+                if anchor_ln < c_end:
+                    doc_line = all_lines[min(anchor_ln, c_end) - 1]
+                    indent = doc_line[: len(doc_line) - len(doc_line.lstrip())]
+                    ellipsis_ln = min(anchor_ln + 1, c_end)
+                    out_lines.append(f"{indent}...")
+                    out_nums.append(ellipsis_ln)
             else:
                 end_hdr = min(anchor_ln if anchor_ln is not None else ln, c_end)
                 for k in range(ln, end_hdr):
