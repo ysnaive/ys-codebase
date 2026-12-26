@@ -108,28 +108,16 @@ export async function saveConfigField(opts: {
       await opts.headless.run(["--json", "daemon", "start"], false);
       await opts.rpc.waitForOnline(opts.wakeTimeoutMs ?? 10000);
     }
-    const reply = await opts.rpc.callTask(
-      "core.config.set",
-      {
-        module: opts.modId,
-        key: opts.key,
-        value: JSON.stringify(opts.typedValue),
-        local: true,
-      },
-      { priority: "foreground", allowConditional: true },
-    );
-    extractRpcRawValue(reply);
-    return { transport: "rpc" };
   }
 
-  if (opts.rpc.getState() === "ONLINE") {
+  if (opts.isSecret || opts.rpc.getState() === "ONLINE") {
     const reply = await opts.rpc.callTask(
       "core.config.set",
       {
         module: opts.modId,
         key: opts.key,
         value: JSON.stringify(opts.typedValue),
-        local: opts.local,
+        local: opts.isSecret || opts.local,
       },
       { priority: "foreground", allowConditional: true },
     );
@@ -278,12 +266,26 @@ tabProject.addEventListener("click", () => { activeScope = "project"; render(); 
 tabLocal.addEventListener("click", () => { activeScope = "local"; render(); });
 searchBox.addEventListener("input", () => { filterText = (searchBox.value || "").trim().toLowerCase(); render(); });
 
+function resolveSchema(sc, rootSchema, depth) {
+  let cur = sc;
+  let hops = depth || 0;
+  const defs = (rootSchema && (rootSchema.$defs || rootSchema.definitions)) || {};
+  while (cur && typeof cur.$ref === "string" && hops < 8) {
+    const m = /^#\/(?:\$defs|definitions)\/(.+)$/.exec(cur.$ref);
+    if (!m || !Object.prototype.hasOwnProperty.call(defs, m[1])) break;
+    cur = Object.assign({}, defs[m[1]], cur, { $ref: undefined });
+    hops += 1;
+  }
+  return cur || {};
+}
 function inferType(sc, val) {
   if (sc && typeof sc.type === "string") return sc.type;
-  if (Array.isArray(val)) return "array";
-  if (typeof val === "boolean") return "boolean";
-  if (typeof val === "number") return Number.isInteger(val) ? "integer" : "number";
-  if (val && typeof val === "object") return "object";
+  if (sc && sc.properties && typeof sc.properties === "object") return "object";
+  const sample = val !== undefined ? val : (sc ? sc.default : undefined);
+  if (Array.isArray(sample)) return "array";
+  if (typeof sample === "boolean") return "boolean";
+  if (typeof sample === "number") return Number.isInteger(sample) ? "integer" : "number";
+  if (sample && typeof sample === "object") return "object";
   return "string";
 }
 function isStringArray(sc, val) {
@@ -314,7 +316,7 @@ function render() {
   let rendered = 0;
 
   for (const key of keys) {
-    const sc = schemaProps[key] || {};
+    const sc = resolveSchema(schemaProps[key] || {}, data.schema, 0);
     const isSecret = sc.writeOnly === true || sc["x-yscb-secret"] === true;
     const desc = typeof sc.description === "string" ? sc.description : "";
     if (filterText && !key.toLowerCase().includes(filterText) && !desc.toLowerCase().includes(filterText)) continue;
@@ -322,7 +324,11 @@ function render() {
 
     const hasProj = Object.prototype.hasOwnProperty.call(projLayer, key);
     const hasLocal = Object.prototype.hasOwnProperty.call(localLayer, key) || (isSecret && secrets.has(key));
-    const currentVal = activeScope === "local" && Object.prototype.hasOwnProperty.call(localLayer, key) ? localLayer[key] : (hasProj && activeScope === "project" ? projLayer[key] : eff[key]);
+    const hasEff = Object.prototype.hasOwnProperty.call(eff, key);
+    const rawVal = activeScope === "local" && Object.prototype.hasOwnProperty.call(localLayer, key)
+      ? localLayer[key]
+      : (hasProj && activeScope === "project" ? projLayer[key] : (hasEff ? eff[key] : undefined));
+    const currentVal = rawVal !== undefined ? rawVal : sc.default;
     const scType = inferType(sc, currentVal);
 
     const row = document.createElement("div");
@@ -416,13 +422,22 @@ function render() {
       if (currentVal !== undefined && currentVal !== null) inp.value = String(currentVal);
       inp.addEventListener("input", () => markDirty(true));
       ctrl.appendChild(inp);
-      getValue = () => (scType === "integer" || scType === "number") ? Number(inp.value) : inp.value;
+      getValue = () => {
+        if (scType === "integer" || scType === "number") {
+          const raw = inp.value.trim();
+          if (raw === "") throw new Error("Value cannot be empty");
+          const num = Number(raw);
+          if (!Number.isFinite(num)) throw new Error("Invalid number");
+          if (scType === "integer" && !Number.isInteger(num)) throw new Error("Must be an integer");
+          return num;
+        }
+        return inp.value;
+      };
     }
 
     saveBtn.addEventListener("click", () => {
       let val;
-      try { val = getValue(); } catch (e) { setStatus("Invalid JSON for " + key + ": " + e.message, true); return; }
-      if ((scType === "integer" || scType === "number") && !Number.isFinite(val)) { setStatus("Invalid number for " + key, true); return; }
+      try { val = getValue(); } catch (e) { setStatus("Invalid value for " + key + ": " + e.message, true); return; }
       setStatus("Saving " + key + "...");
       vscode.postMessage({ type: "save", key, value: val, local: isSecret || activeScope === "local", isSecret });
     });

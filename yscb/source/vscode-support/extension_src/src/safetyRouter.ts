@@ -164,7 +164,7 @@ function resolveExistingAncestorRealpath(
 export function resolveSandboxedUri(
   uriStr: string,
   ctx: SandboxContext,
-  allowNonExistent = false,
+  _allowNonExistent = false,
 ): ResolvedSandboxPath {
   const plat = ctx.platform ?? process.platform;
   const pathMod = getPathPlatform(plat);
@@ -228,7 +228,9 @@ export function resolveSandboxedUri(
         }
         curPath = resolvedLink;
       } else {
-        curPath = fs.realpathSync.native(nextCandidate);
+        // Strictly restrict skipping per-segment realpathSync.native to Linux (case-sensitive, no 8.3 short names)
+        // macOS APFS (case-insensitive) and Windows (8.3 short names) require realpathSync.native for denylist safety
+        curPath = plat === "linux" ? nextCandidate : fs.realpathSync.native(nextCandidate);
       }
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -264,9 +266,6 @@ export function resolveSandboxedUri(
     isSecretDenylisted(curPath, ctx)
   ) {
     throw new Error(`ACCESS_DENIED: target '${uriStr}' violates workspace boundary or secret denylist.`);
-  }
-  if (!exists && !allowNonExistent) {
-    return { realPath: curPath, exists: false, relPath };
   }
   return { realPath: curPath, exists, relPath };
 }

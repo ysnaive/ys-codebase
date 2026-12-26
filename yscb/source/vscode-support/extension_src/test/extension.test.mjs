@@ -789,3 +789,113 @@ test("YSCB Console tokenizer, EOF-seeded PerfLogTailer with UTF-8 split & rotati
   assert.equal(tracker.isSelfPid(5555, 10000), true);
   assert.equal(tracker.isSelfPid(5555, 40000), false);
 });
+
+test("PerfLogCache fingerprint caching, RPC frame.meta error & dispose cleanup, and Config Webview $ref/number guards", async () => {
+  // 1. PerfLogCache returns cached records when file mtime/size unchanged and refreshes on change
+  const tmp = mkTmpDir("yscb-perf-cache-");
+  try {
+    const pDir = path.join(tmp, ".cache", "logs", "perf");
+    fs.mkdirSync(pDir, { recursive: true });
+    const f1 = path.join(pDir, "perf_01.jsonl");
+    fs.writeFileSync(f1, JSON.stringify({ trace_id: "t1", task_id: "core.status", duration_ms: 5.0 }) + "\n");
+    const cache = new offline.PerfLogCache(tmp);
+    const r1 = cache.scan();
+    const r2 = cache.scan();
+    assert.equal(r1.latestPerfLogUri, "cache://logs/perf/perf_01.jsonl");
+    assert.equal(r1.entries.length, 1);
+    assert.strictEqual(r1.entries[0], r2.entries[0]);
+    fs.appendFileSync(f1, JSON.stringify({ trace_id: "t2", task_id: "ast.status", duration_ms: 9.5 }) + "\n");
+    const r3 = cache.scan();
+    assert.equal(r3.entries.length, 2);
+    assert.equal(r3.entries[1].task_id, "ast.status");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 2. RpcConnectionFsm preserves frame.meta error on channel-rejected call_result and cleans onlineWaiters on dispose()
+  const epTmp = mkTmpDir("yscb-rpc-meta-");
+  const realRoot = fs.realpathSync.native(epTmp);
+  const epPath = path.join(realRoot, "daemon.json");
+  let server;
+  let fsm;
+  try {
+    server = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      sock.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.length < 4 + len) break;
+          const frame = JSON.parse(buf.subarray(4, 4 + len).toString("utf8"));
+          buf = buf.subarray(4 + len);
+          if (frame.kind === "hello") {
+            sock.write(
+              rpcMod.encodeRpcFrame({
+                kind: "hello_ack",
+                stream_id: 0,
+                payload: { ok: true, protocol: 2, boot_id: "boot-meta" },
+              }),
+            );
+          } else if (frame.kind === "call_start") {
+            sock.write(
+              rpcMod.encodeRpcFrame({
+                kind: "call_result",
+                stream_id: frame.stream_id,
+                payload: {},
+                meta: {
+                  rejected_before_accept: true,
+                  error_code: "DAEMON_BUSY",
+                  error_message: "Server is draining.",
+                },
+              }),
+            );
+          }
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    fs.writeFileSync(
+      epPath,
+      JSON.stringify({
+        pid: process.pid,
+        host: "127.0.0.1",
+        port,
+        boot_id: "boot-meta",
+        auth_token: "tok",
+        workspace_root: realRoot,
+      }),
+    );
+    fsm = new rpcMod.RpcConnectionFsm(epPath, realRoot, realRoot);
+    await fsm.waitForOnline(3000);
+    const reply = await fsm.callTask("core.status", {});
+    assert.throws(() => rpcMod.extractRpcRawValue(reply), /\[DAEMON_BUSY\] Server is draining\./);
+    fsm.dispose();
+    await assert.rejects(() => fsm.waitForOnline(500), /EXTENSION_DISPOSED/);
+
+    // Pending waiter rejects immediately on dispose() instead of hanging until timeout
+    const idleFsm = new rpcMod.RpcConnectionFsm(path.join(realRoot, "missing.json"), realRoot, realRoot);
+    const waitP = idleFsm.waitForOnline(60000);
+    idleFsm.dispose();
+    await assert.rejects(() => waitP, /EXTENSION_DISPOSED/);
+  } finally {
+    if (fsm) fsm.dispose();
+    if (server) server.close();
+    fs.rmSync(epTmp, { recursive: true, force: true });
+  }
+
+  // 3. Config Webview HTML includes $ref resolver, default fallback, and empty numeric input validation
+  const html = cfgWeb.buildConfigWebviewHtml("n-check", "core", {
+    mode: "offline",
+    data: {
+      schema: { $defs: { Mode: { type: "string", enum: ["a", "b"] } }, properties: { mode: { $ref: "#/$defs/Mode", default: "a" } } },
+      effective: {},
+      project_layer: {},
+      local_layer: {},
+      secret_fields: [],
+    },
+  });
+  assert.equal(html.includes("function resolveSchema"), true);
+  assert.equal(html.includes("Number.isInteger"), true);
+  assert.equal(html.includes("sc ? sc.default : undefined"), true);
+});

@@ -33,11 +33,9 @@ export function readJsonlChunkSafe(
     }
     let readStart = effectiveOffset;
     let readLen = remaining;
-    let truncatedHead = false;
     if (remaining > maxBytes) {
       readStart = st.size - maxBytes;
       readLen = maxBytes;
-      truncatedHead = readStart > 0;
     }
     const buf = Buffer.allocUnsafe(readLen);
     const bytesRead = fs.readSync(fd, buf, 0, readLen, readStart);
@@ -45,7 +43,7 @@ export function readJsonlChunkSafe(
     const nextOffset = readStart + bytesRead;
 
     let decodeSlice = slice;
-    if (truncatedHead || readStart > 0) {
+    if (readStart > 0) {
       const nlIdx = slice.indexOf(0x0a);
       if (nlIdx === -1) {
         // Oversized single-line fragment exceeding window -> discard safely without UTF-8 decode
@@ -103,14 +101,19 @@ export function readOfflineJsonFile<T>(filePath: string): T | null {
   }
 }
 
-export function readOfflineSnapshotUri<T>(uriStr: string, sandboxCtx: SandboxContext): T | null {
+export function readOfflineSnapshotUri<T>(
+  uriStr: string,
+  sandboxCtx: SandboxContext,
+  onError?: (err: unknown) => void,
+): T | null {
   try {
     const resolved = resolveSandboxedUri(uriStr, sandboxCtx, false);
     if (!resolved.exists) {
       return null;
     }
     return readOfflineJsonFile<T>(resolved.realPath);
-  } catch {
+  } catch (err: unknown) {
+    onError?.(err);
     return null;
   }
 }
@@ -251,6 +254,76 @@ export function readRecentPerfLogs(realYscbRoot: string): JsonObject[] {
     return out;
   } catch {
     return [];
+  }
+}
+
+export interface CachedPerfScanResult {
+  latestPerfLogUri: string | null;
+  entries: JsonObject[];
+}
+
+/**
+ * Instance-level stateless-handle cache for .cache/logs/perf/*.jsonl.
+ * Performs a single readdirSync + lstatSync and re-reads/parses only files whose (mtimeMs, size) changed.
+ */
+export class PerfLogCache {
+  private readonly perfDir: string;
+  private readonly fileCache = new Map<string, { mtimeMs: number; size: number; entries: JsonObject[] }>();
+
+  constructor(realYscbRoot: string) {
+    this.perfDir = path.join(realYscbRoot, ".cache", "logs", "perf");
+  }
+
+  scan(): CachedPerfScanResult {
+    let rawNames: string[];
+    try {
+      rawNames = fs.readdirSync(this.perfDir).filter((f) => f.endsWith(".jsonl")).sort();
+    } catch {
+      this.fileCache.clear();
+      return { latestPerfLogUri: null, entries: [] };
+    }
+
+    let bestName: string | null = null;
+    let bestMtime = -1;
+    const regularFiles: Array<{ name: string; fullPath: string; mtimeMs: number; size: number }> = [];
+    for (const name of rawNames) {
+      const fullPath = path.join(this.perfDir, name);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        regularFiles.push({ name, fullPath, mtimeMs: st.mtimeMs, size: st.size });
+        if (st.mtimeMs > bestMtime || (st.mtimeMs === bestMtime && (bestName === null || name > bestName))) {
+          bestMtime = st.mtimeMs;
+          bestName = name;
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    const recent = regularFiles.slice(-3);
+    const keepNames = new Set(recent.map((r) => r.name));
+    for (const cachedKey of Array.from(this.fileCache.keys())) {
+      if (!keepNames.has(cachedKey)) this.fileCache.delete(cachedKey);
+    }
+
+    const out: JsonObject[] = [];
+    for (const item of recent) {
+      const hit = this.fileCache.get(item.name);
+      if (hit && hit.mtimeMs === item.mtimeMs && hit.size === item.size) {
+        for (const e of hit.entries) out.push(e);
+        continue;
+      }
+      const res = readJsonlChunkSafe(item.fullPath, 0, 65536);
+      const srcUri = `cache://logs/perf/${item.name}`;
+      const tagged = res.entries.map((entry) => ({ ...entry, _source_uri: srcUri }));
+      this.fileCache.set(item.name, { mtimeMs: item.mtimeMs, size: item.size, entries: tagged });
+      for (const e of tagged) out.push(e);
+    }
+    return {
+      latestPerfLogUri: bestName ? `cache://logs/perf/${bestName}` : null,
+      entries: out,
+    };
   }
 }
 

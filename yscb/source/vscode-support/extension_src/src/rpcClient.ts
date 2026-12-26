@@ -92,6 +92,12 @@ interface PendingCall {
   timer: NodeJS.Timeout;
 }
 
+interface OnlineWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
 export class RpcConnectionFsm {
   private state: ConnectionState = "SLEEPING";
   private connectionEpoch = 0;
@@ -100,10 +106,10 @@ export class RpcConnectionFsm {
   private currentPort: number | null = null;
   private staleBootId: string | null = null;
   private nextStreamId = 1;
-  private recvBuffer = Buffer.alloc(0);
+  private recvBuffer: Buffer = Buffer.alloc(0);
   private pendingControls = new Map<string, PendingControl>();
   private pendingCalls = new Map<number, PendingCall>();
-  private onlineWaiters: Array<() => void> = [];
+  private onlineWaiters: OnlineWaiter[] = [];
   private stateListeners: Array<(st: ConnectionState) => void> = [];
 
   constructor(
@@ -137,7 +143,8 @@ export class RpcConnectionFsm {
     if (next === "ONLINE") {
       const waiters = this.onlineWaiters.splice(0);
       for (const w of waiters) {
-        w();
+        clearTimeout(w.timer);
+        w.resolve();
       }
     }
     for (const l of this.stateListeners) {
@@ -160,6 +167,13 @@ export class RpcConnectionFsm {
       this.pendingCalls.delete(sid);
       p.reject(new Error(`${reason} (task=${p.taskId}, stream=${sid})`));
     }
+    if (this.state === "STOPPING") {
+      const waiters = this.onlineWaiters.splice(0);
+      for (const w of waiters) {
+        clearTimeout(w.timer);
+        w.reject(new Error(reason));
+      }
+    }
   }
 
   private allocateStreamId(): number {
@@ -176,9 +190,12 @@ export class RpcConnectionFsm {
     return sid;
   }
 
-  tryConnectFromDisk(): void {
+  tryConnectFromDisk(force = false): void {
     if (this.state === "STOPPING") {
       return;
+    }
+    if (force) {
+      this.staleBootId = null;
     }
     const ep = readDaemonEndpointFile(this.endpointPath, this.realYscbRoot, this.platform);
     if (!ep) {
@@ -188,7 +205,7 @@ export class RpcConnectionFsm {
       this.disconnectToSleeping("DAEMON_GONE");
       return;
     }
-    if (this.staleBootId !== null && ep.boot_id === this.staleBootId) {
+    if (!force && this.staleBootId !== null && ep.boot_id === this.staleBootId) {
       return;
     }
     if ((this.state === "ONLINE" || this.state === "CONNECTING") && this.currentBootId === ep.boot_id) {
@@ -280,7 +297,7 @@ export class RpcConnectionFsm {
       if (myEpoch !== this.connectionEpoch) {
         return;
       }
-      this.recvBuffer = Buffer.concat([this.recvBuffer, chunk]);
+      this.recvBuffer = this.recvBuffer.length === 0 ? chunk : Buffer.concat([this.recvBuffer, chunk]);
       this.drainFrames(myEpoch, ep.boot_id, hsTimer);
     });
 
@@ -344,7 +361,21 @@ export class RpcConnectionFsm {
       if (pending) {
         clearTimeout(pending.timer);
         this.pendingCalls.delete(frame.stream_id);
-        pending.resolve(frame.payload ?? {});
+        const payload: JsonObject = frame.payload && typeof frame.payload === "object" ? frame.payload : {};
+        const metaCode = typeof frame.meta?.error_code === "string" ? frame.meta.error_code : "";
+        const metaMsg = typeof frame.meta?.error_message === "string" ? frame.meta.error_message : "";
+        if (payload.ok !== true && !payload.error && (metaCode || metaMsg)) {
+          pending.resolve({
+            ...payload,
+            ok: false,
+            error: {
+              code: metaCode || "RPC_ERROR",
+              message: metaMsg || "Daemon task rejected.",
+            },
+          });
+        } else {
+          pending.resolve(payload);
+        }
       }
     }
   }
@@ -370,17 +401,20 @@ export class RpcConnectionFsm {
     if (this.state === "ONLINE") {
       return Promise.resolve();
     }
+    if (this.state === "STOPPING") {
+      return Promise.reject(new Error("EXTENSION_DISPOSED"));
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.onlineWaiters = this.onlineWaiters.filter((w) => w !== onReady);
-        reject(new Error(`Timed out waiting ${timeoutMs}ms for daemon HELLO_ACK.`));
-      }, timeoutMs);
-      const onReady = (): void => {
-        clearTimeout(timer);
-        resolve();
+      const waiter: OnlineWaiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.onlineWaiters = this.onlineWaiters.filter((w) => w !== waiter);
+          reject(new Error(`Timed out waiting ${timeoutMs}ms for daemon HELLO_ACK.`));
+        }, timeoutMs),
       };
-      this.onlineWaiters.push(onReady);
-      this.tryConnectFromDisk();
+      this.onlineWaiters.push(waiter);
+      this.tryConnectFromDisk(true);
     });
   }
 

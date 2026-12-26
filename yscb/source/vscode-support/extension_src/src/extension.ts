@@ -2,6 +2,7 @@ import * as childProcess from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import * as vscode from "vscode";
 import {
   ContributedViewRuntimeSpec,
@@ -35,9 +36,9 @@ import {
   extractJsonObjectField,
   findLatestLogUri,
   mergePerfTimings,
+  PerfLogCache,
   readOfflineJsonFile,
   readOfflineSnapshotUri,
-  readRecentPerfLogs,
 } from "./offlineStore";
 import {
   buildDaemonRuntimeNodes,
@@ -139,16 +140,25 @@ export function activate(context: vscode.ExtensionContext): void {
     return;
   }
 
-  // Non-blocking hash drift check (never blocks views)
+  // Non-blocking hash drift check against both startup-loaded hashes and manifest hashes
+  const loadedPkgSha = sha256File(path.join(extRoot, "package.json"));
+  const loadedDistSha = sha256File(path.join(extRoot, "dist", "extension.js"));
+  let lastNotifiedDriftKey = "";
   const checkHashDrift = (): void => {
     const fresh = readOfflineJsonFile<WorkspaceManifest>(wsManifestPath);
     if (!fresh) return;
     const pkgSha = sha256File(path.join(extRoot, "package.json"));
     const distSha = sha256File(path.join(extRoot, "dist", "extension.js"));
-    if (
-      (pkgSha && pkgSha !== fresh.package_json_sha256) ||
-      (distSha && distSha !== fresh.extension_bundle_sha256)
-    ) {
+    const runtimeDrifted =
+      (loadedPkgSha !== null && pkgSha !== null && pkgSha !== loadedPkgSha) ||
+      (loadedDistSha !== null && distSha !== null && distSha !== loadedDistSha);
+    const manifestDrifted =
+      (pkgSha !== null && pkgSha !== fresh.package_json_sha256) ||
+      (distSha !== null && distSha !== fresh.extension_bundle_sha256);
+    if (runtimeDrifted || manifestDrifted) {
+      const driftKey = `${pkgSha ?? ""}:${distSha ?? ""}:${fresh.package_json_sha256}:${fresh.extension_bundle_sha256}`;
+      if (driftKey === lastNotifiedDriftKey) return;
+      lastNotifiedDriftKey = driftKey;
       output.appendLine("[yscb] Extension manifest or bundle updated on disk; reload window recommended.");
       void vscode.window
         .showInformationMessage("YSCB workspace extension updated. Reload window to apply.", "Reload Window")
@@ -202,9 +212,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
   let daemonBusyAction: "starting" | "stopping" | "reloading" | null = null;
   let hiddenModules = new Set<string>(Array.isArray(wsManifest.hidden_modules) ? wsManifest.hidden_modules : []);
+  let lastPersistedHiddenModules = new Set<string>(hiddenModules);
   let hiddenSaveInFlight = 0;
   let hiddenSaveSeq = 0;
   let hiddenSaveChain: Promise<void> = Promise.resolve();
+  const perfLogCache = new PerfLogCache(realYscbRoot);
   const contribViewHandles: Array<{
     owner: string;
     viewId: string;
@@ -247,25 +259,53 @@ export function activate(context: vscode.ExtensionContext): void {
       { enableScripts: true, retainContextWhenHidden: false },
     );
     const nonce = generateCspNonce();
-    const initial = await loadModuleConfigForGui({
-      modId,
-      rpc,
-      realProjectRoot,
-      realYscbRoot,
-      headless,
-    });
+    let initial: Awaited<ReturnType<typeof loadModuleConfigForGui>>;
+    try {
+      initial = await loadModuleConfigForGui({
+        modId,
+        rpc,
+        realProjectRoot,
+        realYscbRoot,
+        headless,
+      });
+    } catch (err: unknown) {
+      panel.dispose();
+      void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    let panelLoadedColdLocal = initial.mode === "cold_local";
+    const syncHiddenIfNeeded = (
+      key: string,
+      refreshed: Awaited<ReturnType<typeof loadModuleConfigForGui>>,
+    ): void => {
+      if (modId === "vscode-support" && key === "hidden_modules" && Array.isArray(refreshed.data.effective?.hidden_modules)) {
+        hiddenModules = new Set(
+          (refreshed.data.effective.hidden_modules as unknown[]).filter((x): x is string => typeof x === "string"),
+        );
+        lastPersistedHiddenModules = new Set(hiddenModules);
+        applyHiddenModules();
+      }
+    };
+    const refreshPanelState = async (loadLocalWhenOffline: boolean): Promise<Awaited<ReturnType<typeof loadModuleConfigForGui>>> => {
+      const refreshed = await loadModuleConfigForGui({
+        modId,
+        rpc,
+        realProjectRoot,
+        realYscbRoot,
+        loadLocalWhileSleeping: (panelLoadedColdLocal || loadLocalWhenOffline) && rpc.getState() !== "ONLINE",
+        headless,
+      });
+      if (refreshed.mode === "cold_local") {
+        panelLoadedColdLocal = true;
+      }
+      return refreshed;
+    };
     panel.webview.html = buildConfigWebviewHtml(nonce, modId, initial);
     panel.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
       try {
         if (msg.type === "loadLocal") {
-          const loaded = await loadModuleConfigForGui({
-            modId,
-            rpc,
-            realProjectRoot,
-            realYscbRoot,
-            loadLocalWhileSleeping: true,
-            headless,
-          });
+          panelLoadedColdLocal = true;
+          const loaded = await refreshPanelState(true);
           await panel.webview.postMessage({ type: "state", payload: loaded });
         } else if (msg.type === "save" && typeof msg.key === "string") {
           await saveConfigField({
@@ -278,50 +318,19 @@ export function activate(context: vscode.ExtensionContext): void {
             headless,
             onStatus: (text) => void panel.webview.postMessage({ type: "status", text }),
           });
-          const refreshed = await loadModuleConfigForGui({
-            modId,
-            rpc,
-            realProjectRoot,
-            realYscbRoot,
-            loadLocalWhileSleeping: Boolean(msg.local) && rpc.getState() !== "ONLINE",
-            headless,
-          });
-          if (modId === "vscode-support" && msg.key === "hidden_modules" && Array.isArray(refreshed.data.effective?.hidden_modules)) {
-            hiddenModules = new Set(
-              (refreshed.data.effective.hidden_modules as unknown[]).filter((x): x is string => typeof x === "string"),
-            );
-            applyHiddenModules();
-          }
+          const refreshed = await refreshPanelState(Boolean(msg.local));
+          syncHiddenIfNeeded(msg.key, refreshed);
           await panel.webview.postMessage({ type: "state", payload: refreshed });
         } else if (msg.type === "clearSecret" && typeof msg.key === "string") {
           const ok = await vscode.window.showWarningMessage(`Clear local secret '${modId}.${msg.key}'?`, { modal: true }, "Clear");
           if (ok !== "Clear") return;
           await clearLocalSecretField({ modId, key: msg.key, rpc, headless });
-          const refreshed = await loadModuleConfigForGui({
-            modId,
-            rpc,
-            realProjectRoot,
-            realYscbRoot,
-            loadLocalWhileSleeping: rpc.getState() !== "ONLINE",
-            headless,
-          });
+          const refreshed = await refreshPanelState(true);
           await panel.webview.postMessage({ type: "state", payload: refreshed });
         } else if (msg.type === "unsetLocal" && typeof msg.key === "string") {
           await clearLocalSecretField({ modId, key: msg.key, rpc, headless });
-          const refreshed = await loadModuleConfigForGui({
-            modId,
-            rpc,
-            realProjectRoot,
-            realYscbRoot,
-            loadLocalWhileSleeping: rpc.getState() !== "ONLINE",
-            headless,
-          });
-          if (modId === "vscode-support" && msg.key === "hidden_modules" && Array.isArray(refreshed.data.effective?.hidden_modules)) {
-            hiddenModules = new Set(
-              (refreshed.data.effective.hidden_modules as unknown[]).filter((x): x is string => typeof x === "string"),
-            );
-            applyHiddenModules();
-          }
+          const refreshed = await refreshPanelState(true);
+          syncHiddenIfNeeded(msg.key, refreshed);
           await panel.webview.postMessage({ type: "state", payload: refreshed });
           await panel.webview.postMessage({ type: "status", text: `Reset '${msg.key}' local override.` });
         }
@@ -474,12 +483,13 @@ export function activate(context: vscode.ExtensionContext): void {
     updateDaemonStatusBar();
     if (!builtinTreeInitialized || daemonView.visible) {
       builtinTreeInitialized = true;
+      const perfScan = perfLogCache.scan();
       const logShortcuts = {
         latestDaemonLogUri: findLatestLogUri(realYscbRoot, "daemon"),
-        latestPerfLogUri: findLatestLogUri(realYscbRoot, "perf"),
+        latestPerfLogUri: perfScan.latestPerfLogUri,
       };
       const baseNodes = buildDaemonRuntimeNodes(rpc.getState(), latestSnap, logShortcuts, sandboxCtx.uriMounts);
-      const perfRows = mergePerfTimings(latestSnap?.profiler_summary, readRecentPerfLogs(realYscbRoot));
+      const perfRows = mergePerfTimings(latestSnap?.profiler_summary, perfScan.entries);
       if (perfRows.length > 0) {
         const spacesIdx = baseNodes.findIndex((n) => n.id === "daemon:spaces");
         const perfNode: ViewNode = {
@@ -503,7 +513,6 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       daemonProvider.setNodes(baseNodes);
     }
-    renderModulesTree();
   };
 
   coordinator.register("builtin:daemon", refreshBuiltins, true);
@@ -537,7 +546,9 @@ export function activate(context: vscode.ExtensionContext): void {
           output.appendLine(`[view:${vspec.view_id}] ${err instanceof Error ? err.message : String(err)}`);
         }
       } else if (vspec.offline_snapshot_uri) {
-        resp = readOfflineSnapshotUri<ViewTreeResponse>(vspec.offline_snapshot_uri, sandboxCtx);
+        resp = readOfflineSnapshotUri<ViewTreeResponse>(vspec.offline_snapshot_uri, sandboxCtx, (m) =>
+          output.appendLine(`[view:${vspec.view_id}] ${m}`),
+        );
       }
       if (!isProtectedBuiltinModule(vspec.owner) && hiddenModules.has(vspec.owner)) {
         return;
@@ -609,11 +620,14 @@ export function activate(context: vscode.ExtensionContext): void {
           if (raw && typeof raw === "object" && !Array.isArray(raw)) {
             badge = raw as unknown as StatusBarBadgeResponse;
           }
-        } catch {
+        } catch (err: unknown) {
+          output.appendLine(`[sb:${sbSpec.id}] ${err instanceof Error ? err.message : String(err)}`);
           badge = null;
         }
       } else if (sbSpec.offline_snapshot_uri) {
-        badge = readOfflineSnapshotUri<StatusBarBadgeResponse>(sbSpec.offline_snapshot_uri, sandboxCtx);
+        badge = readOfflineSnapshotUri<StatusBarBadgeResponse>(sbSpec.offline_snapshot_uri, sandboxCtx, (m) =>
+          output.appendLine(`[sb:${sbSpec.id}] ${m}`),
+        );
       }
       if (!isProtectedBuiltinModule(sbSpec.owner) && hiddenModules.has(sbSpec.owner)) {
         item.hide();
@@ -653,8 +667,21 @@ export function activate(context: vscode.ExtensionContext): void {
         col.clear();
         if (!resp || !Array.isArray(resp.items)) return;
         const grouped = new Map<string, vscode.Diagnostic[]>();
+        const resolvedPaths = new Map<string, string | null>();
         for (const it of resp.items) {
-          const resolved = resolveSandboxedUri(it.file_uri, sandboxCtx, true);
+          let realPath = resolvedPaths.get(it.file_uri);
+          if (realPath === undefined) {
+            try {
+              realPath = resolveSandboxedUri(it.file_uri, sandboxCtx, true).realPath;
+            } catch (err: unknown) {
+              output.appendLine(
+                `[diag:${dSpec.id}] Skipped invalid URI '${it.file_uri}': ${err instanceof Error ? err.message : String(err)}`,
+              );
+              realPath = null;
+            }
+            resolvedPaths.set(it.file_uri, realPath);
+          }
+          if (realPath === null) continue;
           const line = Math.max(0, (it.line ?? 1) - 1);
           const colIdx = Math.max(0, (it.column ?? 1) - 1);
           const sev =
@@ -665,9 +692,9 @@ export function activate(context: vscode.ExtensionContext): void {
                 : vscode.DiagnosticSeverity.Error;
           const diag = new vscode.Diagnostic(new vscode.Range(line, colIdx, line, colIdx + 1), it.message, sev);
           diag.code = it.code;
-          const arr = grouped.get(resolved.realPath) ?? [];
+          const arr = grouped.get(realPath) ?? [];
           arr.push(diag);
-          grouped.set(resolved.realPath, arr);
+          grouped.set(realPath, arr);
         }
         for (const [fp, list] of grouped.entries()) col.set(vscode.Uri.file(fp), list);
       } catch (err: unknown) {
@@ -716,7 +743,6 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!rawMod || isProtectedBuiltinModule(rawMod)) {
       return;
     }
-    const prevHidden = new Set(hiddenModules);
     let nextHidden: string[];
     try {
       nextHidden = computeNextHiddenModules(Array.from(hiddenModules), rawMod, hide);
@@ -724,7 +750,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
       return;
     }
-    // Optimistic UI update (0ms latency) with serialized persistence and rollback on error
+    // Optimistic UI update (0ms latency) with serialized persistence and rollback to last persisted state on error
     hiddenModules = new Set(nextHidden);
     applyHiddenModules();
     const mySeq = ++hiddenSaveSeq;
@@ -743,10 +769,11 @@ export function activate(context: vscode.ExtensionContext): void {
           rpc,
           headless,
         });
+        lastPersistedHiddenModules = new Set(nextHidden);
       })
       .catch((err: unknown) => {
         if (mySeq === hiddenSaveSeq) {
-          hiddenModules = prevHidden;
+          hiddenModules = new Set(lastPersistedHiddenModules);
           applyHiddenModules();
         }
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
@@ -875,14 +902,20 @@ export function activate(context: vscode.ExtensionContext): void {
       });
       activeChild = child;
       pidTracker.trackStart(child.pid);
-      const writeChunk = (buf: Buffer) => writeEmitter.fire(buf.toString("utf8").replace(/\r?\n/g, "\r\n"));
-      child.stdout?.on("data", writeChunk);
-      child.stderr?.on("data", writeChunk);
+      const stdoutDec = new StringDecoder("utf8");
+      const stderrDec = new StringDecoder("utf8");
+      const emitText = (text: string) => {
+        if (!closed && text) writeEmitter.fire(text.replace(/\r?\n/g, "\r\n"));
+      };
+      child.stdout?.on("data", (buf: Buffer) => emitText(stdoutDec.write(buf)));
+      child.stderr?.on("data", (buf: Buffer) => emitText(stderrDec.write(buf)));
       const finishChild = (code: number | null, errMsg?: string) => {
         if (activeChild !== child) return;
         pidTracker.trackExit(child.pid);
         activeChild = null;
         if (closed) return;
+        emitText(stdoutDec.end());
+        emitText(stderrDec.end());
         if (errMsg) writeEmitter.fire(`\x1b[31m${errMsg}\x1b[0m\r\n`);
         else if (code && code !== 0) writeEmitter.fire(`\x1b[90m[exit ${code}]\x1b[0m\r\n`);
         pollActivity();
@@ -980,7 +1013,7 @@ export function activate(context: vscode.ExtensionContext): void {
       updateDaemonStatusBar();
       try {
         await headless.run(["--json", "daemon", "start"], false);
-        rpc.tryConnectFromDisk();
+        rpc.tryConnectFromDisk(true);
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
       } finally {
@@ -1016,11 +1049,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("yscb.refreshAll", () => {
-      rpc.tryConnectFromDisk();
-      coordinator.triggerNow("builtin:daemon");
-      for (const v of wsManifest.contributes?.views ?? []) coordinator.triggerNow(v.view_id);
-      for (const s of wsManifest.contributes?.status_bar ?? []) coordinator.triggerNow(`sb:${s.id}`);
-      for (const d of wsManifest.contributes?.diagnostics ?? []) coordinator.triggerNow(`diag:${d.id}`);
+      rpc.tryConnectFromDisk(true);
+      triggerAllContributed();
     }),
     vscode.commands.registerCommand("yscb.openConfigGui", async () => {
       const mod = await vscode.window.showInputBox({ prompt: "Module ID to configure", value: "core" });
@@ -1071,6 +1101,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const fresh = readOfflineJsonFile<WorkspaceManifest>(wsManifestPath);
     if (hiddenSaveInFlight === 0 && fresh && Array.isArray(fresh.hidden_modules)) {
       hiddenModules = new Set(fresh.hidden_modules.filter((x): x is string => typeof x === "string"));
+      lastPersistedHiddenModules = new Set(hiddenModules);
       applyHiddenModules();
     }
     checkHashDrift();
@@ -1079,15 +1110,31 @@ export function activate(context: vscode.ExtensionContext): void {
   wsWatcher.onDidChange(onWsManifestChange);
   context.subscriptions.push(wsWatcher);
 
-  // Watch globs for contributed views, status_bar badges, and diagnostics with hard exclusions
+  const schemaDir = path.join(realProjectRoot, ".vscode", "schemas", "config");
+  const schemaWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(schemaDir, "*.schema.json"));
+  schemaWatcher.onDidCreate(() => renderModulesTree());
+  schemaWatcher.onDidDelete(() => renderModulesTree());
+  context.subscriptions.push(schemaWatcher);
+
+  // Watch globs for contributed views, status_bar badges, and diagnostics (deduplicated by glob)
+  const watchedGlobs = new Map<string, Set<string>>();
   const registerWatchGlobs = (providerId: string, globs: readonly string[] | undefined): void => {
     for (const glob of globs ?? []) {
+      let providers = watchedGlobs.get(glob);
+      if (providers) {
+        providers.add(providerId);
+        continue;
+      }
+      providers = new Set<string>([providerId]);
+      watchedGlobs.set(glob, providers);
       const explicitCache = glob.includes(".cache");
       const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(wsFolder, glob));
       const notify = (uri: vscode.Uri) => {
         const rel = path.relative(realProjectRoot, uri.fsPath).replace(/\\/g, "/");
         if (!isWatchPathExcluded(rel, wsManifest.yscb_root_rel, explicitCache)) {
-          coordinator.scheduleDebounced(providerId);
+          for (const pid of providers!) {
+            coordinator.scheduleDebounced(pid);
+          }
         }
       };
       w.onDidCreate(notify);

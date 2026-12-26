@@ -279,13 +279,13 @@ export class PerfLogTailer {
       const prevRem = this.remainders.get(f.name);
       const combined = prevRem && prevRem.length > 0 ? Buffer.concat([prevRem, chunk]) : chunk;
       let lineStart = 0;
-      for (let i = 0; i < combined.length; i += 1) {
-        if (combined[i] === 0x0a) {
-          const lineStr = combined.subarray(lineStart, i).toString("utf8");
-          const rec = parseActivityLine(lineStr);
-          if (rec) records.push(rec);
-          lineStart = i + 1;
-        }
+      let nlIdx = combined.indexOf(0x0a, lineStart);
+      while (nlIdx !== -1) {
+        const lineStr = combined.subarray(lineStart, nlIdx).toString("utf8");
+        const rec = parseActivityLine(lineStr);
+        if (rec) records.push(rec);
+        lineStart = nlIdx + 1;
+        nlIdx = combined.indexOf(0x0a, lineStart);
       }
       if (lineStart < combined.length) {
         this.remainders.set(f.name, Buffer.from(combined.subarray(lineStart)));
