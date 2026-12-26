@@ -431,6 +431,121 @@ class TestGovernanceUnit(LogicalTestFixture):
             self.assertEqual(r3.status, "PASS")
             self.assertEqual((sync_calls, docs_check_calls), (3, 2))
 
+    def test_w16_docs_check_probe_cache_revalidation_and_invalidation(self) -> None:
+        """W16-P1: verify docs_check probe cache hits cleanly and invalidates on racy-clean md edit, missing file creation, gen/total drift, or AST RPC failure."""
+        import importlib
+        import time
+        from types import ModuleType
+        from core.surface.sdk import ProgressEvent, TaskOutcome, TaskRef
+        from core.surface.sdk.advanced import VfsStat
+        from yscb.ast.sdk import AST_QUERY_NODES_REF, QueryNodesOutput, Span, SymbolNode
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        checker_mod = importlib.import_module(f"{pkg_name}.knowledge_db.governance.checker")
+        models_mod = importlib.import_module(f"{pkg_name}.knowledge_db.store.models")
+
+        now_ns = time.time_ns()
+        files: dict[str, tuple[bytes, int]] = {
+            "project://src/a.py": (b"class Foo:\n    pass\n", now_ns - 10_000_000_000),
+            "project://docs/other.md": (b"# Heading\n\nBody text.\n", now_ns),  # racy-clean (< 2s)
+        }
+
+        class _MemVfs:
+            def exists(self, uri: object) -> bool:
+                return str(uri) in files
+
+            def stat(self, uri: object) -> VfsStat:
+                rec = files.get(str(uri))
+                if rec is None:
+                    return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
+                return VfsStat(exists=True, is_dir=False, is_readonly=False, size_bytes=len(rec[0]), mtime_ns=rec[1], ino=1)
+
+            def read_bytes(self, uri: object) -> bytes:
+                return files[str(uri)][0]
+
+            def iter_entries(self, _uri: object, *, recursive: bool = False) -> object:
+                _ = recursive
+                return iter(())
+
+        rpc_should_fail = False
+        sp = Span(0, 10, 1, 0, 1, 10)
+        sym_foo = SymbolNode("src/a.py::Foo", "Foo", (), "Foo", "class", "python", sp)
+
+        class _FakeCtx:
+            vfs = _MemVfs()
+
+            def report_progress(self, _p: ProgressEvent) -> None:
+                return
+
+            def call(self, ref: TaskRef[object, object], _payload: object) -> TaskOutcome[object]:
+                if rpc_should_fail:
+                    return TaskOutcome(ok=False, value=None)
+                if ref.task_id == AST_QUERY_NODES_REF.task_id:
+                    return TaskOutcome(ok=True, value=QueryNodesOutput(5, False, 0, 1, (sym_foo,)))
+                return TaskOutcome(ok=True, value=None)
+
+        doc_row = models_mod.ManagedDocRow(
+            file_path="docs/guide.md",
+            doc_type="topic",
+            status="active",
+            source_paths_json=json.dumps(["src/a.py#Foo", "src/missing.py"]),
+            related_docs_json=json.dumps(["./other.md"]),
+            last_updated="2026-12-26",
+            header_issues_json="[]",
+            doc_refs_json=json.dumps([{"target_expr": "./other.md#heading", "snippet": "", "line": 3}]),
+            content_hash="h1",
+        )
+
+        class _FakeRepo:
+            def load_managed_doc_rows(self, **_kw: object) -> tuple[tuple[object, ...], int]:
+                return ((doc_row,), 0)
+
+            def read_watermarks(self) -> dict[str, str]:
+                return {"acked_ast_gen": "5"}
+
+        common_kw = dict(
+            ast_gen=5, kdb_db_gen=2, ast_sync_ok=True, ast_relink_mode="noop",
+            ast_total_symbols=10, ast_total_edges=20,
+            space_ids=("/docs",), space_merkles=(("/docs", "m1"),),
+        )
+        rep, entry = checker_mod.run_docs_check_with_probes(
+            _FakeCtx(), _FakeRepo(),
+            strict=False, stamp_watermark=False, trust_indexed_paths=False,
+            kdb_db_gen=2, ast_sync_ok=True, ast_total_symbols=10, ast_total_edges=20,
+            space_ids=("/docs",), space_merkles=(("/docs", "m1"),),
+        )
+        self.assertIsNotNone(entry)
+        self.assertEqual(rep.error_count, 1)  # src/missing.py
+        # 1. Exact unchanged state (including racy-clean other.md) validates True
+        self.assertTrue(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **common_kw))
+        # 2. Non-noop relink or drifted totals/gen/merkles invalidate immediately
+        self.assertFalse(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **{**common_kw, "ast_relink_mode": "body_only"}))
+        self.assertFalse(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **{**common_kw, "ast_total_symbols": 11}))
+        self.assertFalse(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **{**common_kw, "kdb_db_gen": 3}))
+        # 3. Same-mtime, same-size racy-clean edit to docs/other.md invalidates via blake2b16 hash
+        files["project://docs/other.md"] = (b"# Changed\n\nBody text.\n", now_ns)
+        self.assertFalse(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **common_kw))
+        files["project://docs/other.md"] = (b"# Heading\n\nBody text.\n", now_ns)
+        self.assertTrue(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **common_kw))
+        # 4. Creating previously missing file (negative exists=False probe) invalidates
+        files["project://src/missing.py"] = (b"x = 1\n", now_ns - 5_000_000_000)
+        self.assertFalse(checker_mod.revalidate_docs_check_cache_entry(_MemVfs(), entry, **common_kw))
+        del files["project://src/missing.py"]
+        # 5. Any failed AST RPC prevents caching
+        rpc_should_fail = True
+        _rep_fail, entry_fail = checker_mod.run_docs_check_with_probes(
+            _FakeCtx(), _FakeRepo(),
+            strict=False, stamp_watermark=False, trust_indexed_paths=False,
+            kdb_db_gen=2, ast_sync_ok=True, ast_total_symbols=10, ast_total_edges=20,
+            space_ids=("/docs",), space_merkles=(("/docs", "m1"),),
+        )
+        self.assertIsNone(entry_fail)
+
     def test_w2_frontmatter_comment_sync_parse_abort_and_phase1_resolve(self) -> None:
         import importlib
         from types import ModuleType

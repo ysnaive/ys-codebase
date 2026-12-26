@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
 import re
+import time
 from typing import Final, Optional
 from urllib.parse import unquote
 
-from core.surface.sdk import ProgressEvent, ScopedVfs, TaskContext, YscbError
+from core.surface.sdk import ProgressEvent, ScopedVfs, SemanticUri, TaskContext, TaskOutcome, TaskRef, YscbError
+from core.surface.sdk.advanced import VfsStat
 from yscb.ast.sdk import (
     AST_QUERY_NODES_REF,
     AST_RESOLVE_REF,
@@ -1431,8 +1434,172 @@ def _prewarm_docs_ast_caches(
     return (doc_own_types, frozenset(), {})
 
 
-def run_docs_check(
-    ctx: TaskContext,
+_RACY_CLEAN_WINDOW_NS: Final[int] = 2_000_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class DocsCheckCacheEntry:
+    """Bounded instance-level cache entry for KnowledgeDbModule.docs_check with full VFS probe snapshot."""
+
+    ast_generation: int
+    kdb_db_gen: int
+    ast_total_symbols: int
+    ast_total_edges: int
+    space_ids: tuple[str, ...]
+    space_merkles: tuple[tuple[str, str], ...]
+    stat_probes: tuple[tuple[str, bool, bool, int, int], ...]
+    racy_file_hashes: tuple[tuple[str, str], ...]
+    dir_probes: tuple[tuple[str, bool, tuple[str, ...]], ...]
+    read_md_probes: tuple[tuple[str, int, int, str], ...]
+    cached_at_ns: int
+    report: DocsCheckOutput
+
+
+class _ProbeVfs:
+    """Explicit read-only VFS wrapper recording every stat/exists/read/iter_entries touch during docs_check."""
+
+    __slots__ = ("_inner", "stat_uris", "dir_entries", "md_reads", "vfs_read_ok")
+
+    def __init__(self, inner: ScopedVfs) -> None:
+        self._inner = inner
+        self.stat_uris: set[str] = set()
+        self.dir_entries: dict[tuple[str, bool], tuple[str, ...]] = {}
+        self.md_reads: dict[str, tuple[int, int, str]] = {}
+        self.vfs_read_ok: bool = True
+
+    def exists(self, uri: SemanticUri | str) -> bool:
+        key = str(uri)
+        self.stat_uris.add(key)
+        return self._inner.exists(uri)
+
+    def stat(self, uri: SemanticUri | str) -> VfsStat:
+        key = str(uri)
+        self.stat_uris.add(key)
+        return self._inner.stat(uri)
+
+    def read_bytes(self, uri: SemanticUri | str) -> bytes:
+        key = str(uri)
+        self.stat_uris.add(key)
+        try:
+            raw = self._inner.read_bytes(uri)
+            st = self._inner.stat(uri)
+        except (OSError, ValueError, YscbError):
+            self.vfs_read_ok = False
+            raise
+        if not st.exists or st.is_dir:
+            self.vfs_read_ok = False
+        else:
+            self.md_reads[key] = (
+                int(st.mtime_ns),
+                int(st.size_bytes),
+                hashlib.blake2b(raw, digest_size=16).hexdigest(),
+            )
+        return raw
+
+    def iter_entries(self, uri: SemanticUri | str, *, recursive: bool = False) -> Iterator[SemanticUri]:
+        key = str(uri)
+        self.stat_uris.add(key)
+        try:
+            items = tuple(self._inner.iter_entries(uri, recursive=recursive))
+        except (OSError, ValueError, YscbError):
+            self.vfs_read_ok = False
+            raise
+        self.dir_entries[(key, bool(recursive))] = tuple(str(it) for it in items)
+        return iter(items)
+
+
+class _ProbeTaskContext:
+    """Explicit TaskContext wrapper recording AST RPC health and queried source files during docs_check."""
+
+    __slots__ = ("_inner", "vfs", "rpc_ok", "ast_source_files")
+
+    def __init__(self, inner: TaskContext) -> None:
+        self._inner = inner
+        self.vfs = _ProbeVfs(inner.vfs)
+        self.rpc_ok: bool = True
+        self.ast_source_files: set[str] = set()
+
+    def report_progress(self, progress: ProgressEvent) -> None:
+        self._inner.report_progress(progress)
+
+    def call(self, ref: TaskRef[object, object], payload: object) -> TaskOutcome[object]:
+        if isinstance(payload, QueryNodesInput):
+            for fp in payload.files:
+                norm_fp = _strip_leading_dot_slash(fp)
+                if norm_fp:
+                    self.ast_source_files.add(norm_fp)
+        res = self._inner.call(ref, payload)
+        if not res.ok or res.value is None:
+            self.rpc_ok = False
+        return res
+
+
+def revalidate_docs_check_cache_entry(
+    vfs: ScopedVfs,
+    entry: DocsCheckCacheEntry,
+    *,
+    ast_gen: int,
+    kdb_db_gen: int,
+    ast_sync_ok: bool,
+    ast_relink_mode: str,
+    ast_total_symbols: int,
+    ast_total_edges: int,
+    space_ids: tuple[str, ...],
+    space_merkles: tuple[tuple[str, str], ...],
+) -> bool:
+    """Verify generations, AST totals, space merkles, and all recorded VFS probes for a cached DocsCheckOutput."""
+    if not ast_sync_ok or ast_relink_mode != "noop" or ast_gen <= 0 or kdb_db_gen <= 0:
+        return False
+    if (
+        ast_gen != entry.ast_generation
+        or kdb_db_gen != entry.kdb_db_gen
+        or ast_total_symbols != entry.ast_total_symbols
+        or ast_total_edges != entry.ast_total_edges
+        or space_ids != entry.space_ids
+        or space_merkles != entry.space_merkles
+    ):
+        return False
+    racy_map = dict(entry.racy_file_hashes)
+    try:
+        for uri, exp_exists, exp_is_dir, exp_mtime, exp_size in entry.stat_probes:
+            st = vfs.stat(uri)
+            if not st.exists:
+                if exp_exists:
+                    return False
+                continue
+            if not exp_exists or bool(st.is_dir) != exp_is_dir:
+                return False
+            if not exp_is_dir:
+                if int(st.mtime_ns) != exp_mtime or int(st.size_bytes) != exp_size:
+                    return False
+                if abs(entry.cached_at_ns - int(st.mtime_ns)) < _RACY_CLEAN_WINDOW_NS:
+                    exp_h = racy_map.get(uri)
+                    if exp_h is None:
+                        return False
+                    cur_h = hashlib.blake2b(vfs.read_bytes(uri), digest_size=16).hexdigest()
+                    if cur_h != exp_h:
+                        return False
+        for uri, recursive, exp_items in entry.dir_probes:
+            cur_items = tuple(str(it) for it in vfs.iter_entries(uri, recursive=recursive))
+            if cur_items != exp_items:
+                return False
+        for uri, exp_mtime, exp_size, exp_hash in entry.read_md_probes:
+            st = vfs.stat(uri)
+            if not st.exists or st.is_dir:
+                return False
+            if int(st.mtime_ns) != exp_mtime or int(st.size_bytes) != exp_size:
+                return False
+            if abs(entry.cached_at_ns - int(st.mtime_ns)) < _RACY_CLEAN_WINDOW_NS:
+                cur_h = hashlib.blake2b(vfs.read_bytes(uri), digest_size=16).hexdigest()
+                if cur_h != exp_hash:
+                    return False
+    except (OSError, ValueError, YscbError):
+        return False
+    return True
+
+
+def _run_docs_check_core(
+    ctx: TaskContext | _ProbeTaskContext,
     repo: KdbRepository,
     *,
     path_prefix: Optional[str] = None,
@@ -1441,7 +1608,7 @@ def run_docs_check(
     stamp_watermark: bool = True,
     trust_indexed_paths: bool = False,
     max_rendered_issues: int = 25,
-) -> DocsCheckOutput:
+) -> tuple[DocsCheckOutput, set[str]]:
     """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
     if path_prefixes:
         managed_rows, unmanaged_count = repo.load_managed_doc_rows(path_prefixes=path_prefixes)
@@ -1534,7 +1701,17 @@ def run_docs_check(
         else:
             repo.stamp_docs_check_gen(0)
 
-    return DocsCheckOutput(
+    ast_touched_files: set[str] = set(file_sym_cache.keys())
+    for chain in ancestor_cache.values():
+        for t_node in chain:
+            if t_node.file_path:
+                ast_touched_files.add(_strip_leading_dot_slash(t_node.file_path))
+    for own_map in doc_own_types.values():
+        for t_node in own_map.values():
+            if t_node.file_path:
+                ast_touched_files.add(_strip_leading_dot_slash(t_node.file_path))
+
+    report = DocsCheckOutput(
         ast_generation=ast_gen,
         checked_managed_count=len(managed_rows),
         unmanaged_count=unmanaged_count,
@@ -1544,3 +1721,118 @@ def run_docs_check(
         issues=tuple(all_issues),
         max_rendered_issues=max_rendered_issues,
     )
+    return (report, ast_touched_files)
+
+
+def run_docs_check(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    *,
+    path_prefix: Optional[str] = None,
+    path_prefixes: Sequence[str] = (),
+    strict: bool = False,
+    stamp_watermark: bool = True,
+    trust_indexed_paths: bool = False,
+    max_rendered_issues: int = 25,
+) -> DocsCheckOutput:
+    """Run deterministic D1-D4 checks over managed_docs and stamp last_docs_check_gen if full & clean."""
+    report, _ = _run_docs_check_core(
+        ctx,
+        repo,
+        path_prefix=path_prefix,
+        path_prefixes=path_prefixes,
+        strict=strict,
+        stamp_watermark=stamp_watermark,
+        trust_indexed_paths=trust_indexed_paths,
+        max_rendered_issues=max_rendered_issues,
+    )
+    return report
+
+
+def run_docs_check_with_probes(
+    ctx: TaskContext,
+    repo: KdbRepository,
+    *,
+    path_prefixes: Sequence[str] = (),
+    strict: bool = False,
+    stamp_watermark: bool = False,
+    trust_indexed_paths: bool = True,
+    max_rendered_issues: int = 25,
+    kdb_db_gen: int = 0,
+    ast_sync_ok: bool = False,
+    ast_total_symbols: int = 0,
+    ast_total_edges: int = 0,
+    space_ids: tuple[str, ...] = (),
+    space_merkles: tuple[tuple[str, str], ...] = (),
+) -> tuple[DocsCheckOutput, Optional[DocsCheckCacheEntry]]:
+    """Run D1-D4 checks while recording all VFS/AST probes for bounded instance-level caching."""
+    probe_ctx = _ProbeTaskContext(ctx)
+    report, ast_touched_files = _run_docs_check_core(
+        probe_ctx,
+        repo,
+        path_prefixes=path_prefixes,
+        strict=strict,
+        stamp_watermark=stamp_watermark,
+        trust_indexed_paths=trust_indexed_paths,
+        max_rendered_issues=max_rendered_issues,
+    )
+    if (
+        not ast_sync_ok
+        or not probe_ctx.rpc_ok
+        or not probe_ctx.vfs.vfs_read_ok
+        or report.ast_generation <= 0
+        or kdb_db_gen <= 0
+    ):
+        return (report, None)
+
+    all_stat_uris: set[str] = set(probe_ctx.vfs.stat_uris)
+    for fp in ast_touched_files | probe_ctx.ast_source_files:
+        if fp:
+            all_stat_uris.add(f"project://{fp}")
+
+    now_ns = time.time_ns()
+    stat_probes: list[tuple[str, bool, bool, int, int]] = []
+    racy_hashes: list[tuple[str, str]] = []
+    md_read_uris = probe_ctx.vfs.md_reads
+    try:
+        for uri in sorted(all_stat_uris):
+            if uri in md_read_uris:
+                continue
+            st = ctx.vfs.stat(uri)
+            if not st.exists:
+                stat_probes.append((uri, False, False, 0, 0))
+            elif st.is_dir:
+                stat_probes.append((uri, True, True, 0, 0))
+            else:
+                m_ns = int(st.mtime_ns)
+                sz = int(st.size_bytes)
+                stat_probes.append((uri, True, False, m_ns, sz))
+                if abs(now_ns - m_ns) < _RACY_CLEAN_WINDOW_NS:
+                    h_hex = hashlib.blake2b(ctx.vfs.read_bytes(uri), digest_size=16).hexdigest()
+                    racy_hashes.append((uri, h_hex))
+    except (OSError, ValueError, YscbError):
+        return (report, None)
+
+    dir_probes = tuple(
+        (uri, rec, items)
+        for (uri, rec), items in sorted(probe_ctx.vfs.dir_entries.items())
+    )
+    read_md_probes = tuple(
+        (uri, m_ns, sz, h_hex)
+        for uri, (m_ns, sz, h_hex) in sorted(md_read_uris.items())
+    )
+    entry = DocsCheckCacheEntry(
+        ast_generation=report.ast_generation,
+        kdb_db_gen=kdb_db_gen,
+        ast_total_symbols=ast_total_symbols,
+        ast_total_edges=ast_total_edges,
+        space_ids=space_ids,
+        space_merkles=space_merkles,
+        stat_probes=tuple(stat_probes),
+        racy_file_hashes=tuple(racy_hashes),
+        dir_probes=dir_probes,
+        read_md_probes=read_md_probes,
+        cached_at_ns=now_ns,
+        report=report,
+    )
+    return (report, entry)

@@ -17,6 +17,7 @@ from core.surface.sdk import (
     Module,
     ModuleDatabase,
     ModuleEnv,
+    ProgressEvent,
     SecurityTier,
     TaskContext,
     TaskRef,
@@ -40,7 +41,12 @@ from .knowledge_db.entry_dtos import (
     LexiconMutationOutput,
     LexiconRemoveInput,
 )
-from .knowledge_db.governance.checker import run_docs_check
+from .knowledge_db.governance.checker import (
+    DocsCheckCacheEntry,
+    revalidate_docs_check_cache_entry,
+    run_docs_check,
+    run_docs_check_with_probes,
+)
 from .knowledge_db.governance.frontmatter import make_doc_classifier
 from .knowledge_db.lexicon.engine import LexiconIndex, build_lexicon_index
 from .knowledge_db.lexicon.store import (
@@ -157,6 +163,7 @@ class KnowledgeDbModule(Module):
         self._db: Optional[ModuleDatabase] = None
         self._repo: Optional[KdbRepository] = None
         self._lexicon_cache: Optional[tuple[tuple[object, ...], LexiconIndex]] = None
+        self._docs_check_cache: dict[tuple[object, ...], DocsCheckCacheEntry] = {}
 
     def on_init(self, env: ModuleEnv) -> None:
         """Open SQLite WAL index.db with KDB_SCHEMA_MIGRATIONS."""
@@ -165,6 +172,8 @@ class KnowledgeDbModule(Module):
 
     def on_close(self) -> None:
         """Release cached ModuleDatabase handle cleanly on teardown."""
+        self._docs_check_cache.clear()
+        self._lexicon_cache = None
         if self._db is not None:
             self._db.close()
             self._db = None
@@ -264,6 +273,7 @@ class KnowledgeDbModule(Module):
     )
     def clean(self, req: KdbCleanInput, ctx: TaskContext) -> KdbCleanOutput:
         """Clean a single doc space (with ref-counted row pruning) or truncate the entire index.db."""
+        self._docs_check_cache.clear()
         repo = self._require_repo()
         if req.space and not req.all_spaces:
             norm_sp = normalize_space_key(req.space)
@@ -494,15 +504,63 @@ class KnowledgeDbModule(Module):
         )
         clean_prefixes = tuple(p.strip() for p in req.path_prefixes if p and p.strip())
         is_full_check = not clean_prefixes
-        report = run_docs_check(
-            ctx,
-            repo,
-            path_prefixes=clean_prefixes,
-            strict=req.strict,
-            stamp_watermark=False,
-            trust_indexed_paths=True,
-            max_rendered_issues=cfg.max_rendered_issues,
-        )
+        kdb_db_gen = repo.read_committed_gen()
+        space_ids = tuple(sp.space_id for sp in eff_spaces)
+        space_merkles = tuple(sorted(sync_res.space_merkles.items()))
+        cache_key: tuple[object, ...] = (clean_prefixes, req.strict, cfg.max_rendered_issues, tuple(doc_types))
+        cached_entry = self._docs_check_cache.get(cache_key)
+        if cached_entry is not None and revalidate_docs_check_cache_entry(
+            ctx.vfs,
+            cached_entry,
+            ast_gen=sync_res.acked_ast_generation,
+            kdb_db_gen=kdb_db_gen,
+            ast_sync_ok=sync_res.ast_sync_ok,
+            ast_relink_mode=sync_res.ast_relink_mode,
+            ast_total_symbols=sync_res.ast_total_symbols,
+            ast_total_edges=sync_res.ast_total_edges,
+            space_ids=space_ids,
+            space_merkles=space_merkles,
+        ):
+            total_docs = cached_entry.report.checked_managed_count
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="docs_check",
+                    completed=0,
+                    total=total_docs,
+                    message=f"Checked 0/{total_docs} managed docs",
+                )
+            )
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="docs_check",
+                    completed=total_docs,
+                    total=total_docs,
+                    message=f"Checked {total_docs}/{total_docs} managed docs",
+                )
+            )
+            report = cached_entry.report
+        else:
+            report, new_entry = run_docs_check_with_probes(
+                ctx,
+                repo,
+                path_prefixes=clean_prefixes,
+                strict=req.strict,
+                stamp_watermark=False,
+                trust_indexed_paths=True,
+                max_rendered_issues=cfg.max_rendered_issues,
+                kdb_db_gen=kdb_db_gen,
+                ast_sync_ok=sync_res.ast_sync_ok,
+                ast_total_symbols=sync_res.ast_total_symbols,
+                ast_total_edges=sync_res.ast_total_edges,
+                space_ids=space_ids,
+                space_merkles=space_merkles,
+            )
+            if new_entry is not None:
+                if len(self._docs_check_cache) >= 4 and cache_key not in self._docs_check_cache:
+                    self._docs_check_cache.pop(next(iter(self._docs_check_cache)))
+                self._docs_check_cache[cache_key] = new_entry
+            else:
+                self._docs_check_cache.pop(cache_key, None)
         if is_full_check:
             if report.error_count == 0:
                 repo.stamp_docs_check_gen(

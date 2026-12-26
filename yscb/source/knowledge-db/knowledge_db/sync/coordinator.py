@@ -46,6 +46,10 @@ class SyncResult:
     unmanaged_docs: int
     elapsed_ms: float
     space_merkles: Mapping[str, str] = field(default_factory=dict)
+    ast_sync_ok: bool = False
+    ast_relink_mode: str = ""
+    ast_total_symbols: int = 0
+    ast_total_edges: int = 0
 
 
 def compute_config_hash(effective_spaces: Sequence[ResolvedDocSpace], doc_types: Sequence[str]) -> str:
@@ -74,10 +78,18 @@ def sync_docs_workspace(
     t0 = time.monotonic()
     eff_spaces = tuple(pre_resolved_spaces) if pre_resolved_spaces is not None else resolve_effective_spaces(ctx, raw_spaces)
     ast_gen = 0
+    ast_sync_ok = False
+    ast_relink_mode = ""
+    ast_total_symbols = 0
+    ast_total_edges = 0
     if sync_ast:
         sync_out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput())
         if sync_out.ok and sync_out.value is not None:
             ast_gen = int(sync_out.value.ast_generation)
+            ast_sync_ok = True
+            ast_relink_mode = str(sync_out.value.relink_mode)
+            ast_total_symbols = int(sync_out.value.total_symbols)
+            ast_total_edges = int(sync_out.value.total_edges)
         else:
             ast_st = ctx.call(AST_STATUS_REF, StatusInput())
             ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
@@ -86,7 +98,18 @@ def sync_docs_workspace(
         ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
     if not eff_spaces:
         summ = repo.read_summary()
-        return SyncResult(ast_gen, 0, 0, summ.managed_doc_count, summ.unmanaged_doc_count, round((time.monotonic() - t0) * 1000.0, 2))
+        return SyncResult(
+            ast_gen,
+            0,
+            0,
+            summ.managed_doc_count,
+            summ.unmanaged_doc_count,
+            round((time.monotonic() - t0) * 1000.0, 2),
+            ast_sync_ok=ast_sync_ok,
+            ast_relink_mode=ast_relink_mode,
+            ast_total_symbols=ast_total_symbols,
+            ast_total_edges=ast_total_edges,
+        )
 
     wms = repo.read_watermarks()
     cfg_hash = compute_config_hash(eff_spaces, doc_types)
@@ -115,7 +138,19 @@ def sync_docs_workspace(
         if int(wms.get(WM_ACKED_AST_GEN, "0") or 0) != ast_gen:
             repo.apply_doc_delta(upserts=(), deleted_by_space={}, watermarks={WM_ACKED_AST_GEN: str(ast_gen)})
         summ = repo.read_summary()
-        return SyncResult(ast_gen, 0, 0, summ.managed_doc_count, summ.unmanaged_doc_count, round((time.monotonic() - t0) * 1000.0, 2), space_merkles)
+        return SyncResult(
+            ast_gen,
+            0,
+            0,
+            summ.managed_doc_count,
+            summ.unmanaged_doc_count,
+            round((time.monotonic() - t0) * 1000.0, 2),
+            space_merkles,
+            ast_sync_ok=ast_sync_ok,
+            ast_relink_mode=ast_relink_mode,
+            ast_total_symbols=ast_total_symbols,
+            ast_total_edges=ast_total_edges,
+        )
 
     live_md_by_space: dict[str, dict[str, str]] = {}
     all_spaces_for_file: dict[str, list[str]] = {}
@@ -152,6 +187,8 @@ def sync_docs_workspace(
         ctx, repo, dirty_uris, all_spaces_for_file, deleted_by_space,
         doc_classifier=doc_classifier, ast_gen=ast_gen, cfg_hash=cfg_hash,
         live_gens=live_gens, space_merkles=space_merkles, full_rebuild=full_rebuild, t0=t0,
+        ast_sync_ok=ast_sync_ok, ast_relink_mode=ast_relink_mode,
+        ast_total_symbols=ast_total_symbols, ast_total_edges=ast_total_edges,
     )
 
 
@@ -185,6 +222,10 @@ def _ingest_dirty_markdown(
     space_merkles: Mapping[str, str],
     full_rebuild: bool,
     t0: float,
+    ast_sync_ok: bool = False,
+    ast_relink_mode: str = "",
+    ast_total_symbols: int = 0,
+    ast_total_edges: int = 0,
 ) -> SyncResult:
     prev_hashes = {} if full_rebuild else _load_existing_content_hashes(repo)
     prev_by_space = {} if full_rebuild else repo.list_indexed_files_by_space()
@@ -284,4 +325,8 @@ def _ingest_dirty_markdown(
         unmanaged_docs=u_cnt,
         elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
         space_merkles=space_merkles,
+        ast_sync_ok=ast_sync_ok,
+        ast_relink_mode=ast_relink_mode,
+        ast_total_symbols=ast_total_symbols,
+        ast_total_edges=ast_total_edges,
     )

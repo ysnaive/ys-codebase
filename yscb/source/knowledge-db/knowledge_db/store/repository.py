@@ -69,6 +69,11 @@ class KdbRepository:
         with self._db.read_snapshot() as r:
             return dict(r.list_watermarks())
 
+    def read_committed_gen(self) -> int:
+        """Read the current SQLite WAL committed generation number."""
+        with self._db.read_snapshot() as r:
+            return int(r.committed_gen().value)
+
     def read_summary(self) -> CorpusSummarySnapshot:
         """Return O(1) managed/unmanaged document counts and all watermarks."""
         with self._db.read_snapshot() as r:
