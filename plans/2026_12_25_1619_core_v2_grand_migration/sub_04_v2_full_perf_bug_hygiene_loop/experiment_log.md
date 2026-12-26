@@ -231,6 +231,20 @@
   - 其餘穩守紀錄：`02` `626.01ms`、`07` `313.05ms`、`08` `295.80ms`、`09` `495.08ms`。
 - **Wave 12 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**278/278 PASS**（`core` 103/103、`dev` 74/74、`ast` 49/49、`knowledge-db` 12/12、`agents-workflow` 35/35、`agents-workflow-coding` 5/5；新增 2 項單元測試與雙層空間斷言），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
+### Wave 13 總結（`07933c8e` -> `d6de6978`，4 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 6 項候選（`poc/wave13_candidates.md`：效能 2 項 `W13-P1`/`W13-P2`、BUG 2 項含 1 項 P1 `W13-BUG-01` 與 1 項 P2 `W13-BUG-02`、潔淨度 2 項均屬 Wave 12 新增檔 `_validation_cache.py` 去重 / 全倉其餘 254 檔已達 **0 缺失**），經盲眼 Devil's Advocate 6/6 複審核准並鎖定關鍵約束：
+  - `781ed372`（`W13-P2a`/`W13-BUG-02`/`W13-H-01`/`W13-H-02`）：`agents-workflow` `CompileBundleCache.verified_module_disk_keys` 免重複重驗不可變 `module://` 探針（保留非模組探針與 donor 源碼即時重驗）；`_load_locale_key_sets` 支援 `donor_overlay` 修正 `dev check agents-workflow` 讀舊已安裝語系檔缺陷；抽離 `revalidate_vfs_probes` / `verify_donor_deps_against_source` 消除 100L 重複。
+  - `211ce759`（`W13-P2b`）：`core` `ContractsCompileRuntimeCache`（具名 `@dataclass(slots=True)` 零寬元組、掛載於 `WorkspaceKernel` 實例、`_reload_lock` 僅保護短記憶體讀寫、採 `os.lstat` `(mtime_ns, size, ino)` + `not is_symlink_or_reparse`）單次載入 `contracts_compile_cache.json` 與兄弟 `manifest.json` 快照（仍保留 `os.scandir` 偵測增刪）。
+  - `f0df5f9f`（`W13-BUG-01` [P1]）：`ast/ast_engine/{linker.py, store.py}` 修正無 `/` 裸檔名 C/C++ `#include`、SPICE `.include` 與 Markdown `[Spec](spec.md)` 解析與 `store.py:1296` 增量同步等價，並嚴格實施同目錄優先＋同語言擴展名優先（負向測試揪出並一併修復 `config.md` 字母序劫持 Python `from config import md` 之跨語言汙染缺陷）。
+  - `d6de6978`（`W13-P1`）：`ast` 單趟合併 `q_src + "\n" + span_scm`（`@__yscb_{ign,str,doc}` 保留名、`pat_idx` 派發、統一 `(sb, -eb)` 排序）、語言無關 `comment_starts + bisect_left` C 層 `named_child_count` 快路徑，以及 `prelinked_full_rebuild` 刪後延後重建精確 15 個 v4 次級索引（5 語言 bit-exact SHA-256 + `sqlite_master` 15 索引全驗證；同機頭對頭 A/B 實測 `04_ast_cold_index` `5377.0 -> 5271.6ms`，淨降 **`-105.4ms / -1.96%`**）。
+- **Wave 13 效能驗證**（[poc/wave13_after.json](./poc/wave13_after.json)，`sha=d6de6978`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；**4 項場景再創全閉環歷史最低紀錄，`03_dev_check_all_cold` 正式突破 10× 加速大關**）：
+  - `03_dev_check_all_cold`: `1202.38 ->` **`1142.25ms`**（**-5.0% / 3.4× IQR**，較 Step 0 `11609.54ms` 累計 **`-90.2% / 10.16×`**！）
+  - `04_ast_cold_index`: `5285.65 ->` **`5260.86ms`**（`IQR 38.49`，同機 A/B `-105.4ms`，較 W1 9008ms 累計 **-41.6%**）
+  - `09_kdb_docs_check_warm`: `495.08 ->` **`494.09ms`**（累計 **-61.2% / 2.58×**）
+  - `10_aw_compile_warm`: `289.74 ->` **`282.50ms`**（**-2.5%**，累計 **-58.1% / 2.39×**）
+  - 其餘穩守紀錄：`01` `241.48ms`、`02` `622.70ms`、`05` `288.29ms`、`06` `417.41ms`、`07` `311.08ms`、`08` `292.60ms`。
+- **Wave 13 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**281/281 PASS**（`core` 103/103、`dev` 74/74、`ast` 51/51、`knowledge-db` 12/12、`agents-workflow` 36/36、`agents-workflow-coding` 5/5；新增 3 項單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
 ---
 
 ## 3. 停機原因與收官宣告 (Stop Reason & Loop Closure)
