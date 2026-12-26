@@ -3910,3 +3910,76 @@ class TestSurfaceSdk(LogicalTestFixture):
                 stderr_stream=err_buf,
             )
         check(rc == 0 and invoked == ["alpha.deploy"], f"Shared-alias GATED command failed allowlist: rc={rc} invoked={invoked} out={out_buf.getvalue()} err={err_buf.getvalue()}")
+
+    def test_w16_cli_security_policy_type_corruption_fail_closed_and_ci_message(self) -> None:
+        """W16-BUG-01: non-bool security flags or non-str prefixes trigger global fail-closed while preserving CI_PIPELINE error contract."""
+        from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
+        from core.surface.cli.caller_mode import CallerMode
+        from core.surface.cli.entrypoint import _load_cli_security_policy
+
+        ws = self.temp_dir / "w16_sec_ws"
+        yscb_root = ws / ".yscb"
+        cfg_proj = yscb_root / "config" / "core" / "config.project.json"
+        cfg_loc = yscb_root / "config.local" / "core" / "config.local.json"
+        cfg_proj.parent.mkdir(parents=True, exist_ok=True)
+        cfg_loc.parent.mkdir(parents=True, exist_ok=True)
+        (ws / "yscb.config.json").write_text(
+            json.dumps({"yscb_root": ".yscb", "installed_modules": {"core": {"version": "2.0.0.0"}}}),
+            encoding="utf-8",
+        )
+
+        # 1. Non-bool allow_noninteractive_approve ("yes") must fail-closed globally (clear allowlist & disable contributed rules)
+        cfg_proj.write_text(
+            json.dumps(
+                {
+                    "security": {
+                        "allow_noninteractive_approve": "yes",
+                        "gated_allow_patterns": ["^install .*"],
+                        "allow_contributed_gated_rules": True,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        pol1 = _load_cli_security_policy(None, {}, host_dir=HostPath(ws), yscb_root=HostPath(yscb_root))
+        check(
+            pol1.corrupt_security_config is True
+            and pol1.allow_noninteractive_approve is False
+            and pol1.ci_approve_gated is False
+            and pol1.allow_contributed_gated_rules is False
+            and pol1.gated_allow_patterns == (),
+            f"Non-bool allow_noninteractive_approve failed to fail-closed: {pol1}",
+        )
+
+        # 2. Non-str element [123] in local agent_env_prefixes triggers fail-closed while keeping valid project fallback prefixes
+        cfg_proj.write_text(json.dumps({"security": {"agent_env_prefixes": ["MY_AGENT_"]}}), encoding="utf-8")
+        cfg_loc.write_text(json.dumps({"security": {"agent_env_prefixes": [123]}}), encoding="utf-8")
+        pol2 = _load_cli_security_policy(None, {}, host_dir=HostPath(ws), yscb_root=HostPath(yscb_root))
+        check(
+            pol2.corrupt_security_config is True and pol2.agent_env_prefixes == ("MY_AGENT_",),
+            f"Non-str local agent_env_prefixes failed fail-closed or lost project fallback: {pol2}",
+        )
+
+        # 3. Corrupt ci_approve_gated ("false") under CI_PIPELINE with no token must still report CI_PIPELINE in error message
+        cfg_loc.unlink()
+        cfg_proj.write_text(json.dumps({"security": {"ci_approve_gated": "false"}}), encoding="utf-8")
+        pol3 = _load_cli_security_policy(None, {}, host_dir=HostPath(ws), yscb_root=HostPath(yscb_root))
+        check(pol3.corrupt_security_config is True and pol3.ci_approve_gated is False)
+        tok_store = ApprovalTokenStore(HostPath(yscb_root / ".cache"))
+        raised_msg = ""
+        try:
+            evaluate_security_gate(
+                task_id=TaskId("core.install"),
+                security_tier=SecurityTier.GATED,
+                caller_mode=CallerMode.CI_PIPELINE,
+                approve_token=None,
+                normalized_input={},
+                summary="install",
+                token_store=tok_store,
+                allow_noninteractive_approve=pol3.allow_noninteractive_approve,
+                ci_approve_gated=pol3.ci_approve_gated,
+            )
+        except YscbError as exc:
+            check(exc.detail.code == ErrorCode.SECURITY_GATED)
+            raised_msg = exc.detail.message
+        check("CI_PIPELINE" in raised_msg, f"Expected CI_PIPELINE in gate error message, got: {raised_msg!r}")

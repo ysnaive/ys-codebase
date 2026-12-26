@@ -414,6 +414,14 @@ def evaluate_security_gate(
     if caller_mode == CallerMode.CI_PIPELINE and ci_approve_gated and approve_token is None:
         return SecurityGateResult(approval_scope=frozenset({task_id}))
 
+    if caller_mode == CallerMode.CI_PIPELINE and approve_token is None and not ci_approve_gated:
+        raise YscbError(
+            ErrorCode.SECURITY_GATED,
+            f"[GATED] Task '{task_id}' ({summary}) is blocked by default in CI_PIPELINE mode.",
+            remediation="Set YSCB_CI_APPROVE_GATED=1 or security.ci_approve_gated=true when explicitly authorized.",
+            source_task=task_id.value,
+        )
+
     if caller_mode != CallerMode.HUMAN_TTY and not allow_noninteractive_approve:
         if approve_token is not None:
             try:

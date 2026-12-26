@@ -307,6 +307,32 @@ def _lookup_dotted_config_key(
     return doc[dotted_key] if dotted_key in doc else default
 
 
+_SECURITY_BOOL_KEYS: Final[tuple[str, ...]] = (
+    "allow_noninteractive_approve",
+    "ci_approve_gated",
+    "allow_contributed_gated_rules",
+)
+
+
+def _layer_has_corrupt_security_bools(layer_doc: Optional[Mapping[str, JsonValue]]) -> bool:
+    """入選配組態層字典 -> 檢查三項 security 布林鍵（巢狀與字面點分雙查），缺失合法、顯式 null 或非 bool 判損毀 -> 回 bool。"""
+    if not isinstance(layer_doc, Mapping):
+        return False
+    sec_map: Optional[Mapping[str, JsonValue]] = None
+    if "security" in layer_doc:
+        sec_v = layer_doc["security"]
+        if not isinstance(sec_v, Mapping):
+            return True
+        sec_map = sec_v
+    for key in _SECURITY_BOOL_KEYS:
+        if sec_map is not None and key in sec_map and type(sec_map[key]) is not bool:
+            return True
+        dotted_k = f"security.{key}"
+        if dotted_k in layer_doc and type(layer_doc[dotted_k]) is not bool:
+            return True
+    return False
+
+
 def _extract_layer_security_prefixes(layer_doc: Optional[Mapping[str, JsonValue]]) -> tuple[bool, Optional[tuple[str, ...]]]:
     """入選配組態層字典 -> 檢查security區段型別並提取非空agent_env_prefixes字串元組 -> 回(是否損毀, 前綴元組或None)。"""
     if not isinstance(layer_doc, Mapping):
@@ -318,7 +344,10 @@ def _extract_layer_security_prefixes(layer_doc: Optional[Mapping[str, JsonValue]
         sec_v = layer_doc["security"]
         if isinstance(sec_v, Mapping):
             if "agent_env_prefixes" in sec_v:
-                cand_val = sec_v["agent_env_prefixes"]
+                nested_v = sec_v["agent_env_prefixes"]
+                if not isinstance(nested_v, list) or any(type(x) is not str for x in nested_v):
+                    has_sec_invalid = True
+                cand_val = nested_v
                 has_cand = True
         else:
             has_sec_invalid = True
@@ -327,9 +356,9 @@ def _extract_layer_security_prefixes(layer_doc: Optional[Mapping[str, JsonValue]
         has_cand = True
     if not has_cand:
         return (has_sec_invalid, None)
-    if not isinstance(cand_val, list):
+    if not isinstance(cand_val, list) or any(type(x) is not str for x in cand_val):
         return (True, None)
-    return (has_sec_invalid, tuple(x.strip() for x in cand_val if type(x) is str and x.strip()))
+    return (has_sec_invalid, tuple(x.strip() for x in cand_val if x.strip()))
 
 
 def _read_optional_core_layer_doc(yscb_root: Optional[HostPath], *parts: str) -> tuple[bool, Optional[JsonObject]]:
@@ -351,34 +380,34 @@ def _extract_layer_gated_allow_patterns(layer_doc: Optional[Mapping[str, JsonVal
     """入選配組態層字典 -> 擷取並編譯校驗security.gated_allow_patterns非空正則清單 -> 回(是否損毀, 正則字串元組)。"""
     if not isinstance(layer_doc, Mapping):
         return (False, ())
-    cand_val: JsonValue = None
-    has_cand = False
+    raw_cands: list[JsonValue] = []
     if "security" in layer_doc:
         sec_v = layer_doc["security"]
         if isinstance(sec_v, Mapping):
             if "gated_allow_patterns" in sec_v:
-                cand_val = sec_v["gated_allow_patterns"]
-                has_cand = True
+                raw_cands.append(sec_v["gated_allow_patterns"])
         else:
             return (True, ())
     if "security.gated_allow_patterns" in layer_doc:
-        cand_val = layer_doc["security.gated_allow_patterns"]
-        has_cand = True
-    if not has_cand:
+        raw_cands.append(layer_doc["security.gated_allow_patterns"])
+    if not raw_cands:
         return (False, ())
-    if not isinstance(cand_val, list):
-        return (True, ())
-    cleaned: list[str] = []
-    for raw_p in cand_val:
-        if type(raw_p) is not str or not raw_p.strip():
+    last_cleaned: tuple[str, ...] = ()
+    for cand_val in raw_cands:
+        if not isinstance(cand_val, list):
             return (True, ())
-        pat = raw_p.strip()
-        try:
-            _ = re.compile(pat)
-        except re.error:
-            return (True, ())
-        cleaned.append(pat)
-    return (False, tuple(cleaned))
+        cleaned: list[str] = []
+        for raw_p in cand_val:
+            if type(raw_p) is not str or not raw_p.strip():
+                return (True, ())
+            pat = raw_p.strip()
+            try:
+                _ = re.compile(pat)
+            except re.error:
+                return (True, ())
+            cleaned.append(pat)
+        last_cleaned = tuple(cleaned)
+    return (False, last_cleaned)
 
 
 def _load_cli_security_policy(
@@ -400,7 +429,15 @@ def _load_cli_security_policy(
     host_err, host_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
     hloc_err, hloc_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.local.json")
     host_corrupt = host_err or hloc_err
-    any_layer_corrupt = host_corrupt or proj_err or loc_err or proj_bad or loc_bad
+    any_layer_corrupt = (
+        host_corrupt
+        or proj_err
+        or loc_err
+        or proj_bad
+        or loc_bad
+        or _layer_has_corrupt_security_bools(proj_doc)
+        or _layer_has_corrupt_security_bools(loc_doc)
+    )
 
     merged_allow_pats: list[str] = []
     seen_pats: set[str] = set()
@@ -445,7 +482,7 @@ def _load_cli_security_policy(
     raw_pfxs = _lookup_dotted_config_key(core_doc, "security.agent_env_prefixes", None)
     raw_allow = _lookup_dotted_config_key(core_doc, "security.allow_noninteractive_approve", True)
     raw_allow_ctb = _lookup_dotted_config_key(core_doc, "security.allow_contributed_gated_rules", True)
-    if type(raw_allow_ctb) is not bool:
+    if type(raw_allow) is not bool or type(raw_allow_ctb) is not bool:
         any_layer_corrupt = True
     if not merged_allow_pats:
         core_pat_bad, core_pats = _extract_layer_gated_allow_patterns(core_doc)
@@ -454,11 +491,15 @@ def _load_cli_security_policy(
         merged_allow_pats.extend(p for p in core_pats if p not in seen_pats)
     has_explicit_ci_cfg = "ci_approve_gated" in sec_map or "security.ci_approve_gated" in core_doc
     raw_ci = _lookup_dotted_config_key(core_doc, "security.ci_approve_gated", None)
+    if (has_explicit_ci_cfg or raw_ci is not None) and type(raw_ci) is not bool:
+        any_layer_corrupt = True
 
     if isinstance(raw_pfxs, list):
         if any(type(x) is not str for x in raw_pfxs):
             any_layer_corrupt = True
-        pfxs = tuple(x.strip() for x in raw_pfxs if type(x) is str and x.strip())
+            pfxs = fallback_pfxs
+        else:
+            pfxs = tuple(x.strip() for x in raw_pfxs if x.strip())
     elif raw_pfxs is None:
         pfxs = fallback_pfxs
     else:
