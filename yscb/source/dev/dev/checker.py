@@ -314,13 +314,33 @@ def _walk_source_files_pruned_with_stat(
     src_root: str,
     mod_id: str,
     ignore_patterns: Sequence[str],
+    *,
+    pre_root_entries: Optional[Sequence[tuple[SemanticUri, VfsStat]]] = None,
 ) -> list[tuple[str, SemanticUri, VfsStat]]:
     """自頂向下掃描模組源碼樹並保留各檔 VfsStat，於遞迴前剪枝忽略目錄。"""
     compiled_excludes = compile_exclude_patterns(ignore_patterns)
     prefix = f"{mod_id}/"
     prefix_len = len(prefix)
     collected: list[tuple[str, SemanticUri, VfsStat]] = []
-    stack: list[SemanticUri | str] = [src_root]
+    stack: list[SemanticUri | str] = []
+    if pre_root_entries is not None:
+        for entry_uri, st in pre_root_entries:
+            rel_full = entry_uri.rel_path
+            if not rel_full.startswith(prefix):
+                continue
+            rel_posix = rel_full[prefix_len:]
+            if not rel_posix or compiled_excludes.matches(rel_posix):
+                continue
+            if not st.exists:
+                continue
+            if st.is_dir:
+                if compiled_excludes.matches(f"{rel_posix}/"):
+                    continue
+                stack.append(entry_uri)
+                continue
+            collected.append((rel_posix, entry_uri, st))
+    else:
+        stack.append(src_root)
     while stack:
         cur_dir = stack.pop()
         for entry_uri in ctx.vfs.iter_entries(cur_dir, recursive=False):
@@ -377,7 +397,8 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
     """以純 SDK 原語驗證 manifest.json v2 12 鍵閉集與所有欄位合法性。"""
     findings: list[CheckFinding] = []
     manifest_uri = f"{src_root}/manifest.json"
-    if not ctx.vfs.exists(manifest_uri) or ctx.vfs.stat(manifest_uri).is_dir:
+    mf_st = ctx.vfs.stat(manifest_uri)
+    if not mf_st.exists or mf_st.is_dir:
         findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "Missing manifest.json file.", 0))
         return (None, findings)
     try:
@@ -432,7 +453,8 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
         else:
             entry_uri = f"{src_root}/{raw_entry}"
             try:
-                entry_exists = ctx.vfs.exists(entry_uri) and not ctx.vfs.stat(entry_uri).is_dir
+                entry_st = ctx.vfs.stat(entry_uri)
+                entry_exists = entry_st.exists and not entry_st.is_dir
             except (ValueError, YscbError) as exc:
                 findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"manifest.json 'entry' path is invalid ({raw_entry!r}): {exc}", 0))
                 entry_exists = True
@@ -542,10 +564,18 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
     )
 
 
-def _collect_own_top_names(ctx: TaskContext, src_root: str) -> frozenset[str]:
-    names: set[str] = set()
+def _collect_root_entries(ctx: TaskContext, src_root: str) -> tuple[tuple[SemanticUri, VfsStat], ...]:
+    out: list[tuple[SemanticUri, VfsStat]] = []
     for entry_uri in ctx.vfs.iter_entries(src_root, recursive=False):
         st = ctx.vfs.stat(entry_uri)
+        if st.exists:
+            out.append((entry_uri, st))
+    return tuple(out)
+
+
+def _top_names_from_root_entries(root_entries: Sequence[tuple[SemanticUri, VfsStat]]) -> frozenset[str]:
+    names: set[str] = set()
+    for entry_uri, st in root_entries:
         if not st.exists:
             continue
         item_name = entry_uri.name
@@ -556,6 +586,10 @@ def _collect_own_top_names(ctx: TaskContext, src_root: str) -> frozenset[str]:
         elif item_name.endswith(".py"):
             names.add(item_name[:-3])
     return frozenset(names)
+
+
+def _collect_own_top_names(ctx: TaskContext, src_root: str) -> frozenset[str]:
+    return _top_names_from_root_entries(_collect_root_entries(ctx, src_root))
 
 
 def _is_overridden(policy: _ValidatedCheckPolicy, mod_id: str, rule_id: str, file_path: str) -> bool:
@@ -629,7 +663,12 @@ def _is_valid_configurable_name(parts: tuple[str, ...]) -> bool:
 
 
 def _check_configurable_file(
-    ctx: TaskContext, entry_uri: SemanticUri | str, parts: tuple[str, ...], rel_posix: str
+    ctx: TaskContext,
+    entry_uri: SemanticUri | str,
+    parts: tuple[str, ...],
+    rel_posix: str,
+    *,
+    preloaded_bytes: Optional[bytes] = None,
 ) -> list[CheckFinding]:
     if not _is_valid_configurable_name(parts):
         return [
@@ -641,7 +680,7 @@ def _check_configurable_file(
             )
         ]
     try:
-        raw_text = ctx.vfs.read_text(entry_uri)
+        raw_text = preloaded_bytes.decode("utf-8") if preloaded_bytes is not None else ctx.vfs.read_text(entry_uri)
         json.loads(raw_text)
     except (UnicodeDecodeError, ValueError, YscbError) as exc:
         return [
@@ -661,9 +700,22 @@ def _check_docs_pollution(
     rel_posix: str,
     *,
     preloaded_text: Optional[str] = None,
+    preloaded_bytes: Optional[bytes] = None,
 ) -> list[CheckFinding]:
     if preloaded_text is not None:
         raw_text = preloaded_text
+    elif preloaded_bytes is not None:
+        try:
+            raw_text = preloaded_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return [
+                CheckFinding(
+                    "DOCS_PATH_POLLUTION",
+                    "STRUCTURE",
+                    f"Unreadable or non-UTF-8 Markdown doc '{rel_posix}': {exc}",
+                    0,
+                )
+            ]
     else:
         try:
             raw_text = ctx.vfs.read_text(entry_uri)
@@ -729,7 +781,8 @@ def _resolve_host_contributes_schema(
     schema_uri = f"module://{target}/contributes/_schema.json"
     resolved: Optional[Mapping[str, object]] = None
     try:
-        if ctx.vfs.exists(schema_uri) and not ctx.vfs.stat(schema_uri).is_dir:
+        sc_st = ctx.vfs.stat(schema_uri)
+        if sc_st.exists and not sc_st.is_dir:
             raw_doc = json.loads(ctx.vfs.read_text(schema_uri))
             resolved = _unwrap_points_schema(raw_doc)
     except (UnicodeDecodeError, ValueError, YscbError):
@@ -849,9 +902,11 @@ def _check_contributes_file(
     static_only: bool,
     sibling_modules: frozenset[str],
     schema_cache: dict[str, Optional[Mapping[str, object]]],
+    preloaded_bytes: Optional[bytes] = None,
 ) -> list[CheckFinding]:
     try:
-        raw_obj = json.loads(ctx.vfs.read_text(entry_uri))
+        raw_text = preloaded_bytes.decode("utf-8") if preloaded_bytes is not None else ctx.vfs.read_text(entry_uri)
+        raw_obj = json.loads(raw_text)
     except (UnicodeDecodeError, ValueError, YscbError) as exc:
         return [
             CheckFinding(
@@ -905,9 +960,16 @@ def _check_contributes_file(
     ]
 
 
-def _check_locale_file(ctx: TaskContext, entry_uri: SemanticUri | str, rel_posix: str) -> list[CheckFinding]:
+def _check_locale_file(
+    ctx: TaskContext,
+    entry_uri: SemanticUri | str,
+    rel_posix: str,
+    *,
+    preloaded_bytes: Optional[bytes] = None,
+) -> list[CheckFinding]:
     try:
-        raw_obj = json.loads(ctx.vfs.read_text(entry_uri))
+        raw_text = preloaded_bytes.decode("utf-8") if preloaded_bytes is not None else ctx.vfs.read_text(entry_uri)
+        raw_obj = json.loads(raw_text)
     except (UnicodeDecodeError, ValueError, YscbError) as exc:
         return [
             CheckFinding(
@@ -1227,6 +1289,58 @@ def _store_py_audit_cache(
                 lazy_disk_cache.dirty = True
 
 
+def _mem_stat_eligible(phys_root_key: str, entry_st: VfsStat, now_ns: int) -> bool:
+    return (
+        bool(phys_root_key)
+        and entry_st.exists
+        and not entry_st.is_dir
+        and entry_st.mtime_ns is not None
+        and entry_st.mtime_ns > 0
+        and (now_ns - entry_st.mtime_ns) >= _RACY_CLEAN_WINDOW_NS
+    )
+
+
+def _store_mem_only_audit_cache(
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]],
+    cache_key: tuple[object, ...],
+    findings: tuple[CheckFinding, ...],
+) -> None:
+    if py_audit_cache is None:
+        return
+    if len(py_audit_cache) >= _PY_AUDIT_CACHE_MAX_ENTRIES and cache_key not in py_audit_cache:
+        py_audit_cache.clear()
+    py_audit_cache[cache_key] = findings
+
+
+def _store_stat_memo_entry(
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]],
+    memo_key: tuple[str, str],
+    entry_st: VfsStat,
+    content_sig: str,
+) -> None:
+    if py_stat_memo is None or entry_st.mtime_ns is None or not content_sig:
+        return
+    if len(py_stat_memo) >= _PY_STAT_MEMO_MAX_ENTRIES and memo_key not in py_stat_memo:
+        py_stat_memo.clear()
+    py_stat_memo[memo_key] = (entry_st.mtime_ns, entry_st.size_bytes, entry_st.ino, content_sig)
+
+
+def _schema_content_sig(
+    schema: Optional[Mapping[str, object]],
+    target: str,
+    sig_cache: dict[str, str],
+) -> str:
+    if target in sig_cache:
+        return sig_cache[target]
+    if schema is None:
+        sig_cache[target] = ""
+        return ""
+    raw = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    sig = hashlib.blake2b(raw, digest_size=16).hexdigest()
+    sig_cache[target] = sig
+    return sig
+
+
 def check_single_module(
     ctx: TaskContext,
     mod_id: str,
@@ -1237,7 +1351,9 @@ def check_single_module(
     check_config: Optional[CheckConfig] = None,
     validated_policy: Optional[_ValidatedCheckPolicy] = None,
     shared_top_names_cache: Optional[dict[str, frozenset[str]]] = None,
+    shared_root_entries_cache: Optional[dict[str, tuple[tuple[SemanticUri, VfsStat], ...]]] = None,
     shared_schema_cache: Optional[dict[str, Optional[Mapping[str, object]]]] = None,
+    shared_schema_sig_cache: Optional[dict[str, str]] = None,
     py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
     py_audit_disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]] = None,
     py_audit_disk_dirty: Optional[list[bool]] = None,
@@ -1252,6 +1368,17 @@ def check_single_module(
     if not src_root_st.exists or not src_root_st.is_dir:
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Module source directory not found: {src_root}")
 
+    has_audit_cache = (
+        py_audit_cache is not None or py_audit_disk_cache is not None or lazy_disk_cache is not None
+    )
+    phys_root_key = ""
+    now_ns = 0
+    if py_stat_memo is not None and (py_audit_cache is not None or has_audit_cache):
+        phys_root_hp = ctx.vfs.try_get_physical_path(src_root)
+        if phys_root_hp is not None:
+            phys_root_key = str(phys_root_hp)
+            now_ns = time.time_ns()
+
     issues: list[CheckIssue] = []
     manifest_info, mf_findings = _validate_manifest_v2(ctx, mod_id, src_root)
     for finding in mf_findings:
@@ -1260,6 +1387,7 @@ def check_single_module(
     readme_uri = f"{src_root}/README.md"
     readme_st = ctx.vfs.stat(readme_uri)
     readme_preloaded: Optional[str] = None
+    readme_content_sig = ""
     if not readme_st.exists or readme_st.is_dir:
         _emit_finding(
             CheckFinding(
@@ -1274,23 +1402,45 @@ def check_single_module(
             issues=issues,
         )
     else:
-        try:
-            readme_preloaded = ctx.vfs.read_text(readme_uri)
-            if not readme_preloaded.strip():
-                _emit_finding(
-                    CheckFinding(
-                        "MODULE_README_MISSING",
-                        "STRUCTURE",
-                        f"Module '{mod_id}' root 'README.md' must not be empty.",
-                        0,
-                    ),
-                    mod_id=mod_id,
-                    file_path="README.md",
-                    policy=policy,
-                    issues=issues,
+        readme_cached: Optional[tuple[CheckFinding, ...]] = None
+        readme_stat_ok = _mem_stat_eligible(phys_root_key, readme_st, now_ns)
+        if readme_stat_ok and py_stat_memo is not None and py_audit_cache is not None:
+            rm_memo = py_stat_memo.get((phys_root_key, "README.md"))
+            if (
+                rm_memo is not None
+                and rm_memo[0] == readme_st.mtime_ns
+                and rm_memo[1] == readme_st.size_bytes
+                and rm_memo[2] == readme_st.ino
+            ):
+                readme_cached = py_audit_cache.get(("readme_empty", mod_id, rm_memo[3]))
+        if readme_cached is not None:
+            for finding in readme_cached:
+                _emit_finding(finding, mod_id=mod_id, file_path="README.md", policy=policy, issues=issues)
+        else:
+            try:
+                rm_bytes = ctx.vfs.read_bytes(readme_uri)
+                readme_preloaded = rm_bytes.decode("utf-8")
+                rm_findings: tuple[CheckFinding, ...] = (
+                    (
+                        CheckFinding(
+                            "MODULE_README_MISSING",
+                            "STRUCTURE",
+                            f"Module '{mod_id}' root 'README.md' must not be empty.",
+                            0,
+                        ),
+                    )
+                    if not readme_preloaded.strip()
+                    else ()
                 )
-        except (UnicodeDecodeError, ValueError, YscbError):
-            readme_preloaded = None
+                for finding in rm_findings:
+                    _emit_finding(finding, mod_id=mod_id, file_path="README.md", policy=policy, issues=issues)
+                if py_audit_cache is not None:
+                    readme_content_sig = hashlib.blake2b(rm_bytes, digest_size=16).hexdigest()
+                    _store_mem_only_audit_cache(py_audit_cache, ("readme_empty", mod_id, readme_content_sig), rm_findings)
+                    if readme_stat_ok:
+                        _store_stat_memo_entry(py_stat_memo, (phys_root_key, "README.md"), readme_st, readme_content_sig)
+            except (UnicodeDecodeError, ValueError, YscbError):
+                readme_preloaded = None
 
     ignore_patterns: list[str] = list(_BUILTIN_SCAN_EXCLUDES)
     ignore_uri = f"{src_root}/.yscbignore"
@@ -1299,9 +1449,14 @@ def check_single_module(
         ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
 
     top_cache = shared_top_names_cache if shared_top_names_cache is not None else {}
+    root_entries_cache = shared_root_entries_cache if shared_root_entries_cache is not None else {}
+    own_root_entries = root_entries_cache.get(mod_id)
+    if own_root_entries is None:
+        own_root_entries = _collect_root_entries(ctx, src_root)
+        root_entries_cache[mod_id] = own_root_entries
     own_top_names = top_cache.get(mod_id)
     if own_top_names is None:
-        own_top_names = _collect_own_top_names(ctx, src_root)
+        own_top_names = _top_names_from_root_entries(own_root_entries)
         top_cache[mod_id] = own_top_names
     sibling_pkg_set: set[str] = set()
     for m in sibling_modules:
@@ -1310,12 +1465,16 @@ def check_single_module(
         sibling_pkg_set.add(m.replace("-", "_"))
         sib_tops = top_cache.get(m)
         if sib_tops is None:
-            sib_root = f"module.source://{m}"
-            sib_st = ctx.vfs.stat(sib_root)
-            if sib_st.exists and sib_st.is_dir:
-                sib_tops = _collect_own_top_names(ctx, sib_root)
-            else:
-                sib_tops = frozenset()
+            sib_root_entries = root_entries_cache.get(m)
+            if sib_root_entries is None:
+                sib_root = f"module.source://{m}"
+                sib_st = ctx.vfs.stat(sib_root)
+                if sib_st.exists and sib_st.is_dir:
+                    sib_root_entries = _collect_root_entries(ctx, sib_root)
+                else:
+                    sib_root_entries = ()
+                root_entries_cache[m] = sib_root_entries
+            sib_tops = _top_names_from_root_entries(sib_root_entries)
             top_cache[m] = sib_tops
         for top_nm in sib_tops:
             if top_nm not in _NON_CODE_TOP_DIRS:
@@ -1330,8 +1489,8 @@ def check_single_module(
     schema_cache: dict[str, Optional[Mapping[str, object]]] = (
         shared_schema_cache if shared_schema_cache is not None else {}
     )
-    has_audit_cache = (
-        py_audit_cache is not None or py_audit_disk_cache is not None or lazy_disk_cache is not None
+    schema_sig_cache: dict[str, str] = (
+        shared_schema_sig_cache if shared_schema_sig_cache is not None else {}
     )
     own_lazy_disk: Optional[_LazyPyAuditDiskCache] = (
         _LazyPyAuditDiskCache()
@@ -1339,26 +1498,31 @@ def check_single_module(
         else None
     )
     eff_lazy_disk = lazy_disk_cache if lazy_disk_cache is not None else own_lazy_disk
-    src_norm_tail: Optional[list[object]] = (
-        [
-            is_tier0,
-            sorted(own_top_names),
-            sorted(declared_dep_pkgs),
-            sorted(sibling_pkgs),
-            sorted(declared_pip_pkgs),
-        ]
-        if has_audit_cache
-        else None
-    )
-    phys_root_key = ""
-    now_ns = 0
-    if py_stat_memo is not None and has_audit_cache:
-        phys_root_hp = ctx.vfs.try_get_physical_path(src_root)
-        if phys_root_hp is not None:
-            phys_root_key = str(phys_root_hp)
-            now_ns = time.time_ns()
+    src_norm_tail_box: list[Optional[list[object]]] = [None]
+
+    def _get_src_norm_tail() -> Optional[list[object]]:
+        if not has_audit_cache:
+            return None
+        cached_tail = src_norm_tail_box[0]
+        if cached_tail is None:
+            cached_tail = [
+                is_tier0,
+                sorted(own_top_names),
+                sorted(declared_dep_pkgs),
+                sorted(sibling_pkgs),
+                sorted(declared_pip_pkgs),
+            ]
+            src_norm_tail_box[0] = cached_tail
+        return cached_tail
+
     with prof_scope(ctx, "Dev/CheckWalkAndAudit"):
-        pruned_entries = _walk_source_files_pruned_with_stat(ctx, src_root, mod_id, ignore_patterns)
+        pruned_entries = _walk_source_files_pruned_with_stat(
+            ctx,
+            src_root,
+            mod_id,
+            ignore_patterns,
+            pre_root_entries=own_root_entries,
+        )
         for rel_posix, entry_uri, entry_st in pruned_entries:
             parts = tuple(rel_posix.split("/")) if rel_posix else ()
             if parts and parts[-1].endswith(_LEFTOVER_TEMP_SUFFIXES):
@@ -1385,16 +1549,62 @@ def check_single_module(
                 )
                 continue
             if parts and parts[0] == "configurable":
-                for finding in _check_configurable_file(ctx, entry_uri, parts, rel_posix):
+                if not _is_valid_configurable_name(parts):
+                    for finding in _check_configurable_file(ctx, entry_uri, parts, rel_posix):
+                        _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                    continue
+                stat_ok = _mem_stat_eligible(phys_root_key, entry_st, now_ns)
+                cached_np: Optional[tuple[CheckFinding, ...]] = None
+                if stat_ok and py_stat_memo is not None and py_audit_cache is not None:
+                    me = py_stat_memo.get((phys_root_key, rel_posix))
+                    if me is not None and me[0] == entry_st.mtime_ns and me[1] == entry_st.size_bytes and me[2] == entry_st.ino:
+                        cached_np = py_audit_cache.get(("cfg", rel_posix, me[3]))
+                if cached_np is None:
+                    raw_np: Optional[bytes] = None
+                    if py_audit_cache is not None:
+                        try:
+                            raw_np = ctx.vfs.read_bytes(entry_uri)
+                        except (ValueError, YscbError):
+                            raw_np = None
+                    res_np = tuple(_check_configurable_file(ctx, entry_uri, parts, rel_posix, preloaded_bytes=raw_np))
+                    if raw_np is not None and py_audit_cache is not None:
+                        sig_np = hashlib.blake2b(raw_np, digest_size=16).hexdigest()
+                        _store_mem_only_audit_cache(py_audit_cache, ("cfg", rel_posix, sig_np), res_np)
+                        if stat_ok:
+                            _store_stat_memo_entry(py_stat_memo, (phys_root_key, rel_posix), entry_st, sig_np)
+                    cached_np = res_np
+                for finding in cached_np:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
                 continue
             if rel_posix == "README.md" or (bool(parts) and parts[0] in {"docs", "assets"} and rel_posix.endswith(".md")):
-                for finding in _check_docs_pollution(
-                    ctx,
-                    entry_uri,
-                    rel_posix,
-                    preloaded_text=readme_preloaded if rel_posix == "README.md" else None,
-                ):
+                stat_ok = _mem_stat_eligible(phys_root_key, entry_st, now_ns)
+                cached_doc: Optional[tuple[CheckFinding, ...]] = None
+                if stat_ok and py_stat_memo is not None and py_audit_cache is not None:
+                    me = py_stat_memo.get((phys_root_key, rel_posix))
+                    if me is not None and me[0] == entry_st.mtime_ns and me[1] == entry_st.size_bytes and me[2] == entry_st.ino:
+                        cached_doc = py_audit_cache.get(("doc", rel_posix, me[3]))
+                if cached_doc is None:
+                    if rel_posix == "README.md" and readme_preloaded is not None:
+                        res_doc = tuple(_check_docs_pollution(ctx, entry_uri, rel_posix, preloaded_text=readme_preloaded))
+                        if readme_content_sig and py_audit_cache is not None:
+                            _store_mem_only_audit_cache(py_audit_cache, ("doc", rel_posix, readme_content_sig), res_doc)
+                            if stat_ok:
+                                _store_stat_memo_entry(py_stat_memo, (phys_root_key, rel_posix), entry_st, readme_content_sig)
+                    else:
+                        raw_doc: Optional[bytes] = None
+                        if py_audit_cache is not None:
+                            try:
+                                raw_doc = ctx.vfs.read_bytes(entry_uri)
+                            except (ValueError, YscbError):
+                                raw_doc = None
+                        res_doc = tuple(_check_docs_pollution(ctx, entry_uri, rel_posix, preloaded_bytes=raw_doc))
+                        if raw_doc is not None and py_audit_cache is not None:
+                            sig_doc = hashlib.blake2b(raw_doc, digest_size=16).hexdigest()
+                            _store_mem_only_audit_cache(py_audit_cache, ("doc", rel_posix, sig_doc), res_doc)
+                            if stat_ok:
+                                _store_stat_memo_entry(py_stat_memo, (phys_root_key, rel_posix), entry_st, sig_doc)
+                    cached_doc = res_doc
+                for finding in cached_doc:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
                 continue
             if len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("hook.") and parts[1].endswith(".py"):
@@ -1418,19 +1628,72 @@ def check_single_module(
             if len(parts) == 2 and parts[0] == "contributes" and parts[1].endswith(".json"):
                 target_stem = parts[1][:-5]
                 contributes_targets.add(target_stem)
-                for finding in _check_contributes_file(
+                schema_obj = _resolve_host_contributes_schema(
                     ctx,
-                    entry_uri,
-                    rel_posix,
                     target_stem,
                     static_only=static_only,
                     sibling_modules=sibling_modules,
                     schema_cache=schema_cache,
-                ):
+                )
+                schema_sig = _schema_content_sig(schema_obj, target_stem, schema_sig_cache)
+                stat_ok = _mem_stat_eligible(phys_root_key, entry_st, now_ns)
+                cached_ctb: Optional[tuple[CheckFinding, ...]] = None
+                if stat_ok and py_stat_memo is not None and py_audit_cache is not None:
+                    me = py_stat_memo.get((phys_root_key, rel_posix))
+                    if me is not None and me[0] == entry_st.mtime_ns and me[1] == entry_st.size_bytes and me[2] == entry_st.ino:
+                        cached_ctb = py_audit_cache.get(("ctb", rel_posix, target_stem, me[3], schema_sig))
+                if cached_ctb is None:
+                    raw_ctb: Optional[bytes] = None
+                    if py_audit_cache is not None:
+                        try:
+                            raw_ctb = ctx.vfs.read_bytes(entry_uri)
+                        except (ValueError, YscbError):
+                            raw_ctb = None
+                    res_ctb = tuple(
+                        _check_contributes_file(
+                            ctx,
+                            entry_uri,
+                            rel_posix,
+                            target_stem,
+                            static_only=static_only,
+                            sibling_modules=sibling_modules,
+                            schema_cache=schema_cache,
+                            preloaded_bytes=raw_ctb,
+                        )
+                    )
+                    if raw_ctb is not None and py_audit_cache is not None:
+                        sig_ctb = hashlib.blake2b(raw_ctb, digest_size=16).hexdigest()
+                        _store_mem_only_audit_cache(
+                            py_audit_cache, ("ctb", rel_posix, target_stem, sig_ctb, schema_sig), res_ctb
+                        )
+                        if stat_ok:
+                            _store_stat_memo_entry(py_stat_memo, (phys_root_key, rel_posix), entry_st, sig_ctb)
+                    cached_ctb = res_ctb
+                for finding in cached_ctb:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
                 continue
             if len(parts) == 2 and parts[0] == "locales" and parts[1].endswith(".json"):
-                for finding in _check_locale_file(ctx, entry_uri, rel_posix):
+                stat_ok = _mem_stat_eligible(phys_root_key, entry_st, now_ns)
+                cached_loc: Optional[tuple[CheckFinding, ...]] = None
+                if stat_ok and py_stat_memo is not None and py_audit_cache is not None:
+                    me = py_stat_memo.get((phys_root_key, rel_posix))
+                    if me is not None and me[0] == entry_st.mtime_ns and me[1] == entry_st.size_bytes and me[2] == entry_st.ino:
+                        cached_loc = py_audit_cache.get(("loc", rel_posix, me[3]))
+                if cached_loc is None:
+                    raw_loc: Optional[bytes] = None
+                    if py_audit_cache is not None:
+                        try:
+                            raw_loc = ctx.vfs.read_bytes(entry_uri)
+                        except (ValueError, YscbError):
+                            raw_loc = None
+                    res_loc = tuple(_check_locale_file(ctx, entry_uri, rel_posix, preloaded_bytes=raw_loc))
+                    if raw_loc is not None and py_audit_cache is not None:
+                        sig_loc = hashlib.blake2b(raw_loc, digest_size=16).hexdigest()
+                        _store_mem_only_audit_cache(py_audit_cache, ("loc", rel_posix, sig_loc), res_loc)
+                        if stat_ok:
+                            _store_stat_memo_entry(py_stat_memo, (phys_root_key, rel_posix), entry_st, sig_loc)
+                    cached_loc = res_loc
+                for finding in cached_loc:
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
                 continue
             if not rel_posix.endswith(".py"):
@@ -1462,7 +1725,6 @@ def check_single_module(
                     memo_sig = memo_entry[3]
                     if is_test_dir:
                         memo_key: tuple[object, ...] = ("test", rel_posix, is_test_unit, memo_sig)
-                        memo_norm: Optional[list[object]] = None
                     else:
                         memo_key = (
                             "src",
@@ -1475,19 +1737,22 @@ def check_single_module(
                             sibling_pkgs,
                             declared_pip_pkgs,
                         )
-                        memo_norm = (
-                            ["src", mod_id, rel_posix, memo_sig, *src_norm_tail]
-                            if src_norm_tail is not None
+                    cached_findings = py_audit_cache.get(memo_key) if py_audit_cache is not None else None
+                    if cached_findings is None:
+                        src_tail = _get_src_norm_tail() if not is_test_dir else None
+                        memo_norm: Optional[list[object]] = (
+                            ["src", mod_id, rel_posix, memo_sig, *src_tail]
+                            if src_tail is not None
                             else None
                         )
-                    cached_findings, _ = _lookup_py_audit_cache(
-                        ctx,
-                        memo_key,
-                        py_audit_cache,
-                        py_audit_disk_cache,
-                        lazy_disk_cache=eff_lazy_disk,
-                        pre_norm=memo_norm,
-                    )
+                        cached_findings, _ = _lookup_py_audit_cache(
+                            ctx,
+                            memo_key,
+                            py_audit_cache,
+                            py_audit_disk_cache,
+                            lazy_disk_cache=eff_lazy_disk,
+                            pre_norm=memo_norm,
+                        )
                     if cached_findings is not None:
                         for finding in cached_findings:
                             _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
@@ -1520,8 +1785,9 @@ def check_single_module(
                         sibling_pkgs,
                         declared_pip_pkgs,
                     )
-                    if src_norm_tail is not None:
-                        pre_norm = ["src", mod_id, rel_posix, content_sig, *src_norm_tail]
+                    src_tail = _get_src_norm_tail()
+                    if src_tail is not None:
+                        pre_norm = ["src", mod_id, rel_posix, content_sig, *src_tail]
                 cached_findings, disk_key = _lookup_py_audit_cache(
                     ctx,
                     cache_key,
@@ -1657,12 +1923,12 @@ _WORKSPACE_LAUNCHER_URI: Final[str] = "yscb.host://yscb.py"
 _WORKSPACE_BOOTSTRAP_URI: Final[str] = "project://scripts/bootstrap_cabin.py"
 
 
-def _vfs_file_exists(ctx: TaskContext, uri: str) -> bool:
+def _vfs_file_stat(ctx: TaskContext, uri: str) -> Optional[VfsStat]:
     try:
         st = ctx.vfs.stat(uri)
     except (ValueError, YscbError):
-        return False
-    return st.exists and not st.is_dir
+        return None
+    return st if (st.exists and not st.is_dir) else None
 
 
 def check_workspace_launcher(
@@ -1674,74 +1940,129 @@ def check_workspace_launcher(
     py_audit_disk_cache: Optional[dict[str, tuple[CheckFinding, ...]]] = None,
     py_audit_disk_dirty: Optional[list[bool]] = None,
     lazy_disk_cache: Optional[_LazyPyAuditDiskCache] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+    pre_targets: Optional[Sequence[tuple[str, str, bool, VfsStat]]] = None,
 ) -> Optional[ModuleCheckReport]:
     """工作區級靜態啟動器守門：純 VFS 檢核 yscb.host://yscb.py 與 project://scripts/bootstrap_cabin.py（零模組名硬編碼）。"""
-    targets: list[tuple[str, str, bool]] = []
-    if _vfs_file_exists(ctx, _WORKSPACE_LAUNCHER_URI):
-        targets.append((_WORKSPACE_LAUNCHER_URI, "yscb.py", True))
-    if _vfs_file_exists(ctx, _WORKSPACE_BOOTSTRAP_URI):
-        targets.append((_WORKSPACE_BOOTSTRAP_URI, "scripts/bootstrap_cabin.py", False))
+    if pre_targets is not None:
+        targets = list(pre_targets)
+    else:
+        targets: list[tuple[str, str, bool, VfsStat]] = []
+        st_l = _vfs_file_stat(ctx, _WORKSPACE_LAUNCHER_URI)
+        if st_l is not None:
+            targets.append((_WORKSPACE_LAUNCHER_URI, "yscb.py", True, st_l))
+        st_b = _vfs_file_stat(ctx, _WORKSPACE_BOOTSTRAP_URI)
+        if st_b is not None:
+            targets.append((_WORKSPACE_BOOTSTRAP_URI, "scripts/bootstrap_cabin.py", False, st_b))
     if not targets:
         return None
 
+    has_cache = py_audit_cache is not None or py_audit_disk_cache is not None or lazy_disk_cache is not None
+    now_ns = time.time_ns() if (py_stat_memo is not None and has_cache) else 0
     issues: list[CheckIssue] = []
     files_scanned = 0
-    for uri, display_path, full_launcher_audit in targets:
-        files_scanned += 1
-        try:
-            raw_bytes = ctx.vfs.read_bytes(uri)
-            raw_text = raw_bytes.decode("utf-8")
-        except (UnicodeDecodeError, ValueError, YscbError) as exc:
-            _emit_finding(
-                CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 workspace script: {exc}", 0),
-                mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
-                file_path=display_path,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-        cache_key: Optional[tuple[object, ...]] = None
-        disk_key: Optional[str] = None
-        cached_findings: Optional[tuple[CheckFinding, ...]] = None
-        if py_audit_cache is not None or py_audit_disk_cache is not None or lazy_disk_cache is not None:
-            content_digest = hashlib.sha256(raw_bytes).hexdigest()
-            cache_key = ("__workspace_launcher__", display_path, full_launcher_audit, content_digest)
-            cached_findings, disk_key = _lookup_py_audit_cache(
-                ctx,
-                cache_key,
-                py_audit_cache,
-                py_audit_disk_cache,
-                lazy_disk_cache=lazy_disk_cache,
-            )
-        if cached_findings is not None:
-            file_findings = list(cached_findings)
-        else:
-            tree, syn_findings = check_file_syntax(raw_text, display_path)
-            file_findings = list(syn_findings)
-            if tree is not None:
-                if full_launcher_audit:
-                    file_findings.extend(audit_launcher_source(raw_text, tree))
-                else:
-                    file_findings.extend(check_py311_fstring_compat(raw_text, tree))
-            if cache_key is not None:
-                _store_py_audit_cache(
+    with prof_scope(ctx, "Dev/CheckWorkspaceLauncher"):
+        for uri, display_path, full_launcher_audit, target_st in targets:
+            files_scanned += 1
+            phys_key = ""
+            stat_ok = False
+            if py_stat_memo is not None and has_cache:
+                phys_hp = ctx.vfs.try_get_physical_path(uri)
+                if phys_hp is not None:
+                    phys_key = str(phys_hp)
+                    stat_ok = _mem_stat_eligible(phys_key, target_st, now_ns)
+            if stat_ok and py_stat_memo is not None:
+                me = py_stat_memo.get(("__workspace_launcher__", phys_key))
+                if me is not None and me[0] == target_st.mtime_ns and me[1] == target_st.size_bytes and me[2] == target_st.ino:
+                    memo_key: tuple[object, ...] = ("__workspace_launcher__", display_path, full_launcher_audit, me[3])
+                    cached_f = py_audit_cache.get(memo_key) if py_audit_cache is not None else None
+                    if cached_f is None:
+                        cached_f, _ = _lookup_py_audit_cache(
+                            ctx,
+                            memo_key,
+                            py_audit_cache,
+                            py_audit_disk_cache,
+                            lazy_disk_cache=lazy_disk_cache,
+                        )
+                    if cached_f is not None:
+                        for finding in cached_f:
+                            _emit_finding(
+                                finding,
+                                mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+                                file_path=display_path,
+                                policy=policy,
+                                issues=issues,
+                            )
+                        continue
+            try:
+                raw_bytes = ctx.vfs.read_bytes(uri)
+            except (ValueError, YscbError) as exc:
+                _emit_finding(
+                    CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 workspace script: {exc}", 0),
+                    mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+                    file_path=display_path,
+                    policy=policy,
+                    issues=issues,
+                )
+                continue
+            cache_key: Optional[tuple[object, ...]] = None
+            disk_key: Optional[str] = None
+            cached_findings: Optional[tuple[CheckFinding, ...]] = None
+            content_digest = ""
+            if has_cache:
+                content_digest = hashlib.sha256(raw_bytes).hexdigest()
+                cache_key = ("__workspace_launcher__", display_path, full_launcher_audit, content_digest)
+                cached_findings, disk_key = _lookup_py_audit_cache(
                     ctx,
                     cache_key,
-                    disk_key,
-                    tuple(file_findings),
                     py_audit_cache,
                     py_audit_disk_cache,
-                    py_audit_disk_dirty,
                     lazy_disk_cache=lazy_disk_cache,
                 )
-        for finding in file_findings:
-            _emit_finding(
-                finding,
-                mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
-                file_path=display_path,
-                policy=policy,
-                issues=issues,
-            )
+            if cached_findings is not None:
+                file_findings = list(cached_findings)
+                if stat_ok and content_digest:
+                    _store_stat_memo_entry(py_stat_memo, ("__workspace_launcher__", phys_key), target_st, content_digest)
+            else:
+                try:
+                    raw_text = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    _emit_finding(
+                        CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 workspace script: {exc}", 0),
+                        mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+                        file_path=display_path,
+                        policy=policy,
+                        issues=issues,
+                    )
+                    continue
+                tree, syn_findings = check_file_syntax(raw_text, display_path)
+                file_findings = list(syn_findings)
+                if tree is not None:
+                    if full_launcher_audit:
+                        file_findings.extend(audit_launcher_source(raw_text, tree))
+                    else:
+                        file_findings.extend(check_py311_fstring_compat(raw_text, tree))
+                if cache_key is not None:
+                    _store_py_audit_cache(
+                        ctx,
+                        cache_key,
+                        disk_key,
+                        tuple(file_findings),
+                        py_audit_cache,
+                        py_audit_disk_cache,
+                        py_audit_disk_dirty,
+                        lazy_disk_cache=lazy_disk_cache,
+                    )
+                if stat_ok and content_digest:
+                    _store_stat_memo_entry(py_stat_memo, ("__workspace_launcher__", phys_key), target_st, content_digest)
+            for finding in file_findings:
+                _emit_finding(
+                    finding,
+                    mod_id=_WORKSPACE_LAUNCHER_REPORT_ID,
+                    file_path=display_path,
+                    policy=policy,
+                    issues=issues,
+                )
 
     fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)
     warn_count = sum(1 for item in issues if item.severity == CheckSeverity.WARN.value)
@@ -1785,11 +2106,20 @@ def check_modules(
                 ErrorCode.BUSINESS_FAILURE,
                 "No checkable modules (containing manifest.json) found under module.source://.",
             )
-        has_launcher = _vfs_file_exists(ctx, _WORKSPACE_LAUNCHER_URI) or _vfs_file_exists(ctx, _WORKSPACE_BOOTSTRAP_URI)
+        launcher_targets: list[tuple[str, str, bool, VfsStat]] = []
+        st_l = _vfs_file_stat(ctx, _WORKSPACE_LAUNCHER_URI)
+        if st_l is not None:
+            launcher_targets.append((_WORKSPACE_LAUNCHER_URI, "yscb.py", True, st_l))
+        st_b = _vfs_file_stat(ctx, _WORKSPACE_BOOTSTRAP_URI)
+        if st_b is not None:
+            launcher_targets.append((_WORKSPACE_BOOTSTRAP_URI, "scripts/bootstrap_cabin.py", False, st_b))
+        has_launcher = bool(launcher_targets)
         total_targets = len(discovered) + (1 if has_launcher else 0)
         reports: list[ModuleCheckReport] = []
         shared_top_cache: dict[str, frozenset[str]] = {}
+        shared_root_cache: dict[str, tuple[tuple[SemanticUri, VfsStat], ...]] = {}
         shared_sc_cache: dict[str, Optional[Mapping[str, object]]] = {}
+        shared_sc_sig_cache: dict[str, str] = {}
         preloaded_vals: Optional[tuple[CheckValidatorContribution, ...]] = None
         if not req.static_only:
             try:
@@ -1815,7 +2145,9 @@ def check_modules(
                     check_config=check_cfg,
                     validated_policy=validated_policy,
                     shared_top_names_cache=shared_top_cache,
+                    shared_root_entries_cache=shared_root_cache,
                     shared_schema_cache=shared_sc_cache,
+                    shared_schema_sig_cache=shared_sc_sig_cache,
                     py_audit_cache=py_audit_cache,
                     lazy_disk_cache=lazy_disk,
                     py_stat_memo=py_stat_memo,
@@ -1837,6 +2169,8 @@ def check_modules(
                 strict=req.strict,
                 py_audit_cache=py_audit_cache,
                 lazy_disk_cache=lazy_disk,
+                py_stat_memo=py_stat_memo,
+                pre_targets=launcher_targets,
             )
             if launcher_rep is not None:
                 reports.append(launcher_rep)
