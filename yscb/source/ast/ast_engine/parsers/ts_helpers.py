@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from types import ModuleType
 from typing import Optional
@@ -229,8 +230,11 @@ def extract_param_types_and_arg_count(
     return (tuple(param_types), count)
 
 
-def extract_call_arg_count(call_node: object) -> Optional[int]:
-    """Count named argument expressions on a call/invocation CST node."""
+def extract_call_arg_count(
+    call_node: object,
+    comment_starts: Optional[list[int]] = None,
+) -> Optional[int]:
+    """Count named argument expressions on a call/invocation CST node, with O(1)/O(log C) comment-free fast path."""
     ts = _get_ts()
 
     if not isinstance(call_node, ts.Node):
@@ -243,6 +247,12 @@ def extract_call_arg_count(call_node: object) -> Optional[int]:
                 break
     if args_node is None:
         return None
+    if comment_starts is not None:
+        if not comment_starts:
+            return args_node.named_child_count
+        idx = bisect.bisect_left(comment_starts, args_node.start_byte)
+        if idx >= len(comment_starts) or comment_starts[idx] >= args_node.end_byte:
+            return args_node.named_child_count
     cnt = 0
     for ch in args_node.named_children:
         if ch.type not in ("comment", "line_comment", "block_comment"):

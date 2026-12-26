@@ -1560,6 +1560,124 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_w16_balanced_sig_param_extraction_and_subset_clean_relink(self) -> None:
+        """W16-BUG-02/03: balanced cross-language signature param extraction and subset-space clean relinking."""
+        from ast_engine.selector import _extract_param_segments, extract_signature_param_inner
+        from ast_engine.slicer import _callable_matches_param_types, _extract_sig_param_types
+
+        # 1. W16-BUG-02: cross-language edge cases for extract_signature_param_inner & slicer
+        cases = [
+            ("def foo(a: int) -> tuple[()]:", "foo", 1, ("int",)),
+            ("def f[T: (int, str)](x: T) -> None:", "f", 1, ("T",)),
+            ("function make(x: number): (ev: string) => void", "make", 1, ("number",)),
+            ("const make = <T extends (a: int) => void>(x: T): (b: string) => void", "make", 1, ("T",)),
+            ("void foo(int x) noexcept(true)", "foo", 1, ("int",)),
+            ("[Attr(Foo)] public (Foo a, int b) Foo(string s)", "Foo", 1, ("string",)),
+            ("int operator () (int v) const", "operator()", 1, ("int",)),
+            ("int (*get_cb(int a))(double)", "get_cb", 1, ("int",)),
+            ('def g(s: str = ")") -> int:', "g", 1, ("str",)),
+        ]
+        for sig, name, argc, want_t in cases:
+            inner = extract_signature_param_inner(sig, name)
+            self.assertIsNotNone(inner, f"failed to extract params from {sig!r}")
+            self.assertEqual(
+                _extract_sig_param_types(sig, argc, name),
+                want_t,
+                f"param type mismatch for {sig!r} (segs={_extract_param_segments(sig, name)!r})",
+            )
+
+        # Nested parens inside overloaded node.id (e.g. tuple[()]) must not break backward paren matching
+        sp = Span(0, 20, 1, 0, 1, 20)
+        nd = SymbolNode(
+            id="f.py::foo(tuple[()])",
+            name="foo",
+            scope_path=(),
+            fqn="foo",
+            kind="function",
+            language="python",
+            span=sp,
+            detail=ast_sdk.CallableDetail(
+                signature="def foo(x: tuple[()]) -> None:",
+                arg_count=1,
+            ),
+        )
+        self.assertTrue(_callable_matches_param_types(nd, ("tuple[()]",)))
+        self.assertFalse(_callable_matches_param_types(nd, ("int",)))
+
+        # 2. W16-BUG-03: subset clean_space + 4-pass relink clears dangling resolved cross-space edges & bindings
+        import sqlite3
+        from ast_engine.link_types import LinkFileRecord, LinkRawEdge, LinkSymbolHeader
+        from ast_engine.linker import run_full_4pass_link
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS, AstStore
+
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={"python": LanguageSpec(name="Python", extensions=(".py",), barrel_filenames=("__init__.py",))}
+            )
+        )
+        rec_a = LinkFileRecord(
+            "a.py", "/sp_a", "python", True, False, "ha", (),
+            (ImportSpec("foo", "b.foo", sp),),
+            (LinkSymbolHeader("a.py::main", "a.py", None, "main", "main", (), "function", "python", True, "public", True, False, sp),),
+            (LinkRawEdge(edge_ord=0, source_id="a.py::main", kind=EdgeKind.CALLS, is_code_edge=True, target_expr="foo", span=sp),),
+        )
+        rec_b = LinkFileRecord(
+            "b.py", "/sp_b", "python", True, False, "hb", ("foo",), (),
+            (LinkSymbolHeader("b.py::foo", "b.py", None, "foo", "foo", (), "function", "python", True, "public", True, False, sp),),
+            (),
+        )
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            conn.execute("PRAGMA foreign_keys = ON")
+
+            class _MemTx:
+                def execute(self, sql: str, params: tuple[object, ...] = ()) -> None:
+                    conn.execute(sql, params)
+                def executemany(self, sql: str, seq: list[tuple[object, ...]]) -> None:
+                    conn.executemany(sql, seq)
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, tuple(params)).fetchall()
+                def query_one(self, sql: str, params: tuple[object, ...] = ()) -> Optional[tuple[object, ...]]:
+                    return conn.execute(sql, tuple(params)).fetchone()
+
+            tx = _MemTx()
+            st = AstStore(lambda: None)  # type: ignore[arg-type,return-value]
+            for fp, sp_id, rec in (("a.py", "/sp_a", rec_a), ("b.py", "/sp_b", rec_b)):
+                conn.execute(
+                    "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                    "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                    "VALUES (?, ?, 'python', 1, 'ch', ?, 'sh', 0, '', '[]', ?, 1, 1)",
+                    (fp, sp_id, rec.decl_sig_hash, "[]" if not rec.imports else '[{"a":"foo","t":"b.foo","r":0,"f":[],"s":[0,20,1,0,1,20]}]'),
+                )
+                conn.execute("INSERT INTO file_spaces (file_path, space_key) VALUES (?, ?)", (fp, sp_id))
+                for s in rec.symbols:
+                    conn.execute(
+                        "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                        "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                        "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                        "VALUES (?, ?, NULL, ?, ?, '[]', ?, 'python', 1, 'public', 1, 0, 0, 20, 1, 0, 1, 20, 1, '', '', NULL)",
+                        (s.symbol_id, s.file_path, s.name, s.fqn, s.kind),
+                    )
+            out0 = run_full_4pass_link({"a.py": rec_a, "b.py": rec_b}, reg)
+            st.write_folded_and_bindings(tx, out0.folded_groups, out0.import_bindings)  # type: ignore[arg-type]
+            st.write_edges_diff(tx, out0.edges_by_file, {})  # type: ignore[arg-type]
+            # Now clean /sp_b and run exact engine.py clean relink path
+            deleted = st.clean_space(tx, ("/sp_b",))  # type: ignore[arg-type]
+            self.assertEqual(deleted, ("b.py",))
+            rem_recs, prev_fps = st.load_link_projections(tx)  # type: ignore[arg-type]
+            out1 = run_full_4pass_link(rem_recs, reg)
+            st.write_folded_and_bindings(tx, out1.folded_groups, out1.import_bindings)  # type: ignore[arg-type]
+            st.write_edges_diff(tx, out1.edges_by_file, prev_fps)  # type: ignore[arg-type]
+            dangling_edges = conn.execute("SELECT COUNT(*) FROM edges WHERE target_file = 'b.py'").fetchone()[0]
+            dangling_binds = conn.execute("SELECT COUNT(*) FROM import_bindings WHERE target_file = 'b.py'").fetchone()[0]
+            call_row = conn.execute("SELECT resolution_status, target_id FROM edges WHERE source_id = 'a.py::main' AND target_expr = 'foo'").fetchone()
+            self.assertEqual((dangling_edges, dangling_binds, call_row), (0, 0, (ResolutionStatus.EXTERNAL.value, None)))
+        finally:
+            conn.close()
+
 
 from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 

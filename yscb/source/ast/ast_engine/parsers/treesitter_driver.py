@@ -437,32 +437,6 @@ def _lookup_enclosing_in_index(
     return best
 
 
-def _fast_call_arg_count(call_node: object, comment_starts: Optional[list[int]]) -> Optional[int]:
-    """Count call arguments using O(1)/O(log C) C-level named_child_count when no CST comment overlaps arguments."""
-    ts = _get_ts()
-    if not isinstance(call_node, ts.Node):
-        return None
-    args_node = call_node.child_by_field_name("arguments")
-    if args_node is None:
-        for ch in call_node.named_children:
-            if ch.type in ("argument_list", "arguments"):
-                args_node = ch
-                break
-    if args_node is None:
-        return None
-    if comment_starts is not None:
-        if not comment_starts:
-            return args_node.named_child_count
-        idx = bisect.bisect_left(comment_starts, args_node.start_byte)
-        if idx >= len(comment_starts) or comment_starts[idx] >= args_node.end_byte:
-            return args_node.named_child_count
-    cnt = 0
-    for ch in args_node.named_children:
-        if ch.type not in ("comment", "line_comment", "block_comment"):
-            cnt += 1
-    return cnt
-
-
 class TreeSitterDriver:
     """Zero-language-branch Tree-sitter parser and SyntaxRegion extractor."""
 
@@ -899,7 +873,7 @@ class TreeSitterDriver:
                 target_expr=t_expr,
                 kind=EdgeKind.CALLS,
                 span=c_span,
-                arg_count=_fast_call_arg_count(call_nd, resolved_comment_starts) if arg_cnt == -1 else arg_cnt,
+                arg_count=extract_call_arg_count(call_nd, resolved_comment_starts) if arg_cnt == -1 else arg_cnt,
                 snippet=snip,
                 status=ResolutionStatus.UNRESOLVED,
             )

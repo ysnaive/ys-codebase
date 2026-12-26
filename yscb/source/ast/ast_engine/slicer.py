@@ -22,7 +22,7 @@ from .models import (
     ValueDetail,
 )
 
-from .selector import split_top_level_params
+from .selector import extract_signature_param_inner, split_top_level_params
 
 _METHOD_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
 _FIELD_KINDS: frozenset[str] = frozenset({"field", "property", "constant", "variable", "event", "macro"})
@@ -146,12 +146,31 @@ def _iter_all_symbols(nodes: tuple[SymbolNode, ...]) -> list[SymbolNode]:
     return out
 
 
-def _extract_sig_param_types(signature: str, arg_count: int) -> Optional[tuple[str, ...]]:
-    lpar = signature.find("(")
-    rpar = signature.rfind(")")
-    if lpar < 0 or rpar <= lpar:
+def _find_trailing_paren_open(text: str) -> int:
+    """Find matching '(' for trailing ')' in text using backward balanced-paren scan."""
+    if not text.endswith(")"):
+        return -1
+    depth = 0
+    for i in range(len(text) - 1, -1, -1):
+        ch = text[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _extract_sig_param_types(
+    signature: str,
+    arg_count: int,
+    callable_name: str = "",
+) -> Optional[tuple[str, ...]]:
+    inner_raw = extract_signature_param_inner(signature, callable_name)
+    if inner_raw is None:
         return () if arg_count == 0 else None
-    inner = signature[lpar + 1 : rpar].strip()
+    inner = inner_raw.strip()
     if not inner:
         return ()
     parts = [seg for seg in split_top_level_params(inner) if seg not in ("/", "*")]
@@ -180,12 +199,12 @@ def _callable_matches_param_types(node: SymbolNode, want_types: tuple[str, ...])
     if not norm_want:
         return True
     id_body = node.id.split("#", 1)[0]
-    if id_body.endswith(")") and "(" in id_body:
-        lpar = id_body.rfind("(")
+    lpar = _find_trailing_paren_open(id_body)
+    if lpar >= 0:
         inner = id_body[lpar + 1 : -1].strip()
         id_types = () if not inner else tuple(" ".join(p.split()) for p in split_top_level_params(inner))
         return id_types == norm_want
-    sig_types = _extract_sig_param_types(node.detail.signature, node.detail.arg_count)
+    sig_types = _extract_sig_param_types(node.detail.signature, node.detail.arg_count, node.name)
     if sig_types is None:
         return False
     return sig_types == norm_want

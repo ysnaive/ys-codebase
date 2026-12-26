@@ -63,12 +63,194 @@ def split_top_level_params(inner: str) -> list[str]:
     return list(_split_selector_params(inner))
 
 
-def _extract_param_segments(signature: str) -> list[str]:
-    lpar = signature.find("(")
-    rpar = signature.rfind(")")
-    if lpar < 0 or rpar <= lpar:
+def _find_matching_paren(sig: str, lpar: int) -> int:
+    """Return index of matching ')' for '(' at lpar, skipping quoted string literals."""
+    n = len(sig)
+    depth = 0
+    in_quote = ""
+    i = lpar
+    while i < n:
+        ch = sig[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = ""
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def _skip_after_callable_name(sig: str, pos: int) -> int:
+    """Skip whitespace, optional TS arrow '= [async]', and balanced generic <...>/[...] lists before '('."""
+    n = len(sig)
+    i = pos
+    while i < n and sig[i].isspace():
+        i += 1
+    if i < n and sig[i] == "=" and (i + 1 >= n or sig[i + 1] not in ("=", ">")):
+        i += 1
+        while i < n and sig[i].isspace():
+            i += 1
+        if sig.startswith("async", i) and (i + 5 >= n or not (sig[i + 5].isalnum() or sig[i + 5] == "_")):
+            i += 5
+            while i < n and sig[i].isspace():
+                i += 1
+    while i < n and sig[i] in ("<", "["):
+        open_ch = sig[i]
+        close_ch = ">" if open_ch == "<" else "]"
+        depth = 0
+        p_depth = 0
+        in_quote = ""
+        while i < n:
+            ch = sig[i]
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = ""
+            else:
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif open_ch == "<" and ch in ("=", "-") and i + 1 < n and sig[i + 1] == ">":
+                    i += 2
+                    continue
+                elif ch == "(":
+                    p_depth += 1
+                elif ch == ")" and p_depth > 0:
+                    p_depth -= 1
+                elif p_depth == 0:
+                    if ch == open_ch:
+                        depth += 1
+                    elif ch == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            break
+            i += 1
+        else:
+            return n
+        while i < n and sig[i].isspace():
+            i += 1
+    return i
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def extract_signature_param_inner(signature: str, callable_name: str = "") -> Optional[str]:
+    """Extract parameter list substring inside balanced '(...)' of a callable signature across languages."""
+    n = len(signature)
+    want = callable_name.strip()
+    if want:
+        op_tail = want[8:].strip() if want.startswith("operator") and len(want) > 8 else ""
+        candidates: list[tuple[int, int]] = []
+        p_depth = 0
+        b_depth = 0
+        in_quote = ""
+        i = 0
+        while i < n:
+            ch = signature[i]
+            if in_quote:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = ""
+                i += 1
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+                i += 1
+                continue
+            if b_depth == 0 and p_depth <= 1:
+                matched_end = -1
+                if signature.startswith(want, i):
+                    end_i = i + len(want)
+                    left_ok = i == 0 or not _is_ident_char(want[0]) or not _is_ident_char(signature[i - 1])
+                    right_ok = end_i == n or not _is_ident_char(want[-1]) or not _is_ident_char(signature[end_i])
+                    if left_ok and right_ok:
+                        matched_end = end_i
+                elif op_tail and signature.startswith("operator", i):
+                    left_ok = i == 0 or not _is_ident_char(signature[i - 1])
+                    if left_ok:
+                        j = i + 8
+                        while j < n and signature[j].isspace():
+                            j += 1
+                        if signature.startswith(op_tail, j):
+                            end_j = j + len(op_tail)
+                            right_ok = end_j == n or not _is_ident_char(op_tail[-1]) or not _is_ident_char(signature[end_j])
+                            if right_ok:
+                                matched_end = end_j
+                if matched_end >= 0:
+                    after = _skip_after_callable_name(signature, matched_end)
+                    if after < n and signature[after] == "(":
+                        candidates.append((p_depth, after))
+            if ch == "(":
+                p_depth += 1
+            elif ch == ")" and p_depth > 0:
+                p_depth -= 1
+            elif ch == "[":
+                b_depth += 1
+            elif ch == "]" and b_depth > 0:
+                b_depth -= 1
+            i += 1
+        for pref_depth in (0, 1):
+            for cd, lpar in candidates:
+                if cd == pref_depth:
+                    rpar = _find_matching_paren(signature, lpar)
+                    if rpar > lpar:
+                        return signature[lpar + 1 : rpar]
+    # Fallback: first top-level '(' outside [...] and <...>
+    b_depth = 0
+    a_depth = 0
+    in_quote = ""
+    i = 0
+    while i < n:
+        ch = signature[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = ""
+        else:
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch in ("=", "-") and i + 1 < n and signature[i + 1] == ">":
+                i += 2
+                continue
+            elif ch == "[":
+                b_depth += 1
+            elif ch == "]" and b_depth > 0:
+                b_depth -= 1
+            elif ch == "<":
+                a_depth += 1
+            elif ch == ">" and a_depth > 0:
+                a_depth -= 1
+            elif ch == "(" and b_depth == 0 and a_depth == 0:
+                rpar = _find_matching_paren(signature, i)
+                if rpar > i:
+                    return signature[i + 1 : rpar]
+        i += 1
+    return None
+
+
+def _extract_param_segments(signature: str, callable_name: str = "") -> list[str]:
+    inner = extract_signature_param_inner(signature, callable_name)
+    if inner is None:
         return []
-    segs = split_top_level_params(signature[lpar + 1 : rpar])
+    segs = split_top_level_params(inner)
     if segs and segs[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
         segs = segs[1:]
     return segs
@@ -82,7 +264,7 @@ def _matches_param_types(node: SymbolNode, requested: tuple[str, ...]) -> tuple[
         return (False, False)
     if not requested:
         return (True, True)
-    segs = _extract_param_segments(node.detail.signature)
+    segs = _extract_param_segments(node.detail.signature, node.name)
     if len(segs) != len(requested):
         return (True, False)
     for req_t, seg in zip(requested, segs):

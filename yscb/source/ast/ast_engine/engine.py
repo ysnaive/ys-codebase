@@ -17,6 +17,7 @@ from core.surface.sdk.advanced import SnapshotReader
 from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .grep_service import execute_space_grep
 from .l0_service import L0Service
+from .linker import run_full_4pass_link
 from .query_helpers import query_import_and_type_refs, rank_and_collapse_find_nodes
 from .models import (
     AST_CATCH_UP_SYNC_REF,
@@ -1403,6 +1404,19 @@ class AstService:
             db = self._store.get_or_open()
             with db.write_transaction(cancel_token=ctx.cancel_token) as tx:
                 deleted_files = self._store.clean_space(tx, target_spaces)
+                if deleted_files:
+                    all_records, prev_fps = self._store.load_link_projections(tx)
+                    if all_records:
+                        outcome = run_full_4pass_link(
+                            all_records, self._registry, cancel_token=ctx.cancel_token
+                        )
+                        self._store.write_folded_and_bindings(
+                            tx, outcome.folded_groups, outcome.import_bindings
+                        )
+                        self._store.write_edges_diff(tx, outcome.edges_by_file, prev_fps)
+                    else:
+                        self._store.write_folded_and_bindings(tx, (), ())
+                        tx.execute("DELETE FROM edges")
                 for sp_id in target_spaces:
                     tx.set_watermark(f"space_gen:{sp_id}", "0")
                 ast_gen = int(tx.mark_generation_bumped().value)
