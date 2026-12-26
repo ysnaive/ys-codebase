@@ -44,8 +44,34 @@ def compute_ast_config_hash(
             "id": r.lang_id,
             "extensions": list(r.spec.extensions),
             "is_code_domain": r.spec.is_code_domain,
+            "spaces": sorted(normalize_space_ids(r.spec.spaces, fallback=())),
             "grammar": r.spec.grammar,
             "grammar_by_extension": dict(sorted(r.spec.grammar_by_extension.items())),
+            "query_files": [str(u) for u in r.spec.query_files],
+            "inline": (
+                None
+                if r.spec.inline is None
+                else {
+                    "grammar": r.spec.inline.grammar,
+                    "query_files": [str(u) for u in r.spec.inline.query_files],
+                }
+            ),
+            "visibility_rules": {
+                "default_top_level": r.spec.visibility_rules.default_top_level,
+                "default_by_parent_kind": dict(sorted(r.spec.visibility_rules.default_by_parent_kind.items())),
+                "sibling_access_node": r.spec.visibility_rules.sibling_access_node,
+                "prefix_rules": dict(sorted(r.spec.visibility_rules.prefix_rules.items())),
+                "preserve_dunder_public": r.spec.visibility_rules.preserve_dunder_public,
+            },
+            "scope_rules": {
+                "separator": r.spec.scope_rules.separator,
+                "out_of_line_qualified_defs": r.spec.scope_rules.out_of_line_qualified_defs,
+                "eof_container_nodes": list(r.spec.scope_rules.eof_container_nodes),
+            },
+            "receiver_aliases": {
+                "self_aliases": list(r.spec.receiver_aliases.self_aliases),
+                "super_aliases": list(r.spec.receiver_aliases.super_aliases),
+            },
             "parser_task": r.spec.parser_task.value if r.spec.parser_task is not None else "",
             "post_parse_tasks": [t.value for t in r.spec.post_parse_tasks],
             "barrel_filenames": list(r.spec.barrel_filenames),

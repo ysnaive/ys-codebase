@@ -121,6 +121,25 @@ def make_span_from_points(
     )
 
 
+def strip_angle_generics(text: str, *, preserve_unmatched_gt: bool = False) -> str:
+    """Strip balanced '<...>' generic or template arguments while preserving surrounding text."""
+    if "<" not in text:
+        return text
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            if depth > 0:
+                depth -= 1
+            elif preserve_unmatched_gt:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
 def detail_to_dict(detail: Optional[SymbolDetail]) -> Optional[dict[str, object]]:
     """Serialize role-typed SymbolDetail to its canonical plain-dict representation."""
     if detail is None:
@@ -240,4 +259,5 @@ __all__ = [
     "detail_to_dict",
     "make_span_from_points",
     "parse_selector",
+    "strip_angle_generics",
 ]

@@ -6,7 +6,14 @@ import re
 from types import ModuleType
 from typing import Optional
 
-from ..models import ImportSpec, ScopeRulesSpec, Span, VisibilityRulesSpec, make_span_from_points
+from ..models import (
+    ImportSpec,
+    ScopeRulesSpec,
+    Span,
+    VisibilityRulesSpec,
+    make_span_from_points,
+    strip_angle_generics,
+)
 
 _TS_CACHE: list[ModuleType] = []
 
@@ -36,22 +43,6 @@ _WRAPPER_ANCESTORS: frozenset[str] = frozenset(
     {"decorated_definition", "lexical_declaration", "variable_declaration", "export_statement"}
 )
 _STATIC_DECORATORS: frozenset[str] = frozenset({"staticmethod", "classmethod"})
-
-
-def strip_template_args(text: str) -> str:
-    """Remove balanced '<...>' segments from qualified names such as C++ template methods."""
-    if "<" not in text:
-        return text
-    out: list[str] = []
-    depth = 0
-    for ch in text:
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            out.append(ch)
-    return "".join(out).strip()
 
 
 def clean_doc_summary(raw_doc: str) -> str:
@@ -187,7 +178,7 @@ def resolve_out_of_line_name(
     """Split qualified out-of-line definitions such as 'core::Engine::Step' into (name, scope_path, kind)."""
     if not rules.out_of_line_qualified_defs or not rules.separator or rules.separator not in raw_name:
         return (raw_name, base_scope, kind)
-    cleaned = strip_template_args(raw_name)
+    cleaned = strip_angle_generics(raw_name).strip()
     parts = [p.strip() for p in cleaned.split(rules.separator) if p.strip()]
     if len(parts) < 2:
         return (raw_name, base_scope, kind)

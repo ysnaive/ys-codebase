@@ -1040,6 +1040,107 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_body_only_context_resolves_imported_field_type_chain(self) -> None:
+        """W9-BUG-02: load_body_only_context follows non-dirty imported field type_expr chains."""
+        import json
+        import sqlite3
+        from ast_engine.linker import run_body_only_link, run_full_4pass_link
+        from ast_engine.link_types import LinkFileRecord, LinkRawEdge, LinkSymbolHeader
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS, AstStore
+
+        sp = Span(0, 10, 1, 0, 1, 10)
+        b_cls = LinkSymbolHeader("b_mod.py::B", "b_mod.py", None, "B", "B", (), "class", "python", True, "public", True, False, sp)
+        b_ping = LinkSymbolHeader("b_mod.py::B.ping", "b_mod.py", "b_mod.py::B", "ping", "B.ping", ("B",), "method", "python", True, "public", True, False, sp)
+        other_b = LinkSymbolHeader("other.py::B", "other.py", None, "B", "B", (), "class", "python", True, "public", True, False, sp)
+        a_cls = LinkSymbolHeader("a_mod.py::A", "a_mod.py", None, "A", "A", (), "class", "python", True, "public", True, False, sp)
+        a_b = LinkSymbolHeader("a_mod.py::A.b", "a_mod.py", "a_mod.py::A", "b", "A.b", ("A",), "field", "python", True, "public", True, False, sp, type_expr="B")
+        c_fn = LinkSymbolHeader("caller.py::run", "caller.py", None, "run", "run", (), "function", "python", True, "public", True, False, sp)
+        call_edge = LinkRawEdge(edge_ord=0, source_id="caller.py::run", target_expr="A.b.ping", kind=EdgeKind.CALLS, is_code_edge=True, span=sp)
+
+        files = {
+            "b_mod.py": LinkFileRecord("b_mod.py", "/source", "python", True, False, "d", (), (), (b_cls, b_ping), ()),
+            "other.py": LinkFileRecord("other.py", "/source", "python", True, False, "d", (), (), (other_b,), ()),
+            "a_mod.py": LinkFileRecord("a_mod.py", "/source", "python", True, False, "d", (), (ImportSpec(local_alias="B", target_expr="b_mod.B", span=sp),), (a_cls, a_b), ()),
+            "caller.py": LinkFileRecord("caller.py", "/source", "python", True, False, "d", (), (ImportSpec(local_alias="A", target_expr="a_mod.A", span=sp),), (c_fn,), (call_edge,)),
+        }
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={"python": ast_sdk.LanguageSpec(name="python", extensions=(".py",), grammar="tree_sitter_python")}
+            )
+        )
+        full_out = run_full_4pass_link(files, reg)
+        full_calls = [e for e in full_out.edges_by_file["caller.py"] if e.edge_kind == EdgeKind.CALLS]
+        self.assertEqual([(e.resolution_status, e.target_id) for e in full_calls], [(ResolutionStatus.RESOLVED, "b_mod.py::B.ping")])
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            for fp, rec in files.items():
+                conn.execute(
+                    "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, semantic_hash, "
+                    "is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                    "VALUES (?, '/source', 'python', 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)",
+                    (fp,),
+                )
+                for s in rec.symbols:
+                    detail = json.dumps({"detail_kind": "value", "type_expr": s.type_expr}) if s.type_expr else None
+                    conn.execute(
+                        "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                        "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                        "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'python', 1, 'public', 1, 0, 0, 10, 1, 0, 1, 10, 1, '', '', ?)",
+                        (s.symbol_id, s.file_path, s.parent_id, s.name, s.fqn, json.dumps(list(s.scope_path)), s.kind, detail),
+                    )
+            for b in full_out.import_bindings:
+                conn.execute(
+                    "INSERT INTO import_bindings (source_file, local_alias, target_expr, is_wildcard, is_reexport, "
+                    "target_file, target_ids_json, resolution_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (b.source_file, b.local_alias, b.target_expr, int(b.is_wildcard), int(b.is_reexport), b.target_file, json.dumps(list(b.target_ids)), b.resolution_status.value),
+                )
+            conn.commit()
+
+            class _MemTx:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+            store = AstStore(None)  # type: ignore[arg-type]
+            ctx_files, ctx_binds, ctx_peers, ctx_pairs = store.load_body_only_context(
+                _MemTx(), {"caller.py": files["caller.py"]}  # type: ignore[arg-type]
+            )
+            body_out = run_body_only_link(
+                frozenset({"caller.py"}), ctx_files, ctx_binds, reg,
+                preloaded_partial_peers=ctx_peers, preloaded_pair_decls=ctx_pairs,
+            )
+            body_calls = [e for e in body_out["caller.py"] if e.edge_kind == EdgeKind.CALLS]
+            self.assertEqual([(e.resolution_status, e.target_id) for e in body_calls], [(ResolutionStatus.RESOLVED, "b_mod.py::B.ping")])
+        finally:
+            conn.close()
+
+    def test_compute_ast_config_hash_tracks_all_l1_language_spec_fields(self) -> None:
+        """W9-BUG-03: compute_ast_config_hash invalidates when any of the 6 L1 LanguageSpec fields change."""
+        from ast_engine.sync_engine import compute_ast_config_hash
+        from core.surface.sdk import SemanticUri
+
+        base_spec = ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python")
+        base_hash = compute_ast_config_hash(
+            GrammarRegistry.from_contributes(AstContributesSpec(languages={"demo": base_spec})), ("/source",)
+        )
+        variants = (
+            ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python", spaces=("/source",)),
+            ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python", query_files=(SemanticUri.parse("module://ast/q.scm"),)),
+            ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python", inline=ast_sdk.InlineGrammarSpec(grammar="tree_sitter_markdown_inline")),
+            ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python", visibility_rules=ast_sdk.VisibilityRulesSpec(prefix_rules={"_": "private"})),
+            ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python", scope_rules=ast_sdk.ScopeRulesSpec(separator="::")),
+            ast_sdk.LanguageSpec(name="demo", extensions=(".dm",), grammar="tree_sitter_python", receiver_aliases=ast_sdk.ReceiverAliasesSpec(self_aliases=("self",))),
+        )
+        for spec in variants:
+            h = compute_ast_config_hash(
+                GrammarRegistry.from_contributes(AstContributesSpec(languages={"demo": spec})), ("/source",)
+            )
+            self.assertNotEqual(h, base_hash, f"Hash did not change for variant {spec!r}")
+
 
 from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 

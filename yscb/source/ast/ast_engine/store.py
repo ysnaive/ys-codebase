@@ -37,6 +37,7 @@ from .models import (
     TypeDetail,
     ValueDetail,
     detail_to_dict,
+    strip_angle_generics,
 )
 
 DB_FILENAME: Final[str] = "index.db"
@@ -427,27 +428,126 @@ def _row_to_link_symbol_header(r: Sequence[object]) -> LinkSymbolHeader:
     )
 
 
-def _strip_generics_for_lookup(expr: str) -> str:
-    if "<" not in expr:
-        return expr
-    out: list[str] = []
-    depth = 0
-    for ch in expr:
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            out.append(ch)
-    return "".join(out)
-
-
 _LINK_SYM_COLS: Final[str] = (
     "symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
     "is_code_domain, visibility, is_exported, is_partial, "
     "start_byte, end_byte, start_line, start_col, end_line, end_col, detail_json"
 )
 _TYPE_KINDS_STORE: Final[frozenset[str]] = frozenset({"class", "struct", "interface", "enum", "type_alias", "union"})
+_TYPE_KINDS_SQL: Final[str] = "('class','struct','interface','enum','type_alias','union')"
+
+
+def _resolve_hop_field_types(
+    tx: WriteTransaction,
+    type_expr_cands: Sequence[tuple[str, str]],
+    bindings_by_file: Mapping[str, Mapping[str, ImportBindingRow]],
+    syms_by_id: Mapping[str, LinkSymbolHeader],
+    syms_by_file_name: Mapping[tuple[str, str], Sequence[LinkSymbolHeader]],
+    loaded_full_files: set[str],
+    visited_types: set[str],
+    next_types: set[str],
+    ingest_fn: Callable[[Sequence[Sequence[object]]], list[LinkSymbolHeader]],
+) -> None:
+    """Resolve field type_exprs for body-only hops via all 4 _resolve_type_name paths."""
+    parsed_cands: list[tuple[str, str]] = []
+    seen_cands: set[tuple[str, str]] = set()
+    missing_tids: set[str] = set()
+    for src_file, raw_expr in type_expr_cands:
+        cleaned = strip_angle_generics(raw_expr.strip(), preserve_unmatched_gt=True).split("[", 1)[0].strip()
+        if not cleaned:
+            continue
+        short = cleaned.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        if not short or (src_file, short) in seen_cands:
+            continue
+        seen_cands.add((src_file, short))
+        parsed_cands.append((src_file, short))
+        f_binds = bindings_by_file.get(src_file, {})
+        exp_b = f_binds.get(short)
+        if exp_b is not None:
+            for tid in exp_b.target_ids:
+                if tid not in syms_by_id:
+                    missing_tids.add(tid)
+        for wb in f_binds.values():
+            if wb.is_wildcard:
+                for tid in wb.target_ids:
+                    if tid not in syms_by_id:
+                        missing_tids.add(tid)
+    if missing_tids:
+        for chunk in iter_chunks(sorted(missing_tids)):
+            ph = ",".join("?" for _ in chunk)
+            ingest_fn(tx.query_all(f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND symbol_id IN ({ph})", chunk))
+    for src_file, short in parsed_cands:
+        if src_file not in loaded_full_files and not syms_by_file_name.get((src_file, short)):
+            ingest_fn(
+                tx.query_all(
+                    f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE file_path = ? AND name = ? AND kind IN {_TYPE_KINDS_SQL}",
+                    (src_file, short),
+                )
+            )
+        same_tid = next(
+            (s.symbol_id for s in syms_by_file_name.get((src_file, short), ()) if s.kind in _TYPE_KINDS_STORE),
+            None,
+        )
+        if same_tid is not None:
+            if same_tid not in visited_types:
+                next_types.add(same_tid)
+            continue
+        f_binds = bindings_by_file.get(src_file, {})
+        exp_b = f_binds.get(short)
+        if exp_b is not None:
+            exp_tid = next(
+                (
+                    tid
+                    for tid in exp_b.target_ids
+                    if (ts := syms_by_id.get(tid)) is not None and ts.kind in _TYPE_KINDS_STORE
+                ),
+                None,
+            )
+            if exp_tid is not None:
+                if exp_tid not in visited_types:
+                    next_types.add(exp_tid)
+                continue
+        wc_tid: Optional[str] = None
+        for wb in f_binds.values():
+            if not wb.is_wildcard or (wb.target_file is None and not wb.target_ids):
+                continue
+            if wb.target_file is not None:
+                if wb.target_file not in loaded_full_files and not syms_by_file_name.get((wb.target_file, short)):
+                    ingest_fn(
+                        tx.query_all(
+                            f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE file_path = ? AND name = ? AND kind IN {_TYPE_KINDS_SQL}",
+                            (wb.target_file, short),
+                        )
+                    )
+                wc_tid = next(
+                    (s.symbol_id for s in syms_by_file_name.get((wb.target_file, short), ()) if s.kind in _TYPE_KINDS_STORE),
+                    None,
+                )
+                if wc_tid is not None:
+                    break
+            wc_tid = next(
+                (
+                    tid
+                    for tid in wb.target_ids
+                    if (ts := syms_by_id.get(tid)) is not None and ts.kind in _TYPE_KINDS_STORE and ts.name == short
+                ),
+                None,
+            )
+            if wc_tid is not None:
+                break
+        if wc_tid is not None:
+            if wc_tid not in visited_types:
+                next_types.add(wc_tid)
+            continue
+        g_rows = tx.query_all(
+            f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE name = ? AND kind IN {_TYPE_KINDS_SQL} LIMIT 2",
+            (short,),
+        )
+        if len(g_rows) == 1:
+            ingest_fn(g_rows)
+            g_tid = str(g_rows[0][0])
+            if g_tid not in visited_types:
+                next_types.add(g_tid)
 
 
 def _assemble_link_file_records(
@@ -1173,25 +1273,26 @@ class AstStore:
         dirty_base_names: set[str] = set()
         dirty_field_type_names: set[str] = set()
         dirty_enc_type_ids: set[str] = set()
+        chain_member_names: set[str] = set()
         for fp, rec in dirty_records.items():
             for sym in rec.symbols:
                 if sym.kind in _TYPE_KINDS_STORE:
                     dirty_enc_type_ids.add(sym.symbol_id)
                 for b_expr in sym.bases:
-                    cl = _strip_generics_for_lookup(b_expr.strip()).split("[", 1)[0].strip()
+                    cl = strip_angle_generics(b_expr.strip()).split("[", 1)[0].strip()
                     if cl:
                         bn = cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
                         cand_names.add(bn)
                         dirty_base_names.add(bn)
                 if sym.type_expr:
-                    cl = _strip_generics_for_lookup(sym.type_expr.strip()).split("[", 1)[0].strip()
+                    cl = strip_angle_generics(sym.type_expr.strip()).split("[", 1)[0].strip()
                     if cl:
                         fn_short = cl.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
                         cand_names.add(fn_short)
                         dirty_field_type_names.add(fn_short)
             for e in (rec.outgoing_edges or rec.raw_edges):
                 raw_e = e.target_expr.strip().replace("?.", ".").replace("->", ".")
-                cl = _strip_generics_for_lookup(raw_e)
+                cl = strip_angle_generics(raw_e)
                 if e.kind == EdgeKind.REFERENCES and ("/" in raw_e or "#" in raw_e):
                     p_part, anchor = raw_e.split("#", 1) if "#" in raw_e else (raw_e, "")
                     if p_part and "://" not in p_part:
@@ -1208,14 +1309,22 @@ class AstStore:
                     cand_names.add(parts[-1])
                     if rec.is_code_domain or rec.imports:
                         cand_names.add(parts[0])
+                        if len(parts) >= 2:
+                            chain_member_names.update(parts[:-1])
                 if cl:
                     cand_fqns.add(cl)
                 if norm:
                     cand_fqns.add(norm)
 
-        syms_by_id: dict[str, LinkSymbolHeader] = {
-            s.symbol_id: s for rec in dirty_records.values() for s in rec.symbols
-        }
+        syms_by_id: dict[str, LinkSymbolHeader] = {}
+        children_by_parent: dict[str, list[LinkSymbolHeader]] = {}
+        syms_by_file_name: dict[tuple[str, str], list[LinkSymbolHeader]] = {}
+        for rec in dirty_records.values():
+            for s in rec.symbols:
+                syms_by_id[s.symbol_id] = s
+                if s.parent_id is not None:
+                    children_by_parent.setdefault(s.parent_id, []).append(s)
+                syms_by_file_name.setdefault((s.file_path, s.name), []).append(s)
         extra_syms_by_file: dict[str, dict[str, LinkSymbolHeader]] = {}
 
         def _ingest_sym_rows(rows: Sequence[Sequence[object]]) -> list[LinkSymbolHeader]:
@@ -1227,6 +1336,9 @@ class AstStore:
                 if hdr.symbol_id not in syms_by_id:
                     syms_by_id[hdr.symbol_id] = hdr
                     extra_syms_by_file.setdefault(hdr.file_path, {})[hdr.symbol_id] = hdr
+                    if hdr.parent_id is not None:
+                        children_by_parent.setdefault(hdr.parent_id, []).append(hdr)
+                    syms_by_file_name.setdefault((hdr.file_path, hdr.name), []).append(hdr)
                     added.append(hdr)
             return added
 
@@ -1245,6 +1357,7 @@ class AstStore:
 
         # Walk type ancestors + partial peers + direct children strictly for reachable code types
         if has_code_or_import_dirty:
+            loaded_full_files: set[str] = set(needed_files) | dirty_set
             visited_types: set[str] = set()
             dual_in_chunk = max(1, SQLITE_IN_CHUNK_SIZE // 2)
             seed_type_names = dirty_base_names | dirty_field_type_names
@@ -1295,6 +1408,32 @@ class AstStore:
                             f"SELECT {_LINK_SYM_COLS} FROM symbols WHERE kind != 'file' AND (symbol_id IN ({b_ph}) OR parent_id IN ({b_ph}))",
                             (*chunk, *chunk),
                         )
+                    )
+                type_expr_cands: list[tuple[str, str]] = []
+                binding_files_needed: set[str] = set()
+                for tid in batch:
+                    tsym = syms_by_id.get(tid)
+                    if tsym is not None and tsym.bases and tsym.file_path not in bindings_by_file:
+                        binding_files_needed.add(tsym.file_path)
+                    if chain_member_names:
+                        for ch in children_by_parent.get(tid, ()):
+                            if ch.type_expr and ch.name in chain_member_names:
+                                type_expr_cands.append((ch.file_path, ch.type_expr))
+                                if ch.file_path not in bindings_by_file:
+                                    binding_files_needed.add(ch.file_path)
+                if binding_files_needed:
+                    _load_bindings_for(sorted(binding_files_needed))
+                if type_expr_cands:
+                    _resolve_hop_field_types(
+                        tx,
+                        type_expr_cands,
+                        bindings_by_file,
+                        syms_by_id,
+                        syms_by_file_name,
+                        loaded_full_files,
+                        visited_types,
+                        next_types,
+                        _ingest_sym_rows,
                     )
                 frontier = next_types
 

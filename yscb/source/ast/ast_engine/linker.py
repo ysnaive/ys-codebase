@@ -20,32 +20,13 @@ from .link_types import (
     LinkOutcome,
     normalize_rel_ref_path,
 )
-from .models import EdgeKind, ResolutionStatus, Span
+from .models import EdgeKind, ResolutionStatus, Span, strip_angle_generics
 
 _MAX_BARREL_ROUNDS: int = 8
 _TYPE_KINDS: frozenset[str] = frozenset({"class", "struct", "interface", "enum", "type_alias", "union"})
 _CALLABLE_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
 _HDR_DIR_NAMES: frozenset[str] = frozenset({"include", "inc", "headers", "header", "public"})
 _IMPL_DIR_NAMES: frozenset[str] = frozenset({"src", "source", "sources", "lib", "impl", "private"})
-
-
-def _strip_generic_type_args(expr: str) -> str:
-    """Strip balanced <...> generic type arguments while preserving outer qualifiers and names."""
-    if "<" not in expr:
-        return expr
-    out: list[str] = []
-    depth = 0
-    for ch in expr:
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            if depth > 0:
-                depth -= 1
-            else:
-                out.append(ch)
-        elif depth == 0:
-            out.append(ch)
-    return "".join(out)
 
 
 def _dir_pair_rank(h_dir: PurePosixPath, im_dir: PurePosixPath) -> Optional[int]:
@@ -549,7 +530,7 @@ def _resolve_type_name(
     bindings: Mapping[str, ImportBindingRow],
 ) -> Optional[str]:
     """Deterministically resolve a type name or base expression to a type symbol_id."""
-    cleaned = _strip_generic_type_args(raw_name.strip()).split("[", 1)[0].strip()
+    cleaned = strip_angle_generics(raw_name.strip(), preserve_unmatched_gt=True).split("[", 1)[0].strip()
     if not cleaned:
         return None
     short = cleaned.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
@@ -797,7 +778,7 @@ def _resolve_single_edge(
         expr = target_expr
     else:
         raw_expr = target_expr.strip().replace("?.", ".").replace("->", ".")
-        expr = _strip_generic_type_args(raw_expr)
+        expr = strip_angle_generics(raw_expr, preserve_unmatched_gt=True)
         if not expr:
             return (ResolutionStatus.UNRESOLVED, ())
 
