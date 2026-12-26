@@ -1154,3 +1154,65 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 self, cli.call(chk_ref, PlanSelectorInput(selector=created.plan_rel, auto=True))
             )
             self.assertEqual(chk_out.frontier_step, "aw.discuss@init")
+
+    def test_anti_tamper_and_archive_skip_consumed_on_resume_step(self) -> None:
+        """W10-BUG-02: plan check & archive anti-tamper loops skip consumed on_resume steps."""
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from core.surface.sdk.advanced import TaskId
+        from yscb.agents_workflow.sdk import AwConfig, LedgerStepSnapshot, StepOutputSpec, StepSpec
+        from agents_workflow.plan_engine import _run_plan_check_scoped, _verify_plan_ready_for_archive
+        from agents_workflow.plan_ledger import ParsedPlanLedger
+
+        plan_uri = SemanticUri("plans", "2026_12_26_0000_resume_demo")
+        transient_spec = StepSpec(
+            title="Transient Handoff",
+            outputs=(StepOutputSpec(path="transient.md"),),
+            gates=(TaskId("agents-workflow.check_outputs"),),
+            on_resume=TaskId("demo.consume_transient"),
+        )
+        close_spec = StepSpec(
+            title="Close",
+            gates=(TaskId("agents-workflow.check_close"),),
+        )
+        step_specs = {"demo.transient": transient_spec, "aw.close": close_spec}
+        consumed_step = LedgerStepSnapshot("demo.transient", "demo.transient", None, None, "passed", "consumed", files=())
+        active_close = LedgerStepSnapshot("aw.close", "aw.close", None, None, "active", "close", files=())
+        passed_close = LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "closed", files=())
+        seen_gate_steps: list[str] = []
+
+        class _FakeCtx:
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+            def emit(self, *_args: object, **_kw: object) -> None:
+                return None
+
+        def _fake_eval(_ctx: object, _pu: object, st: LedgerStepSnapshot, *_args: object, **_kw: object) -> tuple[object, ...]:
+            seen_gate_steps.append(st.step_id)
+            if st.step_id == "demo.transient":
+                return ("NOT_STARTED", "", (), (), None)
+            return ("PASS", "ok", (), (), None)
+
+        check_ledger = ParsedPlanLedger("resume_demo", "2026-12-26", None, (consumed_step, active_close), ())
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=(step_specs, {}, ())),
+            patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=("2026_12_26_0000_resume_demo", plan_uri)),
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=check_ledger),
+            patch("agents_workflow.plan_engine._resolve_model_label", return_value="test-model"),
+            patch("agents_workflow.plan_engine._ensure_frontier_scaffolded", side_effect=lambda _c, _u, _r, steps, _m, **_kw: tuple(steps)),
+            patch("agents_workflow.plan_engine._write_plan_ledger"),
+            patch("agents_workflow.plan_engine._evaluate_step_gates", side_effect=_fake_eval),
+        ):
+            out = _run_plan_check_scoped(_FakeCtx(), PlanSelectorInput(selector="2026_12_26_0000_resume_demo"))  # type: ignore[arg-type]
+        self.assertEqual(out.verdict, "PASS")
+        self.assertNotIn("demo.transient", seen_gate_steps)
+
+        seen_gate_steps.clear()
+        closed_ledger = ParsedPlanLedger("resume_demo", "2026-12-26", None, (consumed_step, passed_close), ())
+        with (
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=closed_ledger),
+            patch("agents_workflow.plan_engine._evaluate_step_gates", side_effect=_fake_eval),
+        ):
+            _verify_plan_ready_for_archive(_FakeCtx(), plan_uri, "2026_12_26_0000_resume_demo", step_specs)  # type: ignore[arg-type]
+        self.assertNotIn("demo.transient", seen_gate_steps)

@@ -614,7 +614,7 @@ class TestGovernanceUnit(LogicalTestFixture):
                     items = []
                     for sel in payload.selectors:  # type: ignore[attr-defined]
                         if sel.endswith(".ok"):
-                            fp_p, _, fqn_p = sel.partition("::")
+                            fp_p, _, _ = sel.partition("::")
                             t_p = full_by_fp[fp_p][1]
                             items.append(ResolvedSelectorItem(sel, ResolutionStatus.OVERLOAD_GROUP, targets=(t_p,)))
                         else:

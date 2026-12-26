@@ -89,6 +89,7 @@ from .plan_ledger import (
     ParsedPlanLedger,
     PlanState,
     classify_plan_state,
+    is_consumed_on_resume_step,
     list_active_plan_dirs,
     normalize_single_frontier,
     parse_plan_ledger,
@@ -795,12 +796,12 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
     if tuple(cur_steps) != ld.steps:
         _write_plan_ledger(ctx, plan_u, cur_ledger)
 
-    # Anti-tamper re-verification of all previously passed [x] steps (skip [-] steps)
+    # Anti-tamper re-verification of all previously passed [x] steps (skip [-] & consumed on_resume steps)
     f_idx = _active_frontier_index(cur_steps)
     reverify_limit = f_idx if f_idx is not None else len(cur_steps)
     for idx in range(reverify_limit):
         st = cur_steps[idx]
-        if st.state != "passed":
+        if st.state != "passed" or is_consumed_on_resume_step(st, on_resume_steps):
             continue
         spec = step_specs.get(st.step_id)
         if spec is None:
@@ -1337,7 +1338,8 @@ def _verify_plan_ready_for_archive(
     step_specs: Mapping[str, StepSpec],
 ) -> None:
     ld = _read_plan_ledger(ctx, plan_u, plan_rel)
-    norm = normalize_single_frontier(ld.steps, on_resume_steps=_on_resume_step_ids(step_specs))
+    on_resume_steps = _on_resume_step_ids(step_specs)
+    norm = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
     f_idx = _active_frontier_index(norm)
     if f_idx is not None:
         raise YscbError(
@@ -1353,7 +1355,7 @@ def _verify_plan_ready_for_archive(
             remediation="Run 'yscb aw plan add aw.close' and 'yscb aw plan check' to close the plan before archiving.",
         )
     for st in norm:
-        if st.state != "passed":
+        if st.state != "passed" or is_consumed_on_resume_step(st, on_resume_steps):
             continue
         spec = step_specs.get(st.step_id)
         if spec is None:
