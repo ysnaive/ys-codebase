@@ -1609,6 +1609,25 @@ class AstStore:
                 return False
         return True
 
+    def load_symbol_sigs_for_files(
+        self,
+        tx: WriteTransaction,
+        file_paths: Sequence[str],
+    ) -> set[tuple[str, str, str, str]]:
+        """Load (symbol_id, name, fqn, kind) for all non-file symbols belonging to file_paths."""
+        uniq = sorted(set(file_paths))
+        if not uniq:
+            return set()
+        out: set[tuple[str, str, str, str]] = set()
+        for chunk in iter_chunks(uniq):
+            ph = ",".join("?" for _ in chunk)
+            for r in tx.query_all(
+                f"SELECT symbol_id, name, fqn, kind FROM symbols WHERE kind != 'file' AND file_path IN ({ph})",
+                chunk,
+            ):
+                out.add((str(r[0]), str(r[1]), str(r[2]), str(r[3])))
+        return out
+
     def find_non_code_affected_referrers(
         self,
         tx: WriteTransaction,
@@ -1616,8 +1635,10 @@ class AstStore:
         *,
         exclude_files: frozenset[str],
         include_resolved_by_name: bool,
+        changed_norm_keys: frozenset[str] | set[str] = frozenset(),
+        changed_sql_keys: frozenset[str] | set[str] = frozenset(),
     ) -> tuple[str, ...]:
-        """Find non-dirty files holding REFERENCES edges pointing to or potentially matching touched non-code files."""
+        """Find non-dirty files holding edges pointing to touched non-code files or matching changed symbol names/FQNs."""
         uniq = sorted(set(touched_files))
         if not uniq:
             return ()
@@ -1625,7 +1646,7 @@ class AstStore:
         for chunk in iter_chunks(uniq):
             ph = ",".join("?" for _ in chunk)
             for r in tx.query_all(
-                f"SELECT DISTINCT source_file FROM edges WHERE edge_kind = 'references' AND target_file IN ({ph})",
+                f"SELECT DISTINCT source_file FROM edges WHERE target_file IN ({ph})",
                 chunk,
             ):
                 sf = str(r[0])
@@ -1647,6 +1668,32 @@ class AstStore:
                     sf = str(r[0])
                     if sf not in exclude_files:
                         hits.add(sf)
+        if changed_sql_keys:
+            sorted_keys = sorted(changed_sql_keys)
+            for chunk in iter_chunks(sorted_keys):
+                ph = ",".join("?" for _ in chunk)
+                for r in tx.query_all(
+                    f"SELECT DISTINCT source_file FROM edges WHERE target_expr IN ({ph})",
+                    chunk,
+                ):
+                    sf = str(r[0])
+                    if sf not in exclude_files:
+                        hits.add(sf)
+        if changed_norm_keys:
+            for r in tx.query_all(
+                "SELECT DISTINCT source_file, target_expr FROM edges "
+                "WHERE target_expr LIKE '%<%' OR target_expr LIKE '%->%' "
+                "OR target_expr LIKE '%?.%' OR target_expr != trim(target_expr)"
+            ):
+                sf = str(r[0])
+                if sf in exclude_files or sf in hits:
+                    continue
+                norm_expr = strip_angle_generics(
+                    str(r[1]).strip().replace("?.", ".").replace("->", "."),
+                    preserve_unmatched_gt=True,
+                ).replace("::", ".")
+                if norm_expr in changed_norm_keys:
+                    hits.add(sf)
         return tuple(sorted(hits))
 
     def load_file_records_by_paths(

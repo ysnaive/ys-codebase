@@ -1494,6 +1494,72 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1], ast_sdk.SyncInput(spaces=(), rebuild=False))
 
+    def test_w15_non_code_fast_relink_finds_symbol_name_and_fqn_referrers(self) -> None:
+        """W15-BUG-01: find_non_code_affected_referrers catches exact symbol/FQN/generic referrers without substring false hits."""
+        import sqlite3
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS, AstStore
+        from ast_engine.sync_engine import _expand_changed_symbol_lookup_keys
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            for fp in ("docs/a.md", "docs/b.md", "docs/c.md", "docs/unrelated.md", "src/app.py"):
+                is_c = 1 if fp.endswith(".py") else 0
+                lang = "python" if is_c else "markdown"
+                conn.execute(
+                    "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                    "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                    "VALUES (?, '/docs', ?, ?, 'ch', 'dh', 'sh', 0, '', '[]', '[]', 1, 1)",
+                    (fp, lang, is_c),
+                )
+            conn.execute(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES ('docs/b.md::Guide.AlphaTarget', 'docs/b.md', NULL, 'AlphaTarget', 'Guide.AlphaTarget', '[\"Guide\"]', "
+                "'section', 'markdown', 0, 'public', 1, 0, 0, 10, 1, 0, 1, 10, 1, '', '', NULL)"
+            )
+            edge_rows = [
+                ("docs/a.md", 0, "docs/a.md::__file__", None, None, "references", 0, "AlphaTarget", "unresolved"),
+                ("docs/c.md", 0, "docs/c.md::__file__", None, None, "references", 0, "Guide::AlphaTarget", "unresolved"),
+                ("src/app.py", 0, "src/app.py::__file__", None, None, "calls", 1, "AlphaTarget<int>", "unresolved"),
+                ("docs/unrelated.md", 0, "docs/unrelated.md::__file__", None, None, "references", 0, "MyAlphaTargetExtra", "unresolved"),
+            ]
+            for sf, eord, sid, tid, tf, ek, ice, te, st_v in edge_rows:
+                conn.execute(
+                    "INSERT INTO edges (source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                    "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, start_byte, end_byte, "
+                    "start_line, start_col, end_line, end_col, snippet) "
+                    "VALUES (?, 0, ?, 0, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 5, 1, 0, 1, 5, '')",
+                    (sf, eord, sid, tid, tf, ek, ice, te, st_v),
+                )
+            conn.commit()
+
+            class _Tx:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, tuple(params)).fetchall()
+
+            st = AstStore(lambda: None)  # type: ignore[arg-type,return-value]
+            sigs = st.load_symbol_sigs_for_files(_Tx(), ["docs/b.md"])  # type: ignore[arg-type]
+            self.assertEqual(sigs, {("docs/b.md::Guide.AlphaTarget", "AlphaTarget", "Guide.AlphaTarget", "section")})
+            norm_keys, sql_keys = _expand_changed_symbol_lookup_keys(sigs)
+            self.assertIn("AlphaTarget", norm_keys)
+            self.assertIn("Guide::AlphaTarget", sql_keys)
+
+            refs = st.find_non_code_affected_referrers(
+                _Tx(),  # type: ignore[arg-type]
+                ["docs/b.md"],
+                exclude_files=frozenset({"docs/b.md"}),
+                include_resolved_by_name=True,
+                changed_norm_keys=norm_keys,
+                changed_sql_keys=sql_keys,
+            )
+            self.assertEqual(refs, ("docs/a.md", "docs/c.md", "src/app.py"))
+        finally:
+            conn.close()
+
 
 from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 

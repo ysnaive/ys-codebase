@@ -32,6 +32,53 @@ from .store import AstStore, build_space_key_match, graph_to_link_record
 _CONSUMER_ID: str = "ast"
 _META_CONFIG_HASH_KEY: str = "ast_config_hash"
 _PARSE_PROGRESS_STEP: int = 64
+_NON_CODE_TYPE_KINDS: frozenset[str] = frozenset({"class", "struct", "interface", "enum", "type_alias", "union"})
+_NON_CODE_FAST_MAX_SYM_KEYS: int = 512
+_NON_CODE_FAST_MAX_REFERRERS: int = 128
+
+
+def _collect_graph_symbol_sigs(graph: FileSymbolGraph) -> set[tuple[str, str, str, str]]:
+    """Collect (symbol_id, name, fqn, kind) for all non-file SymbolNodes in a parsed graph."""
+    out: set[tuple[str, str, str, str]] = set()
+    stack = list(graph.root_nodes)
+    while stack:
+        nd = stack.pop()
+        if nd.kind != "file":
+            out.add((nd.id, nd.name, nd.fqn, nd.kind))
+        if nd.children:
+            stack.extend(nd.children)
+    return out
+
+
+def _expand_changed_symbol_lookup_keys(
+    changed_sigs: set[tuple[str, str, str, str]],
+) -> tuple[set[str], set[str]]:
+    """Expand changed symbol (name, fqn) into exact normalized & SQL lookup keys matching _WorkspaceIndex Tier 4."""
+    exact_norm: set[str] = set()
+    for _sid, name, fqn, _kind in changed_sigs:
+        if name:
+            exact_norm.add(name)
+        if fqn:
+            exact_norm.add(fqn)
+            norm_fqn = fqn.replace("::", ".") if "::" in fqn else fqn
+            exact_norm.add(norm_fqn)
+            d_pos = norm_fqn.find(".")
+            while d_pos >= 0:
+                dsuf = norm_fqn[d_pos + 1 :]
+                if dsuf:
+                    exact_norm.add(dsuf)
+                d_pos = norm_fqn.find(".", d_pos + 1)
+            c_pos = fqn.find("::")
+            while c_pos >= 0:
+                csuf = fqn[c_pos + 2 :]
+                if csuf:
+                    exact_norm.add(csuf)
+                c_pos = fqn.find("::", c_pos + 2)
+    sql_keys = set(exact_norm)
+    for k in exact_norm:
+        if "." in k:
+            sql_keys.add(k.replace(".", "::"))
+    return (exact_norm, sql_keys)
 
 
 def compute_ast_config_hash(
@@ -667,13 +714,31 @@ def sync_index(
                 and all_parsed_non_code
                 and store.is_pure_non_code_delta(tx, touched_non_code)
             )
+            affected_referrers: tuple[str, ...] = ()
             if use_non_code_fast:
-                affected_referrers = store.find_non_code_affected_referrers(
-                    tx,
-                    touched_non_code,
-                    exclude_files=frozenset(parsed_map.keys()),
-                    include_resolved_by_name=bool(added_set or all_deleted_paths),
-                )
+                old_sym_sigs = store.load_symbol_sigs_for_files(tx, touched_non_code)
+                new_sym_sigs: set[tuple[str, str, str, str]] = set()
+                for _sps, graph in parsed_map.values():
+                    new_sym_sigs.update(_collect_graph_symbol_sigs(graph))
+                changed_sigs = old_sym_sigs ^ new_sym_sigs
+                if any(kind in _NON_CODE_TYPE_KINDS for _sid, _nm, _fqn, kind in changed_sigs):
+                    use_non_code_fast = False
+                else:
+                    exact_norm_keys, sql_exact_keys = _expand_changed_symbol_lookup_keys(changed_sigs)
+                    if len(sql_exact_keys) > _NON_CODE_FAST_MAX_SYM_KEYS:
+                        use_non_code_fast = False
+                    else:
+                        affected_referrers = store.find_non_code_affected_referrers(
+                            tx,
+                            touched_non_code,
+                            exclude_files=frozenset(parsed_map.keys()),
+                            include_resolved_by_name=bool(added_set or all_deleted_paths),
+                            changed_norm_keys=exact_norm_keys,
+                            changed_sql_keys=sql_exact_keys,
+                        )
+                        if len(affected_referrers) > _NON_CODE_FAST_MAX_REFERRERS:
+                            use_non_code_fast = False
+            if use_non_code_fast:
                 for sp_id, del_paths in sorted(deleted_by_space.items()):
                     actually_deleted.update(store.delete_files_for_space(tx, sp_id, sorted(del_paths)))
                 dirty_records: dict[str, LinkFileRecord] = {}
