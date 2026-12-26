@@ -58,6 +58,7 @@ from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
+    IS_WINDOWS,
     MAX_USER_JSON_DEPTH,
     EnvHash,
     EventId,
@@ -73,6 +74,8 @@ from core.foundation.primitives import (
     SpacePath,
     TaskId,
     VersionConstraint,
+    _TrustedCanonicalHostPath,
+    _validate_and_canonicalize_host_path_str,
     clone_strict_json_object,
     require_pure_bool,
     require_pure_str,
@@ -196,6 +199,7 @@ class _ActiveCodecMemo(threading.local):
         self.dc_getters: Optional[dict[type[object], tuple[FieldGetter, ...]]] = None
         self.valid_encode_dcs: Optional[set[type[object]]] = None
         self.dc_plans: Optional[dict[type[object], _DcCodecPlan]] = None
+        self.parent_realpath_memo: Optional[dict[str, str]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +347,11 @@ def _decode_str_vo_instance(tp: type[object], raw_str: str) -> object:
         return SpaceId.parse(raw_str)
     if tp is SpacePath:
         return SpacePath.parse(raw_str)
+    if tp is HostPath and not IS_WINDOWS:
+        memo = _CodecMetadataCache.instance().active.parent_realpath_memo
+        if memo is not None:
+            _resolved, norm_key = _validate_and_canonicalize_host_path_str(raw_str, parent_realpath_memo=memo)
+            return HostPath(_TrustedCanonicalHostPath(norm_key))
     return tp(raw_str)
 
 
@@ -1693,7 +1702,7 @@ def _decode_by_type(tp: object, raw: object, *, max_depth: int, localns: Optiona
     act = cache.active
     owns_act = act.dc_meta is None
     if owns_act:
-        act.dc_meta, act.valid_schemas, act.dc_plans = {}, set(), {}
+        act.dc_meta, act.valid_schemas, act.dc_plans, act.parent_realpath_memo = {}, set(), {}, {}
     try:
         _ensure_schema_valid_once(tp, localns=localns)
         return _decode_value(tp, raw, path="$", depth=0, max_depth=max_depth, localns=localns)
@@ -1701,7 +1710,7 @@ def _decode_by_type(tp: object, raw: object, *, max_depth: int, localns: Optiona
         raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, str(exc)) from exc
     finally:
         if owns_act:
-            act.dc_meta, act.valid_schemas, act.dc_plans = None, None, None
+            act.dc_meta, act.valid_schemas, act.dc_plans, act.parent_realpath_memo = None, None, None, None
 
 
 # 強型別執行期物件至線路安全 JSON 之防循環參照遞迴編碼管線

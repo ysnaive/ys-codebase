@@ -2232,15 +2232,35 @@ def _evaluate_space_file_set(
     scan_recs = _evaluate_space_file_set_scan(
         sid, compiled_by_id, fast_roots, {}, cancel_token=cancel_token
     )
-    result = tuple(
-        SpcRawFileRecord(
-            rel_path=SpacePath.parse(r.rel_path),
-            abs_path=HostPath(r.abs_path),
-            size_bytes=r.size_bytes,
-            mtime_ns=r.mtime_ns,
+    parent_hp_cache: dict[str, HostPath] = {}
+    out_recs: list[SpcRawFileRecord] = []
+    for r in scan_recs:
+        raw_abs = r.abs_path
+        parent_str, tail = os.path.split(raw_abs)
+        if (
+            parent_str
+            and tail
+            and tail not in (".", "..")
+            and "\\" not in tail
+            and "/" not in tail
+            and not raw_abs.endswith(("/", "\\"))
+        ):
+            parent_hp = parent_hp_cache.get(parent_str)
+            if parent_hp is None:
+                parent_hp = HostPath(parent_str)
+                parent_hp_cache[parent_str] = parent_hp
+            abs_hp = parent_hp.join(tail)
+        else:
+            abs_hp = HostPath(raw_abs)
+        out_recs.append(
+            SpcRawFileRecord(
+                rel_path=SpacePath.parse(r.rel_path),
+                abs_path=abs_hp,
+                size_bytes=r.size_bytes,
+                mtime_ns=r.mtime_ns,
+            )
         )
-        for r in scan_recs
-    )
+    result = tuple(out_recs)
     memo[sid] = result
     return result
 

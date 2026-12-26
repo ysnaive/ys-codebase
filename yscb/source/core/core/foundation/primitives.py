@@ -303,6 +303,70 @@ class _TrustedCanonicalHostPath(os.PathLike[str]):
         return self._raw
 
 
+def _validate_and_canonicalize_host_path_str(
+    raw_str: str,
+    *,
+    parent_realpath_memo: Optional[dict[str, str]] = None,
+) -> tuple[Path, str]:
+    """驗證絕對路徑字串與區段合法性並完成規範化（POSIX 可選單次呼叫父目錄 realpath 備忘錄）；回傳 (Path, comparison_key)。"""
+    if type(raw_str) is not str or not raw_str or "\x00" in raw_str:
+        raise ValueError(f"HostPath requires a non-empty absolute path: {raw_str!r}")
+    if IS_WINDOWS:
+        if not Path(raw_str).is_absolute():
+            raise ValueError(f"HostPath requires a non-empty absolute path: {raw_str!r}")
+    elif not raw_str.startswith("/"):
+        raise ValueError(f"HostPath requires a non-empty absolute path: {raw_str!r}")
+    if not IS_WINDOWS and parent_realpath_memo is not None and not (len(raw_str) > 1 and raw_str.endswith("/")):
+        parent_str, tail = os.path.split(raw_str)
+        if parent_str and tail and tail not in (".", "..") and ":" not in tail and is_valid_relative_segment(tail):
+            if not tail.isascii():
+                try:
+                    tail.encode("utf-8", errors="strict")
+                except UnicodeEncodeError as exc:
+                    raise ValueError(f"HostPath requires valid UTF-8 path without lone surrogates: {raw_str!r}") from exc
+            real_parent_str = parent_realpath_memo.get(parent_str)
+            if real_parent_str is None:
+                if not parent_str.isascii():
+                    try:
+                        parent_str.encode("utf-8", errors="strict")
+                    except UnicodeEncodeError as exc:
+                        raise ValueError(
+                            f"HostPath requires valid UTF-8 path without lone surrogates: {raw_str!r}"
+                        ) from exc
+                _validate_host_path_segments(parent_str)
+                real_parent_str = safe_realpath(parent_str)
+                if real_parent_str != parent_str:
+                    _validate_host_path_segments(real_parent_str)
+                    if not real_parent_str.isascii():
+                        try:
+                            real_parent_str.encode("utf-8", errors="strict")
+                        except UnicodeEncodeError as exc:
+                            raise ValueError(
+                                f"Resolved HostPath contains non-UTF-8 surrogates: {real_parent_str!r}"
+                            ) from exc
+                parent_realpath_memo[parent_str] = real_parent_str
+            cand_str = f"/{tail}" if real_parent_str == "/" else f"{real_parent_str}/{tail}"
+            if not os.path.islink(cand_str):
+                return (Path(cand_str), cand_str)
+    if not raw_str.isascii():
+        try:
+            raw_str.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"HostPath requires valid UTF-8 path without lone surrogates: {raw_str!r}") from exc
+    _validate_host_path_segments(raw_str)
+    resolved = _resolve_canonical_host_path(raw_str)
+    resolved_str = str(resolved)
+    if resolved_str != raw_str:
+        _validate_host_path_segments(resolved_str)
+        if not resolved_str.isascii():
+            try:
+                resolved_str.encode("utf-8", errors="strict")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"Resolved HostPath contains non-UTF-8 surrogates: {resolved_str!r}") from exc
+    norm_key = os.path.normcase(resolved_str) if IS_WINDOWS else resolved_str
+    return (resolved, norm_key)
+
+
 @dataclass(frozen=True, slots=True)
 class HostPath:
     """經符號連結解析、跨平台區段消毒與大小寫正規化比較鍵封裝之宿主實體絕對路徑值物件。生命週期角色：內核操作宿主磁碟之唯一受信任實體路徑載體，徹底解耦隱式 `os.getcwd()`。Post-init Invariants：凍結且以 `os.path.normcase` 之 `comparison_key` 定義相等與雜湊；`path` 為已絕對化且經 `safe_realpath` 解析之 `Path`（保留 `.venv` Python 啟動器頂層符號連結），所有區段保證無 NUL、無孤立 surrogate、無 NTFS ADS `:` 與無 Windows 保留裝置名。"""
@@ -323,29 +387,7 @@ class HostPath:
             raw_str = os.fspath(raw)
         except TypeError as exc:
             raise ValueError(f"HostPath requires a plain str or PathLike[str], got {raw!r}") from exc
-        if type(raw_str) is not str or not raw_str or "\x00" in raw_str:
-            raise ValueError(f"HostPath requires a non-empty absolute path: {raw!r}")
-        if IS_WINDOWS:
-            if not Path(raw_str).is_absolute():
-                raise ValueError(f"HostPath requires a non-empty absolute path: {raw!r}")
-        elif not raw_str.startswith("/"):
-            raise ValueError(f"HostPath requires a non-empty absolute path: {raw!r}")
-        if not raw_str.isascii():
-            try:
-                raw_str.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise ValueError(f"HostPath requires valid UTF-8 path without lone surrogates: {raw!r}") from exc
-        _validate_host_path_segments(raw_str)
-        resolved = _resolve_canonical_host_path(raw_str)
-        resolved_str = str(resolved)
-        if resolved_str != raw_str:
-            _validate_host_path_segments(resolved_str)
-            if not resolved_str.isascii():
-                try:
-                    resolved_str.encode("utf-8", errors="strict")
-                except UnicodeEncodeError as exc:
-                    raise ValueError(f"Resolved HostPath contains non-UTF-8 surrogates: {resolved_str!r}") from exc
-        norm_key = os.path.normcase(resolved_str) if IS_WINDOWS else resolved_str
+        resolved, norm_key = _validate_and_canonicalize_host_path_str(raw_str)
         object.__setattr__(self, "path", resolved)
         object.__setattr__(self, "comparison_key", norm_key)
 
