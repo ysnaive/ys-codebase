@@ -81,6 +81,11 @@
 | W7-03 | 00:19 | BUG+HYG | `core` `system_groups,lazy_sessions,surface_helpers,provider` | `env_repair` `os.scandir` 加 `with` 防 FD 洩漏 (`W7-BUG-03`)；去重 peer 複用、空間邊界與刪檔重試 (`W7-H-03/04/06`) | `-26` 淨行數；`core` 98/98 PASS | PASS | KEEP | `37b14c14` |
 | W7-04 | 00:21 | BUG+HYG | `ast`, `knowledge-db` (9 files) | `config_changed` 搭 `req.spaces` 強制全重建 (`W7-BUG-01` P1)、`kdb docs check` 回報 `watermark_stamped=True` (`W7-BUG-02` P1)；去重 outline/subckt/SQL/JSON (`W7-H-01/05/07/08`) | `ast` 46/46 + `kdb` 12/12 PASS（新增 2 項回歸斷言，`-37` 淨行數） | PASS | KEEP | `f4c40f0b` |
 | W7-05 | 00:22 | BUG+HYG | `agents-workflow` `packaging_cli,module_entry`, `tests/` | 獨立巨集套用 `skill_prefix`/`postfix` 含 `ValueError` 回退 (`W7-BUG-04`)、`aw list` 對齊編譯器檔名 (`W7-BUG-05`)、抽取 `_compile_cache_scope` (`W7-H-02`) | 新增獨立巨集與列表單測；`aw` 32/32 PASS | PASS | KEEP | `4924f752` |
+| W8-01 | 00:56 | BUG+HYG | `ast`, `knowledge-db` (8 files) | 修復 barrel `IMPORTS` 邊殘留 `unresolved` (`W8-BUG-01` P1)、`.ts`/`.tsx` 區間快取隔離 (`W8-BUG-02`)、字面大小寫敏感後綴 selector (`W8-BUG-03`)；去重 4 項 (`W8-H-09..12`) | 新增 3 項單元回歸測試；`ast` 47/47 + `kdb` 12/12 PASS | PASS | KEEP | `dee8129d` |
+| W8-02 | 00:58 | BUG+HYG | `agents-workflow`, `dev` (6 files) | `release_manifest.json` 傳遞 `non_cacheable` 旗標 (`W8-BUG-04`)；清除 parser/frontmatter 死欄位 (`W8-H-05/06`) 與 `dev/checker.py` 快取去重 (`W8-H-08`) | 新增 `non_cacheable` 短迴路單測；`aw` 33/33 + `dev` 74/74 PASS | PASS | KEEP | `4517fcbd` |
+| W8-03 | 00:59 | HYG | `core` (6 files) | 清除未用測試匯入／範本 (`W8-H-01/02`)、死 runtime 欄位 (`W8-H-03/04`) 與冗餘 `KernelVfs` 覆寫 (`W8-H-07`) | `-39` 淨行數；`core` 98/98 PASS | PASS | KEEP | `7359346c` |
+| W8-04 | 01:05 | PERF | `core` `execution/runtime`, `surface/cli/index.py` (18 files) | 拆出輕量 `cli_contracts.py` 與 `daemon_wire.py`，切斷 `--help`／暖 CLI 預載 `contracts.py`(1,963L) 與 `event` (`W8-P1`) | `--help` `runtime` 匯入 `28.78 -> 1.76ms`；`core` 98/98 + 架構全審 PASS | PASS | KEEP | `b98f4557` |
+| W8-05 | 01:12 | PERF | `core` `metadata/config/locale_chain.py`, `surface/cli/{entrypoint,fast_session,approval}.py` | 拆出 `locale_chain.py`、暖 CLI 延遲 `ConfigStore`/`fs.lock` 並以預讀字典執行點號合併與輕量漂移檢查 (`W8-P2`) | 暖 CLI 零重型匯入（`05`/`06`/`07`/`08`/`10` 全破歷史紀錄）；`core` 98/98 PASS | PASS | KEEP | `d2266930` |
 
 ---
 
@@ -165,6 +170,17 @@
   - `09_kdb_docs_check_warm`: `771.77 -> 660.85ms` (**-14.4%**，`IQR 19.50`，累計 **-48.1% / 1.93×** 且涵蓋 2× 託管文檔)
   - `10_aw_compile_warm`: **`449.35ms`** (`IQR 9.61`，累計 **-33.3%**)
 - **Wave 7 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**267/267 PASS**（`core` 98/98、`dev` 74/74、`ast` 46/46、`knowledge-db` 12/12、`agents-workflow` 32/32、`agents-workflow-coding` 5/5；新增 2 項單元回歸測試並收緊 2 項現有測試斷言），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns, `[stamped last_docs_check_gen]`)**。
+
+### Wave 8 總結（`6315c02e` -> `d2266930`，5 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 18 項候選（`poc/wave8_candidates.md`：效能 2 項、BUG 4 項含 1 項 P1、潔淨度 12 項），經盲眼 Devil's Advocate 18/18 複審核准並守住 5 項關鍵邊界（`W8-BUG-03` 禁 SQLite `LIKE` 改 `substr()` 保大小寫敏感、`W8-BUG-01` 就地 `replace` 保同別名邊序、`W8-P1` 同步更新 `test_foundation_fs.py` 白盒匯入、`W8-P2` 展開點號鍵與 `@build` SemVer4 漂移對齊、`W8-H-06` 消除未使用局部變數）。
+- **Wave 8 效能驗證**（[poc/wave8_after.json](./poc/wave8_after.json)，`sha=d2266930`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`）：`-X importtime` 實證 `--help` 之 `core.execution.runtime` 匯入由 `28.78ms -> 1.76ms`，且暖 CLI 熱路徑達成 **0 重型匯入**（`config.{matrix,infill,manifest}`、`fs.lock`、`runtime.{contracts,wire}` 全數移出暖熱路徑）；即使在測試窗口宿主時脈略慢 ~8% 條件下，**5 項暖路徑仍刷新全閉環歷史最低紀錄**：
+  - `05_daemon_warm_list`: **`427.28ms`** (`IQR 10.48`，較 Wave 7 `-5.0%`，累計 **-38.9%**)
+  - `06_ast_grep_multi_warm`: **`562.12ms`** (`IQR 19.38`，累計 **-66.5% / 2.98×**)
+  - `07_ast_refs_warm`: **`448.23ms`** (`IQR 13.11`，較 Wave 7 `-4.4%`，累計 **-39.8%**)
+  - `08_ast_impact_warm`: **`433.79ms`** (`IQR 12.72`，較 Wave 7 `-2.8%`，累計 **-38.0%**)
+  - `10_aw_compile_warm`: **`441.29ms`** (`IQR 7.85`，較 Wave 7 `-1.8%`，累計 **-34.5%**)
+  - 其餘場景：`01` `342.51ms`、`02` `1135.34ms`、`03` `2043.56ms`、`04` `6632.49ms`、`09` `663.15ms`（`02`/`04` 反應宿主該窗口 ~8% CPU 降頻，無程式碼回歸）。
+- **Wave 8 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**269/269 PASS**（`core` 98/98、`dev` 74/74、`ast` 47/47、`knowledge-db` 12/12、`agents-workflow` 33/33、`agents-workflow-coding` 5/5；新增 2 項單元測試覆蓋 4 項 Wave 8 缺陷），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 
