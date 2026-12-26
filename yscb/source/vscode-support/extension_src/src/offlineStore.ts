@@ -141,6 +141,7 @@ export interface PerfTimingRow {
   duration_ms: number;
   source: "online" | "disk";
   count?: number;
+  source_uri?: string;
 }
 
 export function mergePerfTimings(
@@ -186,9 +187,40 @@ export function mergePerfTimings(
     }
     const taskId = typeof obj.task_id === "string" ? obj.task_id : "unknown";
     const dur = typeof obj.duration_ms === "number" ? obj.duration_ms : 0;
-    seen.set(tid, { turn_id: tid, task_id: taskId, duration_ms: dur, source: "disk" });
+    const srcUri = typeof obj._source_uri === "string" ? obj._source_uri : undefined;
+    seen.set(tid, { turn_id: tid, task_id: taskId, duration_ms: dur, source: "disk", source_uri: srcUri });
   }
   return Array.from(seen.values());
+}
+
+/**
+ * Statelessly locate the most recently modified regular .jsonl log file under
+ * <yscb_root>/.cache/logs/<subdir>/ and return its sandboxed cache:// URI.
+ */
+export function findLatestLogUri(realYscbRoot: string, subdir: "daemon" | "perf"): string | null {
+  const dir = path.join(realYscbRoot, ".cache", "logs", subdir);
+  try {
+    const entries = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl"));
+    let bestName: string | null = null;
+    let bestMtime = -1;
+    for (const name of entries) {
+      try {
+        const st = fs.lstatSync(path.join(dir, name));
+        if (!st.isFile() || st.isSymbolicLink()) {
+          continue;
+        }
+        if (st.mtimeMs > bestMtime || (st.mtimeMs === bestMtime && (bestName === null || name > bestName))) {
+          bestMtime = st.mtimeMs;
+          bestName = name;
+        }
+      } catch {
+        // Skip unreadable or racing files
+      }
+    }
+    return bestName ? `cache://logs/${subdir}/${bestName}` : null;
+  } catch {
+    return null;
+  }
 }
 
 export function readRecentPerfLogs(realYscbRoot: string): JsonObject[] {
@@ -201,8 +233,20 @@ export function readRecentPerfLogs(realYscbRoot: string): JsonObject[] {
       .slice(-3);
     const out: JsonObject[] = [];
     for (const f of files) {
-      const res = readJsonlChunkSafe(path.join(perfDir, f), 0, 65536);
-      out.push(...res.entries);
+      const fullPath = path.join(perfDir, f);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      const res = readJsonlChunkSafe(fullPath, 0, 65536);
+      const srcUri = `cache://logs/perf/${f}`;
+      for (const entry of res.entries) {
+        out.push({ ...entry, _source_uri: srcUri });
+      }
     }
     return out;
   } catch {

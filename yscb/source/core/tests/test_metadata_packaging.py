@@ -3730,7 +3730,7 @@ def _verify_manifest_parser_core_metadata_and_env_leases(suite_root: Path) -> No
     check(
         core_tmpl_doc.get("project_root") == "./"
         and core_tmpl_doc.get("locale") == ["zh", "en"]
-        and core_tmpl_doc.get("idle_timeout_sec") == 300.0,
+        and core_tmpl_doc.get("idle_timeout_sec") == 600.0,
         f"Unexpected core config.project.json.tmpl payload: {core_tmpl_doc}",
     )
     deployed_core_cfg = store.deploy_configurable(ModuleId("core"), HostPath(CORE_SRC_ROOT / "configurable"))

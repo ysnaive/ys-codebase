@@ -4,3 +4,4 @@
 | **修改 `knowledge-db` 源碼、組態、`contributes`、`assets` 技能或測試（純標準庫隔離、選配 `agents-workflow` 降級、`means` 零退出碼、探針快取與 `checkers` 防死鎖、雙水位指紋與 `standards-docs` 純度）** *(修改 yscb/source/knowledge-db/ 前)* | `@{skill}("dev-mod-kdb")` |
 | **修改 `agents-workflow` 微內核源碼、巨集、計畫引擎或資產（零 `kdb` 硬依賴、雙階段巨集轉義、`aw.*` 協定、防偽重驗與熱部署順序）** *(修改 yscb/source/agents-workflow/ 前)* | `@{skill}("dev-mod-aw")` |
 | **修改 `agents-workflow-coding` 能力包門禁、檢測器或資產（`subagents` 三態／`testing` 雙態條件編譯、純 SDK 隔離、`check_coding_docs` 無鎖與暫態目標錨點守門）** *(修改 yscb/source/agents-workflow-coding/ 前)* | `@{skill}("dev-mod-aw-coding")` |
+| **修改 `vscode-support` 源碼、`extension_src/`、`contributes/*.json` 或測試（Python/TS 雙半部與 `bundle_manifest` 雜湊、`stubPath` 防 `yscb.py` 遮蔽、JSONC 編輯序、`null`-Overlay、RPC v2 零 TTL 污染與 `hidden_modules` 防鎖死）** *(修改 yscb/source/vscode-support/ 前)* | `@{skill}("dev-mod-vscode-support")` |

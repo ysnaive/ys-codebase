@@ -31,7 +31,6 @@ EXT_ROOT_REL: Final[str] = ".vscode/extensions/yscb-vscode"
 _BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
     {"id": "yscb.daemonRuntime", "name": "Daemon & Runtime"},
     {"id": "yscb.modulesConfig", "name": "Modules & Config"},
-    {"id": "yscb.tasksAndSpaces", "name": "Tasks & Spaces"},
 )
 
 
@@ -146,16 +145,31 @@ def _build_package_json_and_manifest(
         {"command": "yscb.refreshAll", "title": "YSCB: Refresh All Views", "icon": "$(sync)"},
         {"command": "yscb.openConfigGui", "title": "YSCB: Open Module Config GUI", "icon": "$(settings-gear)"},
         {"command": "yscb.syncWorkspace", "title": "YSCB: Sync VS Code Projection", "icon": "$(tools)"},
+        {"command": "yscb.daemonStatusBarMenu", "title": "YSCB: Daemon Quick Actions", "icon": "$(pulse)"},
+        {"command": "yscb.openLatestDaemonLog", "title": "YSCB: Open Latest Daemon Log", "icon": "$(output)"},
+        {"command": "yscb.hideModule", "title": "YSCB: Hide Module UI (Local)", "icon": "$(eye-closed)"},
+        {"command": "yscb.unhideModule", "title": "YSCB: Unhide Module UI (Local)", "icon": "$(eye)"},
     ]
     view_title_menus: list[dict[str, str]] = [
-        {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime", "group": "navigation@1"},
-        {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime", "group": "navigation@2"},
-        {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime", "group": "navigation@3"},
-        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime", "group": "navigation@4"},
+        {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime && !yscb.daemonOnline", "group": "navigation@1"},
+        {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline", "group": "navigation@1"},
+        {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline", "group": "navigation@2"},
+        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime", "group": "navigation@3"},
         {"command": "yscb.openConfigGui", "when": "view == yscb.modulesConfig", "group": "navigation@1"},
-        {"command": "yscb.syncWorkspace", "when": "view == yscb.tasksAndSpaces", "group": "navigation@1"},
+        {"command": "yscb.syncWorkspace", "when": "view == yscb.modulesConfig", "group": "navigation@2"},
     ]
-    view_item_menus: list[dict[str, str]] = []
+    view_item_menus: list[dict[str, str]] = [
+        {
+            "command": "yscb.hideModule",
+            "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:hide_module\\b/",
+            "group": "inline@1",
+        },
+        {
+            "command": "yscb.unhideModule",
+            "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:unhide_module\\b/",
+            "group": "inline@1",
+        },
+    ]
     synthesized_view_ids: list[str] = []
     runtime_views: list[dict[str, object]] = []
     for _order, owner, vid, vspec in ordered_views:
@@ -237,6 +251,7 @@ def _build_package_json_and_manifest(
         "description": "YS-Codebase 2.0 Route A local workspace extension",
         "version": "2.0.0",
         "publisher": "yscb-local",
+        "icon": "resources/yscb-icon.png",
         "engines": {"vscode": "^1.89.0"},
         "extensionKind": ["workspace"],
         "main": "./dist/extension.js",
@@ -256,6 +271,10 @@ def _build_package_json_and_manifest(
             "menus": {
                 "view/title": view_title_menus,
                 "view/item/context": view_item_menus,
+                "commandPalette": [
+                    {"command": "yscb.hideModule", "when": "false"},
+                    {"command": "yscb.unhideModule", "when": "false"},
+                ],
             },
         },
     }
@@ -290,6 +309,7 @@ def synthesize_local_extension(
         )
 
     svg_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-activity.svg"))
+    icon_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-icon.png"))
     bundle_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/dist/extension.js"))
     package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx)
     pkg_bytes = encode_deterministic_json(package_doc)
@@ -305,6 +325,7 @@ def synthesize_local_extension(
         "python_executable_hint": sys.executable,
         "agent_env_prefixes": _read_core_agent_env_prefixes(ctx),
         "status_poll_ms": cfg.status_poll_ms,
+        "hidden_modules": list(cfg.hidden_modules),
         "uri_mounts": _collect_uri_mounts(ctx, project_abs),
         "contributes": runtime_catalog,
         "extension_bundle_sha256": bundle_sha,
@@ -312,10 +333,11 @@ def synthesize_local_extension(
     }
     ws_bytes = encode_deterministic_json(ws_manifest_doc)
 
-    # Strict 4-step atomic write order: (1) SVG -> (2) dist/extension.js -> (3) yscb-workspace.json -> (4) package.json
+    # Strict atomic write order: (1) icons -> (2) dist/extension.js -> (3) yscb-workspace.json -> (4) package.json
     changed = False
     ordered_writes: tuple[tuple[str, bytes], ...] = (
         (f"{EXT_ROOT_REL}/resources/yscb-activity.svg", svg_bytes),
+        (f"{EXT_ROOT_REL}/resources/yscb-icon.png", icon_bytes),
         (f"{EXT_ROOT_REL}/dist/extension.js", bundle_bytes),
         (f"{EXT_ROOT_REL}/yscb-workspace.json", ws_bytes),
         (f"{EXT_ROOT_REL}/package.json", pkg_bytes),

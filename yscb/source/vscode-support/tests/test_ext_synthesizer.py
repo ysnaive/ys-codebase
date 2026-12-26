@@ -87,6 +87,14 @@ class TestSdkContractsAndWhitelist(LogicalTestFixture):
         with self.assertRaises(ValueError):
             VscodeSupportConfig(status_poll_ms=100)
 
+        cfg_norm = VscodeSupportConfig(hidden_modules=("knowledge-db", "dev", "knowledge-db"))
+        self.assertEqual(cfg_norm.hidden_modules, ("dev", "knowledge-db"))
+        for bad_mod in ("", "BadUpper", "bad/slash", "1bad", "bad space"):
+            with self.assertRaises(ValueError):
+                VscodeSupportConfig(hidden_modules=(bad_mod,))
+        with self.assertRaises(ValueError):
+            VscodeSupportConfig(hidden_modules=["dev"])  # type: ignore[arg-type]
+
 
 class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
     """Verify Route A package.json synthesis, extensionKind, reverse cleanup, and dev validator."""
@@ -115,26 +123,92 @@ class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
         ws_doc = json.loads((ext_dir / "yscb-workspace.json").read_text(encoding="utf-8"))
         self.assertEqual(pkg.get("extensionKind"), ["workspace"])
         self.assertEqual(pkg.get("main"), "./dist/extension.js")
+        self.assertEqual(pkg.get("icon"), "resources/yscb-icon.png")
         containers = pkg["contributes"]["viewsContainers"]["activitybar"]
         self.assertEqual(containers[0]["id"], "yscb-explorer")
         view_ids = [v["id"] for v in pkg["contributes"]["views"]["yscb-explorer"]]
-        self.assertEqual(view_ids[:3], ["yscb.daemonRuntime", "yscb.modulesConfig", "yscb.tasksAndSpaces"])
+        self.assertEqual(view_ids[:2], ["yscb.daemonRuntime", "yscb.modulesConfig"])
+        self.assertNotIn("yscb.tasksAndSpaces", view_ids)
         self.assertEqual(ws_doc.get("protocol_version"), 1)
+        self.assertEqual(ws_doc.get("hidden_modules"), [])
         self.assertIn("project", ws_doc.get("uri_mounts", {}))
         self.assertNotIn("config.local", ws_doc.get("uri_mounts", {}))
         self.assertTrue((ext_dir / "resources" / "yscb-activity.svg").is_file())
+        self.assertTrue((ext_dir / "resources" / "yscb-icon.png").is_file())
         self.assertTrue((ext_dir / "dist" / "extension.js").is_file())
+        cmd_ids = {cmd["command"] for cmd in pkg["contributes"]["commands"]}
+        self.assertTrue(
+            {"yscb.daemonStatusBarMenu", "yscb.openLatestDaemonLog", "yscb.hideModule", "yscb.unhideModule"}
+            <= cmd_ids
+        )
+        item_menus = pkg["contributes"]["menus"]["view/item/context"]
+        when_by_cmd = {m["command"]: m["when"] for m in item_menus}
+        self.assertIn("act:hide_module", when_by_cmd["yscb.hideModule"])
+        self.assertIn("act:unhide_module", when_by_cmd["yscb.unhideModule"])
 
         # Disabling sync_local_extension & sync_pylance_stubs actively deletes managed directories
-        self.set_module_config(
-            "vscode-support",
-            {"auto_sync": True, "sync_local_extension": False, "sync_pylance_stubs": False, "status_poll_ms": 2000},
-        )
-        c2 = self.client()
-        rep_off = self.assert_outcome_ok(c2.call("vscode-support.sync", {"dry_run": False}))
-        self.assertFalse(rep_off["extension_synced"] if isinstance(rep_off, dict) else rep_off.extension_synced)
-        self.assertFalse(ext_dir.exists())
-        self.assertFalse((yscb_root / ".cache" / "vscode-support" / "typings").exists())
+        try:
+            self.set_module_config(
+                "vscode-support",
+                {"auto_sync": True, "sync_local_extension": False, "sync_pylance_stubs": False, "status_poll_ms": 2000},
+            )
+            c2 = self.client()
+            rep_off = self.assert_outcome_ok(c2.call("vscode-support.sync", {"dry_run": False}))
+            self.assertFalse(rep_off["extension_synced"] if isinstance(rep_off, dict) else rep_off.extension_synced)
+            self.assertFalse(ext_dir.exists())
+            self.assertFalse((yscb_root / ".cache" / "vscode-support" / "typings").exists())
+        finally:
+            self.set_module_config(
+                "vscode-support",
+                {
+                    "auto_sync": True,
+                    "sync_local_extension": True,
+                    "sync_pylance_stubs": True,
+                    "status_poll_ms": 2000,
+                    "hidden_modules": [],
+                },
+            )
+
+    def test_hidden_modules_export_and_stub_preservation(self) -> None:
+        project_root = self.sandbox.project_dir
+        yscb_root = self.sandbox.yscb_root
+        ext_dir = project_root / ".vscode" / "extensions" / "yscb-vscode"
+        c = self.client()
+        self.assert_outcome_ok(c.call("vscode-support.sync", {"dry_run": False}))
+        ws_before = json.loads((ext_dir / "yscb-workspace.json").read_text(encoding="utf-8"))
+        pkg_sha_before = ws_before.get("package_json_sha256")
+
+        # Setting hidden_modules exports to yscb-workspace.json without changing package.json or removing Pylance stubs
+        try:
+            self.set_module_config(
+                "vscode-support",
+                {
+                    "auto_sync": True,
+                    "sync_local_extension": True,
+                    "sync_pylance_stubs": True,
+                    "status_poll_ms": 2000,
+                    "hidden_modules": ["vscode-support", "dev"],
+                },
+            )
+            c_hid = self.client()
+            self.assert_outcome_ok(c_hid.call("vscode-support.sync", {"dry_run": False}))
+            ws_hid = json.loads((ext_dir / "yscb-workspace.json").read_text(encoding="utf-8"))
+            self.assertEqual(ws_hid.get("hidden_modules"), ["dev", "vscode-support"])
+            self.assertEqual(ws_hid.get("package_json_sha256"), pkg_sha_before)
+            self.assertTrue(
+                (yscb_root / ".cache" / "vscode-support" / "typings" / "yscb" / "vscode_support" / "sdk.py").is_file()
+            )
+        finally:
+            self.set_module_config(
+                "vscode-support",
+                {
+                    "auto_sync": True,
+                    "sync_local_extension": True,
+                    "sync_pylance_stubs": True,
+                    "status_poll_ms": 2000,
+                    "hidden_modules": [],
+                },
+            )
 
     def test_validator_rejects_bad_contrib_ids_and_skips_missing_extension_src(self) -> None:
         bad_mod = self.create_mock_source_module("bad-contrib", version="1.0.0.0")

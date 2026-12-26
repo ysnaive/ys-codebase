@@ -113,7 +113,7 @@ last_updated: "2026-12-26"
 | :--- | :--- | :--- |
 | `project_root` | `"./"`（範本） | 對應 `project://` 實體根目錄（相對 `host_dir` 或絕對路徑）；缺席時 `project://` 報 `URI_UNDEFINED` |
 | `locale` | `["zh", "en"]` | 顯式多語系回退鏈（無隱式父語系猜測） |
-| `idle_timeout_sec` | `300.0`（範本；程式預設 `1800.0`） | 常駐 Daemon 無外部活動後之自動休眠秒數 |
+| `idle_timeout_sec` | `600.0`（範本與程式預設） | 常駐 Daemon 無外部活動後之自動休眠秒數 |
 | `observability.enabled` | `true` | 是否啟用 3+1 JSONL 飛行日誌 |
 | `observability.max_bytes_per_file` | `5242880`（5 MiB） | 單一飛行日誌輪替大小上限 |
 | `observability.max_history_files` | `3` | 每種日誌保留歷史檔數 |

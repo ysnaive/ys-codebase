@@ -1179,8 +1179,8 @@ class WorkspaceDaemon(InboundCallHandler):
         return not self._dispatcher.reload_gate.is_globally_gated()
 
     def _resolve_default_idle_ttl(self) -> Optional[float]:
-        """入self->讀idle_timeout_sec夾限或回1800->回float|None"""
-        default_ttl = 1800.0
+        """入self->讀idle_timeout_sec夾限或回600->回float|None"""
+        default_ttl = 600.0
         if self._config_view is None:
             return default_ttl
         try:

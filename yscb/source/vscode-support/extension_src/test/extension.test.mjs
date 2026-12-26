@@ -50,7 +50,7 @@ function startMockDaemon({ bootId, authToken, workspaceRoot, onCallStart }) {
               kind: "control_ack",
               stream_id: 0,
               meta: { req_id: frame.meta?.req_id ?? "" },
-              payload: { ok: true, status: { state: "READY", pid: 123, boot_id: bootId, daemon_rss_mb: 42.5 } },
+              payload: { ok: true, status: { state: "ready", pid: 123, boot_id: bootId, daemon_rss_mb: 42.5 } },
             }),
           );
         } else if (frame.kind === "call_start") {
@@ -473,4 +473,189 @@ test("Core CLI TaskOutcome unwrap, buildCliArgvFromTask core.* strip, perf by_ta
   assert.equal(html.includes("project_layer"), true);
   assert.equal(html.includes("local_layer"), true);
   assert.equal(html.includes('scType === "array" || scType === "object"'), true);
+});
+
+test("Core Daemon full telemetry nodes, status bar states, latest log discovery, and hidden_modules suspension", async () => {
+  // 1. Offline / Connecting / Stopping status bar (fixed-width 3-state + headerDescription) and offline log/spaces
+  const sleepSb = views.buildDaemonStatusBarState("SLEEPING", null);
+  assert.equal(sleepSb.text, "$(circle-slash) YSCB: OFFLINE");
+  assert.equal(sleepSb.collapsedTitle, "Daemon · OFFLINE");
+  assert.equal(sleepSb.tooltip.includes("command:yscb.startDaemon"), true);
+  assert.equal(sleepSb.severity, "normal");
+  assert.equal(views.buildDaemonStatusBarState("CONNECTING", null).text, "$(sync~spin) YSCB: RUNNING");
+  assert.equal(views.buildDaemonStatusBarState("STOPPING", null).severity, "warning");
+  assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "stopping").collapsedTitle, "Daemon · STOPPING");
+  assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").text, "$(sync~spin) YSCB: RELOAD\u2007");
+  assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").collapsedTitle, "Daemon · RELOADING");
+  const sleepNodes = views.buildDaemonRuntimeNodes(
+    "SLEEPING",
+    null,
+    { latestDaemonLogUri: "cache://logs/daemon/daemon_001.jsonl", latestPerfLogUri: null },
+    { project: ".", cache: "yscb/.cache" },
+  );
+  assert.equal(sleepNodes.some((n) => n.id === "daemon:logs"), true);
+  assert.equal(sleepNodes.some((n) => n.id === "daemon:spaces" && n.expanded === false), true);
+
+  // 2. Online rich snapshot with real lowercase ContainerState ("ready")
+  const richSnap = {
+    state: "ready",
+    pid: 4242,
+    boot_id: "boot-rich",
+    port: 55123,
+    uptime_sec: 3725,
+    idle_ttl_remaining_sec: 295,
+    active_foreground_calls: 1,
+    tasks_handled: 88,
+    daemon_rss_mb: 64.25,
+    total_in_flight_tasks: 1,
+    active_background_turns: 1,
+    queued_background_events: 3,
+    degraded_modules: ["broken-mod"],
+    background_error_count: 2,
+    recent_background_errors: [{ code: "INTERNAL_ERROR", source_task: "kdb.bg_sync", message: "boom" }],
+    in_flight_tasks: [{ task_id: "ast.sync", priority: "bg", stage: "running", elapsed_ms: 42, trace_id: "tr-9" }],
+    active_locks: [
+      { resource_key: "kdb:db", mode: "EXCLUSIVE", holder_task_id: "kdb.docs_check", held_ms: 15, foreground_waiters: 1, background_waiters: 0 },
+    ],
+    quiesce_state: { draining: true, quiesced: false, resuming: false, reloading_all: false, reloading_modules: ["dev"], epoch: 4, leased: true, quiesce_waiters: 1 },
+    periodic_schedules: [],
+    active_tier1_workers: [
+      { group: "ast", pid: 7777, alive: true, rss_mb: 51.2, baseline_rss_mb: 40.0, peak_rss_mb: 60.5, recycle_count: 1, last_recycle_reason: "rss_cap" },
+    ],
+    profiler_summary: {},
+  };
+
+  const alertSb = views.buildDaemonStatusBarState("ONLINE", richSnap);
+  assert.equal(alertSb.severity, "error");
+  assert.equal(alertSb.text, "$(warning) YSCB: RELOAD\u2007");
+  assert.equal(alertSb.collapsedTitle, "Daemon · RELOADING (64M)");
+  assert.equal(alertSb.tooltip.includes("1h 2m"), true);
+  assert.equal(alertSb.tooltip.includes("command:yscb.stopDaemon"), true);
+
+  const runningSb = views.buildDaemonStatusBarState("ONLINE", {
+    ...richSnap,
+    degraded_modules: [],
+    background_error_count: 0,
+    quiesce_state: {},
+  });
+  assert.equal(runningSb.text, "$(sync~spin) YSCB: RUNNING");
+  assert.equal(runningSb.collapsedTitle, "Daemon · RUNNING (64M)");
+
+  const healthySnap = {
+    ...richSnap,
+    active_foreground_calls: 0,
+    active_background_turns: 0,
+    total_in_flight_tasks: 0,
+    in_flight_tasks: [],
+    degraded_modules: [],
+    background_error_count: 0,
+    recent_background_errors: [],
+    quiesce_state: {},
+  };
+  const healthySb = views.buildDaemonStatusBarState("ONLINE", healthySnap);
+  assert.equal(healthySb.severity, "normal");
+  assert.equal(healthySb.text, "$(pulse) YSCB: READY\u2007\u2007");
+  assert.equal(healthySb.collapsedTitle, "Daemon · READY (64M)");
+  assert.equal(healthySb.tooltip.includes("TTL**: `~4m`"), true);
+  // Tooltip stability across 2-second TTL/uptime ticks (prevents hover flicker)
+  const healthySbTick = views.buildDaemonStatusBarState("ONLINE", {
+    ...healthySnap,
+    uptime_sec: healthySnap.uptime_sec + 2,
+    idle_ttl_remaining_sec: healthySnap.idle_ttl_remaining_sec - 2,
+    daemon_rss_mb: 64.28,
+  });
+  assert.equal(healthySbTick.tooltip, healthySb.tooltip);
+  const exemptSb = views.buildDaemonStatusBarState("ONLINE", { ...healthySnap, idle_ttl_remaining_sec: null });
+  assert.equal(exemptSb.tooltip.includes("TTL**: `exempt`"), true);
+  const bgWarnSb = views.buildDaemonStatusBarState("ONLINE", { ...healthySnap, background_error_count: 1 });
+  assert.equal(bgWarnSb.severity, "warning");
+  const healthyNodes = views.buildDaemonRuntimeNodes("ONLINE", {
+    ...healthySnap,
+    total_in_flight_tasks: 0,
+    in_flight_tasks: [],
+    active_tier1_workers: [],
+    periodic_schedules: [],
+  });
+  assert.equal(healthyNodes[0].icon, "pass-filled");
+  assert.equal(healthyNodes[0].icon_color, "green");
+  assert.equal(healthyNodes[0].description, "64.3 MiB · TTL 295s");
+  assert.equal(healthyNodes.some((n) => n.id === "daemon:inflight"), false);
+  assert.equal(healthyNodes.some((n) => n.id === "daemon:workers"), false);
+  assert.equal(healthyNodes.some((n) => n.id === "daemon:periodic"), false);
+
+  const nodes = views.buildDaemonRuntimeNodes(
+    "ONLINE",
+    richSnap,
+    { latestDaemonLogUri: "cache://logs/daemon/daemon_002.jsonl", latestPerfLogUri: "cache://logs/perf/perf_002.jsonl" },
+    { project: ".", config: "yscb/config" },
+  );
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get("daemon:state").description, "64.3 MiB · TTL 295s");
+  assert.equal(byId.get("daemon:state").children.some((c) => c.label === "Uptime: 1h 2m"), true);
+  assert.equal(byId.get("daemon:degraded").children[0].label, "broken-mod");
+  assert.equal(byId.get("daemon:quiesce").description.includes("reloading=[dev]"), true);
+  assert.equal(byId.get("daemon:locks").children[0].label, "kdb:db [EXCLUSIVE]");
+  assert.equal(byId.get("daemon:bg_errors").children[0].label, "INTERNAL_ERROR / kdb.bg_sync");
+  assert.equal(byId.get("daemon:inflight").icon, "loading~spin");
+  assert.equal(byId.get("daemon:inflight").children[0].description, "[bg/running] 42ms");
+  assert.equal(byId.get("daemon:workers").children[0].label, "ast");
+  assert.equal(byId.get("daemon:workers").children[0].description.includes("peak 60.5 MiB"), true);
+  assert.equal(byId.get("daemon:workers").children[0].description.includes("recycled=1"), true);
+  assert.equal(byId.get("daemon:spaces").children.length, 2);
+
+  // 3. findLatestLogUri picks newest regular .jsonl and skips symlinks
+  const tmp = mkTmpDir("yscb-logs-");
+  try {
+    const dDir = path.join(tmp, ".cache", "logs", "daemon");
+    const pDir = path.join(tmp, ".cache", "logs", "perf");
+    fs.mkdirSync(dDir, { recursive: true });
+    fs.mkdirSync(pDir, { recursive: true });
+    const oldLog = path.join(dDir, "daemon_2026_01.jsonl");
+    const newLog = path.join(dDir, "daemon_2026_02.jsonl");
+    fs.writeFileSync(oldLog, "{}\n");
+    fs.writeFileSync(newLog, "{}\n");
+    fs.utimesSync(oldLog, 1000, 1000);
+    fs.utimesSync(newLog, 2000, 2000);
+    fs.symlinkSync(newLog, path.join(dDir, "zzz_symlink.jsonl"));
+    assert.equal(offline.findLatestLogUri(tmp, "daemon"), "cache://logs/daemon/daemon_2026_02.jsonl");
+    assert.equal(offline.findLatestLogUri(tmp, "perf"), null);
+
+    fs.writeFileSync(path.join(pDir, "perf_01.jsonl"), JSON.stringify({ trace_id: "t-1", task_id: "core.status", duration_ms: 4.5 }) + "\n");
+    const perfRows = offline.mergePerfTimings({}, offline.readRecentPerfLogs(tmp));
+    assert.equal(perfRows[0].source_uri, "cache://logs/perf/perf_01.jsonl");
+    const realTmp = fs.realpathSync.native(tmp);
+    const sbCtx = {
+      realProjectRoot: realTmp,
+      realHostDir: realTmp,
+      realYscbRoot: realTmp,
+      uriMounts: { project: ".", cache: ".cache" },
+    };
+    assert.equal(safety.resolveSandboxedUri("cache://logs/daemon/daemon_2026_02.jsonl", sbCtx, false).exists, true);
+    assert.throws(() => safety.resolveSandboxedUri("cache://daemon/daemon.json", sbCtx, true), /ACCESS_DENIED/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 4. computeNextHiddenModules & RefreshCoordinator.setSuspended
+  assert.deepEqual(views.computeNextHiddenModules(["knowledge-db"], "dev", true), ["dev", "knowledge-db"]);
+  assert.deepEqual(views.computeNextHiddenModules(["dev", "knowledge-db"], "dev", false), ["knowledge-db"]);
+  assert.throws(() => views.computeNextHiddenModules([], "BAD/ID", true), /Invalid module ID/);
+  assert.equal(views.isProtectedBuiltinModule("core"), true);
+  assert.equal(views.isProtectedBuiltinModule("vscode-support"), true);
+  assert.equal(views.isProtectedBuiltinModule("dev"), false);
+
+  const coord = new views.RefreshCoordinator(10, 4);
+  let ran = 0;
+  coord.register("contrib:kdb", async () => {
+    ran += 1;
+  });
+  coord.setSuspended("contrib:kdb", true);
+  coord.scheduleDebounced("contrib:kdb");
+  coord.triggerNow("contrib:kdb");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(ran, 0);
+  coord.setSuspended("contrib:kdb", false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(ran, 1);
+  coord.dispose();
 });

@@ -13,8 +13,7 @@
     "**/.mirror": true,
     "**/.modules": true,
     "**/modules": true,
-    "**/.snapshots": true,
-    "**/.venv": true
+    "**/.snapshots": true
   },
   "search.exclude": {
     "**/.git": true,
@@ -44,7 +43,6 @@
     "**/.snapshots/**": true,
     "**/release/**": true,
     "plans/archived/**": true,
-    "ys_codebase/storage/**": true,
     "**/.venv/**": true
   },
   "git.autorefresh": true,
@@ -56,217 +54,175 @@
   },
   "markdown.preview.openMarkdownLinks": "inPreview",
   "markdown.preview.doubleClickToSwitchToEditor": true,
-  "python.analysis.extraPaths": [
-    "./ys_codebase/.venv/current-site-packages",
-    "./ys_codebase/source/core",
-    "./ys_codebase/source/agents-workflow",
-    "./ys_codebase/source/ast",
-    "./ys_codebase/source/dev",
-    "./ys_codebase/source/gdrive-support",
-    "./ys_codebase/source/knowledge-db",
-    "./ys_codebase/source/server",
-    "./ys_codebase/source/vscode-support"
+  "python-envs.pythonProjects": [
+    {
+      "path": "core_v2/_meta",
+      "envManager": "ms-python.python:venv",
+      "packageManager": "ms-python.python:pip"
+    }
   ],
-  "_yscb_managed": {
-    "description": "Auto-managed by YSCB vscode-support module. Reversible via 'yscb vscode-support revert' or module uninstall.",
-    "extraPaths": [
-      "./ys_codebase/.venv/current-site-packages",
-      "./ys_codebase/source/core",
-      "./ys_codebase/source/agents-workflow",
-      "./ys_codebase/source/ast",
-      "./ys_codebase/source/dev",
-      "./ys_codebase/source/gdrive-support",
-      "./ys_codebase/source/knowledge-db",
-      "./ys_codebase/source/server",
-      "./ys_codebase/source/vscode-support"
-    ],
-    "excludes": {
-      "files.watcherExclude": "**/.venv/**",
-      "search.exclude": "**/.venv/**",
-      "files.exclude": "**/.venv"
-    },
-    "analysisExclude": [
-      "**/.cache/**",
-      "**/.config.local/**",
-      "**/.storage.local/**",
-      "**/.snapshots/**",
-      "**/.build/**",
-      "**/.mirror/**",
-      "**/.modules/**",
-      "**/.venv/**",
-      "**/.temp/**",
-      "**/.git/**",
-      "**/.svn/**",
-      "**/.hg/**",
-      "**/__pycache__/**",
-      "**/venv/**",
-      "**/.pytest_cache/**",
-      "**/.mypy_cache/**",
-      "**/.ruff_cache/**",
-      "**/.agents/**",
-      "**/.vscode/**",
-      "**/.idea/**",
-      "**/node_modules/**",
-      "**/build/**",
-      "**/dist/**",
-      "**/target/**",
-      "**/env/**",
-      "**/ys_codebase/release/**"
-    ],
-    "jsonSchemas": [
-      "./.vscode/schemas/contributes/agents-workflow.schema.json",
-      "./.vscode/schemas/contributes/ast.schema.json",
-      "./.vscode/schemas/contributes/core.schema.json",
-      "./.vscode/schemas/contributes/gdrive-support.schema.json",
-      "./.vscode/schemas/contributes/knowledge-db.schema.json",
-      "./.vscode/schemas/contributes/server.schema.json",
-      "./.vscode/schemas/contributes/vscode-support.schema.json",
-      "./.vscode/schemas/config/agents-workflow.schema.json",
-      "./.vscode/schemas/config/core.schema.json",
-      "./.vscode/schemas/config/gdrive-support.schema.json",
-      "./.vscode/schemas/config/knowledge-db.schema.json",
-      "./.vscode/schemas/config/server.schema.json",
-      "./.vscode/schemas/meta/format-meta.schema.json",
-      "./.vscode/schemas/meta/manifest.schema.json"
-    ]
-  },
-  "python.analysis.exclude": [
-    "**/.cache/**",
-    "**/.config.local/**",
-    "**/.storage.local/**",
-    "**/.snapshots/**",
-    "**/.build/**",
-    "**/.mirror/**",
-    "**/.modules/**",
-    "**/.venv/**",
-    "**/.temp/**",
-    "**/.git/**",
-    "**/.svn/**",
-    "**/.hg/**",
-    "**/__pycache__/**",
-    "**/venv/**",
-    "**/.pytest_cache/**",
-    "**/.mypy_cache/**",
-    "**/.ruff_cache/**",
-    "**/.agents/**",
-    "**/.vscode/**",
-    "**/.idea/**",
-    "**/node_modules/**",
-    "**/build/**",
-    "**/dist/**",
-    "**/target/**",
-    "**/env/**",
-    "**/ys_codebase/release/**"
+  "python.analysis.stubPath": "./yscb/.cache/vscode-support/typings",
+  "python.analysis.extraPaths": [
+    "./yscb/.cache/vscode-support/typings",
+    "./yscb/source/agents-workflow",
+    "./yscb/source/agents-workflow-coding",
+    "./yscb/source/ast",
+    "./yscb/source/core",
+    "./yscb/source/dev",
+    "./yscb/source/knowledge-db",
+    "./yscb/source/vscode-support",
+    "./yscb/.venv/ast_py312_86aaabf368b2b23b/lib/python3.12/site-packages"
   ],
   "json.schemas": [
     {
       "fileMatch": [
-        "**/contributes/agents-workflow.json",
-        "**/config/agents-workflow/contribute.json"
+        "yscb/config/agents-workflow-coding/config.project.json",
+        "yscb/config.local/agents-workflow-coding/config.local.json"
       ],
-      "url": "./.vscode/schemas/contributes/agents-workflow.schema.json"
+      "url": "./.vscode/schemas/config/agents-workflow-coding.schema.json"
     },
     {
       "fileMatch": [
-        "**/contributes/ast.json",
-        "**/config/ast/contribute.json"
-      ],
-      "url": "./.vscode/schemas/contributes/ast.schema.json"
-    },
-    {
-      "fileMatch": [
-        "**/contributes/core.json",
-        "**/config/core/contribute.json"
-      ],
-      "url": "./.vscode/schemas/contributes/core.schema.json"
-    },
-    {
-      "fileMatch": [
-        "**/contributes/gdrive-support.json",
-        "**/config/gdrive-support/contribute.json"
-      ],
-      "url": "./.vscode/schemas/contributes/gdrive-support.schema.json"
-    },
-    {
-      "fileMatch": [
-        "**/contributes/knowledge-db.json",
-        "**/config/knowledge-db/contribute.json"
-      ],
-      "url": "./.vscode/schemas/contributes/knowledge-db.schema.json"
-    },
-    {
-      "fileMatch": [
-        "**/contributes/server.json",
-        "**/config/server/contribute.json"
-      ],
-      "url": "./.vscode/schemas/contributes/server.schema.json"
-    },
-    {
-      "fileMatch": [
-        "**/contributes/vscode-support.json",
-        "**/config/vscode-support/contribute.json"
-      ],
-      "url": "./.vscode/schemas/contributes/vscode-support.schema.json"
-    },
-    {
-      "fileMatch": [
-        "**/config/agents-workflow/config.*.json",
-        "**/.config.local/agents-workflow/config.*.json",
-        "**/source/agents-workflow/configurable/config.*.json",
-        "**/agents-workflow/configurable/config.*.json"
+        "yscb/config/agents-workflow/config.project.json",
+        "yscb/config.local/agents-workflow/config.local.json"
       ],
       "url": "./.vscode/schemas/config/agents-workflow.schema.json"
     },
     {
       "fileMatch": [
-        "**/config/core/config.*.json",
-        "**/.config.local/core/config.*.json",
-        "**/source/core/configurable/config.*.json",
-        "**/core/configurable/config.*.json"
+        "yscb/config/ast/config.project.json",
+        "yscb/config.local/ast/config.local.json"
       ],
-      "url": "./.vscode/schemas/config/core.schema.json"
+      "url": "./.vscode/schemas/config/ast.schema.json"
     },
     {
       "fileMatch": [
-        "**/config/gdrive-support/config.*.json",
-        "**/.config.local/gdrive-support/config.*.json",
-        "**/source/gdrive-support/configurable/config.*.json",
-        "**/gdrive-support/configurable/config.*.json"
+        "yscb/config/dev/config.project.json",
+        "yscb/config.local/dev/config.local.json"
       ],
-      "url": "./.vscode/schemas/config/gdrive-support.schema.json"
+      "url": "./.vscode/schemas/config/dev.schema.json"
     },
     {
       "fileMatch": [
-        "**/config/knowledge-db/config.*.json",
-        "**/.config.local/knowledge-db/config.*.json",
-        "**/source/knowledge-db/configurable/config.*.json",
-        "**/knowledge-db/configurable/config.*.json"
+        "yscb/config/knowledge-db/config.project.json",
+        "yscb/config.local/knowledge-db/config.local.json"
       ],
       "url": "./.vscode/schemas/config/knowledge-db.schema.json"
     },
     {
       "fileMatch": [
-        "**/config/server/config.*.json",
-        "**/.config.local/server/config.*.json",
-        "**/source/server/configurable/config.*.json",
-        "**/server/configurable/config.*.json"
+        "yscb/config/vscode-support/config.project.json",
+        "yscb/config.local/vscode-support/config.local.json"
       ],
-      "url": "./.vscode/schemas/config/server.schema.json"
+      "url": "./.vscode/schemas/config/vscode-support.schema.json"
     },
     {
       "fileMatch": [
-        "**/contributes/_format.json",
-        "**/configurable/_format.json"
+        "**/source/*/contributes/agents-workflow.json",
+        "**/.modules/*/contributes/agents-workflow.json",
+        "yscb/config/agents-workflow/contribute.json"
       ],
-      "url": "./.vscode/schemas/meta/format-meta.schema.json"
+      "url": "./.vscode/schemas/contributes/agents-workflow.schema.json"
+    },
+    {
+      "fileMatch": [
+        "**/source/*/contributes/ast.json",
+        "**/.modules/*/contributes/ast.json",
+        "yscb/config/ast/contribute.json"
+      ],
+      "url": "./.vscode/schemas/contributes/ast.schema.json"
+    },
+    {
+      "fileMatch": [
+        "**/source/*/contributes/core.json",
+        "**/.modules/*/contributes/core.json",
+        "yscb/config/core/contribute.json"
+      ],
+      "url": "./.vscode/schemas/contributes/core.schema.json"
+    },
+    {
+      "fileMatch": [
+        "**/source/*/contributes/dev.json",
+        "**/.modules/*/contributes/dev.json",
+        "yscb/config/dev/contribute.json"
+      ],
+      "url": "./.vscode/schemas/contributes/dev.schema.json"
+    },
+    {
+      "fileMatch": [
+        "**/source/*/contributes/knowledge-db.json",
+        "**/.modules/*/contributes/knowledge-db.json",
+        "yscb/config/knowledge-db/contribute.json"
+      ],
+      "url": "./.vscode/schemas/contributes/knowledge-db.schema.json"
+    },
+    {
+      "fileMatch": [
+        "**/source/*/contributes/vscode-support.json",
+        "**/.modules/*/contributes/vscode-support.json",
+        "yscb/config/vscode-support/contribute.json"
+      ],
+      "url": "./.vscode/schemas/contributes/vscode-support.schema.json"
     },
     {
       "fileMatch": [
         "**/source/*/manifest.json",
-        "**/modules/*/manifest.json",
         "**/.modules/*/manifest.json"
       ],
-      "url": "./.vscode/schemas/meta/manifest.schema.json"
+      "url": "./.vscode/schemas/custom/manifest_meta.schema.json"
+    },
+    {
+      "fileMatch": [
+        "yscb.config.json",
+        "yscb.config.local.json"
+      ],
+      "url": "./.vscode/schemas/custom/yscb_host_config.schema.json"
     }
-  ]
+  ],
+  "_yscb_managed": {
+    "schema_version": 2,
+    "stubPath": "./yscb/.cache/vscode-support/typings",
+    "extraPaths": [
+      "./yscb/.cache/vscode-support/typings",
+      "./yscb/source/agents-workflow",
+      "./yscb/source/agents-workflow-coding",
+      "./yscb/source/ast",
+      "./yscb/source/core",
+      "./yscb/source/dev",
+      "./yscb/source/knowledge-db",
+      "./yscb/source/vscode-support",
+      "./yscb/.venv/ast_py312_86aaabf368b2b23b/lib/python3.12/site-packages"
+    ],
+    "watcherExclude": [
+      "**/.cache/**",
+      "**/.venv/**",
+      "**/.snapshots/**",
+      "**/.build/**",
+      "**/.mirror/**"
+    ],
+    "searchExclude": [
+      "**/.cache/**",
+      "**/.venv/**",
+      "**/.snapshots/**",
+      "**/.build/**",
+      "**/.mirror/**",
+      "**/.modules/**"
+    ],
+    "jsonSchemas": [
+      "./.vscode/schemas/config/agents-workflow-coding.schema.json",
+      "./.vscode/schemas/config/agents-workflow.schema.json",
+      "./.vscode/schemas/config/ast.schema.json",
+      "./.vscode/schemas/config/dev.schema.json",
+      "./.vscode/schemas/config/knowledge-db.schema.json",
+      "./.vscode/schemas/config/vscode-support.schema.json",
+      "./.vscode/schemas/contributes/agents-workflow.schema.json",
+      "./.vscode/schemas/contributes/ast.schema.json",
+      "./.vscode/schemas/contributes/core.schema.json",
+      "./.vscode/schemas/contributes/dev.schema.json",
+      "./.vscode/schemas/contributes/knowledge-db.schema.json",
+      "./.vscode/schemas/contributes/vscode-support.schema.json",
+      "./.vscode/schemas/custom/manifest_meta.schema.json",
+      "./.vscode/schemas/custom/yscb_host_config.schema.json"
+    ]
+  }
 }

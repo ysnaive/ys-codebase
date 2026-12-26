@@ -25,6 +25,7 @@ VIEW_PROTOCOL_VERSION: Final[int] = 1
 MAX_VIEW_TREE_DEPTH: Final[int] = 12
 MAX_VIEW_TOTAL_NODES: Final[int] = 1000
 CONTRIB_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+MODULE_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 
 
 def _empty_json_object() -> JsonObject:
@@ -50,10 +51,21 @@ class VscodeSupportConfig:
     sync_local_extension: bool = True
     sync_pylance_stubs: bool = True
     status_poll_ms: int = 2000
+    hidden_modules: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.status_poll_ms) is not int or not (500 <= self.status_poll_ms <= 30000):
             raise ValueError("VscodeSupportConfig.status_poll_ms must be an int in [500, 30000].")
+        if type(self.hidden_modules) is not tuple:
+            raise ValueError("VscodeSupportConfig.hidden_modules must be a tuple of module IDs.")
+        normalized: set[str] = set()
+        for mod_id in self.hidden_modules:
+            if type(mod_id) is not str or MODULE_ID_PATTERN.fullmatch(mod_id) is None:
+                raise ValueError(
+                    f"VscodeSupportConfig.hidden_modules entry must match '^[a-z][a-z0-9_-]{{0,63}}$', got {mod_id!r}."
+                )
+            normalized.add(mod_id)
+        object.__setattr__(self, "hidden_modules", tuple(sorted(normalized)))
 
 
 @dataclass(frozen=True, slots=True)

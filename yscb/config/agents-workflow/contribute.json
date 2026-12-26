@@ -34,6 +34,11 @@
       "source": "config://agents-workflow/skills/dev-mod-aw-coding",
       "kind": "manual",
       "trigger": "passive"
+    },
+    "dev-mod-vscode-support": {
+      "source": "config://agents-workflow/skills/dev-mod-vscode-support",
+      "kind": "manual",
+      "trigger": "passive"
     }
   },
   "inserts": [

@@ -4,7 +4,7 @@
   "installed_modules": {
     "core": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-26T14:06:13Z",
+      "installed_at": "2026-12-26T15:11:31Z",
       "provider": "./yscb/release"
     },
     "dev": {
@@ -30,6 +30,11 @@
     "knowledge-db": {
       "version": "2.0.0.build",
       "installed_at": "2026-12-26T12:36:58Z",
+      "provider": "./yscb/release"
+    },
+    "vscode-support": {
+      "version": "2.0.0.build",
+      "installed_at": "2026-12-26T16:12:33Z",
       "provider": "./yscb/release"
     }
   }

@@ -43,13 +43,16 @@ last_updated: "2026-12-26"
 1. **多版本隔離與 Dev Container 同域**：
    - 合成之 `.vscode/extensions/yscb-vscode/package.json` 固定宣告 `"extensionKind": ["workspace"]` 與小寫容器 `yscb-explorer`，確保遠端容器內執行且零全域 `.vsix` 衝突。
    - 當 `daemon.json` 不存在或其 `workspace_root` 與當前環境 `realYscbRoot` 不符（如宿主机殘留於 Bind Mount）時，擴充維持 `SLEEPING` 態並執行 **0 次 TCP 建連**與 **0 次背景冷啟動 Python**。
-2. **零 Idle TTL 污染與防雪崩**：
+2. **Core Daemon 觀測、零 Idle TTL 污染與防雪崩**：
+   - 內建單一固定寬度底部狀態列膠囊（`READY` / `RUNNING` / `RELOAD` / `OFFLINE`；點擊開啟 YS-Codebase 側邊欄，Hover 顯示粗粒度防閃爍 Markdown 遙測與快捷動作）與 `Daemon & Runtime`（展開保持純淨標題並呈現全遙測與日誌／Perf／URI Spaces 捷徑，收合時標題顯示精簡狀態）、`Modules & Config` 兩大內建視圖。
    - 在線心跳僅發 `CONTROL_STATUS`（`stream_id=0`）；拉取視圖／狀態列／診斷 `@task` 固定 `priority="background"` 與 `allow_conditional=false`，**0 次刷新 Daemon Idle TTL**。
    - 檔案事件經 `350 ms` debounce、Single-Flight `dirty` 合併、視圖可見性閘門與全域最多 `4` 筆並發上限節流。
-3. **Config GUI 與機密零 `argv` 鐵律**：
+3. **`hidden_modules` 本機隱藏與 Pylance 解耦契約**：
+   - 開發者可於 `config.local`（或透過 `Modules & Config` 行內眼睛按鈕採 0ms 樂觀更新寫回）設定 `hidden_modules`，零重載收合對應模組之貢獻 `views`、`status_bar`、`diagnostics` 並暫停其背景輪詢；`core` 與 `vscode-support` 內建系統視圖永不被隱藏防鎖死，且 Pylance `yscb.<mod>.sdk` 橋接 100% 不受影響。
+4. **Config GUI 與機密零 `argv` 鐵律**：
    - 休眠態開啟 Config GUI 零進程直讀 `.vscode/schemas/config/<mod>.schema.json` 與 `config/<mod>/config.project.json`，絕不以 Node.js 直讀 `config.local`；手動點選「載入本機層」或修改非機密項走 `--cold --json`（旗標嚴格置於 `--` 之前，值以 `JSON.stringify` 編碼）。
    - `writeOnly: true` 機密欄位鎖定 `Local` 層且**永不進入 CLI `argv`**；休眠態寫入新機密時，先執行無參 `daemon start` 等待 `HELLO_ACK` 後經本機 `127.0.0.1` TCP RPC 寫入，錯誤日誌零回顯 `payload` 與 `auth_token`。
-4. **免 Shell 真實 PTY 與兩階段沙盒**：
+5. **免 Shell 真實 PTY 與兩階段沙盒**：
    - 互動／變更任務透過 `createTerminal({ shellPath, shellArgs, env })` 搭配 28 鍵 `null`-Overlay 淨化直接啟動 Python（零 Shell 拼接、零 `sendText()`，確保 `CallerMode.HUMAN_TTY`）。
    - `open_file`、`open_diff` 與 `diagnostics` 經兩階段 `SemanticUri` `realpathSync.native` 沙盒檢核，攔截 `..`、`:`、未綁定 `@/`、禁止協定、兄弟前綴 `/proj2`、懸空／越界 Symlink 與機密黑名單。
 

@@ -51,6 +51,7 @@ export interface WorkspaceManifest {
   python_executable_hint: string;
   agent_env_prefixes: string[];
   status_poll_ms: number;
+  hidden_modules?: string[];
   uri_mounts: Record<string, string>;
   contributes: {
     views: ContributedViewRuntimeSpec[];
@@ -162,6 +163,18 @@ export interface WorkspaceDiagnosticItem {
 
 export interface WorkspaceDiagnosticsResponse {
   items: WorkspaceDiagnosticItem[];
+}
+
+export interface DaemonStatusBarState {
+  text: string;
+  collapsedTitle: string;
+  tooltip: string;
+  severity: "normal" | "warning" | "error";
+}
+
+export interface DaemonLogShortcuts {
+  latestDaemonLogUri: string | null;
+  latestPerfLogUri: string | null;
 }
 
 export interface ConfigInspectData {
