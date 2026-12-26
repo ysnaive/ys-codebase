@@ -927,7 +927,6 @@ class OfflinePackageEngine:
         self._config_store = config_store
         self._snapshot_vault = snapshot_vault
         self._env_pool = env_pool
-        self._vfs = vfs
         self._mirror = MirrorStore(yscb_root=yscb_root)
         self._solver = DependencySolver()
         self._deployer = AtomicPackageDeployer(

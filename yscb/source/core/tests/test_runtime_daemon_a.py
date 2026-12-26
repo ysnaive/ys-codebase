@@ -2,43 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import shutil
-import tempfile
-from typing import ClassVar
-
-from dev.testing import LogicalTestFixture, e2e_test, test_timeout
-from _harness import assert_zero_live_stage_orphans, force_reap_tmp_root_orphans
-from _paths import create_isolated_venvs
+from dev.testing import e2e_test, test_timeout
+from _e2e_fixture import _IsolatedVenvE2EFixture
 from _runtime_daemon_suite import _verify_coalesce_and_reentrancy, _verify_coord_edge_cases, _verify_step5_quiesce_draining_no_deadlock, _verify_step5_cycle_and_cross_proc_reentrancy, _verify_global_quiesce_and_controls, _verify_core_diff_handoff_and_diagnostics, _verify_ttl_periodic_and_worker_pool_stop, _verify_daemon_shell_and_controls, _verify_watcher_poll_interval_and_env_lease_di, _verify_observability_logs_and_single_owner, _verify_tier1_profiler_merge_mem_and_fail_open, _verify_daemon_flight_logs_ring_summary_and_core_sig_cache, _verify_loader_autodiscovery
 
 
-class TestRuntimeDaemonPartA(LogicalTestFixture):
+class TestRuntimeDaemonPartA(_IsolatedVenvE2EFixture):
     """Core 2.0 runtime & daemon integration tests (part A)."""
 
-    _venv_root: ClassVar[Path]
-    _venv_py: ClassVar[Path]
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls._venv_root = Path(tempfile.mkdtemp(prefix="yscb_rd_venv_"))
-        cls._venv_py = create_isolated_venvs(cls._venv_root)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        try:
-            force_reap_tmp_root_orphans(cls._venv_root)
-        finally:
-            shutil.rmtree(cls._venv_root, ignore_errors=True)
-            super().tearDownClass()
-
-    def tearDown(self) -> None:
-        try:
-            force_reap_tmp_root_orphans(self.temp_dir)
-            assert_zero_live_stage_orphans(self.temp_dir)
-        finally:
-            super().tearDown()
+    _venv_prefix = "yscb_rd_venv_"
+    _reap_before_assert_orphans = True
 
     @e2e_test
     @test_timeout(180_000)

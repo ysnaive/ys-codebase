@@ -266,7 +266,6 @@ class UpdateChecker:
         assert_no_symlink_raw_path(str(host_dir))
         assert_no_symlink_raw_path(str(yscb_root))
         self._host_dir = host_dir
-        self._yscb_root = yscb_root
         self._config_store = config_store
         self._provider = provider
         self._self_update_url = self_update_url.strip()

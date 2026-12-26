@@ -898,11 +898,6 @@ class ProtectedModuleLoader:
         self._modules_root = modules_root
 
     @staticmethod
-    def _ensure_finder() -> _ScopedModuleFinder:
-        """入()->確保Finder置頂->回Finder"""
-        return _ensure_scoped_finder()
-
-    @staticmethod
     def _ensure_finder_pinned_at_head_locked(st: _ScopedFinderState) -> None:
         """入st->lock置頂Finder->回None"""
         if not sys.meta_path or sys.meta_path[0] is not st.finder:
@@ -926,7 +921,7 @@ class ProtectedModuleLoader:
                 raise ValueError("entries elements must be ModuleSdkCatalogEntry.")
         st = _ScopedFinderState.instance()
         with st.sdk_load_lock:
-            finder = cls._ensure_finder()
+            finder = _ensure_scoped_finder()
             evict_prefixes = finder.register_sdk_catalog(norm_ws, valid_entries)
         for pfx in evict_prefixes:
             DataclassCodec.evict_module_prefix(pfx)
@@ -967,7 +962,7 @@ class ProtectedModuleLoader:
         unique_pkg = f"{_SCOPED_PKG_PREFIX}{safe_id}_{uuid.uuid4().hex[:8]}"
         mod_dir = mod_hp.path
         with _ScopedFinderState.instance().lock:
-            finder = self._ensure_finder()
+            finder = _ensure_scoped_finder()
             finder.register_package(
                 unique_pkg,
                 mod_dir,

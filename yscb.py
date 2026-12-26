@@ -2139,6 +2139,27 @@ def _ensure_deterministic_core_present(
         return (None, _boot_err(json_mode, f"Error restoring missing '.modules/core' ({pinned_ver}) from configured provider '{eff_provider}': {exc}\nRemediation: Check network/mirror availability or run 'python yscb.py init --fix'.", "package_integrity_error", remediation="Check network/mirror availability or run 'python yscb.py init --fix'."))
 
 
+def _check_core_bootstrap_protocol(core_dir: Path, json_mode: bool) -> Optional[int]:
+    """入core目錄與json旗標->驗證CORE_BOOTSTRAP_PROTOCOL_VERSION一致->不符回錯誤碼2否則回None"""
+    cli_mod = sys.modules.get("core.surface.cli")
+    core_proto = (
+        vars(cli_mod).get("CORE_BOOTSTRAP_PROTOCOL_VERSION", BOOTSTRAP_PROTOCOL_VERSION)
+        if cli_mod is not None
+        else None
+    )
+    if type(core_proto) is not int or core_proto != BOOTSTRAP_PROTOCOL_VERSION:
+        remed = "Run 'python yscb.py self-update' or 'python yscb.py init --fix' to align launcher and core versions."
+        return _boot_err(
+            json_mode,
+            f"Bootstrap protocol version mismatch: launcher yscb.py expects protocol v{BOOTSTRAP_PROTOCOL_VERSION}, "
+            f"but installed core at '{core_dir}' declares {core_proto!r}.\nRemediation: {remed}",
+            "config_invalid",
+            exit_code=2,
+            remediation=remed,
+        )
+    return None
+
+
 def _delegate_to_microkernel(
     argv: Sequence[str],
     host_dir: Path,
@@ -2204,22 +2225,9 @@ def _delegate_to_microkernel(
             except (ImportError, AttributeError):
                 pass
             else:
-                fast_cli_mod = sys.modules.get("core.surface.cli")
-                fast_proto = (
-                    vars(fast_cli_mod).get("CORE_BOOTSTRAP_PROTOCOL_VERSION", BOOTSTRAP_PROTOCOL_VERSION)
-                    if fast_cli_mod is not None
-                    else None
-                )
-                if type(fast_proto) is not int or fast_proto != BOOTSTRAP_PROTOCOL_VERSION:
-                    remed = "Run 'python yscb.py self-update' or 'python yscb.py init --fix' to align launcher and core versions."
-                    return _boot_err(
-                        json_mode,
-                        f"Bootstrap protocol version mismatch: launcher yscb.py expects protocol v{BOOTSTRAP_PROTOCOL_VERSION}, "
-                        f"but installed core at '{core_dir}' declares {fast_proto!r}.\nRemediation: {remed}",
-                        "config_invalid",
-                        exit_code=2,
-                        remediation=remed,
-                    )
+                proto_err = _check_core_bootstrap_protocol(core_dir, json_mode)
+                if proto_err is not None:
+                    return proto_err
                 corrupt_sec, sec_prefixes = _read_boot_security_state(host_dir=host_dir)
                 if not corrupt_sec:
                     try:
@@ -2245,22 +2253,9 @@ def _delegate_to_microkernel(
 
         from core.surface.cli import main as microkernel_cli_main, register_cli_kernel_factory
 
-        cli_mod = sys.modules.get("core.surface.cli")
-        core_proto = (
-            vars(cli_mod).get("CORE_BOOTSTRAP_PROTOCOL_VERSION", BOOTSTRAP_PROTOCOL_VERSION)
-            if cli_mod is not None
-            else None
-        )
-        if type(core_proto) is not int or core_proto != BOOTSTRAP_PROTOCOL_VERSION:
-            remed = "Run 'python yscb.py self-update' or 'python yscb.py init --fix' to align launcher and core versions."
-            return _boot_err(
-                json_mode,
-                f"Bootstrap protocol version mismatch: launcher yscb.py expects protocol v{BOOTSTRAP_PROTOCOL_VERSION}, "
-                f"but installed core at '{core_dir}' declares {core_proto!r}.\nRemediation: {remed}",
-                "config_invalid",
-                exit_code=2,
-                remediation=remed,
-            )
+        proto_err = _check_core_bootstrap_protocol(core_dir, json_mode)
+        if proto_err is not None:
+            return proto_err
     except _BootstrapSecurityError as exc:
         return _boot_err(json_mode, f"Unsafe microkernel path in '{core_dir}': {exc}", "security_gated", exit_code=4, remediation="Run 'python yscb.py init --fix' to repair.")
     except (OSError, ValueError, RuntimeError, ImportError, SyntaxError) as exc:

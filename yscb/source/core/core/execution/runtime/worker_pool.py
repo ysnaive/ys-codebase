@@ -1815,18 +1815,17 @@ class HotWorkerPool:
             with self._state_cond:
                 flight.warming_handle = handle
 
-    def _spawn_and_warmup_worker(
+    def _spawn_hot_worker(
         self,
         group_key: str,
         descriptors: Sequence[ModuleDescriptor],
         guard: DeadlineGuard,
-        *,
-        flight: Optional[_GroupBootFlight] = None,
     ) -> _ActiveWorkerHandle:
-        """入群組鍵、描述子與DeadlineGuard -> 衍生交握Worker並批次預熱模組，若子進程崩潰則轉入逐模組隔離重試 -> 回就緒句柄。"""
-        boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
-        spawned = _spawn_connected_worker(
-            workspace_root=self._workspace_root, descriptors=descriptors, master_callback_handler=self._callback_handler,
+        """入群組鍵、描述子與DeadlineGuard -> 以本池組態衍生已交握熱Worker -> 回活躍句柄。"""
+        return _spawn_connected_worker(
+            workspace_root=self._workspace_root,
+            descriptors=descriptors,
+            master_callback_handler=self._callback_handler,
             opts=_WorkerSpawnOpts(
                 group_key,
                 on_module_init=lambda h, mid: self._claim_and_push_hot_lifo(group_key, h, mid),
@@ -1839,6 +1838,18 @@ class HotWorkerPool:
             ),
             guard=guard,
         )
+
+    def _spawn_and_warmup_worker(
+        self,
+        group_key: str,
+        descriptors: Sequence[ModuleDescriptor],
+        guard: DeadlineGuard,
+        *,
+        flight: Optional[_GroupBootFlight] = None,
+    ) -> _ActiveWorkerHandle:
+        """入群組鍵、描述子與DeadlineGuard -> 衍生交握Worker並批次預熱模組，若子進程崩潰則轉入逐模組隔離重試 -> 回就緒句柄。"""
+        boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
+        spawned = self._spawn_hot_worker(group_key, descriptors, guard)
         self._bind_flight_warming_handle(flight, spawned)
         try:
             eager_mods = _filter_non_degraded_eager(descriptors, self._is_module_degraded, self._is_module_quiesced)
@@ -1930,20 +1941,7 @@ class HotWorkerPool:
         try:
             for mod_id in _filter_non_degraded_eager(descriptors, self._is_module_degraded, self._is_module_quiesced):
                 if probe_h is None:
-                    probe_h = _spawn_connected_worker(
-                        workspace_root=self._workspace_root, descriptors=descriptors, master_callback_handler=self._callback_handler,
-                        opts=_WorkerSpawnOpts(
-                            group_key,
-                            on_module_init=lambda h, mid: self._claim_and_push_hot_lifo(group_key, h, mid),
-                            host_dir=self._host_dir,
-                            env_lease_acquire=self._env_lease_acquire,
-                            daemon_boot_id=self._daemon_boot_id,
-                            flight_log_config=self._flight_log_config,
-                            cache_dir=self._cache_dir,
-                            sdk_catalog=self._current_sdk_catalog(),
-                        ),
-                        guard=guard,
-                    )
+                    probe_h = self._spawn_hot_worker(group_key, descriptors, guard)
                     self._bind_flight_warming_handle(flight, probe_h)
                 boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
                 alive, mod_ok = self._probe_single_eager_module(probe_h, mod_id, guard, trace_id=boot_tid)
@@ -1969,20 +1967,7 @@ class HotWorkerPool:
                 probe_h.kill_immediately()
             raise
         boot_tid = (flight.boot_tree_id if flight is not None else "") or (resolve_active_call_tree_id() or "")
-        fresh = _spawn_connected_worker(
-            workspace_root=self._workspace_root, descriptors=descriptors, master_callback_handler=self._callback_handler,
-            opts=_WorkerSpawnOpts(
-                group_key,
-                on_module_init=lambda h, mid: self._claim_and_push_hot_lifo(group_key, h, mid),
-                host_dir=self._host_dir,
-                env_lease_acquire=self._env_lease_acquire,
-                daemon_boot_id=self._daemon_boot_id,
-                flight_log_config=self._flight_log_config,
-                cache_dir=self._cache_dir,
-                sdk_catalog=self._current_sdk_catalog(),
-            ),
-            guard=guard,
-        )
+        fresh = self._spawn_hot_worker(group_key, descriptors, guard)
         self._bind_flight_warming_handle(flight, fresh)
         try:
             eager_mods = _filter_non_degraded_eager(descriptors, self._is_module_degraded, self._is_module_quiesced)

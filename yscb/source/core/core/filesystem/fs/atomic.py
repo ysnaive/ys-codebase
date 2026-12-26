@@ -654,7 +654,7 @@ def _rmtree_blocking_subdir_strict(raw_dir: str) -> None:
     """接收阻擋檔案寫入之非連結子目錄 raw_dir，透過 walk_nonsymlink_dir_tree 逆序由下而上逐一嚴格刪除內部常規檔與空子目錄，最後移除根子目錄；含連結拋 SECURITY_GATED，殘留拋 ACCESS_DENIED。"""
     _make_entry_writable_nofollow(os.path.dirname(raw_dir))
     _make_entry_writable_nofollow(raw_dir)
-    for cur_dir, entries in list(_walk_nonsymlink_dir_tree_impl(raw_dir, ignored_dir_prefixes=()))[::-1]:
+    for cur_dir, entries in list(walk_nonsymlink_dir_tree(raw_dir, ignored_dir_prefixes=()))[::-1]:
         _make_entry_writable_nofollow(cur_dir)
         for ent in entries:
             if ent.is_symlink() or is_symlink_or_reparse(ent.path):
@@ -753,7 +753,7 @@ def sync_tree_from_manifest(
         folded_targets.setdefault(rel_k, []).append(phys_p)
 
     existing_dirs: list[tuple[str, str]] = []
-    for cur_dir, entries in _walk_nonsymlink_dir_tree_impl(raw_live, ignored_dir_prefixes=()):
+    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_live, ignored_dir_prefixes=()):
         rel_cur = os.path.relpath(cur_dir, raw_live)
         dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
         if dir_parts:
@@ -925,14 +925,14 @@ def _try_admit_walk_dir(
     return real_dir
 
 
-def _walk_nonsymlink_dir_tree_impl(
+def walk_nonsymlink_dir_tree(
     root_dir: str,
     *,
     ignored_dir_prefixes: tuple[str, ...] = (".tmp_", ".staging_", "__pycache__"),
     ignored_dir_names: frozenset[str] = frozenset(),
     dir_pruner: Optional[Callable[[str], bool]] = None,
 ) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
-    """接收根目錄路徑字串、忽略規則與可選目錄剪枝鉤子，准入根目錄後以穩定 DFS 執行 os.scandir，跳過符號連結、受剪枝目錄與 inode 循環；逐層產出 (cur_dir, entries)。"""
+    """接收根目錄路徑字串 root_dir、忽略前綴／目錄名集合與可選目錄剪枝鉤子，准入根目錄後以字典序穩定 DFS 執行 os.scandir，跳過符號連結、受剪枝目錄、越界目錄與 inode 循環；逐層 yield (cur_dir, entries)。"""
     root_dir = normalize_posix_root_alias(root_dir)
     visited_inodes: set[tuple[int, int]] = set()
     visited_paths: set[str] = set()
@@ -981,22 +981,6 @@ def _walk_nonsymlink_dir_tree_impl(
             if admitted is not None:
                 subdirs.append(admitted)
         stack.extend(sorted(subdirs, reverse=True))
-
-
-def walk_nonsymlink_dir_tree(
-    root_dir: str,
-    *,
-    ignored_dir_prefixes: tuple[str, ...] = (".tmp_", ".staging_", "__pycache__"),
-    ignored_dir_names: frozenset[str] = frozenset(),
-    dir_pruner: Optional[Callable[[str], bool]] = None,
-) -> Iterator[tuple[str, tuple[os.DirEntry[str], ...]]]:
-    """接收根目錄路徑字串 root_dir、忽略前綴／目錄名集合與可選目錄剪枝鉤子，准入根目錄後以字典序穩定 DFS 執行 os.scandir，跳過符號連結、受剪枝目錄、越界目錄與 inode 循環；逐層 yield (cur_dir, entries)。"""
-    return _walk_nonsymlink_dir_tree_impl(
-        root_dir,
-        ignored_dir_prefixes=ignored_dir_prefixes,
-        ignored_dir_names=ignored_dir_names,
-        dir_pruner=dir_pruner,
-    )
 
 
 def read_json_dict(

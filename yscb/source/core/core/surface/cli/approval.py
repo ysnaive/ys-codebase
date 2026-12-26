@@ -145,7 +145,6 @@ class ApprovalTokenStore:
         """入dir/ttl->解析路徑->無"""
         if not isinstance(cache_dir, HostPath):
             raise TypeError(f"cache_dir must be HostPath, got {type(cache_dir).__name__}")
-        self._cache_dir = cache_dir
         self._ttl_sec = clamp_positive_sec(ttl_sec, min_sec=1.0, max_sec=86400.0, default_sec=_DEFAULT_APPROVAL_TTL_SEC)
         self._store_path = _fs.resolve_contained_subpath(cache_dir, "core", _PENDING_APPROVALS_FILENAME)
         self._lock_path = _fs.resolve_contained_subpath(cache_dir, LOCKS_SUBDIR, _APPROVAL_LOCK_FILENAME)

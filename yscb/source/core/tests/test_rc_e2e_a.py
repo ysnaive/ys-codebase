@@ -2,43 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import shutil
-import tempfile
-from typing import ClassVar
-
-from dev.testing import LogicalTestFixture, e2e_test, test_timeout
-from _harness import assert_zero_live_stage_orphans, force_reap_tmp_root_orphans
-from _paths import create_isolated_venvs
+from dev.testing import e2e_test, test_timeout
+from _e2e_fixture import _IsolatedVenvE2EFixture
 from _rc_e2e_suite import verify_rc01_cold_storm_and_sandbox, run_rc02_and_rc03_paired, verify_rc04_multiplex_cancel_and_ttl
 
 
-class TestRcE2EPartA(LogicalTestFixture):
+class TestRcE2EPartA(_IsolatedVenvE2EFixture):
     """Core 2.0 end-to-end RC stages (part A)."""
 
-    _venv_root: ClassVar[Path]
-    _venv_py: ClassVar[Path]
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        super().setUpClass()
-        cls._venv_root = Path(tempfile.mkdtemp(prefix="yscb_rc_venv_"))
-        cls._venv_py = create_isolated_venvs(cls._venv_root)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        try:
-            force_reap_tmp_root_orphans(cls._venv_root)
-        finally:
-            shutil.rmtree(cls._venv_root, ignore_errors=True)
-            super().tearDownClass()
-
-    def tearDown(self) -> None:
-        try:
-            assert_zero_live_stage_orphans(self.temp_dir)
-        finally:
-            force_reap_tmp_root_orphans(self.temp_dir)
-            super().tearDown()
+    _venv_prefix = "yscb_rc_venv_"
+    _reap_before_assert_orphans = False
 
     @e2e_test
     @test_timeout(240_000)
