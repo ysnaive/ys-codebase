@@ -90,6 +90,9 @@
 | W9-02 | 01:58 | BUG+HYG | `core` `database,service,installer/{models,provider},bootstrap/{system_access,groups,module},runtime/{contracts,wire}` | 修復 DDL 守衛 `LIKE '_yscb_%'` 萬用字元誤殺 (`W9-BUG-01` P1) 與 `finally: return` (`W9-BUG-04`)；去重 fd/match/deps (`W9-H-01/03/04`) | 新增 `myscb_items` `ALTER TABLE` 斷言；`core` 99/99 PASS | PASS | KEEP | `69805c7e` |
 | W9-03 | 02:06 | BUG+HYG | `ast` `ast_engine/{store,sync_engine,models,linker,parsers/ts_helpers}.py`, `tests/` | `load_body_only_context` 追蹤鏈式欄位 `type_expr` (`W9-BUG-02` P1)、補齊 6 項 `LanguageSpec` 雜湊 (`W9-BUG-03`)、抽取 `strip_angle_generics` (`W9-H-05`) | 新增 2 項單元回歸測試；`ast` 49/49 PASS | PASS | KEEP | `42a7c979` |
 | W9-04 | 02:06 | HYG | `agents-workflow-coding` `gates.py` | 抽取 `_verify_single_doc` 消除 5 處單檔守門重複 (`W9-H-02`) | `-27` 淨行數；`agents-workflow-coding` 5/5 PASS | PASS | KEEP | `88fda408` |
+| W10-01 | 02:44 | BUG | `core` `surface/cli/index.py`, `installer/{update_checker,engine}.py`, `yscb.py`, `tests/` | 修正 `cli_load_index_for_argv` 共用別名碰撞與 `core`/正式 `ModuleId` 優先序 (`W10-BUG-01` P1)；`update_check.json` 節流修剪與 5 異動+`self-update` 失效 (`W10-BUG-03`) | 新增 2 項單元回歸測試；`core` 101/101 PASS | PASS | KEEP | `8deb55bc` |
+| W10-02 | 02:46 | HYG | `core`, `yscb.py` (12 files + `_e2e_fixture.py`) | 抽取 `_check_core_bootstrap_protocol`、`HotWorkerPool._spawn_hot_worker`、`_IsolatedVenvE2EFixture`（保留 `tearDown` 順序隔離），移除 2 薄轉發與 3 只寫欄位 (`W10-H-01..06`) | `-103` 淨行數；`core` 101/101 PASS | PASS | KEEP | `26b68c83` |
+| W10-03 | 02:47 | BUG+HYG | `agents-workflow` `plan_engine.py`, `knowledge-db` `tests/` | `plan check`/`plan archive` 防偽重驗跳過已消費 `on_resume` 步階 (`W10-BUG-02`)；清理 `kdb` 測試未用局部變數 (`W10-H-07`) | 新增 `on_resume` 防偽與歸檔單測；`aw` 34/34 + `kdb` 12/12 PASS | PASS | KEEP | `c73164fe` |
 
 ---
 
@@ -200,6 +203,11 @@
   - `09_kdb_docs_check_warm`: `660.85 (W7) -> 494.54ms` (**-25.2%**，`IQR 22.59`，累計 **-61.1% / 2.57×**，涵蓋 2× 託管文檔)
   - `10_aw_compile_warm`: `441.29 -> 292.27ms` (**-33.8%**，`IQR 10.55`，累計 **-56.6% / 2.31×**)
 - **Wave 9 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**272/272 PASS**（`core` 99/99、`dev` 74/74、`ast` 49/49、`knowledge-db` 12/12、`agents-workflow` 33/33、`agents-workflow-coding` 5/5；新增 3 項單元測試並收緊 `myscb_items` DDL 斷言），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 10 總結（`8911965b` -> `c73164fe`，3 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：效能盲審實證確認全倉殘留 Exit A 微項皆 ≤ 3.63%（< 5% 門檻）宣告 **`AUDIT_CONVERGED: 0 FINDINGS`**；BUG 盲審揪出 3 項規格確鑿缺陷（`W10-BUG-01` P1 `cli_load_index_for_argv` 別名碰撞與優先序、`W10-BUG-02` `on_resume` 防偽漏跳、`W10-BUG-03` `UpdateChecker` 12h 快取過期提示）；潔淨度盲審找出 7 項 Exit A 去重／薄轉發／只寫欄位（未用匯入／死碼／吞錯持續 0），經盲眼 Devil's Advocate 10/10 複審核准並守住關鍵邊界（`W10-BUG-01` 僅採單段 `core` 頂層別名、`W10-BUG-03` 涵蓋全部 5 個套件異動+保留 `last_checked_at` 寫回、`W10-H-06` 獨立 `_e2e_fixture.py` 避免汙染 `_harness.py` 且參數化 `tearDown` 順序不放寬 RC 斷言）。
+- **Wave 10 效能驗證**（[poc/wave10_after.json](./poc/wave10_after.json)，`sha=c73164fe`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`）：`01` `244.06ms`、`02` `631.94ms`、`03` `1254.23ms`、`04` `5376.90ms`、`05` `297.89ms`、`06` `423.72ms`、`07` **`309.17ms`**（再創歷史低點）、`08` `293.67ms`、`09` `500.46ms`、`10` `300.29ms`，全面穩守 Wave 9 紀錄水位，零效能回歸。
+- **Wave 10 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**275/275 PASS**（`core` 101/101、`dev` 74/74、`ast` 49/49、`knowledge-db` 12/12、`agents-workflow` 34/34、`agents-workflow-coding` 5/5；新增 3 項單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 
