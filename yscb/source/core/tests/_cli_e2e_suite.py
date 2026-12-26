@@ -135,7 +135,14 @@ if getattr(_orig_yscb_mod, "__file__", None) is None and LAUNCHER_2_0_PATH.is_fi
     _yscb_spec.loader.exec_module(launcher_mod)
 else:
     launcher_mod = _orig_yscb_mod
-from _harness import check, expect_yscb_code, log, stop_daemon_cleanly, unlink_dir_symlink
+from _harness import (
+    check,
+    expect_yscb_code,
+    init_minimal_workspace as _init_minimal_workspace,
+    log,
+    stop_daemon_cleanly,
+    unlink_dir_symlink,
+)
 
 
 class _ZeroImportGuardFinder(MetaPathFinder):
@@ -304,35 +311,6 @@ class _SampleCliModule(Module):
     @on_migrate()
     def migrate_state(self, req: MigrationRequest, ctx: TaskContext) -> None:
         _ = (self, req, ctx)
-
-
-def _init_minimal_workspace(ws_dir: Path) -> tuple[HostPath, HostPath]:
-    host_dir = ws_dir / "host"
-    yscb_root = host_dir / ".yscb"
-    (yscb_root / ".modules" / "core").mkdir(parents=True, exist_ok=True)
-    (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
-    (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
-    host_cfg = {
-        "yscb_root": ".yscb",
-        "default_provider": str(ws_dir / "provider"),
-        "installed_modules": {
-            "core": {
-                "version": "2.0.0.0",
-                "provider": str(ws_dir / "provider"),
-                "installed_at": "2026-11-22T00:00:00Z",
-            }
-        },
-    }
-    (host_dir / "yscb.config.json").write_text(json.dumps(host_cfg, indent=2), encoding="utf-8")
-    (yscb_root / ".modules" / "core" / "manifest.json").write_text(
-        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
-        encoding="utf-8",
-    )
-    (yscb_root / "config" / "core" / "config.project.json").write_text(
-        json.dumps({"project_root": "./"}, indent=2),
-        encoding="utf-8",
-    )
-    return (HostPath(host_dir), HostPath(yscb_root))
 
 
 def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:

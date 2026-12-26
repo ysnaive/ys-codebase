@@ -2299,6 +2299,42 @@ def provision_live_workspace(ws: Path, *, include_broken_opt: bool = False) -> N
     provision_tier1_modules(ws, include_broken_opt=include_broken_opt)
 
 
+def init_minimal_workspace(
+    ws_dir: Path,
+    *,
+    installed_at: str = "2026-11-22T00:00:00Z",
+    write_sample_py: bool = False,
+) -> tuple[HostPath, HostPath]:
+    host_dir = ws_dir / "host"
+    yscb_root = host_dir / ".yscb"
+    (yscb_root / ".modules" / "core").mkdir(parents=True, exist_ok=True)
+    (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
+    (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
+    if write_sample_py:
+        (host_dir / "sample.py").write_text("x = 1\n", encoding="utf-8")
+    host_cfg = {
+        "yscb_root": ".yscb",
+        "default_provider": str(ws_dir / "provider"),
+        "installed_modules": {
+            "core": {
+                "version": "2.0.0.0",
+                "provider": str(ws_dir / "provider"),
+                "installed_at": installed_at,
+            }
+        },
+    }
+    (host_dir / "yscb.config.json").write_text(json.dumps(host_cfg, indent=2), encoding="utf-8")
+    (yscb_root / ".modules" / "core" / "manifest.json").write_text(
+        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
+        encoding="utf-8",
+    )
+    (yscb_root / "config" / "core" / "config.project.json").write_text(
+        json.dumps({"project_root": "./"}, indent=2),
+        encoding="utf-8",
+    )
+    return (HostPath(host_dir), HostPath(yscb_root))
+
+
 __all__ = (
     "AST_MODULE_SRC",
     "AST_OUTLINE_META",
@@ -2328,6 +2364,7 @@ __all__ = (
     "check",
     "expect_yscb_code",
     "force_reap_tmp_root_orphans",
+    "init_minimal_workspace",
     "jfloat",
     "jint",
     "jlist",

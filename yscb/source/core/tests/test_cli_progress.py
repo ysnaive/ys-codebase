@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import io
 import json
-from pathlib import Path
 import time
 from typing import Optional
 
@@ -29,7 +28,7 @@ from core.surface.cli.progress import CliProgressRenderer, stream_is_tty
 from core.surface.sdk import Module, task
 from core.surface.sdk.advanced import YscbClient
 from dev.testing import LogicalTestFixture
-from _harness import check
+from _harness import check, init_minimal_workspace
 
 
 class _FakeStream:
@@ -87,41 +86,6 @@ class _NestedProgressModule(Module):
     def child(self, ctx: TaskContext) -> _NestedProgressOut:
         ctx.report_progress(ProgressEvent(phase="subwork", completed=3, total=5, message="child-tick"))
         return _NestedProgressOut(ok_tag="child-ok")
-
-
-def _init_min_ws(ws_dir: Path) -> tuple[HostPath, HostPath]:
-    host_dir = ws_dir / "host"
-    yscb_root = host_dir / ".yscb"
-    (yscb_root / ".modules" / "core").mkdir(parents=True, exist_ok=True)
-    (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
-    (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (host_dir / "sample.py").write_text("x = 1\n", encoding="utf-8")
-    (host_dir / "yscb.config.json").write_text(
-        json.dumps(
-            {
-                "yscb_root": ".yscb",
-                "default_provider": str(ws_dir / "provider"),
-                "installed_modules": {
-                    "core": {
-                        "version": "2.0.0.0",
-                        "provider": str(ws_dir / "provider"),
-                        "installed_at": "2026-12-22T00:00:00Z",
-                    }
-                },
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    (yscb_root / ".modules" / "core" / "manifest.json").write_text(
-        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
-        encoding="utf-8",
-    )
-    (yscb_root / "config" / "core" / "config.project.json").write_text(
-        json.dumps({"project_root": "./"}, indent=2),
-        encoding="utf-8",
-    )
-    return (HostPath(host_dir), HostPath(yscb_root))
 
 
 class TestCliProgressRenderer(LogicalTestFixture):
@@ -442,7 +406,11 @@ class TestProgressEnvelopeAndCoreTasks(LogicalTestFixture):
         )
 
     def test_core_space_scan_and_reload_emit_structured_progress(self) -> None:
-        host_hp, root_hp = _init_min_ws(self.temp_dir / "core_ws")
+        host_hp, root_hp = init_minimal_workspace(
+            self.temp_dir / "core_ws",
+            installed_at="2026-12-22T00:00:00Z",
+            write_sample_py=True,
+        )
         kernel = WorkspaceKernelFactory.create(host_hp, root_hp, force_cold=True)
         try:
             scan_events: list[JsonObject] = []
@@ -532,7 +500,11 @@ class TestProgressEnvelopeAndCoreTasks(LogicalTestFixture):
 
         # 2. Route spec COLD_ONLY + live workspace_status payload & render under default/disabled/local-override config
         ws_dir = self.temp_dir / "status_cold_ws"
-        host_hp, root_hp = _init_min_ws(ws_dir)
+        host_hp, root_hp = init_minimal_workspace(
+            ws_dir,
+            installed_at="2026-12-22T00:00:00Z",
+            write_sample_py=True,
+        )
         cfg_proj = root_hp.path / "config" / "core" / "config.project.json"
         cfg_local = root_hp.path / "config.local" / "core" / "config.local.json"
         cfg_proj.parent.mkdir(parents=True, exist_ok=True)

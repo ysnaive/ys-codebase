@@ -6095,31 +6095,12 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         ensured_specs_seen: list[EnvSpec] = []
 
         def _fake_ensure_env(spec: EnvSpec, **_kw: object) -> EnvBuildResult:
-            ensured_specs_seen.append(spec)
-            ed = rm_yscb / ".venv" / spec.dirname
-            py_rel = "Scripts/python.exe" if IS_WINDOWS else "bin/python"
-            (ed / ("Scripts" if IS_WINDOWS else "bin")).mkdir(parents=True, exist_ok=True)
-            (ed / py_rel).write_text("", encoding="utf-8")
-            (ed / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
-            atomic_write_json(
-                HostPath(ed / ".yscb_env_meta.json"),
-                {
-                    "group": spec.group,
-                    "env_hash": spec.env_hash.short(16),
-                    "py_tag": spec.py_tag,
-                    "platform_tag": spec.platform_tag,
-                    "pip_specs": list(spec.pip_specs),
-                    "created_at_utc": "2026-12-05T00:00:00Z",
-                    "last_used_epoch_sec": 1.0,
-                    "complete": True,
-                },
-            )
-            return EnvBuildResult(
-                spec=spec,
-                env_dir=HostPath(ed),
-                python_exe=HostPath(ed / py_rel),
-                reused=False,
-                duration_ms=1,
+            return _build_fake_env_result(
+                rm_yscb,
+                spec,
+                seen=ensured_specs_seen,
+                created_at_utc="2026-12-05T00:00:00Z",
+                chmod_exec=False,
             )
 
         rm_vfs = VfsHub(UriMountTable(build_standard_mount_rules(HostPath(rm_host), HostPath(rm_yscb)))).for_kernel()
@@ -6146,6 +6127,45 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         heal_srv.shutdown()
         heal_srv.server_close()
         heal_th.join(timeout=2.0)
+
+
+def _build_fake_env_result(
+    yscb_root: Path,
+    spec: EnvSpec,
+    *,
+    seen: list[EnvSpec],
+    created_at_utc: str,
+    chmod_exec: bool = False,
+) -> EnvBuildResult:
+    seen.append(spec)
+    ed = yscb_root / ".venv" / spec.dirname
+    py_rel = "Scripts/python.exe" if IS_WINDOWS else "bin/python"
+    (ed / ("Scripts" if IS_WINDOWS else "bin")).mkdir(parents=True, exist_ok=True)
+    py_path = ed / py_rel
+    py_path.write_text("", encoding="utf-8")
+    if chmod_exec and not IS_WINDOWS:
+        os.chmod(py_path, 0o755)
+    (ed / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+    atomic_write_json(
+        HostPath(ed / ".yscb_env_meta.json"),
+        {
+            "group": spec.group,
+            "env_hash": spec.env_hash.short(16),
+            "py_tag": spec.py_tag,
+            "platform_tag": spec.platform_tag,
+            "pip_specs": list(spec.pip_specs),
+            "created_at_utc": created_at_utc,
+            "last_used_epoch_sec": 1.0,
+            "complete": True,
+        },
+    )
+    return EnvBuildResult(
+        spec=spec,
+        env_dir=HostPath(ed),
+        python_exe=HostPath(py_path),
+        reused=False,
+        duration_ms=1,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -6237,34 +6257,12 @@ def _verify_remove_isolation_venv_group_case_and_dir_lease(base_root: Path) -> N
     ensured_after_coloc_rm: list[EnvSpec] = []
 
     def _materialize_coloc_stub(spec: EnvSpec, **_kw: object) -> EnvBuildResult:
-        ensured_after_coloc_rm.append(spec)
-        ed = iso_yscb / ".venv" / spec.dirname
-        py_rel = "Scripts/python.exe" if IS_WINDOWS else "bin/python"
-        (ed / ("Scripts" if IS_WINDOWS else "bin")).mkdir(parents=True, exist_ok=True)
-        py_path = ed / py_rel
-        py_path.write_text("", encoding="utf-8")
-        if not IS_WINDOWS:
-            os.chmod(py_path, 0o755)
-        (ed / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
-        atomic_write_json(
-            HostPath(ed / ".yscb_env_meta.json"),
-            {
-                "group": spec.group,
-                "env_hash": spec.env_hash.short(16),
-                "py_tag": spec.py_tag,
-                "platform_tag": spec.platform_tag,
-                "pip_specs": list(spec.pip_specs),
-                "created_at_utc": "2026-12-11T00:00:00Z",
-                "last_used_epoch_sec": 1.0,
-                "complete": True,
-            },
-        )
-        return EnvBuildResult(
-            spec=spec,
-            env_dir=HostPath(ed),
-            python_exe=HostPath(ed / py_rel),
-            reused=False,
-            duration_ms=1,
+        return _build_fake_env_result(
+            iso_yscb,
+            spec,
+            seen=ensured_after_coloc_rm,
+            created_at_utc="2026-12-11T00:00:00Z",
+            chmod_exec=True,
         )
 
     with unittest.mock.patch.object(iso_pool, "ensure_env", side_effect=_materialize_coloc_stub):
