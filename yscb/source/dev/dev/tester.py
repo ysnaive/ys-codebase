@@ -25,6 +25,8 @@ import uuid
 from core.surface.sdk import ErrorCode, HostPath, ProgressEvent, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue, ModuleId
 
+from ._prof import prof_scope
+
 from .builder import _build_single_module
 from .checker import validate_check_config
 from .discovery import discover_source_modules
@@ -621,66 +623,69 @@ def _run_execution_phases(
 
     outcomes: list[_UnitExecOutcome] = []
     if par_units:
-        ctx.report_progress(
-            ProgressEvent(
-                phase="test",
-                completed=completed_units,
-                total=total_units,
-                message=f"{mod_id}: running {len(par_units)} parallel unit(s)",
-            )
-        )
-        if eff_jobs <= 1 or len(par_units) <= 1:
-            for pu in par_units:
-                res = _execute_prepared_unit(
-                    ctx,
-                    worker_hp,
-                    pu,
-                    timeout_sec=eff_timeout_sec,
-                    network_enabled=network_enabled,
-                    python_exe=python_exe,
+        with prof_scope(ctx, "Dev/TestParallelPhase"):
+            ctx.report_progress(
+                ProgressEvent(
+                    phase="test",
+                    completed=completed_units,
+                    total=total_units,
+                    message=f"{mod_id}: running {len(par_units)} parallel unit(s)",
                 )
-                outcomes.append(res)
-                _report_unit_done(res)
-        else:
-            par_by_idx: dict[int, _UnitExecOutcome] = {}
-            with ThreadPoolExecutor(max_workers=min(eff_jobs, len(par_units))) as pool:
-                fut_to_idx = {
-                    pool.submit(
-                        _execute_prepared_unit,
+            )
+            if eff_jobs <= 1 or len(par_units) <= 1:
+                for pu in par_units:
+                    res = _execute_prepared_unit(
                         ctx,
                         worker_hp,
                         pu,
                         timeout_sec=eff_timeout_sec,
                         network_enabled=network_enabled,
                         python_exe=python_exe,
-                    ): pu.index
-                    for pu in par_units
-                }
-                for fut in as_completed(fut_to_idx):
-                    res = fut.result()
-                    par_by_idx[fut_to_idx[fut]] = res
+                    )
+                    outcomes.append(res)
                     _report_unit_done(res)
-            for pu in par_units:
-                outcomes.append(par_by_idx[pu.index])
-    for su in ser_units:
-        ctx.report_progress(
-            ProgressEvent(
-                phase="test",
-                completed=completed_units,
-                total=total_units,
-                message=f"{mod_id}: running {_unit_label(su.unit_id)} (passed={passed_cases}, failed={failed_cases})",
-            )
-        )
-        res = _execute_prepared_unit(
-            ctx,
-            worker_hp,
-            su,
-            timeout_sec=eff_timeout_sec,
-            network_enabled=network_enabled,
-            python_exe=python_exe,
-        )
-        outcomes.append(res)
-        _report_unit_done(res)
+            else:
+                par_by_idx: dict[int, _UnitExecOutcome] = {}
+                with ThreadPoolExecutor(max_workers=min(eff_jobs, len(par_units))) as pool:
+                    fut_to_idx = {
+                        pool.submit(
+                            _execute_prepared_unit,
+                            ctx,
+                            worker_hp,
+                            pu,
+                            timeout_sec=eff_timeout_sec,
+                            network_enabled=network_enabled,
+                            python_exe=python_exe,
+                        ): pu.index
+                        for pu in par_units
+                    }
+                    for fut in as_completed(fut_to_idx):
+                        res = fut.result()
+                        par_by_idx[fut_to_idx[fut]] = res
+                        _report_unit_done(res)
+                for pu in par_units:
+                    outcomes.append(par_by_idx[pu.index])
+    if ser_units:
+        with prof_scope(ctx, "Dev/TestSerialPhase"):
+            for su in ser_units:
+                ctx.report_progress(
+                    ProgressEvent(
+                        phase="test",
+                        completed=completed_units,
+                        total=total_units,
+                        message=f"{mod_id}: running {_unit_label(su.unit_id)} (passed={passed_cases}, failed={failed_cases})",
+                    )
+                )
+                res = _execute_prepared_unit(
+                    ctx,
+                    worker_hp,
+                    su,
+                    timeout_sec=eff_timeout_sec,
+                    network_enabled=network_enabled,
+                    python_exe=python_exe,
+                )
+                outcomes.append(res)
+                _report_unit_done(res)
     return outcomes
 
 
@@ -782,18 +787,20 @@ def _execute_module_stages(
     ctx.report_progress(
         ProgressEvent(phase="sandbox", completed=0, total=0, message=f"{mod_id}: provisioning sandbox")
     )
-    tpl = provision_module_template(ctx, run_id, mod_id, archive_uri)
+    with prof_scope(ctx, "Dev/TestProvisionTemplate"):
+        tpl = provision_module_template(ctx, run_id, mod_id, archive_uri)
     ctx.report_progress(
         ProgressEvent(phase="discover", completed=0, total=0, message=f"{mod_id}: discovering test cases")
     )
-    tests_dir_str, disc_doc, disc_err = _run_discovery_stage(
-        ctx,
-        tpl,
-        req,
-        worker_hp=worker_hp,
-        dev_root_hp=dev_root_hp,
-        selected_tracks=selected_tracks,
-    )
+    with prof_scope(ctx, "Dev/TestDiscover"):
+        tests_dir_str, disc_doc, disc_err = _run_discovery_stage(
+            ctx,
+            tpl,
+            req,
+            worker_hp=worker_hp,
+            dev_root_hp=dev_root_hp,
+            selected_tracks=selected_tracks,
+        )
     if disc_doc is None:
         dur_ms = round((time.monotonic() - t0) * 1000.0, 3)
         rep = ModuleTestReport(module_id=mod_id, ok=False, errors=1, duration_ms=dur_ms, error=disc_err)
@@ -823,16 +830,17 @@ def _execute_module_stages(
 
     raw_units_obj = disc_doc.get("units", [])
     raw_units = [u for u in raw_units_obj if isinstance(u, Mapping)] if isinstance(raw_units_obj, list) else []
-    par_units, ser_units = _prepare_execution_units(
-        ctx,
-        tpl,
-        dev_root_hp,
-        tests_dir_str,
-        raw_units,
-        keep_sandbox=req.keep_sandbox,
-        network_enabled=req.network,
-        eff_jobs=eff_jobs,
-    )
+    with prof_scope(ctx, "Dev/TestPrepareUnits"):
+        par_units, ser_units = _prepare_execution_units(
+            ctx,
+            tpl,
+            dev_root_hp,
+            tests_dir_str,
+            raw_units,
+            keep_sandbox=req.keep_sandbox,
+            network_enabled=req.network,
+            eff_jobs=eff_jobs,
+        )
     outcomes = _run_execution_phases(
         ctx,
         mod_id,
@@ -853,15 +861,16 @@ def _execute_module_stages(
             message=f"{mod_id}: writing test report",
         )
     )
-    return _finalize_module_report(
-        ctx,
-        tpl,
-        req,
-        disc_errors,
-        outcomes,
-        t0=t0,
-        selected_tracks=selected_tracks,
-    )
+    with prof_scope(ctx, "Dev/TestFinalizeReport"):
+        return _finalize_module_report(
+            ctx,
+            tpl,
+            req,
+            disc_errors,
+            outcomes,
+            t0=t0,
+            selected_tracks=selected_tracks,
+        )
 
 
 def run_tests(ctx: TaskContext, req: TestModuleInput) -> TestModuleOutput:
@@ -941,25 +950,26 @@ def run_tests(ctx: TaskContext, req: TestModuleInput) -> TestModuleOutput:
 
     # 先逐模組清理通過沙盒與模板，再統一執行一次全域滾動修剪，避免未清之通過沙盒誤擠出本次失敗沙盒
     staged_kept: list[tuple[ModuleTestReport, tuple[str, ...]]] = []
-    for rep, run_id, passed_w, failed_w in raw_results:
-        if not run_id:
-            staged_kept.append((rep, ()))
-            continue
-        kept = cleanup_single_run_sandbox(
+    with prof_scope(ctx, "Dev/TestCleanupSandboxes"):
+        for rep, run_id, passed_w, failed_w in raw_results:
+            if not run_id:
+                staged_kept.append((rep, ()))
+                continue
+            kept = cleanup_single_run_sandbox(
+                ctx,
+                run_id,
+                passed_worker_uris=passed_w,
+                failed_worker_uris=failed_w,
+                keep_all=keep_eff,
+            )
+            staged_kept.append((rep, kept))
+
+        prune_sandbox_history(
             ctx,
-            run_id,
-            passed_worker_uris=passed_w,
-            failed_worker_uris=failed_w,
+            max_kept_sandboxes=test_cfg.max_kept_sandboxes,
+            flush_all_history=flush_history,
             keep_all=keep_eff,
         )
-        staged_kept.append((rep, kept))
-
-    prune_sandbox_history(
-        ctx,
-        max_kept_sandboxes=test_cfg.max_kept_sandboxes,
-        flush_all_history=flush_history,
-        keep_all=keep_eff,
-    )
 
     final_reports: list[ModuleTestReport] = []
     for rep, kept in staged_kept:

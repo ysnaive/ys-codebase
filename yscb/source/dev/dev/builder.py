@@ -15,6 +15,8 @@ import zipfile
 from core.surface.sdk import ErrorCode, ProgressEvent, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue, ModuleId
 
+from ._prof import prof_scope
+
 from .checker import _walk_source_files_pruned, check_single_module, validate_check_config
 from .discovery import discover_source_modules, parse_ignore_patterns
 from .models import (
@@ -87,14 +89,15 @@ def package_module_zip_bytes(
             ctx.report_progress(
                 ProgressEvent(phase="check", completed=0, total=3, message=f"{mod_id}: running pre-build check")
             )
-        report = check_single_module(
-            ctx,
-            mod_id,
-            static_only=True,
-            strict=False,
-            sibling_modules=sibling_modules,
-            check_config=check_config,
-        )
+        with prof_scope(ctx, "Dev/BuildPreCheck"):
+            report = check_single_module(
+                ctx,
+                mod_id,
+                static_only=True,
+                strict=False,
+                sibling_modules=sibling_modules,
+                check_config=check_config,
+            )
         if not report.ok:
             first_msg = report.issues[0].message if report.issues else "static compliance check failed"
             raise YscbError(
@@ -106,10 +109,11 @@ def package_module_zip_bytes(
         ctx.report_progress(
             ProgressEvent(phase="contracts", completed=1, total=3, message=f"{mod_id}: compiling contracts")
         )
-    outcome = ctx.call(
-        CORE_COMPILE_CONTRACTS_REF,
-        CompileContractsRequest(module_id=mod_id, source_uri=src_root),
-    )
+    with prof_scope(ctx, "Dev/BuildCompileContracts"):
+        outcome = ctx.call(
+            CORE_COMPILE_CONTRACTS_REF,
+            CompileContractsRequest(module_id=mod_id, source_uri=src_root),
+        )
     if not outcome.ok or outcome.value is None:
         err = outcome.error
         if err is not None:
@@ -122,43 +126,44 @@ def package_module_zip_bytes(
             ProgressEvent(phase="pack", completed=2, total=3, message=f"{mod_id}: packaging archive")
         )
 
-    ignore_patterns: list[str] = list(_BUILTIN_BUILD_EXCLUDES)
-    if for_release:
-        ignore_patterns.extend(_RELEASE_EXTRA_EXCLUDES)
-    ignore_uri = f"{src_root}/.yscbignore"
-    if ctx.vfs.exists(ignore_uri) and not ctx.vfs.stat(ignore_uri).is_dir:
-        ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
+    with prof_scope(ctx, "Dev/BuildPackZip"):
+        ignore_patterns: list[str] = list(_BUILTIN_BUILD_EXCLUDES)
+        if for_release:
+            ignore_patterns.extend(_RELEASE_EXTRA_EXCLUDES)
+        ignore_uri = f"{src_root}/.yscbignore"
+        if ctx.vfs.exists(ignore_uri) and not ctx.vfs.stat(ignore_uri).is_dir:
+            ignore_patterns.extend(parse_ignore_patterns(ctx.vfs.read_text(ignore_uri)))
 
-    archive_files: dict[str, bytes] = {}
-    for rel_posix, entry_uri in _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns):
-        if rel_posix in _GENERATED_CONTRACT_PATHS:
-            continue
-        archive_files[rel_posix] = ctx.vfs.read_bytes(entry_uri)
+        archive_files: dict[str, bytes] = {}
+        for rel_posix, entry_uri in _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns):
+            if rel_posix in _GENERATED_CONTRACT_PATHS:
+                continue
+            archive_files[rel_posix] = ctx.vfs.read_bytes(entry_uri)
 
-    emitted_contracts: list[str] = ["tasks.index.json"]
-    archive_files["tasks.index.json"] = _encode_deterministic_json(compiled.tasks_index)
-    if compiled.config_schema is not None:
-        archive_files["config.schema.json"] = _encode_deterministic_json(compiled.config_schema)
-        emitted_contracts.append("config.schema.json")
-    if compiled.contributes_schema is not None:
-        archive_files["contributes/_schema.json"] = _encode_deterministic_json(compiled.contributes_schema)
-        emitted_contracts.append("contributes/_schema.json")
+        emitted_contracts: list[str] = ["tasks.index.json"]
+        archive_files["tasks.index.json"] = _encode_deterministic_json(compiled.tasks_index)
+        if compiled.config_schema is not None:
+            archive_files["config.schema.json"] = _encode_deterministic_json(compiled.config_schema)
+            emitted_contracts.append("config.schema.json")
+        if compiled.contributes_schema is not None:
+            archive_files["contributes/_schema.json"] = _encode_deterministic_json(compiled.contributes_schema)
+            emitted_contracts.append("contributes/_schema.json")
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for arcname in sorted(archive_files.keys()):
-            zinfo = zipfile.ZipInfo(filename=arcname, date_time=_DETERMINISTIC_ZIP_DATE)
-            zinfo.compress_type = zipfile.ZIP_DEFLATED
-            zinfo.create_system = 3
-            zinfo.external_attr = 0o644 << 16
-            zf.writestr(zinfo, archive_files[arcname])
-    zip_bytes = buf.getvalue()
-    if for_release and len(zip_bytes) > MAX_RELEASE_PACKAGE_BYTES:
-        raise YscbError(
-            ErrorCode.BUSINESS_FAILURE,
-            f"Release package for '{mod_id}' exceeds {MAX_RELEASE_PACKAGE_BYTES} bytes limit ({len(zip_bytes)} bytes).",
-        )
-    digest = hashlib.sha256(zip_bytes).hexdigest()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for arcname in sorted(archive_files.keys()):
+                zinfo = zipfile.ZipInfo(filename=arcname, date_time=_DETERMINISTIC_ZIP_DATE)
+                zinfo.compress_type = zipfile.ZIP_DEFLATED
+                zinfo.create_system = 3
+                zinfo.external_attr = 0o644 << 16
+                zf.writestr(zinfo, archive_files[arcname])
+        zip_bytes = buf.getvalue()
+        if for_release and len(zip_bytes) > MAX_RELEASE_PACKAGE_BYTES:
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"Release package for '{mod_id}' exceeds {MAX_RELEASE_PACKAGE_BYTES} bytes limit ({len(zip_bytes)} bytes).",
+            )
+        digest = hashlib.sha256(zip_bytes).hexdigest()
     return (zip_bytes, compiled, digest, tuple(emitted_contracts), len(archive_files))
 
 

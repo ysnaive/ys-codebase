@@ -19,6 +19,8 @@ from typing import Final, Mapping, Optional, Sequence
 from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint
 
+from ._prof import prof_scope
+
 from .ast_rules import (
     SourceAuditContext,
     audit_launcher_source,
@@ -1242,166 +1244,168 @@ def check_single_module(
     schema_cache: dict[str, Optional[Mapping[str, object]]] = (
         shared_schema_cache if shared_schema_cache is not None else {}
     )
-    pruned_entries = _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns)
-    for rel_posix, entry_uri in pruned_entries:
-        parts = tuple(rel_posix.split("/")) if rel_posix else ()
-        if parts and parts[-1].endswith(_LEFTOVER_TEMP_SUFFIXES):
-            _emit_finding(
-                CheckFinding("LEFTOVER_TEMP_FILE", "STRUCTURE", f"Leftover temporary/backup file '{rel_posix}' must be removed.", 0),
-                mod_id=mod_id,
-                file_path=rel_posix,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-        if _is_scattered_config_file(parts):
-            _emit_finding(
-                CheckFinding(
-                    "SCATTERED_CONFIG_FILE",
-                    "STRUCTURE",
-                    f"Scattered config template '{rel_posix}' at module root must be placed under 'configurable/'.",
-                    0,
-                ),
-                mod_id=mod_id,
-                file_path=rel_posix,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-        if parts and parts[0] == "configurable":
-            for finding in _check_configurable_file(ctx, entry_uri, parts, rel_posix):
-                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
-            continue
-        if rel_posix == "README.md" or (bool(parts) and parts[0] in {"docs", "assets"} and rel_posix.endswith(".md")):
-            for finding in _check_docs_pollution(ctx, entry_uri, rel_posix):
-                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
-            continue
-        if len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("hook.") and parts[1].endswith(".py"):
-            _emit_finding(
-                CheckFinding("LEGACY_HOOK_FILE", "STRUCTURE", f"Legacy 1.x hook script '{rel_posix}' is forbidden in Core 2.0.", 0),
-                mod_id=mod_id,
-                file_path=rel_posix,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-        if rel_posix in _STALE_CONTRACT_PATHS:
-            _emit_finding(
-                CheckFinding("STALE_CONTRACT_ARTIFACT", "STRUCTURE", f"Compiled contract artifact '{rel_posix}' must not live in source/.", 0),
-                mod_id=mod_id,
-                file_path=rel_posix,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-        if len(parts) == 2 and parts[0] == "contributes" and parts[1].endswith(".json"):
-            target_stem = parts[1][:-5]
-            contributes_targets.add(target_stem)
-            for finding in _check_contributes_file(
-                ctx,
-                entry_uri,
-                rel_posix,
-                target_stem,
-                static_only=static_only,
-                sibling_modules=sibling_modules,
-                schema_cache=schema_cache,
-            ):
-                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
-            continue
-        if len(parts) == 2 and parts[0] == "locales" and parts[1].endswith(".json"):
-            for finding in _check_locale_file(ctx, entry_uri, rel_posix):
-                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
-            continue
-        if not rel_posix.endswith(".py"):
-            continue
-
-        files_scanned += 1
-        try:
-            raw_bytes = ctx.vfs.read_bytes(entry_uri)
-        except (ValueError, YscbError) as exc:
-            _emit_finding(
-                CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
-                mod_id=mod_id,
-                file_path=rel_posix,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-        is_test_dir = bool(parts) and parts[0] == "tests"
-        is_test_unit = is_test_dir and parts[-1].startswith("test_")
-        cache_key: Optional[tuple[object, ...]] = None
-        disk_key: Optional[str] = None
-        if py_audit_cache is not None or py_audit_disk_cache is not None:
-            content_sig = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
-            if is_test_dir:
-                cache_key = ("test", rel_posix, is_test_unit, content_sig)
-            else:
-                cache_key = (
-                    "src",
-                    mod_id,
-                    rel_posix,
-                    content_sig,
-                    is_tier0,
-                    own_top_names,
-                    declared_dep_pkgs,
-                    sibling_pkgs,
-                    declared_pip_pkgs,
+    with prof_scope(ctx, "Dev/CheckWalkAndAudit"):
+        pruned_entries = _walk_source_files_pruned(ctx, src_root, mod_id, ignore_patterns)
+        for rel_posix, entry_uri in pruned_entries:
+            parts = tuple(rel_posix.split("/")) if rel_posix else ()
+            if parts and parts[-1].endswith(_LEFTOVER_TEMP_SUFFIXES):
+                _emit_finding(
+                    CheckFinding("LEFTOVER_TEMP_FILE", "STRUCTURE", f"Leftover temporary/backup file '{rel_posix}' must be removed.", 0),
+                    mod_id=mod_id,
+                    file_path=rel_posix,
+                    policy=policy,
+                    issues=issues,
                 )
-            cached_findings, disk_key = _lookup_py_audit_cache(cache_key, py_audit_cache, py_audit_disk_cache)
-            if cached_findings is not None:
-                for finding in cached_findings:
+                continue
+            if _is_scattered_config_file(parts):
+                _emit_finding(
+                    CheckFinding(
+                        "SCATTERED_CONFIG_FILE",
+                        "STRUCTURE",
+                        f"Scattered config template '{rel_posix}' at module root must be placed under 'configurable/'.",
+                        0,
+                    ),
+                    mod_id=mod_id,
+                    file_path=rel_posix,
+                    policy=policy,
+                    issues=issues,
+                )
+                continue
+            if parts and parts[0] == "configurable":
+                for finding in _check_configurable_file(ctx, entry_uri, parts, rel_posix):
                     _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
                 continue
-        try:
-            raw_text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            _emit_finding(
-                CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
-                mod_id=mod_id,
-                file_path=rel_posix,
-                policy=policy,
-                issues=issues,
-            )
-            continue
-
-        file_findings: list[CheckFinding] = []
-        tree, syn_findings = check_file_syntax(raw_text, rel_posix)
-        file_findings.extend(syn_findings)
-        if tree is not None:
-            if is_test_dir:
-                file_findings.extend(check_py311_fstring_compat(raw_text, tree))
-                if is_test_unit and "unittest" in raw_text:
-                    file_findings.extend(audit_test_base_classes(tree))
-            else:
-                audit_ctx = SourceAuditContext(
-                    module_id=mod_id,
-                    rel_posix=rel_posix,
-                    declared_dep_pkgs=declared_dep_pkgs,
-                    is_tier0=is_tier0,
-                    own_top_names=own_top_names,
-                    sibling_pkg_names=sibling_pkgs,
-                    declared_pip_pkgs=declared_pip_pkgs,
+            if rel_posix == "README.md" or (bool(parts) and parts[0] in {"docs", "assets"} and rel_posix.endswith(".md")):
+                for finding in _check_docs_pollution(ctx, entry_uri, rel_posix):
+                    _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                continue
+            if len(parts) == 2 and parts[0] == "scripts" and parts[1].startswith("hook.") and parts[1].endswith(".py"):
+                _emit_finding(
+                    CheckFinding("LEGACY_HOOK_FILE", "STRUCTURE", f"Legacy 1.x hook script '{rel_posix}' is forbidden in Core 2.0.", 0),
+                    mod_id=mod_id,
+                    file_path=rel_posix,
+                    policy=policy,
+                    issues=issues,
                 )
-                file_findings.extend(audit_python_source(raw_text, tree, audit_ctx))
-        if cache_key is not None:
-            _store_py_audit_cache(
-                cache_key,
-                disk_key,
-                tuple(file_findings),
-                py_audit_cache,
-                py_audit_disk_cache,
-                py_audit_disk_dirty,
-            )
-        for finding in file_findings:
-            _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                continue
+            if rel_posix in _STALE_CONTRACT_PATHS:
+                _emit_finding(
+                    CheckFinding("STALE_CONTRACT_ARTIFACT", "STRUCTURE", f"Compiled contract artifact '{rel_posix}' must not live in source/.", 0),
+                    mod_id=mod_id,
+                    file_path=rel_posix,
+                    policy=policy,
+                    issues=issues,
+                )
+                continue
+            if len(parts) == 2 and parts[0] == "contributes" and parts[1].endswith(".json"):
+                target_stem = parts[1][:-5]
+                contributes_targets.add(target_stem)
+                for finding in _check_contributes_file(
+                    ctx,
+                    entry_uri,
+                    rel_posix,
+                    target_stem,
+                    static_only=static_only,
+                    sibling_modules=sibling_modules,
+                    schema_cache=schema_cache,
+                ):
+                    _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                continue
+            if len(parts) == 2 and parts[0] == "locales" and parts[1].endswith(".json"):
+                for finding in _check_locale_file(ctx, entry_uri, rel_posix):
+                    _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                continue
+            if not rel_posix.endswith(".py"):
+                continue
+
+            files_scanned += 1
+            try:
+                raw_bytes = ctx.vfs.read_bytes(entry_uri)
+            except (ValueError, YscbError) as exc:
+                _emit_finding(
+                    CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
+                    mod_id=mod_id,
+                    file_path=rel_posix,
+                    policy=policy,
+                    issues=issues,
+                )
+                continue
+            is_test_dir = bool(parts) and parts[0] == "tests"
+            is_test_unit = is_test_dir and parts[-1].startswith("test_")
+            cache_key: Optional[tuple[object, ...]] = None
+            disk_key: Optional[str] = None
+            if py_audit_cache is not None or py_audit_disk_cache is not None:
+                content_sig = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+                if is_test_dir:
+                    cache_key = ("test", rel_posix, is_test_unit, content_sig)
+                else:
+                    cache_key = (
+                        "src",
+                        mod_id,
+                        rel_posix,
+                        content_sig,
+                        is_tier0,
+                        own_top_names,
+                        declared_dep_pkgs,
+                        sibling_pkgs,
+                        declared_pip_pkgs,
+                    )
+                cached_findings, disk_key = _lookup_py_audit_cache(cache_key, py_audit_cache, py_audit_disk_cache)
+                if cached_findings is not None:
+                    for finding in cached_findings:
+                        _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
+                    continue
+            try:
+                raw_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                _emit_finding(
+                    CheckFinding("SYNTAX_ERROR", "QUALITY", f"Unreadable or non-UTF-8 Python source file: {exc}", 0),
+                    mod_id=mod_id,
+                    file_path=rel_posix,
+                    policy=policy,
+                    issues=issues,
+                )
+                continue
+
+            file_findings: list[CheckFinding] = []
+            tree, syn_findings = check_file_syntax(raw_text, rel_posix)
+            file_findings.extend(syn_findings)
+            if tree is not None:
+                if is_test_dir:
+                    file_findings.extend(check_py311_fstring_compat(raw_text, tree))
+                    if is_test_unit and "unittest" in raw_text:
+                        file_findings.extend(audit_test_base_classes(tree))
+                else:
+                    audit_ctx = SourceAuditContext(
+                        module_id=mod_id,
+                        rel_posix=rel_posix,
+                        declared_dep_pkgs=declared_dep_pkgs,
+                        is_tier0=is_tier0,
+                        own_top_names=own_top_names,
+                        sibling_pkg_names=sibling_pkgs,
+                        declared_pip_pkgs=declared_pip_pkgs,
+                    )
+                    file_findings.extend(audit_python_source(raw_text, tree, audit_ctx))
+            if cache_key is not None:
+                _store_py_audit_cache(
+                    cache_key,
+                    disk_key,
+                    tuple(file_findings),
+                    py_audit_cache,
+                    py_audit_disk_cache,
+                    py_audit_disk_dirty,
+                )
+            for finding in file_findings:
+                _emit_finding(finding, mod_id=mod_id, file_path=rel_posix, policy=policy, issues=issues)
 
     contract_checked = False
     if not static_only and manifest_info is not None:
         contract_checked = True
-        outcome = ctx.call(
-            CORE_COMPILE_CONTRACTS_REF,
-            CompileContractsRequest(module_id=mod_id, source_uri=src_root),
-        )
+        with prof_scope(ctx, "Dev/CheckCompileContracts"):
+            outcome = ctx.call(
+                CORE_COMPILE_CONTRACTS_REF,
+                CompileContractsRequest(module_id=mod_id, source_uri=src_root),
+            )
         if not outcome.ok or outcome.value is None:
             err_msg = outcome.error.message if outcome.error is not None else "Contract compilation failed."
             _emit_finding(
@@ -1412,15 +1416,16 @@ def check_single_module(
                 issues=issues,
             )
     if not static_only:
-        _run_external_check_validators(
-            ctx,
-            mod_id,
-            src_root,
-            frozenset(contributes_targets),
-            policy,
-            issues,
-            preloaded_validators=preloaded_validators,
-        )
+        with prof_scope(ctx, "Dev/CheckExternalValidators"):
+            _run_external_check_validators(
+                ctx,
+                mod_id,
+                src_root,
+                frozenset(contributes_targets),
+                policy,
+                issues,
+                preloaded_validators=preloaded_validators,
+            )
 
     fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)
     warn_count = sum(1 for item in issues if item.severity == CheckSeverity.WARN.value)

@@ -21,6 +21,8 @@ import zipfile
 from core.surface.sdk import Empty, ErrorCode, HostPath, TaskContext, TaskRef, YscbError
 from core.surface.sdk.advanced import JsonValue
 
+from ._prof import prof_scope
+
 from .discovery import VENV_GROUP_RE, parse_pip_clauses, parse_pip_key_and_extras
 from .testing.sandbox import (
     fast_copy_host_tree,
@@ -554,12 +556,13 @@ def provision_module_template(
     archive_uri: str,
 ) -> TemplateProvisionResult:
     """於 `cache://dev/sandboxes/<run_id>/_template_<mod>/` 建置單模組閉包模板工作台。"""
-    zip_bytes = ctx.vfs.read_bytes(archive_uri)
-    target_manifest = _read_manifest_dict_from_zip(zip_bytes)
-    target_version = str(target_manifest.get("version", "0.0.0.0"))
-    dep_versions, dep_ids, dep_manifests = _collect_dependency_closure(ctx, mod_id, target_manifest)
-    closure_manifests: list[Mapping[str, object]] = [target_manifest, *dep_manifests]
-    tier1_specs = discover_tier1_venv_specs(ctx, mod_id, closure_manifests)
+    with prof_scope(ctx, "Dev/SandboxDepAndVenvSpecs"):
+        zip_bytes = ctx.vfs.read_bytes(archive_uri)
+        target_manifest = _read_manifest_dict_from_zip(zip_bytes)
+        target_version = str(target_manifest.get("version", "0.0.0.0"))
+        dep_versions, dep_ids, dep_manifests = _collect_dependency_closure(ctx, mod_id, target_manifest)
+        closure_manifests: list[Mapping[str, object]] = [target_manifest, *dep_manifests]
+        tier1_specs = discover_tier1_venv_specs(ctx, mod_id, closure_manifests)
     tier1_py: Optional[HostPath] = None
     for sp in tier1_specs:
         if sp.is_target_group:
@@ -574,22 +577,23 @@ def provision_module_template(
     project_uri = f"{tpl_uri}/project"
     provider_uri = f"{tpl_uri}/provider"
 
-    for dir_u in (
-        project_uri,
-        provider_uri,
-        f"{yscb_uri}/config/core",
-        f"{yscb_uri}/.build/{mod_id}",
-        mods_uri,
-    ):
-        ctx.vfs.mkdir(dir_u, parents=True)
+    with prof_scope(ctx, "Dev/SandboxCopyAndExtract"):
+        for dir_u in (
+            project_uri,
+            provider_uri,
+            f"{yscb_uri}/config/core",
+            f"{yscb_uri}/.build/{mod_id}",
+            mods_uri,
+        ):
+            ctx.vfs.mkdir(dir_u, parents=True)
 
-    for dep_id in dep_ids:
-        copy_vfs_tree(ctx, f"module://{dep_id}", f"{mods_uri}/{dep_id}", skip_top_dirs=frozenset({"tests"}))
+        for dep_id in dep_ids:
+            copy_vfs_tree(ctx, f"module://{dep_id}", f"{mods_uri}/{dep_id}", skip_top_dirs=frozenset({"tests"}))
 
-    extract_zip_bytes_to_vfs(ctx, zip_bytes, f"{mods_uri}/{mod_id}", config_dst_uri=f"{yscb_uri}/config/{mod_id}")
+        extract_zip_bytes_to_vfs(ctx, zip_bytes, f"{mods_uri}/{mod_id}", config_dst_uri=f"{yscb_uri}/config/{mod_id}")
 
-    archive_name = ctx.vfs.bind_uri(archive_uri).name
-    ctx.vfs.write_bytes(f"{yscb_uri}/.build/{mod_id}/{archive_name}", zip_bytes)
+        archive_name = ctx.vfs.bind_uri(archive_uri).name
+        ctx.vfs.write_bytes(f"{yscb_uri}/.build/{mod_id}/{archive_name}", zip_bytes)
 
     launcher_hp: Optional[HostPath] = None
     if ctx.vfs.exists("yscb.host://yscb.py") and not ctx.vfs.stat("yscb.host://yscb.py").is_dir:
@@ -614,7 +618,8 @@ def provision_module_template(
     ctx.vfs.write_json(f"{host_uri}/yscb.config.json", host_cfg)
     ctx.vfs.write_json(f"{yscb_uri}/config/core/config.project.json", {"project_root": "../project"})
     if tier1_specs:
-        materialize_shadow_venvs(ctx, yscb_uri, tier1_specs)
+        with prof_scope(ctx, "Dev/SandboxMaterializeVenvs"):
+            materialize_shadow_venvs(ctx, yscb_uri, tier1_specs)
 
     tpl_hp = ctx.vfs.try_get_physical_path(tpl_uri)
     mods_hp = ctx.vfs.try_get_physical_path(mods_uri)
