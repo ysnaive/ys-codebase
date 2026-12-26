@@ -48,7 +48,7 @@ from core.foundation import (
     safe_exception_summary,
     validate_wire_json_object,
 )
-from core.metadata.config import ConfigStore
+import core.metadata.config as _cfg
 from core.surface.cli.index import IndexedTaskEntry, WorkspaceTasksIndexCache
 
 _TCliDispOut = TypeVar("_TCliDispOut")
@@ -235,7 +235,7 @@ class CliKernelSession(Protocol):
         ...
 
     @property
-    def config_store(self) -> Optional[ConfigStore]:
+    def config_store(self) -> Optional[_cfg.ConfigStore]:
         """入self -> 取得會話關聯之ConfigStore（若可用） -> 回ConfigStore或None。"""
         ...
 
@@ -278,7 +278,7 @@ CliKernelFactoryFn = Callable[[HostPath, HostPath, bool], CliKernelSession]
 
 
 def _is_daemon_enabled_in_config(
-    cfg_store: Optional[ConfigStore],
+    cfg_store: Optional[_cfg.ConfigStore],
     *,
     core_config_doc: Optional[Mapping[str, JsonValue]] = None,
 ) -> bool:
@@ -404,7 +404,7 @@ class FastHotCliSession:
         self._cache_dir = resolve_contained_subpath(yscb_root, DEFAULT_CACHE_DIRNAME)
         self._lock = threading.RLock()
         self._delegate: Optional[CliKernelSession] = None
-        self._config_store_cache: Optional[ConfigStore] = None
+        self._config_store_cache: Optional[_cfg.ConfigStore] = None
         self._resolved_task_entry: Optional[IndexedTaskEntry] = None
         self._core_config_doc: Optional[Mapping[str, JsonValue]] = None
         self._dialect: Optional[str] = None
@@ -455,13 +455,13 @@ class FastHotCliSession:
             return self._proxy_dispatcher
 
     @property
-    def config_store(self) -> Optional[ConfigStore]:
+    def config_store(self) -> Optional[_cfg.ConfigStore]:
         """入self -> 持鎖回傳委派會期或本地惰性快取之ConfigStore -> 回ConfigStore或None。"""
         with self._lock:
             if self._delegate is not None:
                 return self._delegate.config_store
             if self._config_store_cache is None:
-                self._config_store_cache = ConfigStore(host_dir=self._host_dir, yscb_root=self._yscb_root)
+                self._config_store_cache = _cfg.ConfigStore(host_dir=self._host_dir, yscb_root=self._yscb_root)
             return self._config_store_cache
 
     def _lookup_task_entry(self, ws_root: HostPath, task_id: TaskId) -> Optional[IndexedTaskEntry]:

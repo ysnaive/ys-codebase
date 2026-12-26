@@ -15,12 +15,7 @@ import time
 from typing import Final, Mapping, Optional, Sequence
 
 from core.execution.runtime import LOCKS_SUBDIR, SecurityTier
-from core.filesystem.fs import (
-    FileLock,
-    atomic_write_json,
-    read_json_dict,
-    resolve_contained_subpath,
-)
+import core.filesystem.fs as _fs
 from core.foundation import (
     DataclassCodec,
     ErrorCode,
@@ -152,12 +147,12 @@ class ApprovalTokenStore:
             raise TypeError(f"cache_dir must be HostPath, got {type(cache_dir).__name__}")
         self._cache_dir = cache_dir
         self._ttl_sec = clamp_positive_sec(ttl_sec, min_sec=1.0, max_sec=86400.0, default_sec=_DEFAULT_APPROVAL_TTL_SEC)
-        self._store_path = resolve_contained_subpath(cache_dir, "core", _PENDING_APPROVALS_FILENAME)
-        self._lock_path = resolve_contained_subpath(cache_dir, LOCKS_SUBDIR, _APPROVAL_LOCK_FILENAME)
+        self._store_path = _fs.resolve_contained_subpath(cache_dir, "core", _PENDING_APPROVALS_FILENAME)
+        self._lock_path = _fs.resolve_contained_subpath(cache_dir, LOCKS_SUBDIR, _APPROVAL_LOCK_FILENAME)
 
     def _load_active_locked(self, now_epoch: float) -> tuple[dict[str, PendingApprovalRecord], bool]:
         """入now/鎖->剔損毀過期->回dict與dirty"""
-        raw_doc = read_json_dict(self._store_path)
+        raw_doc = _fs.read_json_dict(self._store_path)
         if raw_doc is None:
             return ({}, False)
         raw_tokens = raw_doc.get("tokens")
@@ -178,7 +173,7 @@ class ApprovalTokenStore:
         tokens_obj: MutableJsonObject = {
             tok: rec.to_json_dict() for tok, rec in sorted(active.items())
         }
-        atomic_write_json(self._store_path, {"schema_version": 1, "tokens": tokens_obj}, file_mode=0o600)
+        _fs.atomic_write_json(self._store_path, {"schema_version": 1, "tokens": tokens_obj}, file_mode=0o600)
 
     def issue_token(
         self,
@@ -191,7 +186,7 @@ class ApprovalTokenStore:
         """入id/in->鎖簽發token->回紀錄"""
         eff_now = time.time() if now_epoch is None else safe_real_to_float(now_epoch, label="now_epoch")
         args_hash = compute_approval_args_hash(task_id, normalized_input)
-        lock = FileLock(self._lock_path, allow_transitions=False)
+        lock = _fs.FileLock(self._lock_path, allow_transitions=False)
         lock.acquire(timeout_sec=5.0)
         try:
             active, _ = self._load_active_locked(eff_now)
@@ -223,10 +218,10 @@ class ApprovalTokenStore:
         clean_tok = require_pure_str(token, "approve token", non_empty=True).strip().lower()
         eff_now = time.time() if now_epoch is None else safe_real_to_float(now_epoch, label="now_epoch")
         expected_hash = compute_approval_args_hash(task_id, normalized_input)
-        lock = FileLock(self._lock_path, allow_transitions=False)
+        lock = _fs.FileLock(self._lock_path, allow_transitions=False)
         lock.acquire(timeout_sec=5.0)
         try:
-            raw_doc = read_json_dict(self._store_path)
+            raw_doc = _fs.read_json_dict(self._store_path)
             raw_map = raw_doc.get("tokens") if isinstance(raw_doc, Mapping) else None
             raw_entry = raw_map.get(clean_tok) if isinstance(raw_map, Mapping) else None
             matched_raw = PendingApprovalRecord.try_from_json(raw_entry)

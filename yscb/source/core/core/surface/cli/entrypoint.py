@@ -28,12 +28,21 @@ from core.execution.runtime import (
     DEFAULT_CACHE_DIRNAME,
     ExitCodeProvider,
     InvokeRequest,
+    MODULES_DIRNAME,
     SecurityTier,
     TaskOutcome,
     format_output,
     sanitize_caller_env,
 )
-from core.filesystem.fs import has_symlink_raw_path, is_symlink_or_reparse, read_json_dict, resolve_contained_subpath, try_resolve_contained_subpath
+from core.filesystem.fs import (
+    IGNORED_FS_PREFIXES,
+    has_symlink_raw_path,
+    is_atomic_staging_filename,
+    is_symlink_or_reparse,
+    read_json_dict,
+    resolve_contained_subpath,
+    try_resolve_contained_subpath,
+)
 from core.foundation import (
     CancellationToken,
     DailyEventRecord,
@@ -49,8 +58,11 @@ from core.foundation import (
     JsonValue,
     LogLevel,
     MemoryTrackingGuard,
+    ModuleId,
+    MutableJsonObject,
     ProfilerNodeSnapshot,
     ProfilerSession,
+    SemVer4,
     SignalWakeupGuard,
     YscbError,
     guard_standard_streams,
@@ -63,7 +75,7 @@ from core.foundation import (
     require_pure_int,
     safe_exception_summary,
 )
-from core.metadata.config import ConfigStore, HostConfig, ReleaseUrgency, parse_locale_chain_tokens
+import core.metadata.config as _cfg
 import core.metadata.contributes as _ctb
 from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
 from core.surface.cli.caller_mode import (
@@ -168,7 +180,7 @@ def _lookup_env_case_insensitive(env_map: Mapping[str, str], key: str) -> str:
 
 
 class _CliSecurityPolicySnapshot:
-    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控、正則白名單、損毀旗標與已載入core組態字典。"""
+    """CLI安全閘門組態快照；封裝擴充Agent環境前綴、非互動審批開關、CI閘控、正則白名單、損毀旗標與已載入core/host組態字典。"""
     __slots__ = (
         "agent_env_prefixes",
         "allow_contributed_gated_rules",
@@ -177,6 +189,9 @@ class _CliSecurityPolicySnapshot:
         "corrupt_security_config",
         "core_doc",
         "gated_allow_patterns",
+        "host_doc",
+        "hloc_doc",
+        "host_corrupt",
     )
 
     def __init__(
@@ -188,8 +203,11 @@ class _CliSecurityPolicySnapshot:
         core_doc: Optional[Mapping[str, JsonValue]] = None,
         allow_contributed_gated_rules: bool = True,
         gated_allow_patterns: tuple[str, ...] = (),
+        host_doc: Optional[Mapping[str, JsonValue]] = None,
+        hloc_doc: Optional[Mapping[str, JsonValue]] = None,
+        host_corrupt: bool = False,
     ) -> None:
-        """入擴充前綴元組、安全布林旗標、白名單正則元組與預載core組態 -> 保存CLI安全策略欄位供呼叫者偵測與4x3閘門複用 -> 回None。"""
+        """入擴充前綴元組、安全布林旗標、白名單正則元組與預載core/host組態 -> 保存CLI安全策略欄位供呼叫者偵測、漂移檢查與4x3閘門複用 -> 回None。"""
         self.agent_env_prefixes = agent_env_prefixes
         self.allow_noninteractive_approve = allow_noninteractive_approve
         self.ci_approve_gated = ci_approve_gated
@@ -197,6 +215,75 @@ class _CliSecurityPolicySnapshot:
         self.core_doc = core_doc
         self.allow_contributed_gated_rules = allow_contributed_gated_rules
         self.gated_allow_patterns = gated_allow_patterns
+        self.host_doc = host_doc
+        self.hloc_doc = hloc_doc
+        self.host_corrupt = host_corrupt
+
+
+class _CoreDocLocaleView:
+    """提供 parse_locale_chain_tokens 唯讀查值介面之輕量 core 組態視圖，避免觸發 ConfigStore 載入。"""
+    __slots__ = ("_doc",)
+
+    def __init__(self, core_doc: Mapping[str, JsonValue]) -> None:
+        self._doc = core_doc
+
+    def get_module_value(self, _mod_id: ModuleId, key: str, default: JsonValue = None) -> JsonValue:
+        """入模組ID、鍵與預設值 -> 依點分鍵查 core_doc -> 回對應值或預設值。"""
+        return _lookup_dotted_config_key(self._doc, key, default)
+
+
+def _deep_merge_plain_json_objects(
+    base: Mapping[str, JsonValue],
+    overlay: Mapping[str, JsonValue],
+) -> MutableJsonObject:
+    """入基底與覆寫字典 -> 遞迴合併巢狀物件（其餘型別直接覆寫） -> 回新 MutableJsonObject。"""
+    out: MutableJsonObject = {k: v for k, v in base.items()}
+    for k, v in overlay.items():
+        prev = out.get(k)
+        if isinstance(prev, Mapping) and isinstance(v, Mapping):
+            out[k] = _deep_merge_plain_json_objects(prev, v)
+        else:
+            out[k] = v
+    return out
+
+
+def _expand_dotted_core_layer(doc: Optional[Mapping[str, JsonValue]]) -> MutableJsonObject:
+    """入單層組態字典 -> 依 ConfigStore 語意先拷貝非點號鍵再展開點號鍵（衝突保留字面鍵） -> 回 MutableJsonObject。"""
+    if not doc:
+        return {}
+    out: MutableJsonObject = {}
+    dotted_items: list[tuple[str, tuple[str, ...], JsonValue]] = []
+    for k, v in doc.items():
+        if "." in k:
+            parts = tuple(k.split("."))
+            if all(bool(p) for p in parts):
+                dotted_items.append((k, parts, v))
+                continue
+        out[k] = dict(v) if isinstance(v, Mapping) else v
+    for raw_k, parts, val in dotted_items:
+        cur: MutableJsonObject = out
+        conflict = False
+        for seg in parts[:-1]:
+            existing = cur.get(seg)
+            if existing is None and seg not in cur:
+                nxt: MutableJsonObject = {}
+                cur[seg] = nxt
+                cur = nxt
+            elif isinstance(existing, dict):
+                cur = existing
+            else:
+                conflict = True
+                break
+        if conflict:
+            out[raw_k] = val
+        else:
+            leaf = parts[-1]
+            existing_leaf = cur.get(leaf)
+            if isinstance(existing_leaf, dict) and isinstance(val, Mapping):
+                cur[leaf] = _deep_merge_plain_json_objects(existing_leaf, val)
+            else:
+                cur[leaf] = val
+    return out
 
 
 def _lookup_dotted_config_key(
@@ -295,13 +382,13 @@ def _extract_layer_gated_allow_patterns(layer_doc: Optional[Mapping[str, JsonVal
 
 
 def _load_cli_security_policy(
-    store: ConfigStore,
+    store: Optional[_cfg.ConfigStore],
     env_map: Mapping[str, str],
     *,
     host_dir: Optional[HostPath] = None,
     yscb_root: Optional[HostPath] = None,
 ) -> _CliSecurityPolicySnapshot:
-    """入ConfigStore、環境映射與雙根路徑 -> 合併多層組態與環境覆寫解析安全策略，遇損毀時採Fail-Closed收緊權限 -> 回_CliSecurityPolicySnapshot。"""
+    """入選配ConfigStore、環境映射與雙根路徑 -> 合併多層組態與環境覆寫解析安全策略，遇損毀時採Fail-Closed收緊權限 -> 回_CliSecurityPolicySnapshot。"""
     env_ci_approve = _lookup_env_case_insensitive(env_map, "YSCB_CI_APPROVE_GATED").lower() in _TRUTHY_ENV_VALUES
     proj_err, proj_doc = _read_optional_core_layer_doc(yscb_root, "config", "core", "config.project.json")
     loc_err, loc_doc = _read_optional_core_layer_doc(yscb_root, "config.local", "core", "config.local.json")
@@ -312,7 +399,8 @@ def _load_cli_security_policy(
     )
     host_err, host_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
     hloc_err, hloc_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.local.json")
-    any_layer_corrupt = host_err or hloc_err or proj_err or loc_err or proj_bad or loc_bad
+    host_corrupt = host_err or hloc_err
+    any_layer_corrupt = host_corrupt or proj_err or loc_err or proj_bad or loc_bad
 
     merged_allow_pats: list[str] = []
     seen_pats: set[str] = set()
@@ -325,13 +413,34 @@ def _load_cli_security_policy(
                 seen_pats.add(p_str)
                 merged_allow_pats.append(p_str)
 
-    try:
-        core_doc = store.get_module_dict(CORE_MODULE_ID)
-    except (OSError, ValueError, YscbError):
-        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True)
+    core_schema_hp = (
+        try_resolve_contained_subpath(yscb_root, MODULES_DIRNAME, CORE_MODULE_ID.value, "config.schema.json")
+        if yscb_root is not None
+        else None
+    )
+    has_core_schema = core_schema_hp is not None and os.path.lexists(str(core_schema_hp))
+    if store is None and (not has_core_schema or host_dir is None or yscb_root is None):
+        if proj_err or loc_err:
+            return _CliSecurityPolicySnapshot(
+                fallback_pfxs, False, False, True, None, False, (), host_doc, hloc_doc, host_corrupt
+            )
+        core_doc: Mapping[str, JsonValue] = _deep_merge_plain_json_objects(
+            _expand_dotted_core_layer(proj_doc),
+            _expand_dotted_core_layer(loc_doc),
+        )
+    else:
+        try:
+            eff_store = store if store is not None else _cfg.ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+            core_doc = eff_store.get_module_dict(CORE_MODULE_ID)
+        except (OSError, ValueError, YscbError):
+            return _CliSecurityPolicySnapshot(
+                fallback_pfxs, False, False, True, None, False, (), host_doc, hloc_doc, host_corrupt
+            )
 
     if "security" in core_doc and not isinstance(core_doc["security"], Mapping):
-        return _CliSecurityPolicySnapshot(fallback_pfxs, False, False, True, core_doc, False, ())
+        return _CliSecurityPolicySnapshot(
+            fallback_pfxs, False, False, True, core_doc, False, (), host_doc, hloc_doc, host_corrupt
+        )
     sec_map = core_doc["security"] if isinstance(core_doc.get("security"), Mapping) else {}
     raw_pfxs = _lookup_dotted_config_key(core_doc, "security.agent_env_prefixes", None)
     raw_allow = _lookup_dotted_config_key(core_doc, "security.allow_noninteractive_approve", True)
@@ -357,14 +466,18 @@ def _load_cli_security_policy(
         pfxs = fallback_pfxs
 
     if any_layer_corrupt:
-        return _CliSecurityPolicySnapshot(pfxs, False, False, True, core_doc, False, ())
+        return _CliSecurityPolicySnapshot(
+            pfxs, False, False, True, core_doc, False, (), host_doc, hloc_doc, host_corrupt
+        )
     allow_ni = raw_allow if type(raw_allow) is bool else False
     allow_ctb = raw_allow_ctb if type(raw_allow_ctb) is bool else False
     if has_explicit_ci_cfg or raw_ci is not None:
         ci_ok = True if raw_ci is True else False
     else:
         ci_ok = env_ci_approve
-    return _CliSecurityPolicySnapshot(pfxs, allow_ni, ci_ok, False, core_doc, allow_ctb, tuple(merged_allow_pats))
+    return _CliSecurityPolicySnapshot(
+        pfxs, allow_ni, ci_ok, False, core_doc, allow_ctb, tuple(merged_allow_pats), host_doc, hloc_doc, host_corrupt
+    )
 
 
 def _resolve_effective_gated_allow_patterns(
@@ -627,7 +740,7 @@ def _load_cli_flight_log_config(
         raw_obs = core_doc.get("observability")
     else:
         try:
-            store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+            store = _cfg.ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
             raw_obs = store.get_module_value(CORE_MODULE_ID, "observability", default=None)
         except (OSError, ValueError, YscbError):
             return FlightLogConfig()
@@ -810,7 +923,7 @@ def _record_pre_dispatch_failure(
         router.close()
 
 
-def _derive_self_update_url(host_dir: HostPath, host_cfg: HostConfig) -> str:
+def _derive_self_update_url(host_dir: HostPath, host_cfg: _cfg.HostConfig) -> str:
     """入host_dir與HostConfig -> 依local.default_provider > installed.core.provider > base.default_provider推導伴隨yscb.py更新來源 -> 回URL或路徑字串。"""
     local_prov = ""
     local_cfg_hp = try_resolve_contained_subpath(host_dir, "yscb.config.local.json")
@@ -865,7 +978,7 @@ def _maybe_emit_update_notice(
     try:
         from core.packaging.installer import ProviderClient, UpdateChecker
 
-        cfg_store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+        cfg_store = _cfg.ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
         host_cfg = cfg_store.load_host_config()
         prov_url = host_cfg.default_provider.strip() or CLI_DEFAULT_PROVIDER_URL
         provider = ProviderClient(yscb_root=yscb_root, default_provider=prov_url, host_dir=host_dir)
@@ -882,7 +995,7 @@ def _maybe_emit_update_notice(
                 f"{c.module_id.value} ({c.current_version} -> {c.latest_version})"
                 for c in report.candidates
             )
-            has_critical = any(c.max_urgency == ReleaseUrgency.CRITICAL for c in report.candidates)
+            has_critical = any(c.max_urgency == _cfg.ReleaseUrgency.CRITICAL for c in report.candidates)
             if has_critical:
                 notice_lines: list[str] = [
                     f"[CRITICAL UPDATE] {mods_str}. Run 'yscb update' to upgrade."
@@ -908,20 +1021,146 @@ def _maybe_emit_update_notice(
         pass
 
 
+_CLI_HOST_LOCAL_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"yscb_root", "default_provider"})
+_CLI_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset(
+    {"locks", "wheels", "daemon", "logs", "project", "config.local", "storage.local"}
+)
+
+
+def _detect_module_drift_fast(
+    yscb_root: HostPath,
+    host_doc: Optional[Mapping[str, JsonValue]],
+    hloc_doc: Optional[Mapping[str, JsonValue]],
+    *,
+    host_corrupt: bool,
+) -> tuple[MutableJsonObject, ...]:
+    """入 yscb_root 與預讀宿主雙層字典 -> 零 ConfigStore 載入執行與 ConfigStore.detect_installed_module_drift 等價之漂移比對 -> 回排序元組。"""
+    if host_corrupt or not isinstance(host_doc, Mapping):
+        return ()
+    if hloc_doc is not None:
+        if not isinstance(hloc_doc, Mapping) or any(k not in _CLI_HOST_LOCAL_ALLOWED_KEYS for k in hloc_doc):
+            return ()
+        eff_host: Mapping[str, JsonValue] = _deep_merge_plain_json_objects(host_doc, hloc_doc)
+    else:
+        eff_host = host_doc
+    for req_k in ("yscb_root", "default_provider"):
+        rv = eff_host.get(req_k)
+        if type(rv) is not str or not rv.strip():
+            return ()
+    raw_mods = eff_host.get("installed_modules")
+    if not isinstance(raw_mods, Mapping):
+        return ()
+    expected_mods: dict[ModuleId, SemVer4] = {}
+    for raw_mid, raw_rec in raw_mods.items():
+        if type(raw_mid) is not str or raw_mid in _CLI_RESERVED_NON_MODULE_IDS or not isinstance(raw_rec, Mapping):
+            return ()
+        try:
+            mid = ModuleId(raw_mid)
+        except ValueError:
+            return ()
+        ver_s = raw_rec.get("version")
+        inst_at = raw_rec.get("installed_at")
+        prov_s = raw_rec.get("provider")
+        if (
+            type(ver_s) is not str
+            or type(inst_at) is not str
+            or not inst_at.strip()
+            or type(prov_s) is not str
+            or not prov_s.strip()
+        ):
+            return ()
+        try:
+            expected_mods[mid] = SemVer4.parse(ver_s)
+        except ValueError:
+            return ()
+
+    disk_versions: dict[ModuleId, Optional[SemVer4]] = {}
+    disk_has_manifest: set[ModuleId] = set()
+    modules_dir = try_resolve_contained_subpath(yscb_root, MODULES_DIRNAME)
+    if (
+        modules_dir is not None
+        and os.path.isdir(str(modules_dir))
+        and not is_symlink_or_reparse(str(modules_dir))
+    ):
+        try:
+            with os.scandir(str(modules_dir)) as it:
+                entries = list(it)
+        except OSError:
+            entries = []
+        for ent in entries:
+            if (
+                ent.name.startswith(".")
+                or ent.name.startswith(IGNORED_FS_PREFIXES)
+                or is_atomic_staging_filename(ent.name)
+                or ent.name in _CLI_RESERVED_NON_MODULE_IDS
+                or ent.is_symlink()
+                or is_symlink_or_reparse(ent.path)
+                or not ent.is_dir(follow_symlinks=False)
+            ):
+                continue
+            try:
+                mod_id = ModuleId(ent.name)
+            except ValueError:
+                continue
+            mf_hp = try_resolve_contained_subpath(modules_dir, mod_id.value, "manifest.json")
+            if mf_hp is None or not os.path.lexists(str(mf_hp)):
+                continue
+            disk_has_manifest.add(mod_id)
+            parsed_ver: Optional[SemVer4] = None
+            if not is_symlink_or_reparse(str(mf_hp)):
+                mf_doc = read_json_dict(mf_hp)
+                if mf_doc is not None and type(mf_doc.get("version")) is str:
+                    try:
+                        parsed_ver = SemVer4.parse(str(mf_doc["version"]))
+                    except ValueError:
+                        parsed_ver = None
+            disk_versions[mod_id] = parsed_ver
+
+    drifts: list[tuple[tuple[int, str], MutableJsonObject]] = []
+    for mod_id, exp_ver in expected_mods.items():
+        sort_key = (0 if mod_id == CORE_MODULE_ID else 1, mod_id.value)
+        disk_ver = disk_versions.get(mod_id)
+        if mod_id not in disk_has_manifest or disk_ver is None:
+            drifts.append(
+                (sort_key, {"module_id": mod_id.value, "kind": "missing", "expected_version": str(exp_ver), "disk_version": None})
+            )
+            continue
+        ver_ok = (disk_ver.triple() == exp_ver.triple()) if exp_ver.is_build else (disk_ver == exp_ver)
+        if not ver_ok:
+            drifts.append(
+                (sort_key, {"module_id": mod_id.value, "kind": "version_mismatch", "expected_version": str(exp_ver), "disk_version": str(disk_ver)})
+            )
+    for mod_id in disk_has_manifest:
+        if mod_id not in expected_mods and mod_id != CORE_MODULE_ID:
+            d_ver = disk_versions.get(mod_id)
+            drifts.append(
+                ((1, mod_id.value), {"module_id": mod_id.value, "kind": "untracked_on_disk", "expected_version": None, "disk_version": str(d_ver) if d_ver is not None else None})
+            )
+    drifts.sort(key=lambda pair: pair[0])
+    return tuple(item for _k, item in drifts)
+
+
 def _maybe_emit_module_drift_notice(
     host_dir: HostPath,
     yscb_root: HostPath,
     stderr_stream: CliOutputStream,
     *,
     suppress: bool,
-    cfg_store: Optional[ConfigStore] = None,
+    cfg_store: Optional[_cfg.ConfigStore] = None,
+    host_doc: Optional[Mapping[str, JsonValue]] = None,
+    hloc_doc: Optional[Mapping[str, JsonValue]] = None,
+    host_corrupt: bool = False,
 ) -> None:
-    """入雙根、stderr流、抑制旗標與可選ConfigStore -> 純本地唯讀檢查組態與磁碟模組漂移並輸出單行提示 -> 回None。"""
+    """入雙根、stderr流、抑制旗標與可選ConfigStore或預讀宿主組態 -> 純本地唯讀檢查組態與磁碟模組漂移並輸出單行提示 -> 回None。"""
     if suppress:
         return
     try:
-        eff_store = cfg_store if cfg_store is not None else ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
-        drift = eff_store.detect_installed_module_drift()
+        if cfg_store is not None:
+            drift = cfg_store.detect_installed_module_drift()
+        elif host_doc is not None or host_corrupt:
+            drift = _detect_module_drift_fast(yscb_root, host_doc, hloc_doc, host_corrupt=host_corrupt)
+        else:
+            drift = _cfg.ConfigStore(host_dir=host_dir, yscb_root=yscb_root).detect_installed_module_drift()
         if not drift:
             return
         items: list[str] = []
@@ -977,7 +1216,7 @@ def main(
     eff_err: CliOutputStream = stderr_stream if stderr_stream is not None else sys.stderr
     argv_tup = tuple(str(a) for a in argv)
 
-    shared_cfg_store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+    shared_cfg_store: Optional[_cfg.ConfigStore] = None
     sec_policy = _load_cli_security_policy(shared_cfg_store, env_map, host_dir=host_dir, yscb_root=yscb_root)
     caller_env: CallerEnvironment = detect_caller_environment(
         env=env_map,
@@ -1273,16 +1512,25 @@ def main(
                 session.apply_caller_dialect(caller_env.dialect)
             except AttributeError:
                 pass
-            cfg_for_loc = (
-                session.config_store
-                if session.config_store is not None
-                else shared_cfg_store
-            )
-            eff_chain = parse_locale_chain_tokens(
-                raw_user_loc if raw_user_loc else None,
-                cfg_for_loc,
-                dialect=caller_env.dialect,
-            )
+            if isinstance(session, FastHotCliSession) and session.peek_delegate() is None and sec_policy.core_doc is not None:
+                eff_chain = _cfg.parse_locale_chain_tokens(
+                    raw_user_loc if raw_user_loc else None,
+                    _CoreDocLocaleView(sec_policy.core_doc),
+                    dialect=caller_env.dialect,
+                )
+            else:
+                sess_cfg = session.config_store
+                if sess_cfg is not None:
+                    cfg_for_loc = sess_cfg
+                else:
+                    if shared_cfg_store is None:
+                        shared_cfg_store = _cfg.ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+                    cfg_for_loc = shared_cfg_store
+                eff_chain = _cfg.parse_locale_chain_tokens(
+                    raw_user_loc if raw_user_loc else None,
+                    cfg_for_loc,
+                    dialect=caller_env.dialect,
+                )
             sanitized_env["YSCB_LOCALE"] = ",".join(eff_chain)
 
             req = InvokeRequest(
@@ -1672,6 +1920,9 @@ def main(
                 or task_entry.task_id.value in _DRIFT_NOTICE_SUPPRESSED_TASKS
             ),
             cfg_store=shared_cfg_store,
+            host_doc=sec_policy.host_doc,
+            hloc_doc=sec_policy.hloc_doc,
+            host_corrupt=sec_policy.host_corrupt,
         )
     except (KeyboardInterrupt, BrokenPipeError):
         pass

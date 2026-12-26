@@ -15,7 +15,6 @@ from dataclasses import dataclass
 import decimal
 import hashlib
 import json
-import locale
 import math
 import os
 import re
@@ -43,7 +42,6 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
     walk_nonsymlink_dir_tree,
 )
-from core.foundation.proc import read_host_locale_env
 from core.foundation.codec import (
     SECRET_FIELD_METADATA_KEY,
     DataclassCodec,
@@ -2406,81 +2404,3 @@ class ConfigStore:
 
 
 _CFG_CORE_ID: Final[ModuleId] = ModuleId("core")
-
-
-def _cfg_dedupe_locale_chain(items: Sequence[str]) -> tuple[str, ...]:
-    """入 items: Sequence[str] -> strip 濾空保序去重 -> 回 tuple[str, ...]（全空回 ('zh', 'en')）。"""
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        clean = item.strip()
-        if clean and clean not in seen:
-            seen.add(clean)
-            out.append(clean)
-    return tuple(out) if out else ("zh", "en")
-
-
-def _cfg_decompose_bcp47_tag(raw_tag: str) -> tuple[str, ...]:
-    """入 raw_tag: str -> 剝離編碼與修飾子並依 BCP-47 展開父鏈（排除 C/POSIX）-> 回 tuple[str, ...]。"""
-    base = raw_tag.strip().split("@", 1)[0].split(".", 1)[0].strip()
-    if not base or base.lower() in ("c", "posix"):
-        return ()
-    raw_parts = [p for p in base.replace("_", "-").split("-") if p]
-    if not raw_parts or any(not p.isalnum() for p in raw_parts):
-        return ()
-    norm_parts: list[str] = []
-    for idx, seg in enumerate(raw_parts):
-        if idx == 0:
-            norm_parts.append(seg.lower())
-        elif len(seg) == 2 and seg.isalpha():
-            norm_parts.append(seg.upper())
-        elif len(seg) == 4 and seg.isalpha():
-            norm_parts.append(seg.title())
-        else:
-            norm_parts.append(seg)
-    return tuple("-".join(norm_parts[:end_idx]) for end_idx in range(len(norm_parts), 0, -1))
-
-
-def _cfg_detect_os_locale_tokens() -> Optional[tuple[str, ...]]:
-    """無參偵測宿主 OS 語系（LC_ALL -> LC_MESSAGES -> LANG -> locale.getlocale）-> 回 BCP-47 展開鏈或 None。"""
-    raw_os: Optional[str] = read_host_locale_env()
-    if raw_os is None:
-        try:
-            loc_code, _enc = locale.getlocale()
-        except (ValueError, OSError, locale.Error):
-            loc_code = None
-        if isinstance(loc_code, str) and loc_code.strip():
-            raw_os = loc_code.strip()
-    if raw_os is None:
-        return None
-    decomposed = _cfg_decompose_bcp47_tag(raw_os)
-    return decomposed if decomposed else None
-
-
-def parse_locale_chain_tokens(
-    raw_env_locale: Optional[str],
-    cfg_store: ConfigStore,
-    *,
-    dialect: Optional[str] = None,
-) -> tuple[str, ...]:
-    """入 raw_env_locale, cfg_store, dialect -> 依環境、core.locale 或宿主 OS 語系展開補 en 去重 -> 回 tuple[str, ...]。"""
-    raw_tokens: Optional[list[str]] = None
-    if isinstance(raw_env_locale, str) and raw_env_locale.strip():
-        raw_tokens = [seg.strip() for seg in raw_env_locale.split(",") if seg.strip()]
-    else:
-        try:
-            raw_loc = cfg_store.get_module_value(_CFG_CORE_ID, "locale", default=None)
-        except YscbError:
-            raw_loc = None
-        if type(raw_loc) is str and raw_loc.strip():
-            raw_tokens = [s.strip() for s in raw_loc.split(",") if s.strip()]
-        elif isinstance(raw_loc, list) and raw_loc and all(type(x) is str and bool(x.strip()) for x in raw_loc):
-            raw_tokens = [str(x).strip() for x in raw_loc]
-        else:
-            os_tokens = _cfg_detect_os_locale_tokens()
-            if os_tokens is not None:
-                raw_tokens = list(os_tokens)
-    base_chain = _cfg_dedupe_locale_chain((*raw_tokens, "en")) if raw_tokens is not None else ("zh", "en")
-    if isinstance(dialect, str) and dialect.strip():
-        return _cfg_dedupe_locale_chain((dialect.strip(), *base_chain))
-    return base_chain
