@@ -132,13 +132,13 @@ def execute_space_grep(
     ftypes = _parse_csv_tokens(req.ftype, strip_dot=True)
     warnings: list[str] = list(space_warnings)
 
-    uri_by_path: dict[str, SemanticUri] = {}
+    uri_by_path: dict[str, tuple[SemanticUri, str, bool]] = {}
+    root_uri_cache: dict[str, Optional[SemanticUri]] = {}
     dir_uri_cache: dict[str, Optional[SemanticUri]] = {}
     with prof_scope(ctx, "Ast/GrepCollectFiles"):
         for sp_id in target_spaces:
             ctx.cancel_token.raise_if_cancelled()
             try:
-                ctx.spaces.scan(sp_id)
                 entries = ctx.spaces.list_files(sp_id)
             except YscbError as exc:
                 if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
@@ -154,34 +154,53 @@ def execute_space_grep(
                     continue
                 abs_str = str(entry.abs_path)
                 norm_abs = abs_str.replace("\\", "/") if "\\" in abs_str else abs_str
-                sep_idx = norm_abs.rfind("/")
-                parent_dir = norm_abs[:sep_idx] if sep_idx > 0 else ""
-                fname = norm_abs[sep_idx + 1 :] if sep_idx >= 0 else ""
                 resolved_uri: Optional[SemanticUri] = None
-                if parent_dir and fname:
-                    if parent_dir in dir_uri_cache:
-                        dir_uri = dir_uri_cache[parent_dir]
+                from_root_prefix = False
+                suffix = "/" + rel
+                if len(norm_abs) > len(suffix) and norm_abs.endswith(suffix):
+                    root_dir = norm_abs[: -len(suffix)]
+                    if root_dir in root_uri_cache:
+                        root_uri = root_uri_cache[root_dir]
                     else:
                         try:
-                            dir_uri = ctx.resolve_uri(parent_dir)
+                            root_uri = ctx.resolve_uri(root_dir)
                         except (YscbError, ValueError):
-                            dir_uri = None
-                        dir_uri_cache[parent_dir] = dir_uri
-                    if dir_uri is not None:
+                            root_uri = None
+                        root_uri_cache[root_dir] = root_uri
+                    if root_uri is not None:
                         try:
-                            resolved_uri = dir_uri.join(fname)
+                            resolved_uri = root_uri.join(rel)
+                            from_root_prefix = True
                         except ValueError:
                             resolved_uri = None
+                if resolved_uri is None:
+                    sep_idx = norm_abs.rfind("/")
+                    parent_dir = norm_abs[:sep_idx] if sep_idx > 0 else ""
+                    fname = norm_abs[sep_idx + 1 :] if sep_idx >= 0 else ""
+                    if parent_dir and fname:
+                        if parent_dir in dir_uri_cache:
+                            dir_uri = dir_uri_cache[parent_dir]
+                        else:
+                            try:
+                                dir_uri = ctx.resolve_uri(parent_dir)
+                            except (YscbError, ValueError):
+                                dir_uri = None
+                            dir_uri_cache[parent_dir] = dir_uri
+                        if dir_uri is not None:
+                            try:
+                                resolved_uri = dir_uri.join(fname)
+                            except ValueError:
+                                resolved_uri = None
                 if resolved_uri is not None:
-                    uri_by_path[rel] = resolved_uri
+                    uri_by_path[rel] = (resolved_uri, abs_str, from_root_prefix)
                     continue
                 try:
-                    uri_by_path[rel] = ctx.resolve_uri(abs_str)
+                    uri_by_path[rel] = (ctx.resolve_uri(abs_str), abs_str, False)
                 except YscbError:
                     try:
-                        uri_by_path[rel] = ctx.spaces.resolve_uri(sp_id, entry.rel_path)
+                        uri_by_path[rel] = (ctx.spaces.resolve_uri(sp_id, entry.rel_path), abs_str, False)
                     except YscbError:
-                        uri_by_path[rel] = SemanticUri.parse(f"project://{rel}")
+                        uri_by_path[rel] = (SemanticUri.parse(f"project://{rel}"), abs_str, False)
 
     if not uri_by_path and (file_filters or ftypes) and target_spaces:
         flt_desc = ", ".join((*req.files, *(f"*.{e}" for e in ftypes)))
@@ -189,20 +208,41 @@ def execute_space_grep(
 
     ignore_case = req.ignore_case
     byte_needle_pairs = _can_use_bytes_fast_path(patterns, ignore_case)
+    single_byte_pair = byte_needle_pairs[0] if (byte_needle_pairs is not None and len(byte_needle_pairs) == 1) else None
     needle_pairs = tuple((pat, pat.lower() if ignore_case else pat) for pat in patterns)
     raw_hits: dict[str, list[GrepFileHit]] = {pat: [] for pat in patterns}
     per_pat_matches: dict[str, int] = {pat: 0 for pat in patterns}
 
     with prof_scope(ctx, "Ast/GrepScanFiles"):
-        for rel in sorted(uri_by_path.keys()):
+        for rel, (file_uri, abs_str, from_root_prefix) in uri_by_path.items():
             ctx.cancel_token.raise_if_cancelled()
             try:
-                raw_bytes = ctx.vfs.read_bytes(uri_by_path[rel])
-            except YscbError:
+                raw_bytes = ctx.vfs.read_bytes(file_uri)
+            except YscbError as exc:
+                if from_root_prefix and exc.detail.code == ErrorCode.ACCESS_DENIED:
+                    try:
+                        raw_bytes = ctx.vfs.read_bytes(ctx.resolve_uri(abs_str))
+                    except YscbError:
+                        continue
+                else:
+                    continue
+            if raw_bytes.find(b"\x00", 0, 4096) != -1:
                 continue
-            if b"\x00" in raw_bytes[:4096]:
-                continue
-            if byte_needle_pairs is not None:
+            if single_byte_pair is not None:
+                pat_s, b_ndl_s = single_byte_pair
+                if b_ndl_s not in raw_bytes:
+                    continue
+                if not _has_special_splitlines_eol(raw_bytes):
+                    count, line_nos, sample = _scan_bytes_literal_hits(raw_bytes, b_ndl_s)
+                    if count > 0:
+                        per_pat_matches[pat_s] += count
+                        raw_hits[pat_s].append(GrepFileHit(file_path=rel, match_count=count, lines=line_nos, sample=sample))
+                    continue
+                text = raw_bytes.decode("utf-8", errors="replace")
+                orig_lines = text.splitlines()
+                cmp_lines = orig_lines
+                hit_needles = [(pat_s, pat_s)]
+            elif byte_needle_pairs is not None:
                 hit_bytes = [(pat, b_ndl) for pat, b_ndl in byte_needle_pairs if b_ndl in raw_bytes]
                 if not hit_bytes:
                     continue

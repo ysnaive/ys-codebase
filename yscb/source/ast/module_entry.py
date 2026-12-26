@@ -188,6 +188,8 @@ class AstModule(Module):
 
     def on_close(self) -> None:
         """Release cached ModuleDatabase handle cleanly on teardown."""
+        if self._service is not None:
+            self._service.clear_caches()
         if self._store is not None:
             self._store.close()
 

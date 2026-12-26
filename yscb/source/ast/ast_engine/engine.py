@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 import json
 from typing import Optional
@@ -20,7 +20,12 @@ from .grammar_registry import GrammarRegistry, normalize_space_ids
 from .grep_service import execute_space_grep
 from .l0_service import L0Service
 from .linker import run_full_4pass_link
-from .query_helpers import query_import_and_type_refs, rank_and_collapse_find_nodes
+from .query_helpers import (
+    RefIndexCache,
+    build_ref_index_cache,
+    query_import_and_type_refs,
+    rank_and_collapse_find_nodes,
+)
 from .models import (
     AST_CATCH_UP_SYNC_REF,
     AST_INDEX_UPDATED_EVENT,
@@ -305,8 +310,9 @@ def _query_nodes_from_snapshot(
     norm_langs = _split_csv_tokens(req.languages)
     if not norm_kinds or "file" not in norm_kinds:
         where_parts.append("s.kind != 'file'")
+    code_dom_expr = "+s.is_code_domain = 1" if req.min_lines == 0 else "s.is_code_domain = 1"
     if not req.include_markup:
-        where_parts.append("s.is_code_domain = 1")
+        where_parts.append(code_dom_expr)
     if req.spaces:
         sp_sql, sp_params = build_space_filter_clause(spaces, "s.file_path")
         if sp_sql:
@@ -374,14 +380,23 @@ def _query_nodes_from_snapshot(
     if q_txt:
         pat = f"%{_escape_sql_like(q_txt)}%"
         use_fqn = "." in q_txt or "::" in q_txt
-        col = "s.fqn" if use_fqn else "s.name"
-        if q_txt.isascii():
-            where_parts.append(f"{col} LIKE ? ESCAPE '\\'")
+        has_selective_filter = bool(
+            norm_files or chunked_files or norm_names or chunked_names or join_files or req.since_gen is not None
+        )
+        if not has_selective_filter:
+            idx_name = "idx_sym_fqn" if use_fqn else "idx_sym_name_nc"
+            raw_col = "fqn" if use_fqn else "name"
+            cond = f"{raw_col} LIKE ? ESCAPE '\\'" if q_txt.isascii() else f"LOWER({raw_col}) LIKE ? ESCAPE '\\'"
+            where_parts.append(f"s.rowid IN (SELECT rowid FROM symbols INDEXED BY {idx_name} WHERE {cond})")
         else:
-            where_parts.append(f"LOWER({col}) LIKE ? ESCAPE '\\'")
+            col = "s.fqn" if use_fqn else "s.name"
+            if q_txt.isascii():
+                where_parts.append(f"{col} LIKE ? ESCAPE '\\'")
+            else:
+                where_parts.append(f"LOWER({col}) LIKE ? ESCAPE '\\'")
         params.append(pat)
     if req.orphans_only:
-        where_parts.append("s.is_code_domain = 1")
+        where_parts.append(code_dom_expr)
         if not req.include_exported_orphans:
             where_parts.append("s.is_exported = 0")
         where_parts.append(
@@ -394,7 +409,7 @@ def _query_nodes_from_snapshot(
         if join_files
         else "symbols s"
     )
-    order_sql = " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
+    order_sql = "" if q_txt else " ORDER BY s.file_path, s.start_line, s.start_byte, s.symbol_id"
 
     def _query_all_rows() -> list[Sequence[object]]:
         if chunked_files is None and chunked_names is None:
@@ -642,14 +657,12 @@ def _query_unresolved_edges_for_seeds(
 
     if seed_names:
         for name_chunk in iter_chunks(seed_names, 50):
-            like_clauses = " OR ".join("detail_json LIKE ? ESCAPE '\\'" for _ in name_chunk)
-            like_params = tuple(
-                f"%{_escape_sql_like(json.dumps(sn, ensure_ascii=False)[1:-1])}%" for sn in name_chunk
-            )
+            instr_clauses = " OR ".join("instr(detail_json, ?) > 0" for _ in name_chunk)
+            instr_params = tuple(json.dumps(sn, ensure_ascii=False)[1:-1] for sn in name_chunk)
             sym_rows = reader.query_all(
                 "SELECT file_path, name, detail_json FROM symbols "
-                f"WHERE detail_json LIKE '%\"detail_kind\":\"value\"%' AND ({like_clauses})",
-                like_params,
+                f"WHERE instr(detail_json, '\"detail_kind\":\"value\"') > 0 AND ({instr_clauses})",
+                instr_params,
             )
             for sr in sym_rows:
                 det = decode_detail_json(str(sr[2]) if sr[2] is not None else None)
@@ -835,6 +848,7 @@ def _traverse_edges_from_snapshot(
     pending_dirty: int,
     warnings: tuple[str, ...] = (),
     profiler: Optional[Profiler] = None,
+    ref_index_getter: Optional[Callable[[], RefIndexCache]] = None,
 ) -> TraverseEdgesOutput:
     ast_gen = int(reader.committed_gen().value)
     with prof_scope_opt(profiler, "Ast/ResolveSeeds"):
@@ -1001,6 +1015,16 @@ def _traverse_edges_from_snapshot(
         want_tref = EdgeKind.REFERENCES in eff_kinds
         if want_imp or want_tref:
             with prof_scope_opt(profiler, "Ast/TraverseImportAndTypeRefs"):
+                ref_index = ref_index_getter() if ref_index_getter is not None else None
+                allowed_files: Optional[frozenset[str]] = None
+                if ref_index is not None and sp_clause:
+                    allowed_files = frozenset(
+                        str(r[0])
+                        for r in reader.query_all(
+                            f"SELECT DISTINCT s.file_path FROM symbols s WHERE s.kind = 'file'{sp_clause}",
+                            sp_extra,
+                        )
+                    )
                 ext_pairs, ext_src_ids = query_import_and_type_refs(
                     reader,
                     seed_nodes,
@@ -1008,6 +1032,8 @@ def _traverse_edges_from_snapshot(
                     include_type_refs=want_tref,
                     sp_clause=sp_clause,
                     sp_extra=sp_extra,
+                    ref_index=ref_index,
+                    allowed_files=allowed_files,
                 )
                 new_ext_ids = sorted(ext_src_ids - visited)
                 if new_ext_ids:
@@ -1219,6 +1245,23 @@ class AstService:
         self._store = store
         self._registry = registry
         self._l0 = l0
+        self._ref_index_cache: Optional[RefIndexCache] = None
+
+    def clear_caches(self) -> None:
+        """Clear immutable snapshot-keyed query caches."""
+        self._ref_index_cache = None
+
+    def _get_or_build_ref_index(self, db: object, reader: SnapshotReader) -> RefIndexCache:
+        ast_gen = int(reader.committed_gen().value)
+        stats_row = reader.query_one("SELECT value FROM ast_meta WHERE key = 'ast_stats_cache'")
+        stats_sig = str(stats_row[0]) if stats_row is not None and stats_row[0] is not None else ""
+        cache_key = (id(db), ast_gen, stats_sig)
+        cached = self._ref_index_cache
+        if cached is not None and cached.cache_key == cache_key:
+            return cached
+        built = build_ref_index_cache(reader, cache_key)
+        self._ref_index_cache = built
+        return built
 
     def resolve(self, ctx: TaskContext, req: ResolveInput, cfg: AstConfig) -> ResolveOutput:
         """Batch-resolve symbol selectors deterministically over a lock-free WAL snapshot."""
@@ -1302,6 +1345,7 @@ class AstService:
                 pending_dirty=prep.pending,
                 warnings=prep.warnings,
                 profiler=get_ctx_profiler(ctx),
+                ref_index_getter=lambda: self._get_or_build_ref_index(db, reader),
             )
 
     def outline(self, ctx: TaskContext, req: OutlineInput, cfg: AstConfig) -> OutlineOutput:
@@ -1433,6 +1477,7 @@ class AstService:
 
     def clean(self, ctx: TaskContext, req: CleanInput, cfg: AstConfig) -> CleanOutput:
         """Purge the full AST SQLite index or selected spaces and reset consumer space cursors."""
+        self._ref_index_cache = None
         all_spaces = normalize_space_ids((), fallback=self._registry.spaces or cfg.default_spaces)
         if not req.spaces:
             deleted_all: tuple[str, ...] = ()
