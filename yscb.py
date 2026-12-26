@@ -2126,6 +2126,67 @@ def _delegate_to_microkernel(
             sys.path.insert(0, core_mod_root)
 
         from core.foundation import HostPath
+
+        script_hp, host_hp, root_hp, cwd_hp = HostPath(script_path), HostPath(host_dir), HostPath(yscb_root), HostPath(caller_cwd)
+        argv_list = list(argv)
+        dd_idx = argv_list.index("--") if "--" in argv_list else len(argv_list)
+        pre_dd = argv_list[:dd_idx]
+        if (not argv_list) or (
+            ("-h" in pre_dd or "--help" in pre_dd)
+            and all(not tok.startswith("-") or tok in ("-h", "--help", "--json", "--cold") for tok in pre_dd)
+        ):
+            try:
+                from core.foundation import YscbError
+                from core.surface.cli import (
+                    CliRouteKind,
+                    HelpRenderer,
+                    WorkspaceTasksIndexCache,
+                    detect_caller_environment,
+                    extract_global_flags,
+                    resolve_cli_invocation,
+                )
+            except (ImportError, AttributeError):
+                pass
+            else:
+                fast_cli_mod = sys.modules.get("core.surface.cli")
+                fast_proto = (
+                    vars(fast_cli_mod).get("CORE_BOOTSTRAP_PROTOCOL_VERSION", BOOTSTRAP_PROTOCOL_VERSION)
+                    if fast_cli_mod is not None
+                    else None
+                )
+                if type(fast_proto) is not int or fast_proto != BOOTSTRAP_PROTOCOL_VERSION:
+                    remed = "Run 'python yscb.py self-update' or 'python yscb.py init --fix' to align launcher and core versions."
+                    return _boot_err(
+                        json_mode,
+                        f"Bootstrap protocol version mismatch: launcher yscb.py expects protocol v{BOOTSTRAP_PROTOCOL_VERSION}, "
+                        f"but installed core at '{core_dir}' declares {fast_proto!r}.\nRemediation: {remed}",
+                        "config_invalid",
+                        exit_code=2,
+                        remediation=remed,
+                    )
+                corrupt_sec, sec_prefixes = _read_boot_security_state(host_dir=host_dir)
+                if not corrupt_sec:
+                    try:
+                        fast_indices = WorkspaceTasksIndexCache(root_hp, builtin_indices=(), host_dir=host_hp).load_all()
+                        if any(m.module_id.value == "core" for m in fast_indices):
+                            fast_flags = extract_global_flags(argv_list)
+                            fast_route = resolve_cli_invocation(fast_flags, fast_indices)
+                            if fast_route.kind == CliRouteKind.HELP:
+                                fast_caller = detect_caller_environment(
+                                    env=os.environ,
+                                    stdin_stream=sys.stdin,
+                                    stdout_stream=sys.stdout,
+                                    extra_agent_env_prefixes=sec_prefixes,
+                                )
+                                fast_help_txt = HelpRenderer(fast_caller.mode).render_node(fast_route.node)
+                                return _emit_bootstrap_help(
+                                    fast_help_txt,
+                                    list(fast_route.node.canonical_path),
+                                    json_mode=fast_flags.json_output,
+                                )
+                    except YscbError:
+                        pass
+
         from core.surface.cli import main as microkernel_cli_main, register_cli_kernel_factory
 
         cli_mod = sys.modules.get("core.surface.cli")
@@ -2144,8 +2205,6 @@ def _delegate_to_microkernel(
                 exit_code=2,
                 remediation=remed,
             )
-
-        script_hp, host_hp, root_hp, cwd_hp = HostPath(script_path), HostPath(host_dir), HostPath(yscb_root), HostPath(caller_cwd)
     except _BootstrapSecurityError as exc:
         return _boot_err(json_mode, f"Unsafe microkernel path in '{core_dir}': {exc}", "security_gated", exit_code=4, remediation="Run 'python yscb.py init --fix' to repair.")
     except (OSError, ValueError, RuntimeError, ImportError, SyntaxError) as exc:
