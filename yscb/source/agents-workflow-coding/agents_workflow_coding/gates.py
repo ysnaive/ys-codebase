@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import re
 from typing import Final, Optional
 
-from core.surface.sdk import SemanticUri, TaskContext
+from core.surface.sdk import SemanticUri, TaskContext, YscbError
 from yscb.agents_workflow_coding.sdk import AwCodingConfig
 from yscb.agents_workflow.sdk import (
     AW_VERIFY_MARKDOWN_REF,
@@ -66,6 +66,8 @@ _PERF_NONZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\b[1-9]\d*\s*(?:failed|fail|errors?)\b|\b(?:failed|fail|errors?)\s*[=:]\s*[1-9]\d*\b)",
     re.IGNORECASE,
 )
+_PERF_TEMP_GOAL_MARKER: Final[str] = "YSCB_TEMP_LOOP_GOAL"
+_PERF_HOST_ENTRY_CANDIDATES: Final[tuple[str, ...]] = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 _SPLIT_TEMPLATES: Final[dict[int, str]] = {
     1: "P01_requirements_spec.tmpl.md",
     2: "P02_architecture_plan.tmpl.md",
@@ -1231,11 +1233,45 @@ def _verify_perf_review_sec1(sec1_text: str) -> Optional[str]:
     return None
 
 
+def _find_residual_temp_loop_goal_files(ctx: TaskContext) -> tuple[str, ...]:
+    """Scan standard project root host entry files for unremoved YSCB_TEMP_LOOP_GOAL blocks."""
+    hits: list[str] = []
+    for filename in _PERF_HOST_ENTRY_CANDIDATES:
+        uri = SemanticUri("project", filename)
+        try:
+            st = ctx.vfs.stat(uri)
+            if not st.exists or st.is_dir:
+                continue
+            text = ctx.vfs.read_text(uri)
+        except (YscbError, OSError):
+            continue
+        if _PERF_TEMP_GOAL_MARKER in text:
+            hits.append(filename)
+    return tuple(hits)
+
+
 def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
-    """Verify code.perf-review perf_summary.md regression evidence, gains summary, and §4 sign-off."""
+    """Verify code.perf-review temp-goal cleanup, perf_summary.md regression evidence, gains summary, and §4 sign-off."""
     _summary_uri, md_out, early = _verify_single_doc(ctx, req, "perf_summary.md", "perf_summary.tmpl.md")
     if early is not None or md_out is None:
         return early if early is not None else PlanGateResult(status="FAIL", files=("perf_summary.md",))
+
+    residual_goal_files = _find_residual_temp_loop_goal_files(ctx)
+    if residual_goal_files:
+        joined = ", ".join(residual_goal_files)
+        return PlanGateResult(
+            status="FAIL",
+            files=("perf_summary.md",),
+            issues=(
+                PlanGateIssue(
+                    file=residual_goal_files[0],
+                    category="TEMP_GOAL_RESIDUAL",
+                    message=f"Temporary loop goal anchor '{_PERF_TEMP_GOAL_MARKER}' is still present in host entry file(s): {joined}.",
+                    fix_hint="Remove the temporary 'YSCB_TEMP_LOOP_GOAL' block from the host entry file(s) before final code.perf-review verification.",
+                ),
+                *md_out.warnings,
+            ),
+        )
 
     sec1_err = _verify_perf_review_sec1(md_out.section_bodies.get("1", ""))
     if sec1_err is not None:

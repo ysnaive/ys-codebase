@@ -12,7 +12,7 @@ related_docs:
   - "./compiler.md"
   - "./plan_engine.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-25"
+last_updated: "2026-12-26"
 ---
 
 # 軟體工程能力包：`agents-workflow-coding` (`coding_pack`)
@@ -25,7 +25,7 @@ last_updated: "2026-12-25"
 
 | 組態鍵 | 合法值與預設 | 編譯期（`@{if}`）影響 | 執行期門禁（`gates.py`）影響 |
 | :--- | :---: | :--- | :--- |
-| **`subagents`** | `"off" \| "manual" \| "auto"`<br>（預設 `"auto"`） | 控制研發 SOP 與審計手冊內子代理委派條文與 `exploration-and-delegation.md` 參考指引之編譯取捨（基座 `/blind-subagent` 不受影響、恆常可用）。 | 無直接阻斷影響（僅引導執行編排模式）。 |
+| **`subagents`** | `"off" \| "manual" \| "auto"`<br>（預設 `"auto"`） | 控制研發 SOP、審計手冊與 `workflow-code-perf-loop`（`wave-subagent` / 按需委派 / `wave-inline`）之子代理委派條文及 `exploration-and-delegation.md` 編譯取捨（基座 `/blind-subagent` 恆常可用）。 | 無直接阻斷影響（僅引導執行編排模式）。 |
 | **`testing`** | `"on" \| "off"`<br>（預設 `"on"`） | 設為 `"off"` 時自動裁剪 `standards-testing`、`test-audit`、`workflow-code-perf-loop` 等自動化測試依賴技能，並將 `aw.revision` / `code.full` 指引切換為建置／靜態與手測模式。 | `gate_p04` 略過 `P01 <-> P06` 追溯；`gate_p06` 略過 `FT/ET/RT` 編號、`§2` 自動化實測日誌與追溯但**保留 §3 開發者簽核**；`gate_perf_preflight` 硬阻斷回傳 `FAIL [TESTING_DISABLED]`。 |
 
 ## 2. 三大軟體研發工作流拓撲與跨模組協同
@@ -81,7 +81,7 @@ flowchart TD
 | **`gate_iterate_dev`** | `code.iterate-dev`<br>`revision_log.md` | §1 須含至少 1 節 `### [REV-XX]` 且不可有空白欄位（`EMPTY_FIELD`）；§2 結束確認未勾選時平穩停駐 `IN_PROGRESS [WAITING_APPROVAL]`，勾選後轉 `PASS` 交棒 `code.p06`。 |
 | **`gate_perf_preflight`** | `code.perf-preflight`<br>`perf_charter.md` | 要求 `testing="on"`（否則 `FAIL [TESTING_DISABLED]`）；§1 須全數勾選且 $\ge 3$ 項前置自檢；§3 須至少勾選 1 項停機條件；§4 互斥簽核 `[授權啟動]` / `[自檢未過／中止]`（未勾選停駐 `WAITING_APPROVAL`，勾選中止回 `FAIL [PREFLIGHT_ABORTED]`）。 |
 | **`gate_perf_run`** | `code.perf-run`<br>`experiment_log.md` + `deferred_audit.md` | 強制雙載體同時存在（缺任一檔回 `FAIL [COMPANION]`）；§0 基線非空、§1 至少 1 列 `KEEP`/`REVERT`/`Exit B`（或全數分流說明）；§3 停機原因仍為空／Pending／佔位符時回 `IN_PROGRESS` 保持迴圈開啟，填妥後轉 `PASS`。 |
-| **`gate_perf_review`** | `code.perf-review`<br>`perf_summary.md` | §1 最終全量回歸實證非空且無未解決 `Pending`/`Failed`/`Error` 標記（正確辨識 `0 failed`）；§2 累計量化成果非空；§4 互斥簽核 `[驗收通過]` / `[退回重修]`（未勾選停駐 `WAITING_APPROVAL`，退回重修回 `FAIL [REVIEW_REJECTED]`）。 |
+| **`gate_perf_review`** | `code.perf-review`<br>`perf_summary.md` | 優先掃描宿主入口檔（`AGENTS.md`/`CLAUDE.md`/`GEMINI.md`）不得殘留 `YSCB_TEMP_LOOP_GOAL` 暫態錨點（殘留回 `FAIL [TEMP_GOAL_RESIDUAL]`）；§1 最終全量回歸實證非空且無未解決 `Pending`/`Failed`/`Error` 標記（正確辨識 `0 failed`）；§2 累計量化成果非空；§4 互斥簽核 `[驗收通過]` / `[退回重修]`（未勾選停駐 `WAITING_APPROVAL`，退回重修回 `FAIL [REVIEW_REJECTED]`）。 |
 
 ## 5. 資產清單、跨模組參考掛載與 14 個專案插槽
 

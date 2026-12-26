@@ -24,7 +24,7 @@
     },
     "agents-workflow-coding": {
       "version": "2.0.0.build",
-      "installed_at": "2026-12-25T16:04:17Z",
+      "installed_at": "2026-12-26T10:21:37Z",
       "provider": "./yscb/release"
     },
     "knowledge-db": {

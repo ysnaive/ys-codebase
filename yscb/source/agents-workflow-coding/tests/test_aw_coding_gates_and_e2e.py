@@ -208,7 +208,38 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertIn("code_auto_fastpath.md", auto_skill)
             self.assertIn("standards-testing", auto_skill)
 
-            # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned, blind-subagent & manual-ast stay live!
+            # Verify subagents='auto' (default) perf-loop projection includes wave-subagent & new strategy axes
+            perf_files_auto = (
+                self.sandbox.project_dir / ".agents" / "skills" / "workflow-code-perf-loop" / "SKILL.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_preflight.md",
+                self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_perf_run.md",
+                self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "published" / "templates" / "perf_charter.tmpl.md",
+                self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "published" / "templates" / "perf_experiment_log.tmpl.md",
+            )
+            auto_run_txt = perf_files_auto[2].read_text(encoding="utf-8")
+            self.assertIn("wave-subagent", auto_run_txt)
+            self.assertIn("BlindSubagentStandards.md", auto_run_txt)
+            self.assertIn("no-ast-kdb", auto_run_txt)
+            self.assertIn("Profiling 埋點完善", auto_run_txt)
+            self.assertIn("YSCB_TEMP_LOOP_GOAL", auto_run_txt)
+
+            # Switch agents-workflow-coding:subagents = "manual" -> inline default, explicit blind-subagent delegation
+            self.set_module_config("agents-workflow-coding", {"subagents": "manual"}, local=False)
+            r_man = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
+            self.assertTrue(r_man.ok, f"Manual-mode release errors: {r_man.errors}")
+            self.assertEqual(r_man.warnings, (), f"Manual-mode warnings: {r_man.warnings}")
+            man_run_txt = perf_files_auto[2].read_text(encoding="utf-8")
+            man_charter_txt = perf_files_auto[3].read_text(encoding="utf-8")
+            for p_man in perf_files_auto:
+                self.assertNotIn("@{if.", p_man.read_text(encoding="utf-8"))
+            self.assertIn("預設由主代理分軸循序內聯探路", man_run_txt)
+            self.assertIn("blind-subagent", man_run_txt)
+            self.assertIn("no-ast-kdb", man_run_txt)
+            self.assertIn("Profiling 埋點完善", man_run_txt)
+            self.assertIn("wave-inline", man_charter_txt)
+
+            # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned,
+            # perf-loop assets cleanly strip all subagent/wave-subagent/BlindSubagentStandards wording!
             self.set_module_config("agents-workflow-coding", {"subagents": "off"}, local=False)
             r_off = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
             self.assertTrue(r_off.ok, f"Off-mode release errors: {r_off.errors}")
@@ -219,6 +250,17 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             p04_ref = (self.sandbox.project_dir / ".agents" / "skills" / "plan" / "references" / "code_p04_plan.md").read_text(encoding="utf-8")
             self.assertNotIn("@{if.begin}", p04_ref)
             self.assertNotIn("BlindSubagentStandards.md", p04_ref)
+            for p_off in perf_files_auto:
+                off_txt = p_off.read_text(encoding="utf-8")
+                for forbidden in ("@{if.", "wave-subagent", "BlindSubagentStandards.md", "子代理"):
+                    self.assertNotIn(forbidden, off_txt, f"Unexpected {forbidden!r} in off-mode {p_off.name}")
+            off_run_txt = perf_files_auto[2].read_text(encoding="utf-8")
+            off_charter_txt = perf_files_auto[3].read_text(encoding="utf-8")
+            self.assertIn("wave-inline", off_run_txt)
+            self.assertIn("no-ast-kdb", off_run_txt)
+            self.assertIn("Profiling 埋點完善", off_run_txt)
+            self.assertIn("YSCB_TEMP_LOOP_GOAL", off_run_txt)
+            self.assertIn("wave-inline", off_charter_txt)
 
     @e2e_test
     @test_timeout(120000)
@@ -689,7 +731,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             summary.write_text(summary_tpl.format(reg_status="Failed", approve=" ", reject=" "), encoding="utf-8")
             c_reg_fail = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_reg_fail.verdict, "FAIL")
-            self.assertTrue(any(i.category == "REGRESSION_EVIDENCE" for i in c_reg_fail.issues))
+            self.assertTrue(any(i.category == "REGRESSION_EVIDENCE" for i in c_reg_fail.issues), f"issues={c_reg_fail.issues}")
 
             summary.write_text(
                 summary_tpl.format(reg_status="`pytest` -> 120 passed, 3 failed", approve=" ", reject=" "),
@@ -726,11 +768,26 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_rev_both.verdict, "FAIL")
             self.assertTrue(any(i.category == "SIGN_OFF" for i in c_rev_both.issues))
 
-            # Approved -> PASS
+            # Residual YSCB_TEMP_LOOP_GOAL in AGENTS.md -> FAIL (TEMP_GOAL_RESIDUAL) even when approved
             summary.write_text(
                 summary_tpl.format(reg_status="48/48 passed, 0 failed", approve="x", reject=" "),
                 encoding="utf-8",
             )
+            agents_entry = self.sandbox.project_dir / "AGENTS.md"
+            orig_agents = agents_entry.read_text(encoding="utf-8") if agents_entry.is_file() else ""
+            agents_entry.write_text(
+                orig_agents
+                + "\n<!-- === YSCB_TEMP_LOOP_GOAL BEGIN === -->\n"
+                + "## [TEMP] Active loop goal\n"
+                + "<!-- === YSCB_TEMP_LOOP_GOAL END === -->\n",
+                encoding="utf-8",
+            )
+            c_temp_res = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_temp_res.verdict, "FAIL")
+            self.assertTrue(any(i.category == "TEMP_GOAL_RESIDUAL" for i in c_temp_res.issues))
+
+            # Remove temporary goal marker -> Approved PASS
+            agents_entry.write_text(orig_agents, encoding="utf-8")
             c_rev_ok = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_rev_ok.verdict, "PASS")
             self.assertEqual(c_rev_ok.passed_steps, ("code.perf-review",))
