@@ -371,6 +371,11 @@ def edge_fingerprint(rows: Sequence[ResolvedEdgeRow]) -> str:
             r.resolution_status.value,
             r.span.start_byte,
             r.span.end_byte,
+            r.span.start_line,
+            r.span.start_col,
+            r.span.end_line,
+            r.span.end_col,
+            r.snippet,
         )
         for r in rows
     ]

@@ -1377,6 +1377,123 @@ class TestL1StoreAndLinkerPerf(LogicalTestFixture):
         finally:
             conn.close()
 
+    def test_w14_grep_bytes_parity_edge_fingerprint_and_config_drift_ready(self) -> None:
+        """W14-P1a/BUG-01/BUG-02: byte-fast grep parity, edge_fingerprint line/col/snippet, and config_drifted snapshot guard."""
+        from types import SimpleNamespace
+        from ast_engine.engine import _ensure_snapshot_ready
+        from ast_engine.grep_service import _can_use_bytes_fast_path, _has_special_splitlines_eol, _scan_bytes_literal_hits
+        from ast_engine.link_types import ResolvedEdgeRow
+        from ast_engine.store import edge_fingerprint
+
+        # 1. W14-P1a: byte-fast grep matches text splitlines() bit-for-bit across CRLF, BOM, multi-hit, and special EOL fallback
+        self.assertIsNotNone(_can_use_bytes_fast_path(("foo", "bar"), False))
+        self.assertIsNone(_can_use_bytes_fast_path(("foo",), True))
+        self.assertIsNone(_can_use_bytes_fast_path(("a\nb",), False))
+        self.assertIsNone(_can_use_bytes_fast_path(("bad\ufffd",), False))
+        for special_b in (b"a\rb\n", b"a\x0bb\n", b"a\x0cb\n", b"a\x1cb\n", b"a\xc2\x85b\n", b"a\xe2\x80\xa8b\n"):
+            self.assertTrue(_has_special_splitlines_eol(special_b), f"missed special EOL in {special_b!r}")
+        normal_b = b"\xef\xbb\xbfalpha foo foo\r\nsecond\r\n  third foo  \nfourth foo"
+        self.assertFalse(_has_special_splitlines_eol(normal_b))
+        cnt, lnos, smp = _scan_bytes_literal_hits(normal_b, b"foo")
+        self.assertEqual((cnt, lnos, smp), (4, (1, 3, 4), "\ufeffalpha foo foo"))
+
+        # 2. W14-BUG-01: edge_fingerprint detects same-byte line/col and snippet changes
+        e_base = ResolvedEdgeRow(
+            "a.py", False, 0, 0, "a.py::f", "a.py::g", "a.py", EdgeKind.CALLS, True, "g", 1,
+            ResolutionStatus.RESOLVED, Span(10, 18, 2, 4, 2, 12), "g(1)",
+        )
+        e_snip = ResolvedEdgeRow(
+            "a.py", False, 0, 0, "a.py::f", "a.py::g", "a.py", EdgeKind.CALLS, True, "g", 1,
+            ResolutionStatus.RESOLVED, Span(10, 18, 2, 4, 2, 12), "g(2)",
+        )
+        e_line = ResolvedEdgeRow(
+            "a.py", False, 0, 0, "a.py::f", "a.py::g", "a.py", EdgeKind.CALLS, True, "g", 1,
+            ResolutionStatus.RESOLVED, Span(10, 18, 3, 0, 3, 8), "g(1)",
+        )
+        self.assertNotEqual(edge_fingerprint([e_base]), edge_fingerprint([e_snip]))
+        self.assertNotEqual(edge_fingerprint([e_base]), edge_fingerprint([e_line]))
+
+        # 3. W14-BUG-02: config_drifted with 0 dirty files triggers stale/rebuild respecting configured_spaces & threshold
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                spaces=("/small", "/huge"),
+                languages={"python": LanguageSpec(name="Python", extensions=(".py",))},
+            )
+        )
+
+        class _Snap:
+            def __enter__(self) -> "_Snap":
+                return self
+            def __exit__(self, *_a: object) -> None:
+                return None
+            def committed_gen(self) -> object:
+                return SimpleNamespace(value=1)
+            def list_watermarks(self) -> dict[str, str]:
+                return {}
+
+        class _FakeStore:
+            def db_exists(self, _vfs: object) -> bool:
+                return True
+            def get_or_open(self) -> object:
+                return SimpleNamespace(read_snapshot=lambda: _Snap())
+            def get_meta(self, _r: object, _k: str) -> str:
+                return "stale_cfg_hash_0000"
+
+        class _FakeSpaces:
+            def __init__(self, counts: dict[str, int]) -> None:
+                self._counts = counts
+            def status(self, sp_id: str) -> object:
+                return SimpleNamespace(generation=SimpleNamespace(value=1), file_count=self._counts[sp_id])
+            def diff(self, _sp_id: str, **_kw: object) -> object:
+                return SimpleNamespace(added=(), modified=(), deleted=())
+
+        calls: list[object] = []
+
+        class _FakeCtx:
+            def __init__(self, counts: dict[str, int]) -> None:
+                self.vfs = object()
+                self.spaces = _FakeSpaces(counts)
+            def call(self, ref: object, inp: object) -> object:
+                calls.append((ref, inp))
+                return SimpleNamespace(ok=True, error=None)
+
+        # Subset -s /small (2 files) must still see /huge (500 files) and mark stale instead of blocking rebuild
+        sp_out, is_stale, dirty = _ensure_snapshot_ready(
+            _FakeCtx({"/small": 2, "/huge": 500}),  # type: ignore[arg-type]
+            _FakeStore(),  # type: ignore[arg-type]
+            reg,
+            ast_sdk.AstConfig(auto_sync_max_dirty_files=5),
+            ("/small",),
+            force_sync=False,
+        )
+        self.assertEqual((sp_out, is_stale, dirty), (("/small",), True, 502))
+        self.assertEqual(calls, [])
+
+        # auto_sync_max_dirty_files=0 disables automatic catch-up even when small
+        sp_out0, is_stale0, dirty0 = _ensure_snapshot_ready(
+            _FakeCtx({"/small": 1, "/huge": 1}),  # type: ignore[arg-type]
+            _FakeStore(),  # type: ignore[arg-type]
+            reg,
+            ast_sdk.AstConfig(auto_sync_max_dirty_files=0),
+            ("/small",),
+            force_sync=False,
+        )
+        self.assertEqual((sp_out0, is_stale0, dirty0), (("/small",), True, 2))
+        self.assertEqual(calls, [])
+
+        # Within threshold triggers full configured_spaces sync (spaces=())
+        sp_ok, is_stale_ok, dirty_ok = _ensure_snapshot_ready(
+            _FakeCtx({"/small": 2, "/huge": 2}),  # type: ignore[arg-type]
+            _FakeStore(),  # type: ignore[arg-type]
+            reg,
+            ast_sdk.AstConfig(auto_sync_max_dirty_files=5),
+            ("/small",),
+            force_sync=False,
+        )
+        self.assertEqual((sp_ok, is_stale_ok, dirty_ok), (("/small",), False, 0))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], ast_sdk.SyncInput(spaces=(), rebuild=False))
+
 
 from _ast_space_helper import configure_test_ast_space as _configure_test_ast_space
 

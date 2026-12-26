@@ -135,17 +135,19 @@ def _ensure_snapshot_ready(
         return (target_spaces, False, 0)
 
     indexed_gens: Optional[dict[str, int]] = None
+    config_drifted = False
     if store.db_exists(ctx.vfs):
         db = store.get_or_open()
         with db.read_snapshot() as r_wm:
             ast_gen = int(r_wm.committed_gen().value)
             stored_cfg_hash = store.get_meta(r_wm, _META_CONFIG_HASH_KEY)
             cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or cfg.default_spaces)
-            if ast_gen > 0 and (stored_cfg_hash is None or stored_cfg_hash == cur_cfg_hash):
+            config_drifted = stored_cfg_hash is not None and stored_cfg_hash != cur_cfg_hash
+            if ast_gen > 0 and not config_drifted:
                 wms = r_wm.list_watermarks()
                 indexed_gens = {sp_id: int(wms.get(_space_watermark_key(sp_id), "0")) for sp_id in target_spaces}
 
-    space_gens, dirty_counts, _sf = _read_space_dirty_counts(
+    space_gens, dirty_counts, space_files = _read_space_dirty_counts(
         ctx, registry, target_spaces, indexed_watermarks=indexed_gens
     )
     if any(space_gens.get(sp_id, 0) == 0 for sp_id in target_spaces):
@@ -156,11 +158,37 @@ def _ensure_snapshot_ready(
                 except YscbError as exc:
                     if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
                         raise
-        space_gens, dirty_counts, _sf = _read_space_dirty_counts(
+        space_gens, dirty_counts, space_files = _read_space_dirty_counts(
             ctx, registry, target_spaces, indexed_watermarks=indexed_gens
         )
 
     pending_dirty = sum(dirty_counts.values())
+    if config_drifted:
+        configured_spaces = normalize_space_ids((), fallback=registry.spaces or cfg.default_spaces)
+        total_configured_files = 0
+        for sp_id in configured_spaces:
+            if sp_id in space_files:
+                total_configured_files += space_files[sp_id]
+            else:
+                try:
+                    st_sp = ctx.spaces.status(sp_id)
+                    total_configured_files += int(st_sp.file_count)
+                except YscbError as exc:
+                    if exc.detail.code not in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
+                        raise
+        effective_dirty = max(pending_dirty, total_configured_files)
+        if cfg.auto_sync_max_dirty_files > 0 and effective_dirty <= cfg.auto_sync_max_dirty_files:
+            out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=(), rebuild=False))
+            if not out.ok:
+                err = out.error
+                if err is not None and err.code == ErrorCode.TASK_PREEMPTED:
+                    return (target_spaces, True, effective_dirty)
+                msg = err.message if err is not None else "AST catch-up sync failed"
+                code = err.code if err is not None else ErrorCode.BUSINESS_FAILURE
+                raise YscbError(code, msg)
+            return (target_spaces, False, 0)
+        return (target_spaces, True, effective_dirty)
+
     need_sync = 1 <= pending_dirty <= cfg.auto_sync_max_dirty_files
     if need_sync:
         out = ctx.call(AST_CATCH_UP_SYNC_REF, SyncInput(spaces=target_spaces, rebuild=False))
