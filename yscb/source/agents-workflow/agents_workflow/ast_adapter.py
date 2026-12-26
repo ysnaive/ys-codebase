@@ -32,6 +32,9 @@ _MD_REGION_DISK_CACHE_VERSION: Final[int] = 2
 _AST_ENGINE_FP_URIS: Final[tuple[str, ...]] = (
     "module://ast/manifest.json",
     "module://ast/contributes/ast.json",
+    "module://ast/assets/queries/markdown.regions.scm",
+    "module://ast/assets/queries/markdown.inline.regions.scm",
+    "module://ast/assets/queries/markdown.scm",
 )
 
 

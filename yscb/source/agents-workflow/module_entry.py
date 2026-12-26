@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from agents_workflow.compiler import CompileBundleCache
 
 
-class TargetTaskGroup(TaskGroup):
+class TargetTaskGroup(TaskGroup["AgentsWorkflowModule"]):
     """Manage active multi-host projection targets."""
 
     @task(cli=("target", "list"), summary="List registered and active projection targets", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
@@ -80,19 +80,22 @@ class TargetTaskGroup(TaskGroup):
     def target_add(self, req: TargetMutateInput, ctx: TaskContext) -> ReleaseReport:
         from agents_workflow.packaging_cli import run_target_mutate
 
-        return run_target_mutate(ctx, req, action="add")
+        with self.module._compile_cache_scope(ctx):
+            return run_target_mutate(ctx, req, action="add")
 
     @task(cli=("target", "remove"), summary="Disable projection target(s) with soft-unmerge", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.CONDITIONAL, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def target_remove(self, req: TargetMutateInput, ctx: TaskContext) -> ReleaseReport:
         from agents_workflow.packaging_cli import run_target_mutate
 
-        return run_target_mutate(ctx, req, action="remove")
+        with self.module._compile_cache_scope(ctx):
+            return run_target_mutate(ctx, req, action="remove")
 
     @task(cli=("target", "set"), summary="Replace active projection target list and materialize", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.CONDITIONAL, lock=RELEASE_LOCK, concurrency=ConcurrencyMode.SERIALIZE)
     def target_set(self, req: TargetMutateInput, ctx: TaskContext) -> ReleaseReport:
         from agents_workflow.packaging_cli import run_target_mutate
 
-        return run_target_mutate(ctx, req, action="set")
+        with self.module._compile_cache_scope(ctx):
+            return run_target_mutate(ctx, req, action="set")
 
 
 class AgentsWorkflowModule(Module):

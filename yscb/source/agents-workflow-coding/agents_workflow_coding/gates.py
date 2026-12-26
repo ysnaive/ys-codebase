@@ -25,9 +25,14 @@ _TEST_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FT|ET|RT)-\d{2,}\b"
 _UNESCAPED_PIPE_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)\|")
 _TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
 _SEC2_BAD_STATUS_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:pending|failed|fail|error)(?![A-Za-z0-9_-])",
+    r"(?<![A-Za-z0-9_-])(?:pending|failed|fail|error)(?![A-Za-z0-9_-]|::)",
     re.IGNORECASE,
 )
+_PYTHON_W_FLAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|\s)-W\s*(?:error|default|ignore|always|module|once)(?::[^\s,`\"']*)*",
+    re.IGNORECASE,
+)
+_H2_SEC1_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+1(?:\.|\s|$)")
 _PERF_STATUS_COL_HEADER_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:執行狀態|狀態|結果|status|result|verdict)",
     re.IGNORECASE,
@@ -223,26 +228,71 @@ def _verify_single_doc(
     return (doc_uri, md_out, None)
 
 
+def _slice_auto_p01_section(filename: str, text: str) -> str:
+    if _AUTO_CARRIER_RE.match(filename) is None:
+        return text
+    span = _find_h2_section_span(text, _H2_SEC1_RE)
+    if span is None:
+        return text
+    start_ln, end_ln = span
+    lines = text.splitlines(keepends=True)
+    return "".join(lines[start_ln - 1 : (end_ln - 1 if end_ln is not None else len(lines))])
+
+
 def _extract_p01_text(ctx: TaskContext, req: PlanGateRequest) -> tuple[Optional[str], Optional[str]]:
     p01_files = next((s.files for s in req.ledger_steps if s.step_id == "code.p01" and s.files), ())
     if p01_files:
         u = req.plan_dir.join(p01_files[0])
         if ctx.vfs.exists(u):
-            return (p01_files[0], ctx.vfs.read_text(u))
+            return (p01_files[0], _slice_auto_p01_section(p01_files[0], ctx.vfs.read_text(u)))
     car = _resolve_phase_carrier(ctx, req.plan_dir, 1)
     if car.status == "OK":
-        return (car.filename, ctx.vfs.read_text(req.plan_dir.join(car.filename)))
+        return (car.filename, _slice_auto_p01_section(car.filename, ctx.vfs.read_text(req.plan_dir.join(car.filename))))
     return (None, None)
 
 
 def _check_backprop_deviations(filename: str, text: str) -> tuple[PlanGateIssue, ...]:
     """Require explicit '已回寫' annotation on every Major/Critical deviation table row."""
     issues: list[PlanGateIssue] = []
+    fence: Optional[tuple[str, int]] = None
+    in_table = False
+    severity_col_idx: Optional[int] = None
+    has_header = False
     for line_no, raw_ln in enumerate(text.splitlines(), start=1):
-        stripped = raw_ln.strip()
-        if not stripped.startswith("|") or stripped.startswith("| :---") or "偏差等級" in stripped:
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
             continue
-        if _MAJOR_OR_CRITICAL_RE.search(stripped) is not None and "已回寫" not in stripped:
+        stripped = raw_ln.strip()
+        if not stripped.startswith("|"):
+            in_table = False
+            severity_col_idx = None
+            has_header = False
+            continue
+        raw_inner = stripped[1:-1] if stripped.endswith("|") and len(stripped) > 1 else stripped[1:]
+        cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(raw_inner)]
+        if cells and all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
+            in_table = True
+            continue
+        if not in_table:
+            in_table = True
+            has_header = True
+            severity_col_idx = None
+            for idx_c, cell in enumerate(cells):
+                if "偏差等級" in cell:
+                    severity_col_idx = idx_c
+                    break
+            if severity_col_idx is not None:
+                continue
+        if has_header and severity_col_idx is None:
+            continue
+        if severity_col_idx is not None:
+            if severity_col_idx >= len(cells):
+                continue
+            sev_cell = cells[severity_col_idx].strip("*_`[] ")
+            is_major_crit = _MAJOR_OR_CRITICAL_RE.search(sev_cell) is not None
+        else:
+            is_major_crit = _MAJOR_OR_CRITICAL_RE.search(stripped) is not None
+        if is_major_crit and "已回寫" not in stripped:
             issues.append(
                 PlanGateIssue(
                     file=filename,
@@ -1174,7 +1224,7 @@ def run_gate_perf_run(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 def _has_unresolved_regression_marker(text: str) -> bool:
     if _PERF_NONZERO_FAIL_RE.search(text) is not None:
         return True
-    scrubbed = _PERF_ZERO_FAIL_RE.sub("", text)
+    scrubbed = _PYTHON_W_FLAG_RE.sub("", _PERF_ZERO_FAIL_RE.sub("", text))
     return _SEC2_BAD_STATUS_RE.search(scrubbed) is not None
 
 

@@ -50,8 +50,40 @@ _CHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", 
 _EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*[：:]\s*$")
 _TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
 _DI_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bDI-\d{2,}\b")
-_FENCE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[ \t]*$", re.DOTALL)
+_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
 _HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+def _update_fence_state(
+    raw_ln: str,
+    active_fence: Optional[tuple[str, int]],
+) -> tuple[Optional[tuple[str, int]], bool]:
+    """Track CommonMark code fences by (char, min_len) with CRLF tolerance."""
+    stripped = raw_ln.strip()
+    if active_fence is None:
+        m = _FENCE_OPEN_RE.match(raw_ln)
+        if m is None:
+            return (None, False)
+        marker, info = m.group(1), m.group(2)
+        if marker[0] == "`" and "`" in info:
+            return (None, False)
+        return ((marker[0], len(marker)), True)
+    f_char, f_len = active_fence
+    if stripped and len(stripped) >= f_len and all(ch == f_char for ch in stripped):
+        return (None, True)
+    return (active_fence, False)
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    """Strip CommonMark fenced code blocks line-by-line preserving non-fenced text."""
+    out: list[str] = []
+    fence: Optional[tuple[str, int]] = None
+    for raw_ln in text.splitlines(keepends=True):
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
+        out.append(raw_ln)
+    return "".join(out)
 _NO_DEFERRED_ONLY_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:[-*]\s+)?(?:\*\*[^*]+\*\*[：:]\s*)?(?:無延後議題|無待審計項目|無|none|n/a)[。.\s]*$",
     re.IGNORECASE,
@@ -325,13 +357,10 @@ def _check_revision_section_fields(sec_body: str, tag: str, start_line: int) -> 
         )
         return issues
 
-    in_fence = False
+    fence: Optional[tuple[str, int]] = None
     for rel_idx, ln in enumerate(sec_lines[1:], start=1):
-        stripped = ln.strip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        fence, is_fence_ln = _update_fence_state(ln, fence)
+        if is_fence_ln or fence is not None:
             continue
         m_empty = _EMPTY_FIELD_LINE_RE.match(ln)
         if m_empty is None:
@@ -384,8 +413,21 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
         tag = f"### [{req.param}]" if req.param.startswith("REV-") else f"### [REV-{req.param}]"
     else:
         tag = "### ["
-    pos = text.find(tag)
-    if pos < 0:
+    all_lines = text.splitlines(keepends=True)
+    sec_start_idx: Optional[int] = None
+    sec_end_idx = len(all_lines)
+    fence_scan: Optional[tuple[str, int]] = None
+    for idx, raw_ln in enumerate(all_lines):
+        fence_scan, is_fence_ln = _update_fence_state(raw_ln, fence_scan)
+        if is_fence_ln or fence_scan is not None:
+            continue
+        if sec_start_idx is None:
+            if raw_ln.startswith(tag):
+                sec_start_idx = idx
+        elif raw_ln.startswith("### ["):
+            sec_end_idx = idx
+            break
+    if sec_start_idx is None:
         return PlanGateResult(
             status="FAIL",
             files=("revision_log.md",),
@@ -399,13 +441,12 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
                 *warnings,
             ),
         )
-    nxt = text.find("\n### [", pos + len(tag))
-    sec_body = text[pos:nxt] if nxt >= 0 else text[pos:]
-    start_line = text[:pos].count("\n") + 1
+    sec_body = "".join(all_lines[sec_start_idx:sec_end_idx])
+    start_line = sec_start_idx + 1
     field_issues = _check_revision_section_fields(sec_body, tag, start_line)
     if field_issues:
         return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*field_issues, *warnings))
-    if _UNCHECKED_RE.search(sec_body) is not None:
+    if _UNCHECKED_RE.search(_strip_fenced_blocks(sec_body)) is not None:
         return PlanGateResult(status="IN_PROGRESS", summary="快速迭代推進中", files=("revision_log.md",), issues=warnings)
     first_line = sec_body.splitlines()[0]
     title_part = first_line.replace(tag, "").strip()
@@ -963,7 +1004,7 @@ def _extract_h2_body_fallback(text: str, section_num: str) -> Optional[str]:
 
 def _meaningful_body_lines(section_text: str) -> tuple[str, ...]:
     """Return non-empty content lines excluding fenced code blocks, HTML comments, blockquotes, and rules."""
-    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", section_text))
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(section_text))
     lines: list[str] = []
     for raw_ln in cleaned.splitlines():
         s = raw_ln.strip()
@@ -1018,7 +1059,7 @@ def _inspect_deferred_issues_file(ctx: TaskContext, plan_dir: SemanticUri) -> tu
     if not ctx.vfs.exists(di_uri):
         return (False, (), False)
     raw = ctx.vfs.read_text(di_uri)
-    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", raw))
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(raw))
     lines = [ln.strip() for ln in cleaned.splitlines()]
     di_ids: list[str] = []
     has_content = False
@@ -1170,7 +1211,7 @@ def run_check_batch_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
             files=(fname,),
             issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has {unchecked_cnt} unchecked approval item(s).", "Confirm blueprint and check off '- [x]' in §4.", severity="INFO"), *warnings),
         )
-    if _CHECKED_BOX_RE.search(_FENCE_STRIP_RE.sub("", sec4)) is None:
+    if _CHECKED_BOX_RE.search(_strip_fenced_blocks(sec4)) is None:
         return PlanGateResult(
             status="FAIL",
             files=(fname,),
@@ -1243,7 +1284,7 @@ def run_check_batch_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateRe
                     *warnings,
                 ),
             )
-        sec2_ids = set(_DI_ID_RE.findall(_HTML_COMMENT_STRIP_RE.sub("", _FENCE_STRIP_RE.sub("", sec2))))
+        sec2_ids = set(_DI_ID_RE.findall(_HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(sec2))))
         missing_di = [did for did in di_ids if did not in sec2_ids]
         if missing_di:
             return PlanGateResult(
@@ -1268,7 +1309,7 @@ def run_check_batch_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateRe
             files=(fname,),
             issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has {unchecked_cnt} unchecked approval item(s).", "Confirm batch summary and check off '- [x]' in §4.", severity="INFO"), *warnings),
         )
-    if _CHECKED_BOX_RE.search(_FENCE_STRIP_RE.sub("", sec4)) is None:
+    if _CHECKED_BOX_RE.search(_strip_fenced_blocks(sec4)) is None:
         return PlanGateResult(
             status="FAIL",
             files=(fname,),

@@ -691,22 +691,30 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
             plan_uri = aw_cfg.paths.plans.join(dir_name)
 
     ctx.vfs.mkdir(plan_uri, parents=True)
-    init_refs = req.steps if req.steps else ("aw.discuss",)
-    prepared = _prepare_steps_for_plan(
-        ctx, plan_uri, init_refs, (), step_specs, workflows, wires, parent_plan=parent_rel, auto=req.auto
-    )
-    norm_steps = normalize_single_frontier(prepared, on_resume_steps=on_resume_steps)
-    norm_steps = _ensure_frontier_scaffolded(ctx, plan_uri, plan_rel, norm_steps, model_lbl)
-    ledger = ParsedPlanLedger(
-        plan_name=plan_rel,
-        created_at=utc_now_label(),
-        parent_plan=parent_rel,
-        steps=norm_steps,
-        audit_log=(AuditLogEntry(utc_now_label(), "PLAN_NEW", model_lbl, f"建立計畫並排入 {len(norm_steps)} 步"),),
-    )
-    _write_plan_ledger(ctx, plan_uri, ledger)
-    if parent_uri is not None and pending_parent_ledger is not None:
-        _write_plan_ledger(ctx, parent_uri, pending_parent_ledger)
+    try:
+        init_refs = req.steps if req.steps else ("aw.discuss",)
+        prepared = _prepare_steps_for_plan(
+            ctx, plan_uri, init_refs, (), step_specs, workflows, wires, parent_plan=parent_rel, auto=req.auto
+        )
+        norm_steps = normalize_single_frontier(prepared, on_resume_steps=on_resume_steps)
+        norm_steps = _ensure_frontier_scaffolded(ctx, plan_uri, plan_rel, norm_steps, model_lbl)
+        ledger = ParsedPlanLedger(
+            plan_name=plan_rel,
+            created_at=utc_now_label(),
+            parent_plan=parent_rel,
+            steps=norm_steps,
+            audit_log=(AuditLogEntry(utc_now_label(), "PLAN_NEW", model_lbl, f"建立計畫並排入 {len(norm_steps)} 步"),),
+        )
+        _write_plan_ledger(ctx, plan_uri, ledger)
+        if parent_uri is not None and pending_parent_ledger is not None:
+            _write_plan_ledger(ctx, parent_uri, pending_parent_ledger)
+    except BaseException:
+        try:
+            if ctx.vfs.exists(plan_uri):
+                ctx.vfs.delete(plan_uri, recursive=True)
+        except Exception:
+            pass
+        raise
     if not req.no_active:
         write_active_plan_rel(ctx, plan_rel)
     _sync_vscode_plans_snapshot(ctx)

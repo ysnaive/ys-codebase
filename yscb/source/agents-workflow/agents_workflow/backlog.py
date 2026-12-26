@@ -204,7 +204,7 @@ def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPr
 
 def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
     """Blind-append a monotonically numbered TODO-XX item to aw.roadmap://TODO.md."""
-    text = req.text.strip()
+    text = re.sub(r"[\r\n]+", " ", req.text).strip()
     if not text:
         raise YscbError(ErrorCode.CONFIG_INVALID, "TODO item description cannot be empty.")
     aw_cfg = ctx.load_config(AwConfig)
@@ -217,7 +217,8 @@ def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
     for m in _TODO_ID_RE.finditer(existing):
         max_id = max(max_id, int(m.group(1)))
     next_id = f"TODO-{max_id + 1:02d}"
-    tag_part = f" `[{req.tag.strip()}]`" if req.tag and req.tag.strip() else ""
+    clean_tag = re.sub(r"[\r\n]+", " ", req.tag).strip() if req.tag else ""
+    tag_part = f" `[{clean_tag}]`" if clean_tag else ""
     line = f"- [ ] **{next_id}**{tag_part} {text}\n"
     sep = "" if (not existing or existing.endswith("\n")) else "\n"
     ctx.vfs.write_text(todo_u, existing + sep + line)
@@ -335,7 +336,7 @@ def run_queue_list(ctx: TaskContext) -> QueueStateOutput:
 
 def run_queue_add(ctx: TaskContext, req: QueueAddInput) -> QueueStateOutput:
     """Append an item to the tail of QUEUE.md."""
-    entry = req.entry.strip()
+    entry = re.sub(r"[\r\n]+", " ", req.entry).strip()
     if not entry:
         raise YscbError(ErrorCode.CONFIG_INVALID, "Queue entry cannot be empty.")
     q_uri = ctx.load_config(AwConfig).paths.roadmap.join("QUEUE.md")
@@ -347,7 +348,7 @@ def run_queue_add(ctx: TaskContext, req: QueueAddInput) -> QueueStateOutput:
 
 def run_queue_insert(ctx: TaskContext, req: QueueItemInput) -> QueueStateOutput:
     """Insert an item at 1-based position (defaults to head) of QUEUE.md."""
-    entry = req.entry.strip()
+    entry = re.sub(r"[\r\n]+", " ", req.entry).strip()
     if not entry:
         raise YscbError(ErrorCode.CONFIG_INVALID, "Queue entry cannot be empty.")
     if req.index is not None and req.index < 1:

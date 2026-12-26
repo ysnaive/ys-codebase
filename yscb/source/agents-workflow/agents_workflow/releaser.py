@@ -555,7 +555,12 @@ def materialize_workspace_bundle(
             st_before = ctx.vfs.stat(art.output_uri)
             exists_now = st_before.exists and not st_before.is_dir
 
-            is_unchanged = (not force) and exists_now and (prev_sha == digest)
+            prev_kind = str(prev_entry.get("kind", "")) if prev_entry is not None else ""
+            prev_marker = str(prev_entry.get("marker", "")) if prev_entry is not None else ""
+            kind_match = prev_kind == art.kind and (
+                art.kind != "entry_inject" or prev_marker == (art.marker or "YSCB_AGENTS")
+            )
+            is_unchanged = (not force) and exists_now and kind_match and (prev_sha == digest)
             disk_bytes_for_hash: Optional[bytes] = None
             if is_unchanged and art.kind == "entry_inject":
                 eff_marker = art.marker or "YSCB_AGENTS"

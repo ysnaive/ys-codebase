@@ -79,19 +79,23 @@ def _collect_known_task_ids(
 ) -> tuple[set[str], Optional[Mapping[str, JsonValue]]]:
     known: set[str] = set()
     donor_tasks_index: Optional[Mapping[str, JsonValue]] = None
+    cc_out = ctx.call(_COMPILE_CONTRACTS_REF, _CompileContractsReq(module_id=target_mod, source_uri=source_root_uri))
+    has_donor_index = cc_out.ok and cc_out.value is not None
+    if has_donor_index and cc_out.value is not None:
+        donor_tasks_index = cc_out.value.tasks_index
     if need_workspace_tasks:
         tl_out = ctx.call(_TASKS_LIST_REF, _TasksListReq())
         if tl_out.ok and isinstance(tl_out.value, Mapping):
             raw_tasks = tl_out.value.get("tasks")
             if isinstance(raw_tasks, (list, tuple)):
                 for item in raw_tasks:
-                    if isinstance(item, Mapping) and type(item.get("task_id")) is str:
-                        known.add(str(item["task_id"]))
-    cc_out = ctx.call(_COMPILE_CONTRACTS_REF, _CompileContractsReq(module_id=target_mod, source_uri=source_root_uri))
-    if cc_out.ok and cc_out.value is not None:
-        donor_tasks_index = cc_out.value.tasks_index
-        if need_workspace_tasks:
-            raw_idx_tasks = cc_out.value.tasks_index.get("tasks")
+                    if not isinstance(item, Mapping) or type(item.get("task_id")) is not str:
+                        continue
+                    if has_donor_index and item.get("module_id") == target_mod:
+                        continue
+                    known.add(str(item["task_id"]))
+        if donor_tasks_index is not None:
+            raw_idx_tasks = donor_tasks_index.get("tasks")
             if isinstance(raw_idx_tasks, (list, tuple)):
                 for item in raw_idx_tasks:
                     if isinstance(item, Mapping) and type(item.get("task_id")) is str:
