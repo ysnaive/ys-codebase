@@ -873,6 +873,8 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
             )
             rebuilt_chk = assert_outcome_ok(self, cli.call(KDB_DOCS_CHECK_REF, DocsCheckInput()))
             self.assertEqual(rebuilt_chk.error_count, 0)
+            self.assertTrue(rebuilt_chk.watermark_stamped)
+            self.assertIn("[stamped last_docs_check_gen]", rebuilt_chk.render_text())
 
             from yscb.agents_workflow.sdk import LedgerStepSnapshot, PlanGateRequest, PlanGateResult
 

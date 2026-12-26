@@ -57,6 +57,7 @@ from .models import (
     parse_selector,
 )
 from .selector import SYMBOL_SELECT_COLS, resolve_selectors, row_to_symbol_node, strip_dot_slash
+from .slicer import matches_outline_filter_values
 from .store import DB_URI, SQLITE_IN_CHUNK_SIZE, AstStore, build_space_filter_clause, decode_detail_json, iter_chunks
 from .sync_engine import (
     _META_CONFIG_HASH_KEY,
@@ -1046,47 +1047,13 @@ def _find_outline_by_fqn(nodes: tuple[OutlineNode, ...], target_fqn: str) -> Opt
     return None
 
 
-_OUTLINE_METHOD_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
-_OUTLINE_FIELD_KINDS: frozenset[str] = frozenset({"field", "property", "constant", "variable", "event", "macro"})
-_OUTLINE_PROPERTY_KINDS: frozenset[str] = frozenset({"property"})
-_OUTLINE_TYPE_KINDS: frozenset[str] = frozenset(
-    {"class", "struct", "interface", "enum", "type_alias", "union", "namespace", "subcircuit"}
-)
-_OUTLINE_CATEGORY_SETS: dict[str, frozenset[str]] = {
-    "methods": _OUTLINE_METHOD_KINDS,
-    "fields": _OUTLINE_FIELD_KINDS,
-    "properties": _OUTLINE_PROPERTY_KINDS,
-    "types": _OUTLINE_TYPE_KINDS,
-}
-
-
-def _matches_outline_node_filters(node: OutlineNode, req: OutlineInput) -> bool:
-    if req.visibility is not None:
-        if req.visibility == "non-private":
-            if node.visibility == "private":
-                return False
-        elif node.visibility != req.visibility:
-            return False
-    if req.binding is not None:
-        is_static = "static" in node.modifiers
-        if req.binding == "static" and not is_static:
-            return False
-        if req.binding == "non-static" and is_static:
-            return False
-    if req.kind is not None:
-        cats = tuple(p.strip() for p in req.kind.split(",") if p.strip())
-        if not any(node.kind in _OUTLINE_CATEGORY_SETS.get(c, frozenset()) for c in cats):
-            return False
-    return True
-
-
 def _filter_outline_nodes(nodes: tuple[OutlineNode, ...], req: OutlineInput) -> tuple[OutlineNode, ...]:
     if req.visibility is None and req.binding is None and req.kind is None:
         return nodes
     out: list[OutlineNode] = []
     for n in nodes:
         kids = _filter_outline_nodes(n.children, req)
-        if _matches_outline_node_filters(n, req) or kids:
+        if matches_outline_filter_values(n.kind, n.visibility, n.modifiers, req) or kids:
             out.append(replace(n, children=kids))
     return tuple(out)
 

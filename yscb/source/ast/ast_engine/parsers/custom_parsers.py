@@ -435,6 +435,22 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
                 return f"{norm_path}::{fqn}"
             return file_scope
 
+        def _close_subckt(end_line: int) -> None:
+            name, start_l, sig, s_doc, children = subckt_stack.pop()
+            scope = _cur_scope()
+            fqn = ".".join((*scope, name)) if scope else name
+            full_sp = _span_for_lines(raw_bytes, offsets, start_l, end_line)
+            sid = _unique_id(seen, f"{norm_path}::{fqn}")
+            _append_node(
+                SymbolNode(
+                    id=sid, name=name, scope_path=scope, fqn=fqn, kind="subcircuit", language=item.language,
+                    span=full_sp, doc_summary=s_doc, semantic_hash=compute_text_semantic_hash(sig),
+                    detail=TypeDetail(signature=sig),
+                    parts={"outer": full_sp, "signature": _span_for_lines(raw_bytes, offsets, start_l, start_l)} if item.include_parts else {},
+                    children=tuple(children),
+                )
+            )
+
         for s_ln, e_ln, text, doc in logical:
             toks = text.split()
             if not toks:
@@ -445,20 +461,7 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
                 subckt_stack.append((toks[1], s_ln, text[:240], doc, []))
             elif head == ".ends":
                 if subckt_stack:
-                    name, start_l, sig, s_doc, children = subckt_stack.pop()
-                    scope = _cur_scope()
-                    fqn = ".".join((*scope, name)) if scope else name
-                    full_sp = _span_for_lines(raw_bytes, offsets, start_l, e_ln)
-                    sid = _unique_id(seen, f"{norm_path}::{fqn}")
-                    _append_node(
-                        SymbolNode(
-                            id=sid, name=name, scope_path=scope, fqn=fqn, kind="subcircuit", language=item.language,
-                            span=full_sp, doc_summary=s_doc, semantic_hash=compute_text_semantic_hash(sig),
-                            detail=TypeDetail(signature=sig),
-                            parts={"outer": full_sp, "signature": _span_for_lines(raw_bytes, offsets, start_l, start_l)} if item.include_parts else {},
-                            children=tuple(children),
-                        )
-                    )
+                    _close_subckt(e_ln)
             elif head == ".model" and len(toks) >= 2:
                 name = toks[1]
                 scope = _cur_scope()
@@ -497,20 +500,7 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
                     )
 
         while subckt_stack:
-            name, start_l, sig, s_doc, children = subckt_stack.pop()
-            scope = _cur_scope()
-            fqn = ".".join((*scope, name)) if scope else name
-            full_sp = _span_for_lines(raw_bytes, offsets, start_l, total_lines)
-            sid = _unique_id(seen, f"{norm_path}::{fqn}")
-            _append_node(
-                SymbolNode(
-                    id=sid, name=name, scope_path=scope, fqn=fqn, kind="subcircuit", language=item.language,
-                    span=full_sp, doc_summary=s_doc, semantic_hash=compute_text_semantic_hash(sig),
-                    detail=TypeDetail(signature=sig),
-                    parts={"outer": full_sp, "signature": _span_for_lines(raw_bytes, offsets, start_l, start_l)} if item.include_parts else {},
-                    children=tuple(children),
-                )
-            )
+            _close_subckt(total_lines)
 
         root_tup = tuple(roots)
         imp_tup = tuple(imports)

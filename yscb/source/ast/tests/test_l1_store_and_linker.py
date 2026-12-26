@@ -1209,17 +1209,29 @@ class TestTrack8BStoreAndSync(WorkspaceTestFixture):
             q_survive = assert_outcome_ok(self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(files=("py/exp.py",))))
             self.assertGreaterEqual(len(q_survive.nodes), 2)
 
-        # ast_config_hash invalidation triggers rebuild instead of noop
+        # W7-BUG-01: ast_config_hash invalidation with explicit req.spaces MUST still purge removed spaces
         conn = sqlite3.connect(str(db_p))
         try:
+            conn.execute(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES ('orphan/gone.py', 'project/removed_sp', 'python', 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)"
+            )
+            conn.execute("INSERT INTO file_spaces (file_path, space_key) VALUES ('orphan/gone.py', 'project/removed_sp')")
             conn.execute("UPDATE ast_meta SET value = 'stale_cfg_hash_00' WHERE key = 'ast_config_hash'")
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             conn.close()
         with self.client() as cli:
-            s_inv = assert_outcome_ok(self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput()))
+            s_inv = assert_outcome_ok(
+                self, cli.call(ast_sdk.AST_SYNC_REF, ast_sdk.SyncInput(spaces=("project/source",)))
+            )
             self.assertEqual(s_inv.relink_mode, "rebuild")
+            q_orphan = assert_outcome_ok(
+                self, cli.call(ast_sdk.AST_QUERY_NODES_REF, ast_sdk.QueryNodesInput(files=("orphan/gone.py",)))
+            )
+            self.assertEqual(q_orphan.nodes, ())
 
     def test_sync_skip_scan_and_cooperative_cancel(self) -> None:
         from types import SimpleNamespace

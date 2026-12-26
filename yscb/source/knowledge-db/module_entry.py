@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 import json
 import re
 from types import MappingProxyType
@@ -514,6 +515,7 @@ class KnowledgeDbModule(Module):
                         pre_merkles=sync_res.space_merkles,
                     ),
                 )
+                report = replace(report, watermark_stamped=True)
             else:
                 repo.stamp_docs_check_gen(0)
         return report

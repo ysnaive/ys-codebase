@@ -52,25 +52,35 @@ def _node_signature(node: SymbolNode) -> str:
     return node.name
 
 
-def _matches_outline_filters(node: SymbolNode, req: OutlineInput) -> bool:
-    vis, mods = _node_visibility_and_mods(node)
+def matches_outline_filter_values(
+    kind: str,
+    visibility: str,
+    modifiers: tuple[str, ...],
+    req: OutlineInput,
+) -> bool:
+    """Evaluate OutlineInput visibility/binding/kind filters against raw symbol metadata."""
     if req.visibility is not None:
         if req.visibility == "non-private":
-            if vis == "private":
+            if visibility == "private":
                 return False
-        elif vis != req.visibility:
+        elif visibility != req.visibility:
             return False
     if req.binding is not None:
-        is_static = "static" in mods
+        is_static = "static" in modifiers
         if req.binding == "static" and not is_static:
             return False
         if req.binding == "non-static" and is_static:
             return False
     if req.kind is not None:
         cats = tuple(p.strip() for p in req.kind.split(",") if p.strip())
-        if not any(node.kind in _CATEGORY_KIND_SETS.get(c, frozenset()) for c in cats):
+        if not any(kind in _CATEGORY_KIND_SETS.get(c, frozenset()) for c in cats):
             return False
     return True
+
+
+def _matches_outline_filters(node: SymbolNode, req: OutlineInput) -> bool:
+    vis, mods = _node_visibility_and_mods(node)
+    return matches_outline_filter_values(node.kind, vis, mods, req)
 
 
 def _build_outline_nodes(

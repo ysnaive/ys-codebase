@@ -32,7 +32,7 @@ from ...sdk import (
     DocValidationIssue,
 )
 from ..store.models import ManagedDocRow
-from ..store.repository import KdbRepository
+from ..store.repository import KdbRepository, parse_json_str_tuple
 from ..store.schema import WM_ACKED_AST_GEN
 from .gfm import extract_markdown_heading_slugs
 
@@ -120,8 +120,8 @@ class _ParsedDocMeta:
 
 
 def _parse_doc_meta(doc: ManagedDocRow) -> _ParsedDocMeta:
-    source_paths = _parse_json_str_list(doc.source_paths_json)
-    related_docs = _parse_json_str_list(doc.related_docs_json)
+    source_paths = parse_json_str_tuple(doc.source_paths_json)
+    related_docs = parse_json_str_tuple(doc.related_docs_json)
     doc_refs = _parse_doc_refs(doc.doc_refs_json)
     norm_sps: list[tuple[str, str, str, str, bool]] = []
     for raw_sp in source_paths:
@@ -183,18 +183,6 @@ def _build_indexed_dir_prefixes(indexed_files: frozenset[str]) -> frozenset[str]
             prefixes.add(fp[:idx])
             idx = fp.find("/", idx + 1)
     return frozenset(prefixes)
-
-
-def _parse_json_str_list(raw: str) -> tuple[str, ...]:
-    if not raw or raw == "[]":
-        return ()
-    try:
-        val = json.loads(raw)
-    except json.JSONDecodeError:
-        return ()
-    if not isinstance(val, list):
-        return ()
-    return tuple(str(x) for x in val if isinstance(x, str))
 
 
 def _parse_doc_refs(raw: str) -> tuple[dict[str, object], ...]:
@@ -640,7 +628,7 @@ def _validate_single_doc(
 ) -> list[DocValidationIssue]:
     issues: list[DocValidationIssue] = []
 
-    for msg in _parse_json_str_list(doc.header_issues_json):
+    for msg in parse_json_str_tuple(doc.header_issues_json):
         issues.append(
             DocValidationIssue(
                 file_path=doc.file_path,

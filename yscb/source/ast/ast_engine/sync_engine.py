@@ -138,6 +138,22 @@ def collect_status_stats(
         cached_stats = store.load_status_stats_cache(reader, ast_gen) if ast_gen > 0 else None
         f_by_sp: dict[str, int] = {}
         s_by_sp: dict[str, int] = {}
+
+        def _populate_space_counts(sp_id: str) -> None:
+            cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
+            fr = reader.query_one(
+                f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
+                sp_params,
+            )
+            sr = reader.query_one(
+                "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
+                "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
+                f"WHERE {cond}",
+                sp_params,
+            )
+            f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
+            s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
+
         if cached_stats is not None:
             total_files, total_symbols, total_edges, cached_by_space = cached_stats
             for sp_id in target_spaces:
@@ -153,19 +169,7 @@ def collect_status_stats(
                 else:
                     f_by_sp[sp_id], s_by_sp[sp_id] = cached_by_space.get(sp_id, (0, 0))
                     continue
-                cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
-                fr = reader.query_one(
-                    f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
-                    sp_params,
-                )
-                sr = reader.query_one(
-                    "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
-                    "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
-                    f"WHERE {cond}",
-                    sp_params,
-                )
-                f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
-                s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
+                _populate_space_counts(sp_id)
         else:
             f_row = reader.query_one("SELECT COUNT(*) FROM files")
             s_row = reader.query_one("SELECT COUNT(*) FROM symbols WHERE kind != 'file'")
@@ -174,19 +178,7 @@ def collect_status_stats(
             total_symbols = int(s_row[0]) if s_row is not None else 0
             total_edges = int(e_row[0]) if e_row is not None else 0
             for sp_id in target_spaces:
-                cond, sp_params = build_space_key_match((sp_id,), "fs.space_key")
-                fr = reader.query_one(
-                    f"SELECT COUNT(DISTINCT fs.file_path) FROM file_spaces fs WHERE {cond}",
-                    sp_params,
-                )
-                sr = reader.query_one(
-                    "SELECT COUNT(DISTINCT s.symbol_id) FROM file_spaces fs "
-                    "JOIN symbols s ON s.file_path = fs.file_path AND s.kind != 'file' "
-                    f"WHERE {cond}",
-                    sp_params,
-                )
-                f_by_sp[sp_id] = int(fr[0]) if fr is not None else 0
-                s_by_sp[sp_id] = int(sr[0]) if sr is not None else 0
+                _populate_space_counts(sp_id)
 
     cur_cfg_hash = compute_ast_config_hash(registry, registry.spaces or target_spaces)
     cfg_matches = stored_cfg_hash is None or stored_cfg_hash == cur_cfg_hash
@@ -438,7 +430,7 @@ def sync_index(
     is_cold_db = cur_gen == 0 or not cur_wms
     config_changed = prev_cfg_hash is not None and prev_cfg_hash != cur_cfg_hash
     full_rebuild = req.rebuild or is_cold_db or config_changed
-    if config_changed and not req.spaces:
+    if config_changed:
         target_spaces = configured_spaces
 
     # Ensure SpaceScanner has fresh state for foreground sync; skip in event-driven bg_sync to prevent causal cycles.
@@ -577,7 +569,7 @@ def sync_index(
     actually_deleted: set[str] = set()
 
     # For full-DB rebuilds, run the CPU-bound 4-pass linker BEFORE acquiring the exclusive SQLite WriteTx.
-    prelinked_full_rebuild = full_rebuild and (db_has_zero_files or not req.spaces)
+    prelinked_full_rebuild = full_rebuild and (db_has_zero_files or config_changed or not req.spaces)
     precomputed_records: dict[str, LinkFileRecord] = {}
     precomputed_meta: dict[str, tuple[tuple[str, ...], FileSymbolGraph, bool, str]] = {}
     precomputed_outcome: Optional[LinkOutcome] = None
@@ -711,7 +703,7 @@ def sync_index(
                 )
             else:
                 if full_rebuild:
-                    if req.spaces:
+                    if req.spaces and not config_changed:
                         actually_deleted.update(store.clean_space(tx, target_spaces))
                         all_records, prev_fps = store.load_link_projections(tx)
                     else:

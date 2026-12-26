@@ -41,7 +41,7 @@ def _matches_prefixes(file_path: str, prefixes: tuple[str, ...]) -> bool:
     return any(file_path == pref or file_path.startswith(f"{pref}/") for pref in prefixes)
 
 
-def _parse_json_tuple(raw: str) -> tuple[str, ...]:
+def parse_json_str_tuple(raw: str) -> tuple[str, ...]:
     if not raw or raw == "[]":
         return ()
     try:
@@ -185,15 +185,15 @@ class KdbRepository:
                     st_val = str(mr[2])
                     if status and st_val != status:
                         continue
-                    h_issues = _parse_json_tuple(str(mr[6]))
+                    h_issues = parse_json_str_tuple(str(mr[6]))
                     managed_out.append(
                         ManagedDocRecord(
                             file_path=fp,
                             spaces=sps,
                             doc_type=str(mr[1]),
                             status=st_val,
-                            source_paths=_parse_json_tuple(str(mr[3])),
-                            related_docs=_parse_json_tuple(str(mr[4])),
+                            source_paths=parse_json_str_tuple(str(mr[3])),
+                            related_docs=parse_json_str_tuple(str(mr[4])),
                             last_updated=str(mr[5]),
                             has_header_error=bool(h_issues),
                         )
