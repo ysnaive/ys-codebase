@@ -39,6 +39,7 @@ from .models import (
     ChangeListOutput,
     ChangeRecord,
     CheckConfig,
+    CheckFinding,
     DevConfig,
     IndexPatchInput,
     IndexPatchOutput,
@@ -649,6 +650,8 @@ def _evaluate_single_release_check(
     check_config: CheckConfig,
     with_tests: bool,
     all_scopes: bool,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
 ) -> tuple[ModuleReleaseCheckReport, Optional[SemVer4], str, str, str, tuple[ChangeRecord, ...]]:
     """執行單一模組發布預檢（Gate 1 靜態合規、Gate 2 變更集、Gate 3 版號單調性、選配測試）。"""
     errors: list[str] = []
@@ -672,6 +675,8 @@ def _evaluate_single_release_check(
         strict=False,
         sibling_modules=sibling_modules,
         check_config=check_config,
+        py_audit_cache=py_audit_cache,
+        py_stat_memo=py_stat_memo,
     )
     if not chk.ok:
         first_msg = chk.issues[0].message if chk.issues else "static check failed"
@@ -759,7 +764,13 @@ def _resolve_release_targets(
     return ((mid.value,), sibling_set)
 
 
-def check_releases(ctx: TaskContext, req: ReleaseCheckInput) -> ReleaseCheckOutput:
+def check_releases(
+    ctx: TaskContext,
+    req: ReleaseCheckInput,
+    *,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+) -> ReleaseCheckOutput:
     """執行單一或全量待發布模組之發布就緒預檢。"""
     dev_cfg = ctx.load_config(DevConfig)
     _ = validate_check_config(dev_cfg.check)
@@ -783,6 +794,8 @@ def check_releases(ctx: TaskContext, req: ReleaseCheckInput) -> ReleaseCheckOutp
             check_config=dev_cfg.check,
             with_tests=req.with_tests,
             all_scopes=req.all_scopes,
+            py_audit_cache=py_audit_cache,
+            py_stat_memo=py_stat_memo,
         )
         reports.append(rep)
     ctx.report_progress(
@@ -908,6 +921,8 @@ def _release_single_module(
     all_scopes: bool,
     mod_idx: int = 0,
     total_mods: int = 1,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
 ) -> ReleasedModuleRecord:
     """單一模組純淨發布交易：預檢 -> 穿隧升版 -> 編譯打包 -> 寫 index.json -> 清 .changes -> 發射事件；失敗原子回滾。"""
     ctx.report_progress(
@@ -925,6 +940,8 @@ def _release_single_module(
         check_config=dev_cfg.check,
         with_tests=with_tests,
         all_scopes=all_scopes,
+        py_audit_cache=py_audit_cache,
+        py_stat_memo=py_stat_memo,
     )
     if not rep.ok or target_ver is None:
         return ReleasedModuleRecord(module_id=mod_id, ok=False, error="; ".join(rep.errors))
@@ -1059,7 +1076,13 @@ def _declared_dep_ids(ctx: TaskContext, mod_id: str) -> tuple[str, ...]:
     return tuple(sorted(k for k in raw_deps.keys() if isinstance(k, str) and k != mod_id))
 
 
-def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleOutput:
+def release_modules(
+    ctx: TaskContext,
+    req: ReleaseModuleInput,
+    *,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+) -> ReleaseModuleOutput:
     """依依賴 DAG 順序發布單一或全量待發布模組至 module.release://，選配同步 yscb.py。"""
     dev_cfg = ctx.load_config(DevConfig)
     _ = validate_check_config(dev_cfg.check)
@@ -1104,6 +1127,8 @@ def release_modules(ctx: TaskContext, req: ReleaseModuleInput) -> ReleaseModuleO
                 all_scopes=req.all_scopes,
                 mod_idx=mod_idx,
                 total_mods=total_mods,
+                py_audit_cache=py_audit_cache,
+                py_stat_memo=py_stat_memo,
             )
         except YscbError as exc:
             rec = ReleasedModuleRecord(module_id=mod_id, ok=False, error=exc.detail.message)

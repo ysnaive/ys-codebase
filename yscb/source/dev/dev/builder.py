@@ -25,6 +25,7 @@ from .models import (
     BuildModuleOutput,
     BuiltModuleRecord,
     CheckConfig,
+    CheckFinding,
     CompileContractsReply,
     CompileContractsRequest,
     DevConfig,
@@ -76,6 +77,8 @@ def package_module_zip_bytes(
     sibling_modules: frozenset[str],
     check_config: Optional[CheckConfig],
     report_sub_stages: bool = False,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
 ) -> tuple[bytes, CompileContractsReply, str, tuple[str, ...], int]:
     """編譯模組三契約並於記憶體組裝確定性 Zip（for_release=True 時排除 tests/ 並強制 ≤ 20 MiB）。"""
     src_root = f"module.source://{mod_id}"
@@ -97,6 +100,8 @@ def package_module_zip_bytes(
                 strict=False,
                 sibling_modules=sibling_modules,
                 check_config=check_config,
+                py_audit_cache=py_audit_cache,
+                py_stat_memo=py_stat_memo,
             )
         if not report.ok:
             first_msg = report.issues[0].message if report.issues else "static compliance check failed"
@@ -176,6 +181,8 @@ def _build_single_module(
     sibling_modules: frozenset[str],
     check_config: Optional[CheckConfig],
     report_sub_stages: bool = False,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
 ) -> BuiltModuleRecord:
     """建置單一源碼模組為 module.build://<mod>/<ver>.build.zip（預檢或編譯失敗時不清除既有產物）。"""
     zip_bytes, compiled, digest, emitted_contracts, file_count = package_module_zip_bytes(
@@ -186,6 +193,8 @@ def _build_single_module(
         sibling_modules=sibling_modules,
         check_config=check_config,
         report_sub_stages=report_sub_stages,
+        py_audit_cache=py_audit_cache,
+        py_stat_memo=py_stat_memo,
     )
 
     build_dir_uri = f"module.build://{mod_id}"
@@ -210,7 +219,13 @@ def _build_single_module(
     )
 
 
-def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
+def build_modules(
+    ctx: TaskContext,
+    req: BuildModuleInput,
+    *,
+    py_audit_cache: Optional[dict[tuple[object, ...], tuple[CheckFinding, ...]]] = None,
+    py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
+) -> BuildModuleOutput:
     """入 TaskContext 與 BuildModuleInput -> 單一或全量建置源碼模組 -> 回 BuildModuleOutput。"""
     clean_name = req.name.strip() if isinstance(req.name, str) else ""
     if bool(clean_name) == bool(req.all):
@@ -249,6 +264,8 @@ def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
                         sibling_modules=sibling_set,
                         check_config=check_cfg,
                         report_sub_stages=(total_mods == 1),
+                        py_audit_cache=py_audit_cache,
+                        py_stat_memo=py_stat_memo,
                     )
                 )
             except YscbError as exc:
@@ -274,6 +291,8 @@ def build_modules(ctx: TaskContext, req: BuildModuleInput) -> BuildModuleOutput:
         sibling_modules=sibling_set,
         check_config=check_cfg,
         report_sub_stages=True,
+        py_audit_cache=py_audit_cache,
+        py_stat_memo=py_stat_memo,
     )
     ctx.report_progress(ProgressEvent(phase="build", completed=1, total=1, message=f"built {mid.value}"))
     return BuildModuleOutput(results=(rec,))

@@ -20,6 +20,7 @@ import warnings
 from .models import CheckFinding
 
 _TYPE_IGNORE_RE: Final[re.Pattern[str]] = re.compile(r"#\s*type\s*:\s*ignore\b")
+_FSTRING_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?<![\w])(?:r?f|fr)['\"]")
 _FORBIDDEN_DYNAMIC_CALLS: Final[frozenset[str]] = frozenset(
     {"eval", "exec", "__import__", "getattr", "setattr", "hasattr", "delattr", "vars", "dir"}
 )
@@ -68,6 +69,50 @@ class SourceAuditContext:
     declared_pip_pkgs: frozenset[str] = frozenset()
 
 
+def may_contain_fstring_backslash(raw_text: str) -> bool:
+    """快速字面預篩：檔案是否可能含帶反斜線之 f-string（零假陰性）。"""
+    return "\\" in raw_text and "{" in raw_text and _FSTRING_PREFIX_RE.search(raw_text) is not None
+
+
+def _collect_syntax_warnings(caught: Sequence[warnings.WarningMessage], findings: list[CheckFinding]) -> None:
+    seen_warns: set[tuple[int, str]] = set()
+    for rec in caught:
+        if issubclass(rec.category, SyntaxWarning):
+            msg_str = str(rec.message)
+            key = (rec.lineno, msg_str)
+            if key not in seen_warns:
+                seen_warns.add(key)
+                findings.append(
+                    CheckFinding(
+                        rule_id="SYNTAX_ERROR",
+                        category="QUALITY",
+                        message=f"SyntaxWarning: {msg_str}",
+                        line=rec.lineno,
+                    )
+                )
+
+
+def check_file_syntax_only(raw_text: str, rel_posix: str) -> list[CheckFinding]:
+    """僅以純記憶體 compile 檢查語法錯誤與 SyntaxWarning（供無須 AST 之測試檔略過 ast.parse）。"""
+    findings: list[CheckFinding] = []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", SyntaxWarning)
+        try:
+            compile(raw_text, rel_posix, "exec")
+        except SyntaxError as exc:
+            findings.append(
+                CheckFinding(
+                    rule_id="SYNTAX_ERROR",
+                    category="QUALITY",
+                    message=f"SyntaxError: {exc.msg}",
+                    line=exc.lineno or 0,
+                )
+            )
+            return findings
+    _collect_syntax_warnings(caught, findings)
+    return findings
+
+
 def check_file_syntax(raw_text: str, rel_posix: str) -> tuple[Optional[ast.Module], list[CheckFinding]]:
     """執行 ast.parse 與純記憶體 compile 檢查，攔截語法錯誤與 SyntaxWarning。"""
     findings: list[CheckFinding] = []
@@ -86,21 +131,7 @@ def check_file_syntax(raw_text: str, rel_posix: str) -> tuple[Optional[ast.Modul
                 )
             )
             return (None, findings)
-    seen_warns: set[tuple[int, str]] = set()
-    for rec in caught:
-        if issubclass(rec.category, SyntaxWarning):
-            msg_str = str(rec.message)
-            key = (rec.lineno, msg_str)
-            if key not in seen_warns:
-                seen_warns.add(key)
-                findings.append(
-                    CheckFinding(
-                        rule_id="SYNTAX_ERROR",
-                        category="QUALITY",
-                        message=f"SyntaxWarning: {msg_str}",
-                        line=rec.lineno,
-                    )
-                )
+    _collect_syntax_warnings(caught, findings)
     return (tree, findings)
 
 
@@ -186,24 +217,44 @@ def _check_symtable(
         comp_loads_cache[lineno] = loads
         return loads
 
-    def _walk(table: symtable.SymbolTable, enclosing: set[str]) -> None:
+    def _walk(table: symtable.SymbolTable, enclosing_chain: tuple[set[str], ...]) -> None:
         syms = table.get_symbols()
-        defined = {
-            sym.get_name()
-            for sym in syms
-            if sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
-        }
-        visible = enclosing | defined
-        child_enc = enclosing if table.get_type() == "class" else visible
-        is_fn = table.get_type() == "function"
-        fn_check_unused = is_fn and table.get_name() not in _COMP_SCOPE_NAMES
+        defined: set[str] = set()
+        table_type = table.get_type()
+        fn_check_unused = table_type == "function" and table.get_name() not in _COMP_SCOPE_NAMES
         desc_used: Optional[set[str]] = None
         for sym in syms:
             name = sym.get_name()
-            if sym.is_referenced() and not (
-                sym.is_assigned() or sym.is_imported() or sym.is_parameter() or sym.is_namespace()
-            ):
-                if name not in visible and name not in _BUILTIN_SYMBOL_NAMES:
+            is_assigned = sym.is_assigned()
+            is_imported = sym.is_imported()
+            is_param = sym.is_parameter()
+            is_ns = sym.is_namespace()
+            if is_assigned or is_imported or is_param or is_ns:
+                defined.add(name)
+                if (
+                    fn_check_unused
+                    and is_assigned
+                    and not (is_param or is_imported or is_ns)
+                    and sym.is_local()
+                    and not sym.is_referenced()
+                    and not name.startswith("_")
+                    and not name.startswith(".")
+                ):
+                    if desc_used is None:
+                        desc_used = _collect_descendant_free_names(table) | _get_comp_loads_for_line(
+                            table.get_lineno()
+                        )
+                    if name not in desc_used:
+                        findings.append(
+                            CheckFinding(
+                                rule_id="SYMTABLE_UNUSED_LOCAL",
+                                category="QUALITY",
+                                message=f"Unused local variable '{name}' in '{table.get_name()}'.",
+                                line=table.get_lineno(),
+                            )
+                        )
+            elif sym.is_referenced():
+                if name not in _BUILTIN_SYMBOL_NAMES and not any(name in sc for sc in enclosing_chain):
                     findings.append(
                         CheckFinding(
                             rule_id="SYMTABLE_UNDEFINED",
@@ -212,29 +263,15 @@ def _check_symtable(
                             line=table.get_lineno(),
                         )
                     )
-            if (
-                fn_check_unused
-                and sym.is_local()
-                and sym.is_assigned()
-                and not (sym.is_parameter() or sym.is_imported() or sym.is_namespace() or sym.is_referenced())
-                and not name.startswith("_")
-                and not name.startswith(".")
-            ):
-                if desc_used is None:
-                    desc_used = _collect_descendant_free_names(table) | _get_comp_loads_for_line(table.get_lineno())
-                if name not in desc_used:
-                    findings.append(
-                        CheckFinding(
-                            rule_id="SYMTABLE_UNUSED_LOCAL",
-                            category="QUALITY",
-                            message=f"Unused local variable '{name}' in '{table.get_name()}'.",
-                            line=table.get_lineno(),
-                        )
-                    )
+        child_enc = (
+            enclosing_chain
+            if table_type == "class"
+            else ((*enclosing_chain, defined) if defined else enclosing_chain)
+        )
         for child in table.get_children():
             _walk(child, child_enc)
 
-    _walk(root_table, set())
+    _walk(root_table, ())
 
 
 def _extract_names_from_type_expr(expr: Optional[ast.AST], used: set[str]) -> None:
@@ -1205,13 +1242,15 @@ def check_py311_fstring_compat(
     all_nodes: Optional[Sequence[ast.AST]] = None,
 ) -> list[CheckFinding]:
     """純 AST 檢核 f-string 運算式內是否含反斜線（PEP 701 於 Python 3.11 會觸發 SyntaxError）。"""
-    if "\\" not in raw_text:
+    if not may_contain_fstring_backslash(raw_text):
         return []
-    raw_lines = raw_text.encode("utf-8").splitlines(keepends=True)
-    nodes_iter = all_nodes if all_nodes is not None else tuple(ast.walk(tree))
+    raw_lines: Optional[list[bytes]] = None
+    nodes_iter = all_nodes if all_nodes is not None else _collect_audit_nodes_fast(tree)
     findings: list[CheckFinding] = []
     for node in nodes_iter:
         if type(node) is ast.FormattedValue:
+            if raw_lines is None:
+                raw_lines = raw_text.encode("utf-8").splitlines(keepends=True)
             seg = _extract_expr_byte_slice(raw_lines, node.value)
             if "\\" in seg:
                 findings.append(

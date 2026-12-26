@@ -82,7 +82,12 @@ class CheckGroup(TaskGroup["DevModule"]):
         """執行單一或全量源碼模組之通用靜態與契約合規檢查。"""
         from .dev.checker import check_modules
 
-        return check_modules(ctx, req, py_audit_cache=self.module._py_audit_cache)
+        return check_modules(
+            ctx,
+            req,
+            py_audit_cache=self.module._py_audit_cache,
+            py_stat_memo=self.module._py_stat_memo,
+        )
 
 
 class BuildGroup(TaskGroup["DevModule"]):
@@ -103,7 +108,12 @@ class BuildGroup(TaskGroup["DevModule"]):
         """預檢並編譯模組契約，輸出確定性 .build.zip 封包。"""
         from .dev.builder import build_modules
 
-        return build_modules(ctx, req)
+        return build_modules(
+            ctx,
+            req,
+            py_audit_cache=self.module._py_audit_cache,
+            py_stat_memo=self.module._py_stat_memo,
+        )
 
 
 class TestGroup(TaskGroup["DevModule"]):
@@ -246,7 +256,12 @@ class ReleaseGroup(TaskGroup["DevModule"]):
         """執行發布預檢。"""
         from .dev.releaser import check_releases
 
-        return check_releases(ctx, req)
+        return check_releases(
+            ctx,
+            req,
+            py_audit_cache=self.module._py_audit_cache,
+            py_stat_memo=self.module._py_stat_memo,
+        )
 
     @task(
         cli=("release",),
@@ -264,7 +279,12 @@ class ReleaseGroup(TaskGroup["DevModule"]):
         """執行純淨模組發布。"""
         from .dev.releaser import release_modules
 
-        return release_modules(ctx, req)
+        return release_modules(
+            ctx,
+            req,
+            py_audit_cache=self.module._py_audit_cache,
+            py_stat_memo=self.module._py_stat_memo,
+        )
 
     @task(
         cli=("index-patch",),
@@ -299,3 +319,4 @@ class DevModule(Module):
     def __init__(self) -> None:
         super().__init__()
         self._py_audit_cache: dict[tuple[object, ...], tuple[CheckFinding, ...]] = {}
+        self._py_stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
