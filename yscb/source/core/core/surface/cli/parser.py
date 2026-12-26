@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import difflib
 from enum import Enum
 import json
 import math
@@ -613,11 +612,61 @@ def _raise_ambiguous_command_error(node: CliCommandNode) -> NoReturn:
     )
 
 
+def _gestalt_match_count(a: str, b: str) -> int:
+    """純記憶體計算 Ratcliff/Obershelp 最長公共子串總字元數（與 difflib.SequenceMatcher 等價）。"""
+    if not a or not b:
+        return 0
+    best_len = 0
+    best_i = 0
+    best_j = 0
+    la = len(a)
+    lb = len(b)
+    prev = [0] * (lb + 1)
+    for i in range(la):
+        ai = a[i]
+        curr = [0] * (lb + 1)
+        for j in range(lb):
+            if ai == b[j]:
+                v = prev[j] + 1
+                curr[j + 1] = v
+                if v > best_len:
+                    best_len = v
+                    best_i = i - v + 1
+                    best_j = j - v + 1
+        prev = curr
+    if best_len == 0:
+        return 0
+    return (
+        best_len
+        + _gestalt_match_count(a[:best_i], b[:best_j])
+        + _gestalt_match_count(a[best_i + best_len :], b[best_j + best_len :])
+    )
+
+
+def _best_close_match(word: str, candidates: Sequence[str], *, cutoff: float) -> Optional[str]:
+    """入未知詞與已排序候選清單 -> 回傳最高 Gestalt 相似度且達門檻之單一建議（無 difflib 預載）。"""
+    best_cand: Optional[str] = None
+    best_ratio = cutoff
+    lw = len(word)
+    for cand in candidates:
+        tot = lw + len(cand)
+        if tot == 0:
+            ratio = 1.0
+        else:
+            max_possible = 2.0 * min(lw, len(cand)) / tot
+            if max_possible < best_ratio:
+                continue
+            ratio = (2.0 * _gestalt_match_count(word, cand)) / tot
+        if ratio >= best_ratio and (best_cand is None or ratio > best_ratio):
+            best_ratio = ratio
+            best_cand = cand
+    return best_cand
+
+
 def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn:
     """入未知命令Token與當前節點 -> 查找編輯距離最相近子命令或別名並拋出CODEC_VALIDATION_FAILED -> 必定拋YscbError。"""
     candidates = sorted(set(node.children.keys()) | set(node.alias_to_child.keys()))
-    matches = difflib.get_close_matches(unknown, candidates, n=1, cutoff=0.55)
-    suggestion = matches[0] if matches else None
+    suggestion = _best_close_match(unknown, candidates, cutoff=0.55)
     ctx_path = " ".join(("yscb", *node.canonical_path))
     hint = f" Did you mean '{suggestion}'?" if suggestion is not None else ""
     remed = f"Run '{ctx_path} --help' to list available commands."
@@ -640,8 +689,7 @@ def _raise_unknown_option_error(
     for long_k, spec in by_long.items():
         if spec.type_name == "bool":
             candidates.append(f"no-{long_k}")
-    matches = difflib.get_close_matches(opt_name, sorted(set(candidates)), n=1, cutoff=0.6)
-    suggestion = matches[0] if matches else None
+    suggestion = _best_close_match(opt_name, sorted(set(candidates)), cutoff=0.6)
     hint = f" Did you mean '--{suggestion}'?" if suggestion is not None else ""
     remed = (
         f"Did you mean '--{suggestion}'? Run with '--help' to list available options."

@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+import errno
 import hmac
 import json
 import math
@@ -19,7 +20,6 @@ import struct
 import threading
 import time
 from typing import Callable, Mapping, Optional, Protocol, Sequence
-import uuid
 
 from core.filesystem.fs import read_json_dict
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
@@ -46,7 +46,71 @@ from core.foundation.primitives import (
     strict_parse_json_object,
     validate_wire_json_object,
 )
-from core.foundation.proc import is_process_alive
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _RPC_WIN_K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _RPC_WIN_OPEN_PROC = _RPC_WIN_K32.OpenProcess
+    _RPC_WIN_OPEN_PROC.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _RPC_WIN_OPEN_PROC.restype = wintypes.HANDLE
+
+    _RPC_WIN_CLOSE_HANDLE = _RPC_WIN_K32.CloseHandle
+    _RPC_WIN_CLOSE_HANDLE.argtypes = (wintypes.HANDLE,)
+    _RPC_WIN_CLOSE_HANDLE.restype = wintypes.BOOL
+
+    _RPC_WIN_WAIT_SINGLE = _RPC_WIN_K32.WaitForSingleObject
+    _RPC_WIN_WAIT_SINGLE.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _RPC_WIN_WAIT_SINGLE.restype = wintypes.DWORD
+
+    _RPC_WIN_GET_EXIT = _RPC_WIN_K32.GetExitCodeProcess
+    _RPC_WIN_GET_EXIT.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    _RPC_WIN_GET_EXIT.restype = wintypes.BOOL
+
+
+def _is_daemon_pid_alive(pid: int) -> bool:
+    """入PID -> 免載入subprocess輕量探測守護進程存活與Linux殭屍過濾 -> 回bool。"""
+    max_pid = 0xFFFFFFFF if IS_WINDOWS else 0x7FFFFFFF
+    if type(pid) is not int or pid <= 0 or pid > max_pid:
+        return False
+    if IS_WINDOWS:
+        handle = _RPC_WIN_OPEN_PROC(0x00100000 | 0x1000, False, pid)
+        if handle:
+            try:
+                return int(_RPC_WIN_WAIT_SINGLE(handle, 0)) == 0x00000102
+            finally:
+                _RPC_WIN_CLOSE_HANDLE(handle)
+        handle = _RPC_WIN_OPEN_PROC(0x1000, False, pid)
+        if not handle:
+            return int(ctypes.get_last_error()) == 5
+        try:
+            exit_code = wintypes.DWORD(0)
+            if _RPC_WIN_GET_EXIT(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == 259
+            return True
+        finally:
+            _RPC_WIN_CLOSE_HANDLE(handle)
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+    try:
+        fd = os.open(f"/proc/{pid}/stat", os.O_RDONLY)
+        try:
+            raw = os.read(fd, 4096)
+        finally:
+            os.close(fd)
+    except OSError:
+        return True
+    rparen = raw.rfind(b")")
+    if rparen != -1 and len(raw) > rparen + 2 and raw[rparen + 2 : rparen + 3] == b"Z":
+        return False
+    return True
 
 MAX_FRAME_BYTES: int = 64 * 1024 * 1024
 DAEMON_SUBDIR: str = "daemon"
@@ -962,7 +1026,7 @@ class MultiplexedChannel:
             return None
         wait_sec = ms_to_safe_sec(timeout_ms)
         expected_ack = FrameKind.PONG if kind == FrameKind.PING else FrameKind.CONTROL_ACK
-        req_id = uuid.uuid4().hex
+        req_id = os.urandom(16).hex()
         done = threading.Event()
         holder: dict[str, JsonObject] = {}
         with self._cond:
@@ -1769,7 +1833,7 @@ def read_daemon_endpoint_file(cache_dir: HostPath, workspace_root: HostPath) -> 
         )
     except (KeyError, TypeError, ValueError):
         return None
-    if info.workspace_root != workspace_root or not is_process_alive(info.pid):
+    if info.workspace_root != workspace_root or not _is_daemon_pid_alive(info.pid):
         return None
     return info
 
@@ -2245,8 +2309,8 @@ class RpcServerListener:
         """入工作區->建雙鎖->回實例"""
         self._workspace_root = workspace_root
         self._handler = handler
-        self._boot_id = boot_id or uuid.uuid4().hex
-        self._auth_token = auth_token or uuid.uuid4().hex
+        self._boot_id = boot_id or os.urandom(16).hex()
+        self._auth_token = auth_token or os.urandom(16).hex()
         self._max_frame_bytes = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
         self._server_sock: Optional[socket.socket] = None
         self._accept_thread: Optional[threading.Thread] = None

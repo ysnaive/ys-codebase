@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 from typing import Callable, ClassVar, Final, Mapping, Optional, Sequence
-import uuid
 
 from core.execution.rpc import read_daemon_endpoint_file
 from core.execution.runtime import (
@@ -924,7 +923,7 @@ def _record_pre_dispatch_failure(
     try:
         if not router.enabled:
             return
-        trace_id = uuid.uuid4().hex
+        trace_id = os.urandom(16).hex()
         ts_utc, epoch_ms = _now_utc_and_epoch_ms()
         dur_ms = round(max(0.0, (time.perf_counter_ns() - cli_entry_ns) / 1_000_000.0), 4)
         mod_name = task_id_str.split(".", 1)[0] if "." in task_id_str else "core"
@@ -1486,7 +1485,7 @@ def main(
         or _lookup_env_case_insensitive(env_map, "YSCB_PROFILE_MEM").lower() in _TRUTHY_ENV_VALUES
     )
     show_profile_stderr = bool(flags.profile or flags.profile_mem)
-    trace_id = uuid.uuid4().hex
+    trace_id = os.urandom(16).hex()
     flight_cfg = _load_cli_flight_log_config(host_dir, yscb_root, core_doc=sec_policy.core_doc)
     flight_router = _open_cli_flight_router(host_dir, yscb_root, env_map, config=flight_cfg)
     root_profiler = _fnd.ProfilerSession(root_name=task_entry.task_id.value, track_memory=eff_profile_mem)

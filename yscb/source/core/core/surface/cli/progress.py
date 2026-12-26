@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import shutil
+import os
 import threading
 import time
 from typing import Final, Optional, Sequence
@@ -116,7 +116,12 @@ def _resolve_render_width(max_width: Optional[int]) -> int:
     """入選配最大寬度 -> 探測終端欄寬減1並箝位於[40, 160] -> 回int。"""
     if max_width is not None:
         return max(_MIN_WIDTH, min(_MAX_WIDTH, max_width))
-    cols = shutil.get_terminal_size((_DEFAULT_WIDTH, 24)).columns
+    try:
+        cols = os.get_terminal_size().columns
+    except (AttributeError, OSError, ValueError):
+        cols = _DEFAULT_WIDTH
+    if cols <= 0:
+        cols = _DEFAULT_WIDTH
     return max(_MIN_WIDTH, min(_MAX_WIDTH, cols - 1))
 
 

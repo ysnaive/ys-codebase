@@ -23,7 +23,6 @@ import math
 import os
 from pathlib import Path
 import re
-import secrets
 import stat
 import sys
 import threading
@@ -678,7 +677,7 @@ def _atomic_rewrite_lines(target_path: Path, lines: Sequence[str], *, seq_num: i
     parent_dir = target_path.parent
     _ensure_log_parent_dir(parent_dir, create_missing=True)
     _verify_log_target(target_path, verify_parent=False)
-    rand_hex = secrets.token_hex(6)
+    rand_hex = os.urandom(6).hex()
     tmp_name = f".{target_path.name}{_ROT_TMP_INFIX}{os.getpid()}_{seq_num}_{rand_hex}"
     tmp_path = parent_dir / tmp_name
     encoded = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")

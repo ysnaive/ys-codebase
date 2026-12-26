@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import replace
+import os
 import threading
 from typing import Callable, Mapping, Optional, Protocol, TypeVar, overload
-import uuid
 
 from core.execution.rpc import (
     DAEMON_ENDPOINT_FILENAME,
@@ -119,7 +119,7 @@ def invoke_ephemeral_daemon_rpc_for_entry(
         return None
     req_tmo = matched_entry.timeout_ms
     rpc_tmo = None if req_tmo is None else req_tmo + 250
-    eff_tree_id = resolve_active_call_tree_id() or prop.call_tree_id or uuid.uuid4().hex
+    eff_tree_id = resolve_active_call_tree_id() or prop.call_tree_id or os.urandom(16).hex()
     eff_prop = replace(prop, call_tree_id=eff_tree_id, profile_mem=request.profile_mem)
     rpc_scope = (
         request.active_profiler.scope_relative("DaemonRPC")
