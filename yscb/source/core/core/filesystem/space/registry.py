@@ -56,6 +56,8 @@ from core.foundation.primitives import (
     SpacePath,
     compile_posix_glob_matcher,
     is_valid_relative_segment,
+    make_trusted_host_path,
+    make_trusted_space_path,
     require_pure_str,
     strict_parse_json_object,
 )
@@ -2233,28 +2235,49 @@ def _evaluate_space_file_set(
         sid, compiled_by_id, fast_roots, {}, cancel_token=cancel_token
     )
     parent_hp_cache: dict[str, HostPath] = {}
+    valid_segs: set[str] = set()
     out_recs: list[SpcRawFileRecord] = []
     for r in scan_recs:
         raw_abs = r.abs_path
-        parent_str, tail = os.path.split(raw_abs)
-        if (
-            parent_str
-            and tail
-            and tail not in (".", "..")
-            and "\\" not in tail
-            and "/" not in tail
-            and not raw_abs.endswith(("/", "\\"))
-        ):
-            parent_hp = parent_hp_cache.get(parent_str)
-            if parent_hp is None:
-                parent_hp = HostPath(parent_str)
-                parent_hp_cache[parent_str] = parent_hp
-            abs_hp = parent_hp.join(tail)
+        if not IS_WINDOWS and raw_abs.startswith("/") and not raw_abs.endswith("/"):
+            abs_hp = make_trusted_host_path(raw_abs)
         else:
-            abs_hp = HostPath(raw_abs)
+            parent_str, tail = os.path.split(raw_abs)
+            if (
+                parent_str
+                and tail
+                and tail not in (".", "..")
+                and "\\" not in tail
+                and "/" not in tail
+                and not raw_abs.endswith(("/", "\\"))
+            ):
+                parent_hp = parent_hp_cache.get(parent_str)
+                if parent_hp is None:
+                    parent_hp = HostPath(parent_str)
+                    parent_hp_cache[parent_str] = parent_hp
+                abs_hp = parent_hp.join(tail)
+            else:
+                abs_hp = HostPath(raw_abs)
+        raw_rel = r.rel_path
+        if raw_rel and not raw_rel.startswith(("/", "\\")) and not raw_rel.endswith(("/", "\\")):
+            norm_rel = raw_rel.replace("\\", "/") if "\\" in raw_rel else raw_rel
+            segs = norm_rel.split("/")
+            segs_ok = bool(segs)
+            for seg in segs:
+                if not seg:
+                    segs_ok = False
+                    break
+                if seg not in valid_segs:
+                    if not is_valid_relative_segment(seg):
+                        segs_ok = False
+                        break
+                    valid_segs.add(seg)
+            rel_sp = make_trusted_space_path(norm_rel) if segs_ok else SpacePath.parse(raw_rel)
+        else:
+            rel_sp = SpacePath.parse(raw_rel)
         out_recs.append(
             SpcRawFileRecord(
-                rel_path=SpacePath.parse(r.rel_path),
+                rel_path=rel_sp,
                 abs_path=abs_hp,
                 size_bytes=r.size_bytes,
                 mtime_ns=r.mtime_ns,

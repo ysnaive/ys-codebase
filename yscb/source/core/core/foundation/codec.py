@@ -238,6 +238,7 @@ _FP_OPT_DC: Final[int] = 9
 _FP_UNION_DC: Final[int] = 10
 _FP_OPT_UNION_DC: Final[int] = 11
 _FP_TUPLE_DC: Final[int] = 12
+_FP_STR_VO: Final[int] = 13
 
 
 class _CodecMetadataCache:
@@ -853,6 +854,8 @@ def resolve_dataclass_init_hints(dc_cls: type[object]) -> dict[str, object]:
 
 def _is_dc_cyclic(dc_cls: type[object], hints: Mapping[str, object], localns: Optional[Mapping[str, object]]) -> bool:
     """輸入前提：`dc_cls` 為根 `@dataclass`，`hints` 為其欄位型別表，`localns` 為選填命名空間。核心轉換：以深度優先搜尋走訪所有巢狀 `@dataclass` 欄位型別，偵測是否存在回到 `dc_cls` 本身之循環參照或未決區域註記。回傳保證與拋錯條件：具循環或不可快取時回傳 `True`，否則回傳 `False`。"""
+    cache = _CodecMetadataCache.instance() if localns is None else None
+    act_meta = cache.active.dc_meta if cache is not None else None
     seen, stack = set(), list(hints.values())
     while stack:
         raw_cur = stack.pop()
@@ -872,10 +875,19 @@ def _is_dc_cyclic(dc_cls: type[object], hints: Mapping[str, object], localns: Op
             return True
         if sub not in seen:
             seen.add(sub)
-            try:
-                sub_hints = _resolve_single_class_hints(sub, {f.name for f in dataclasses.fields(sub) if f.init}, localns)
-            except _UnresolvedLocalHintError:
-                return True
+            cached_sub: Optional[DcMeta] = None
+            if act_meta is not None:
+                cached_sub = act_meta.get(sub)
+            if cached_sub is None and cache is not None and ".<locals>." not in sub.__qualname__:
+                with cache.lock:
+                    cached_sub = cache.dc_meta.get(sub)
+            if cached_sub is not None:
+                sub_hints: Mapping[str, object] = cached_sub[1]
+            else:
+                try:
+                    sub_hints = _resolve_single_class_hints(sub, {f.name for f in dataclasses.fields(sub) if f.init}, localns)
+                except _UnresolvedLocalHintError:
+                    return True
             stack.extend(sub_hints.values())
     return False
 
@@ -1407,6 +1419,8 @@ def _classify_dc_field_plan(
             return _DcFieldPlan(name, is_required, getter, raw_type, _FP_BOOL)
         if cur is float:
             return _DcFieldPlan(name, is_required, getter, raw_type, _FP_FLOAT)
+        if cur in _STR_VO_TYPES:
+            return _DcFieldPlan(name, is_required, getter, raw_type, _FP_STR_VO, aux_type=cur)
         if _is_concrete_codec_dc(cur):
             return _DcFieldPlan(name, is_required, getter, raw_type, _FP_DC, aux_type=cur)
         return _DcFieldPlan(name, is_required, getter, raw_type, _FP_GENERIC)
@@ -1508,6 +1522,23 @@ def _decode_field_fast(
         if type(rv) is float and math.isfinite(rv):
             return rv
         return _decode_value(float, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
+    if k == _FP_STR_VO and fp.aux_type is not None:
+        if type(rv) is str:
+            if not rv.isascii():
+                _check_str_valid_utf8(rv, path=f"{parent_path}.{fp.name}")
+            try:
+                return _decode_str_vo_instance(fp.aux_type, rv)
+            except YscbError:
+                raise
+            except (ValueError, TypeError) as exc:
+                raise YscbError(
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                    f"Invalid {fp.aux_type.__name__} at {parent_path}.{fp.name}: {safe_exception_summary(exc)}",
+                ) from exc
+        raise YscbError(
+            ErrorCode.CODEC_VALIDATION_FAILED,
+            f"Expected string for {fp.aux_type.__name__} at {parent_path}.{fp.name}, got {type(rv).__name__}",
+        )
     if k == _FP_OPT_STR:
         if rv is None:
             return None
@@ -1998,6 +2029,11 @@ def _encode_field_fast(
         if type(val) is float and math.isfinite(val):
             return val
         return _encode_declared_value(float, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
+    if k == _FP_STR_VO and fp.aux_type is not None:
+        if type(val) is fp.aux_type:
+            s_val = str(val)
+            return s_val if s_val.isascii() else _check_str_valid_utf8(s_val, path=f"{parent_path}.{fp.name}")
+        return _encode_declared_value(fp.aux_type, val, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, active_ids=active_ids)
     if k == _FP_OPT_STR:
         if val is None:
             return None

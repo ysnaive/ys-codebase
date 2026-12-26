@@ -198,15 +198,15 @@ def is_control_plane_reserved_path(
     if owner == "core":
         return False
     if os.name != "nt":
-        p_s = str(hp)
-        yscb_s = str(yscb_root)
-        host_s = str(host_dir)
+        p_s = hp.comparison_key
+        yscb_s = yscb_root.comparison_key
+        host_s = host_dir.comparison_key
         if _posix_is_proper_ancestor(p_s, yscb_s) or _posix_is_proper_ancestor(p_s, host_s) or p_s == host_s:
             return True
         eff_proj_s: Optional[str] = (
             None
             if project_root_disabled
-            else (str(project_root) if project_root is not None else None)
+            else (project_root.comparison_key if project_root is not None else None)
         )
         rel_yscb = _posix_rel_parts(p_s, yscb_s)
         if rel_yscb is not None:
@@ -231,15 +231,16 @@ def is_control_plane_reserved_path(
         p_name_cf = p_name.casefold()
         if p_parent == host_s and p_name_cf in _HOST_CONTROL_FILENAMES_CF:
             return True
-        proj_s = str(project_root) if project_root is not None else None
+        proj_s = project_root.comparison_key if project_root is not None else None
         if proj_s is not None and p_parent == proj_s and p_name_cf == ".gitignore":
             return True
-        for base_s in (host_s, proj_s):
-            if base_s is None:
-                continue
-            rel_out = _posix_rel_parts(p_s, base_s)
-            if rel_out is not None and any(seg.casefold() == ".git" for seg in rel_out):
-                return True
+        if ".git" in p_s.lower():
+            for base_s in (host_s, proj_s):
+                if base_s is None:
+                    continue
+                rel_out = _posix_rel_parts(p_s, base_s)
+                if rel_out is not None and any(seg.casefold() == ".git" for seg in rel_out):
+                    return True
         return False
 
     p = hp.path

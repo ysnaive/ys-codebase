@@ -900,6 +900,16 @@ class SpaceId:
         return f"/{self.name}" if not self.owner else f"{self.owner}/{self.name}"
 
 
+class _TrustedSpacePath:
+    """內部已驗證正規 POSIX 空間相對路徑載體，專供掃描與受信任路徑免重複逐段正則校驗。"""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: str) -> None:
+        """封裝已驗 POSIX 空間相對路徑字串。"""
+        self.raw = raw
+
+
 @dataclass(frozen=True, slots=True)
 class SpacePath:
     """邏輯空間內部無前導／尾隨斜線且無穿越區段之正規 POSIX 相對路徑值物件。Post-init Invariants：`rel_path` 為非空 `'/'` 分隔字串，且每一段皆通過 `validate_relative_segment` 雙平台檔名安全驗證。"""
@@ -908,6 +918,9 @@ class SpacePath:
 
     def __post_init__(self) -> None:
         """輸入前提：由 `@dataclass` 建構後自動觸發。核心轉換／檢查：拒絕前導或尾隨斜線、轉換反斜線為 `'/'`、拒絕空區段並逐段執行 `validate_relative_segment` 後寫回。回傳保證與拋錯條件：通過回傳 `None`；含斜線邊界、空段或非法區段時拋出 `ValueError`。"""
+        if type(self.rel_path) is _TrustedSpacePath:
+            object.__setattr__(self, "rel_path", self.rel_path.raw)
+            return
         require_pure_str(self.rel_path, "SpacePath.rel_path", non_empty=True)
         if self.rel_path.startswith(("/", "\\")) or self.rel_path.endswith(("/", "\\")):
             raise ValueError(f"SpacePath forbids leading or trailing slashes: {self.rel_path!r}")
@@ -929,6 +942,17 @@ class SpacePath:
     def __str__(self) -> str:
         """輸入前提：`self` 為合法 `SpacePath`。核心轉換：直接回傳 `self.rel_path`。回傳保證與拋錯條件：永不拋錯，回傳純 `str`。"""
         return self.rel_path
+
+
+def make_trusted_host_path(raw: str) -> HostPath:
+    """內部快速建構已核驗規範化之 POSIX HostPath。"""
+    return HostPath(_TrustedCanonicalHostPath(raw))
+
+
+def make_trusted_space_path(norm: str) -> SpacePath:
+    """內部快速建構已逐段驗證之正規 POSIX SpacePath。"""
+    trusted: object = _TrustedSpacePath(norm)
+    return SpacePath(rel_path=trusted)
 
 
 @dataclass(frozen=True, slots=True)

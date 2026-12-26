@@ -581,6 +581,32 @@ def vfs_stat_resolved_physical(
     )
 
 
+def vfs_stat_posix_fast_path(
+    provider: VfsProvider,
+    terminal_provider: VfsProvider,
+    terminal_uri: SemanticUri,
+    raw_path: str,
+) -> VfsStat:
+    """輸入掛載/終端實體提供者與已驗中繼無連結之 POSIX 路徑 -> 單次 os.lstat 檢查非 symlink -> 回傳 VfsStat。"""
+    try:
+        st = os.lstat(raw_path)
+    except FileNotFoundError:
+        return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
+    if stat.S_ISLNK(st.st_mode):
+        err_lbl = raw_path if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
+        raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {err_lbl}")
+    is_dir = stat.S_ISDIR(st.st_mode)
+    is_ro = _is_lstat_readonly(st) or (VfsCapabilities.WRITABLE not in provider.base_capabilities)
+    return VfsStat(
+        exists=True,
+        is_dir=is_dir,
+        is_readonly=is_ro,
+        size_bytes=0 if is_dir else int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        ino=int(st.st_ino),
+    )
+
+
 def vfs_resolve_posix_read_str(prov: VfsProvider, uri: SemanticUri) -> Optional[str]:
     """輸入 VfsProvider 與非根 SemanticUri（POSIX 唯讀快路徑）-> 驗根與中繼目錄無 symlink（免葉檔 lstat 與 HostPath 建構）-> 回傳實體路徑字串或 None。"""
     if IS_WINDOWS or not isinstance(prov, PhysicalDirectoryProvider) or not uri.rel_path:

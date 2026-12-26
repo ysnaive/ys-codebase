@@ -439,7 +439,12 @@ def create_boot_module_provider(
     )
 
 
-def compute_dir_py_fingerprint(mod_dir: HostPath) -> str:
+def compute_dir_py_fingerprint(
+    mod_dir: HostPath,
+    *,
+    exclude_dirs: frozenset[str] = frozenset(),
+    root_exclude_dirs: frozenset[str] = frozenset(),
+) -> str:
     """入dir->掃無連結py->回str"""
     h = hashlib.sha256()
     root_s = str(mod_dir)
@@ -451,15 +456,22 @@ def compute_dir_py_fingerprint(mod_dir: HostPath) -> str:
                 entries = sorted(it_d, key=lambda e: e.name, reverse=True)
         except OSError:
             continue
+        is_root = not rel_pfx
         for ent in entries:
-            if ent.name.startswith(".") or ent.name == "__pycache__" or ent.is_symlink() or is_symlink_or_reparse(ent.path):
+            nm = ent.name
+            if nm.startswith(".") or nm == "__pycache__":
                 continue
-            rel_name = f"{rel_pfx}/{ent.name}" if rel_pfx else ent.name
+            if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)):
+                continue
             try:
                 if ent.is_dir(follow_symlinks=False):
+                    if nm in exclude_dirs or (is_root and nm in root_exclude_dirs):
+                        continue
+                    rel_name = f"{rel_pfx}/{nm}" if rel_pfx else nm
                     stack.append((rel_name, ent.path))
-                elif ent.name.endswith(".py") and ent.is_file(follow_symlinks=False):
-                    st_p = os.stat(ent.path, follow_symlinks=False)
+                elif nm.endswith(".py") and ent.is_file(follow_symlinks=False):
+                    rel_name = f"{rel_pfx}/{nm}" if rel_pfx else nm
+                    st_p = ent.stat(follow_symlinks=False)
                     h.update(f"{rel_name}:{st_p.st_mtime_ns}:{st_p.st_size}\n".encode("utf-8"))
             except OSError:
                 continue

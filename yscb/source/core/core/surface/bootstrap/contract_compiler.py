@@ -28,6 +28,7 @@ from core.execution.runtime import (
 )
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
+    atomic_write_bytes,
     atomic_write_json,
     is_symlink_or_reparse,
     read_json_dict,
@@ -42,11 +43,13 @@ from core.foundation import (
     IS_WINDOWS,
     JsonObject,
     JsonValue,
+    MAX_ENVELOPE_JSON_DEPTH,
     ModuleId,
     SchemaExporter,
     TaskId,
     YscbError,
     build_isolated_python_env,
+    clone_strict_json_object,
     guard_standard_streams,
     require_pure_int,
     safe_exception_summary,
@@ -531,6 +534,15 @@ class SiblingManifestSnapshot:
     manifest: ModuleManifest
 
 
+@dataclass(frozen=True, slots=True)
+class InstalledManifestsSnapshot:
+    """已安裝模組清單快取快照（以 callable 身分、yscb.config*.json 與 .modules/*/manifest.json 驗證）。"""
+
+    fn_ref: Callable[[], dict[ModuleId, ModuleManifest]]
+    stamps: tuple[tuple[str, Optional[FileStatStamp]], ...]
+    manifests: dict[ModuleId, ModuleManifest]
+
+
 @dataclass(slots=True)
 class ContractsCompileRuntimeCache:
     """WorkspaceKernel 實例持有之契約編譯期記憶體快取容器。"""
@@ -538,12 +550,77 @@ class ContractsCompileRuntimeCache:
     compiled: dict[tuple[str, str], tuple[str, CompileContractsOutput]] = field(default_factory=dict)
     disk_snapshot: Optional[ContractsDiskSnapshot] = None
     sibling_manifests: dict[str, SiblingManifestSnapshot] = field(default_factory=dict)
+    installed_manifests: Optional[InstalledManifestsSnapshot] = None
 
     def clear(self) -> None:
         """入->清空所有契約編譯快取快照->回None"""
         self.compiled.clear()
         self.disk_snapshot = None
         self.sibling_manifests.clear()
+        self.installed_manifests = None
+
+
+def _stat_path_entry(path_str: str) -> Optional[FileStatStamp]:
+    """入路徑->以 lstat 取非符號連結檔案或目錄指紋->回 FileStatStamp?"""
+    try:
+        st = os.lstat(path_str)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and is_symlink_or_reparse(path_str)):
+        return None
+    return FileStatStamp(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino)
+
+
+def _compute_installed_manifests_stamps(yscb_root: HostPath) -> tuple[tuple[str, Optional[FileStatStamp]], ...]:
+    """收集影響 discover_manifests_fn 結果之設定檔與 .modules/*/manifest.json 指紋。"""
+    stamps: list[tuple[str, Optional[FileStatStamp]]] = []
+    host_dir = str(yscb_root.path.parent)
+    for cfg_name in ("yscb.config.json", "yscb.config.local.json"):
+        cfg_p = os.path.join(host_dir, cfg_name)
+        stamps.append((cfg_p, _stat_path_entry(cfg_p)))
+    mods_dir = os.path.join(str(yscb_root), MODULES_DIRNAME)
+    stamps.append((mods_dir, _stat_path_entry(mods_dir)))
+    try:
+        with os.scandir(mods_dir) as it:
+            names = sorted(e.name for e in it if not e.is_symlink() and e.is_dir(follow_symlinks=False))
+    except OSError:
+        names = []
+    for nm in names:
+        mf_p = os.path.join(mods_dir, nm, "manifest.json")
+        stamps.append((mf_p, _stat_path_entry(mf_p)))
+    return tuple(stamps)
+
+
+def _resolve_installed_manifests_cached(
+    yscb_root: HostPath,
+    discover_manifests_fn: Callable[[], dict[ModuleId, ModuleManifest]],
+    *,
+    runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
+    cache_lock: Optional[threading.RLock] = None,
+) -> dict[ModuleId, ModuleManifest]:
+    """於 runtime_cache 可用時依設定檔與 .modules 指紋重用已安裝模組清單。"""
+    if runtime_cache is None:
+        return dict(discover_manifests_fn())
+    cur_stamps = _compute_installed_manifests_stamps(yscb_root)
+    if cache_lock is not None:
+        with cache_lock:
+            snap = runtime_cache.installed_manifests
+    else:
+        snap = runtime_cache.installed_manifests
+    if snap is not None and snap.fn_ref is discover_manifests_fn and snap.stamps == cur_stamps:
+        return dict(snap.manifests)
+    fresh = dict(discover_manifests_fn())
+    new_snap = InstalledManifestsSnapshot(
+        fn_ref=discover_manifests_fn,
+        stamps=cur_stamps,
+        manifests=dict(fresh),
+    )
+    if cache_lock is not None:
+        with cache_lock:
+            runtime_cache.installed_manifests = new_snap
+    else:
+        runtime_cache.installed_manifests = new_snap
+    return fresh
 
 
 def _stat_regular_file(path_str: str) -> Optional[FileStatStamp]:
@@ -567,7 +644,12 @@ def _build_compile_sdk_catalog(
     cache_lock: Optional[threading.RLock] = None,
 ) -> tuple[tuple[ModuleSdkCatalogEntry, ...], dict[ModuleId, ModuleManifest]]:
     """入目標清單與源碼目錄->合併已安裝與source/兄弟模組SDK目錄->回(條目元組,合併清單表)"""
-    manifests: dict[ModuleId, ModuleManifest] = dict(discover_manifests_fn())
+    manifests: dict[ModuleId, ModuleManifest] = _resolve_installed_manifests_cached(
+        yscb_root,
+        discover_manifests_fn,
+        runtime_cache=runtime_cache,
+        cache_lock=cache_lock,
+    )
     dirs_by_id: dict[ModuleId, HostPath] = {}
     for mod_id in manifests:
         if mod_id == CORE_MODULE_ID:
@@ -825,10 +907,15 @@ def _store_contracts_cache(
         while len(entries) > _CONTRACTS_CACHE_MAX_ENTRIES:
             entries.pop(next(iter(entries)))
         os.makedirs(str(cache_hp.path.parent), exist_ok=True)
-        atomic_write_json(
-            cache_hp,
+        normalized = clone_strict_json_object(
             {"schema_version": _CONTRACTS_DISK_CACHE_SCHEMA_VERSION, "entries": entries},
+            max_depth=MAX_ENVELOPE_JSON_DEPTH + 1,
+            label="contracts_compile_cache",
         )
+        encoded = (
+            json.dumps(normalized, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        atomic_write_bytes(cache_hp, encoded)
         if runtime_cache is not None:
             new_stamp = _stat_regular_file(str(cache_hp))
             new_snap = (
@@ -849,19 +936,30 @@ def _store_contracts_cache(
         pass
 
 
+_CONTRACTS_FP_EXCLUDE_DIRS: Final[frozenset[str]] = frozenset({"node_modules"})
+_CONTRACTS_FP_ROOT_EXCLUDE_DIRS: Final[frozenset[str]] = frozenset({"tests", "extension_src"})
+
+
 def _sdk_dir_fingerprint_token(mod_dir: HostPath) -> str:
     """入模組目錄->組裝sdk.py與sdk/子樹之mtime+size指紋字串->回str"""
     parts: list[str] = []
-    sdk_py = os.path.join(str(mod_dir), "sdk.py")
+    mod_s = str(mod_dir)
+    sdk_py = os.path.join(mod_s, "sdk.py")
     try:
-        if os.path.isfile(sdk_py) and not is_symlink_or_reparse(sdk_py):
-            st_f = os.stat(sdk_py, follow_symlinks=False)
+        st_f = os.lstat(sdk_py)
+        if stat.S_ISREG(st_f.st_mode) and (not IS_WINDOWS or not is_symlink_or_reparse(sdk_py)):
             parts.append(f"sdk.py:{st_f.st_mtime_ns}:{st_f.st_size}")
     except OSError:
         pass
-    sdk_dir = try_resolve_contained_subpath(mod_dir, "sdk")
-    if sdk_dir is not None and os.path.isdir(str(sdk_dir)) and not is_symlink_or_reparse(str(sdk_dir)):
-        parts.append(f"sdk/:{compute_dir_py_fingerprint(sdk_dir)}")
+    sdk_dir_p = os.path.join(mod_s, "sdk")
+    try:
+        st_d = os.lstat(sdk_dir_p)
+        if stat.S_ISDIR(st_d.st_mode) and (not IS_WINDOWS or not is_symlink_or_reparse(sdk_dir_p)):
+            sdk_dir = try_resolve_contained_subpath(mod_dir, "sdk")
+            if sdk_dir is not None:
+                parts.append(f"sdk/:{compute_dir_py_fingerprint(sdk_dir)}")
+    except OSError:
+        pass
     return ";".join(parts)
 
 
@@ -869,6 +967,8 @@ def _compute_contracts_cache_fingerprint(
     source_dir: HostPath,
     mf_hp: HostPath,
     sdk_catalog: Sequence[ModuleSdkCatalogEntry],
+    *,
+    target_module_id: Optional[ModuleId] = None,
 ) -> str:
     """入源碼目錄、manifest與SDK目錄->算確定性mtime+size指紋->回hex字串"""
     h = hashlib.sha256()
@@ -883,8 +983,29 @@ def _compute_contracts_cache_fingerprint(
         h.update(f"mf:{st_mf.st_mtime_ns}:{st_mf.st_size}\n".encode("utf-8"))
     except OSError:
         h.update(b"mf:missing\n")
-    h.update(f"src:{compute_dir_py_fingerprint(source_dir)}\n".encode("utf-8"))
-    for entry in sdk_catalog:
+    src_fp = compute_dir_py_fingerprint(
+        source_dir,
+        exclude_dirs=_CONTRACTS_FP_EXCLUDE_DIRS,
+        root_exclude_dirs=_CONTRACTS_FP_ROOT_EXCLUDE_DIRS,
+    )
+    h.update(f"src:{src_fp}\n".encode("utf-8"))
+    relevant_entries: Sequence[ModuleSdkCatalogEntry] = sdk_catalog
+    if target_module_id is not None and sdk_catalog:
+        by_id = {e.module_id: e for e in sdk_catalog}
+        needed: set[ModuleId] = set()
+        stack: list[ModuleId] = [target_module_id]
+        while stack:
+            cur_id = stack.pop()
+            if cur_id in needed:
+                continue
+            needed.add(cur_id)
+            cur_ent = by_id.get(cur_id)
+            if cur_ent is not None:
+                for dep_id in cur_ent.direct_dependencies:
+                    if dep_id not in needed:
+                        stack.append(dep_id)
+        relevant_entries = [e for e in sdk_catalog if e.module_id in needed]
+    for entry in relevant_entries:
         h.update(
             f"dep:{entry.module_id.value}:{entry.module_dir.comparison_key}:{entry.direct_dependencies}:{_sdk_dir_fingerprint_token(entry.module_dir)}\n".encode("utf-8")
         )
@@ -999,7 +1120,12 @@ def compile_module_source_contracts_impl(
         runtime_cache=runtime_cache,
         cache_lock=cache_lock,
     )
-    mod_fp = _compute_contracts_cache_fingerprint(source_dir, mf_hp, sdk_catalog)
+    mod_fp = _compute_contracts_cache_fingerprint(
+        source_dir,
+        mf_hp,
+        sdk_catalog,
+        target_module_id=mf.id,
+    )
     cached_mod = _lookup_contracts_cache(
         yscb_root,
         cache_key,

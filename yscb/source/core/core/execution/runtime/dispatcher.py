@@ -753,10 +753,11 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             initial_timeout_ms=rpc_env.timeout_ms,
         )
         out = raw_res.outcome
+        snap_tree: object = rpc_prof.snapshot()
         return DaemonRpcInvokeReply(
             ok=out.ok, raw_value=out.value, error=out.error, event_diagnostics=out.event_diagnostics,
             teardown_diagnostics=out.teardown_diagnostics, invoked_tasks=raw_res.invoked_tasks,
-            profiler_tree=DataclassCodec.encode_object(rpc_prof.snapshot()),
+            profiler_tree=snap_tree,
             rendered_text=out.rendered_text, exit_code=out.exit_code,
         )
 

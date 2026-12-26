@@ -53,6 +53,7 @@ from core.filesystem.vfs.provider import (
     vfs_read_bytes_resolved_physical,
     vfs_replace_entry_with_retry,
     vfs_scoped_write_physical_bytes_atomic,
+    vfs_stat_posix_fast_path,
     vfs_stat_resolved_physical,
 )
 from core.filesystem.vfs.readonly import ReadonlyPolicy, vfs_relocate_readonly_entry
@@ -69,6 +70,7 @@ from core.foundation.primitives import (
     clone_strict_json_object,
     compile_posix_glob_matcher,
     is_allowed_posix_root_symlink,
+    make_trusted_host_path,
     normalize_posix_root_alias,
     safe_realpath,
     validate_relative_segment,
@@ -1090,6 +1092,28 @@ class ScopedVfs:
         """接收 `SemanticUri | str` → 驗讀取隔離後經 `provider.stat` 做 `lstat`，合併 `ReadonlyPolicy` 至 `is_readonly` → 回傳 `VfsStat`，越權拋 `YscbError`。"""
         cfg = self._cfg()
         bound = self.bind_uri(uri)
+        if not IS_WINDOWS:
+            fast_route = vfs_inspect_posix_fast_read_route(cfg.mount_table, bound)
+            if fast_route is not None:
+                _assert_scheme_read_allowed_posix_fast(cfg, bound, fast_route)
+                raw_st_fast = vfs_stat_posix_fast_path(
+                    fast_route.provider,
+                    fast_route.terminal_provider,
+                    fast_route.terminal_uri,
+                    fast_route.raw_path,
+                )
+                if not raw_st_fast.exists or raw_st_fast.is_readonly:
+                    return raw_st_fast
+                if not cfg.readonly_policy.is_protected(make_trusted_host_path(fast_route.raw_path)):
+                    return raw_st_fast
+                return VfsStat(
+                    exists=raw_st_fast.exists,
+                    is_dir=raw_st_fast.is_dir,
+                    is_readonly=True,
+                    size_bytes=raw_st_fast.size_bytes,
+                    mtime_ns=raw_st_fast.mtime_ns,
+                    ino=raw_st_fast.ino,
+                )
         route = vfs_inspect_mount_route(cfg.mount_table, bound)
         _assert_scheme_read_allowed(cfg, bound, route)
         backing_hp = route.unmasked_host_path

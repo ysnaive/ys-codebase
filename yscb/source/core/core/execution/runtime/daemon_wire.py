@@ -127,6 +127,8 @@ def _sanitize_profiler_tree_wire(raw: Optional[JsonValue]) -> Optional[JsonValue
     """入原樹->解碼重轉->回樹或None"""
     if raw is None:
         return None
+    if isinstance(raw, _fnd.ProfilerNodeSnapshot):
+        return _snapshot_to_wire_dict(raw)
     # Why: 跨IPC剖析樹先清洗防污染宿主。
     decoded = _fnd.decode_profiler_snapshot(raw)
     return _snapshot_to_wire_dict(decoded) if decoded is not None else None

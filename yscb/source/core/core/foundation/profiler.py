@@ -1888,11 +1888,17 @@ class FlightLogRouter:
             "detail": redacted_detail if isinstance(redacted_detail, Mapping) else {},
         }
         try:
-            daemon_target = _resolve_contained_log_subpath(self._logs_root, "daemon", self._daemon_filename)
             with self._lock:
                 if self._closed:
                     return
-                rot = self._get_rotator_locked("daemon", daemon_target)
+                existing = self._rotators.get("daemon")
+                if existing is not None:
+                    daemon_target, rot = existing
+                else:
+                    daemon_target = _resolve_contained_log_subpath(
+                        self._logs_root, "daemon", self._daemon_filename
+                    )
+                    rot = self._get_rotator_locked("daemon", daemon_target)
                 rot.append_jsonl(payload)
                 if not self._daemon_pruned:
                     self._daemon_pruned = True

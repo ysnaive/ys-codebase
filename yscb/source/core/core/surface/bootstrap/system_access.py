@@ -356,6 +356,21 @@ def _is_public_config_space_path(
     eff_cfg = cfg_root if cfg_root_resolved else try_resolve_contained_subpath(kernel.yscb_root, "config")
     if eff_cfg is None:
         return False
+    if os.name != "nt":
+        p_s = abs_hp.comparison_key
+        c_s = eff_cfg.comparison_key
+        if p_s == c_s:
+            return True
+        if c_s == "/":
+            rel_s = p_s[1:]
+        else:
+            c_pfx = c_s + "/"
+            if not p_s.startswith(c_pfx):
+                return False
+            rel_s = p_s[len(c_pfx) :]
+        if ".git" not in rel_s.lower():
+            return True
+        return not any(seg.casefold() == ".git" for seg in rel_s.split("/"))
     p = abs_hp.path
     c = eff_cfg.path
     if p != c and c not in p.parents:

@@ -153,6 +153,7 @@ def invoke_ephemeral_daemon_rpc_for_entry(
             on_progress=on_progress,
             cancel_token=eff_tok,
             timeout_ms=rpc_tmo,
+            trusted_payload=True,
         )
         if raw_out is None:
             return None
@@ -212,12 +213,19 @@ def invoke_ephemeral_daemon_rpc_for_entry(
                 ),
                 executed_hot=True,
             )
+        raw_res_payload = raw_out.result_payload
+        raw_prof_tree: Optional[JsonValue] = None
+        if "profiler_tree" in raw_res_payload:
+            raw_prof_tree = raw_res_payload["profiler_tree"]
+            decode_payload: JsonObject = {k: v for k, v in raw_res_payload.items() if k != "profiler_tree"}
+        else:
+            decode_payload = raw_res_payload
         try:
-            reply = DataclassCodec.decode_envelope(DaemonRpcInvokeReply, raw_out.result_payload)
+            reply = DataclassCodec.decode_envelope(DaemonRpcInvokeReply, decode_payload)
         except YscbError as exc:
             return TaskOutcome(ok=False, error=exc.detail.with_fallback_task(fallback_task), executed_hot=True)
-        if request.active_profiler is not None and reply.profiler_tree is not None:
-            decoded_prof = _fnd.decode_profiler_snapshot(reply.profiler_tree)
+        if request.active_profiler is not None and raw_prof_tree is not None:
+            decoded_prof = _fnd.decode_profiler_snapshot(raw_prof_tree)
             if decoded_prof is not None:
                 request.active_profiler.merge_subtree(decoded_prof)
     err = reply.error.with_fallback_task(fallback_task) if reply.error is not None else None

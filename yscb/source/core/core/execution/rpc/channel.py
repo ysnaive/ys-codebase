@@ -2126,6 +2126,7 @@ def call_ephemeral_daemon_rpc(
     cancel_token: Optional[CancellationToken] = None,
     timeout_ms: Optional[int] = None,
     on_reconnect_wait: Optional[Callable[[Optional[CancellationToken]], bool]] = None,
+    trusted_payload: bool = False,
 ) -> Optional[RemoteCallOutcome]:
     """入目錄負載->短命單次呼叫->回結果"""
     cache_dir, workspace_root = endpoint_dirs
@@ -2142,6 +2143,7 @@ def call_ephemeral_daemon_rpc(
             cancel_token=cancel_token,
             timeout_ms=timeout_ms,
             on_reconnect_wait=on_reconnect_wait,
+            trusted_payload=trusted_payload,
         )
     finally:
         session.close()

@@ -91,6 +91,45 @@ def _in_flight_sort_key(row: JsonObject) -> tuple[int, str]:
     return (-ms_val, str(row.get("call_id", "")))
 
 
+_READONLY_CORE_RPC_TASKS: Final[frozenset[str]] = frozenset(
+    {
+        "core.status",
+        "core.tasks.list",
+        "core.config.list",
+        "core.config.get",
+        "core.config.inspect",
+        "core.schema.inspect",
+        "core.contributes.list",
+        "core.contributes.check",
+        "core.contributes.inspect",
+        "core.uri.list",
+        "core.uri.resolve",
+        "core.uri.to_uri",
+        "core.uri.check",
+        "core.space.list",
+        "core.space.status",
+        "core.space.files",
+        "core.space.diff",
+        "core.space.resolve_uri",
+        "core.space.match_spaces",
+        "core.space.scan",
+        "core.fs.spaces",
+        "core.fs.match",
+        "core.fs.ls",
+        "core.fs.hash",
+        "core.fs.status",
+        "core.fs.diff",
+        "core.fs.scan",
+        "core.compile_contracts",
+        "core.daemon.status",
+        "core.env.list",
+        "core.env.check",
+        "core.gitignore.status",
+        "core.file_lock.status",
+    }
+)
+
+
 @dataclass(slots=True)
 class _ActiveRpcEntry:
     """受_cond護之在途RPC呼叫即時執行態"""
@@ -2103,7 +2142,11 @@ class WorkspaceDaemon(InboundCallHandler):
             with self._cond:
                 rpc_entry.stage = "running"
             elapsed_ms = int((time.monotonic() - admit_t0) * 1000.0)
-            post_tmo_ms = self._resolve_rpc_admission_timeout_ms(task_id_str, payload)
+            post_tmo_ms = (
+                self._resolve_rpc_admission_timeout_ms(task_id_str, payload)
+                if elapsed_ms > 0
+                else pre_tmo_ms
+            )
             if post_tmo_ms is not None and (post_tmo_ms - elapsed_ms) <= 0:
                 raise YscbError(
                     ErrorCode.TASK_TIMEOUT,
@@ -2136,8 +2179,11 @@ class WorkspaceDaemon(InboundCallHandler):
             rpc_ok = reply.ok
             rpc_err_code = reply.error.code.value if reply.error is not None else ""
             if reply.ok and (
-                target_mod == CORE_MODULE_ID
-                or any(tid.module_id == CORE_MODULE_ID for _ws, tid in reply.invoked_tasks)
+                (target_mod == CORE_MODULE_ID and task_id_str not in _READONLY_CORE_RPC_TASKS)
+                or any(
+                    tid.module_id == CORE_MODULE_ID and tid.value not in _READONLY_CORE_RPC_TASKS
+                    for _ws, tid in reply.invoked_tasks
+                )
             ):
                 self._sync_space_watcher(resync_existing=False)
             return (True, DataclassCodec.encode_envelope(reply))
