@@ -161,6 +161,29 @@ class ManagedKernelPort(SystemKernelPort, CliKernelSession, Protocol):
         ...
 
 
+def _try_reuse_active_peer_dispatcher(
+    peer_ws: HostPath,
+    kernel_type: type[object],
+) -> Optional[RuntimeDispatcher]:
+    """入peer_ws與內核型別->核驗活躍內核7項可複用不變量->回RuntimeDispatcher|None"""
+    active_peer = lookup_active_system_kernel(peer_ws)
+    if (
+        isinstance(active_peer, kernel_type)
+        and not active_peer.is_managed_child
+        and not active_peer.is_daemon_host
+        and (
+            not active_peer.is_force_cold
+            or active_peer.has_extra_modules
+            or active_peer.dispatcher.active_turn_count > 0
+        )
+        and not active_peer.is_closed
+        and not active_peer.is_closing
+        and active_peer.dispatcher.container_lifecycle.state != ContainerState.STOPPED
+    ):
+        return active_peer.dispatcher
+    return None
+
+
 class ChildKernelPool:
     """父內核持有的跨倉子核快取與退休回收池；依賴父內核鎖序"""
 
@@ -234,21 +257,9 @@ class ChildKernelPool:
             raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
         if peer_ws == parent_yscb_root:
             return parent_dispatcher
-        active_peer = lookup_active_system_kernel(peer_ws)
-        if (
-            isinstance(active_peer, self._kernel_type)
-            and not active_peer.is_managed_child
-            and not active_peer.is_daemon_host
-            and (
-                not active_peer.is_force_cold
-                or active_peer.has_extra_modules
-                or active_peer.dispatcher.active_turn_count > 0
-            )
-            and not active_peer.is_closed
-            and not active_peer.is_closing
-            and active_peer.dispatcher.container_lifecycle.state != ContainerState.STOPPED
-        ):
-            return active_peer.dispatcher
+        reused = _try_reuse_active_peer_dispatcher(peer_ws, self._kernel_type)
+        if reused is not None:
+            return reused
         peer_host_dir = discover_peer_workspace_host_dir(peer_ws)
         peer_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
         key = peer_ws.comparison_key
@@ -447,21 +458,9 @@ class _SdkChildDispatcherPool:
 
     def resolve_child(self, peer_ws: HostPath) -> RuntimeDispatcher:
         """入peer->複用或建子核->回派發器或拋錯"""
-        active_peer = lookup_active_system_kernel(peer_ws)
-        if (
-            isinstance(active_peer, self._kernel_type)
-            and not active_peer.is_managed_child
-            and not active_peer.is_daemon_host
-            and (
-                not active_peer.is_force_cold
-                or active_peer.has_extra_modules
-                or active_peer.dispatcher.active_turn_count > 0
-            )
-            and not active_peer.is_closed
-            and not active_peer.is_closing
-            and active_peer.dispatcher.container_lifecycle.state != ContainerState.STOPPED
-        ):
-            return active_peer.dispatcher
+        reused = _try_reuse_active_peer_dispatcher(peer_ws, self._kernel_type)
+        if reused is not None:
+            return reused
         peer_host_dir = discover_peer_workspace_host_dir(peer_ws)
         peer_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
         key = peer_ws.comparison_key

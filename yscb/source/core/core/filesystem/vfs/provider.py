@@ -94,49 +94,30 @@ def _strip_os_readonly_best_effort(raw_path: str, *, is_dir: bool) -> None:
 
 
 # Why: Windows 防毒或索引器常致暫時 PermissionError/EBUSY 且唯讀阻刪，故剝唯讀重試並每輪重驗非 symlink。
-def _unlink_with_retry(raw_path: str) -> None:
-    """輸入 raw_path: str -> 最多 6 次重驗非 symlink 並 os.unlink，遇鎖則剝唯讀退避重試 -> 回傳 None，symlink 拋 ACCESS_DENIED，耗盡拋 OSError。"""
+def _remove_path_with_retry(raw_path: str, *, is_dir: bool) -> None:
+    """輸入 raw_path 與 is_dir -> 最多 6 次重驗非 symlink 並執行 os.rmdir/os.unlink，遇鎖則剝唯讀退避重試 -> 回傳 None，symlink 拋 ACCESS_DENIED。"""
+    symlink_msg = "Refusing to remove symlinked directory" if is_dir else "Refusing to delete symlink or reparse point"
     for attempt in range(6):
         if is_symlink_or_reparse(raw_path):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to delete symlink or reparse point: {raw_path}")
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"{symlink_msg}: {raw_path}")
         try:
-            os.unlink(raw_path)
+            if is_dir:
+                os.rmdir(raw_path)
+            else:
+                os.unlink(raw_path)
             return
         except FileNotFoundError:
             return
         except PermissionError:
-            _strip_os_readonly_best_effort(raw_path, is_dir=False)
+            _strip_os_readonly_best_effort(raw_path, is_dir=is_dir)
             if attempt == 5:
                 raise
             time.sleep(0.01 * (attempt + 1))
         except OSError as exc:
-            if exc.errno in (errno.EBUSY, errno.EACCES) and attempt < 5:
-                _strip_os_readonly_best_effort(raw_path, is_dir=False)
-                time.sleep(0.01 * (attempt + 1))
-                continue
-            raise
-
-
-def _rmdir_with_retry(raw_dir: str) -> None:
-    """輸入 raw_dir: str -> 最多 6 次重驗非 symlink 並 os.rmdir，ENOTEMPTY 直拋、鎖則剝唯讀重試 -> 回傳 None，symlink 拋 ACCESS_DENIED。"""
-    for attempt in range(6):
-        if is_symlink_or_reparse(raw_dir):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to remove symlinked directory: {raw_dir}")
-        try:
-            os.rmdir(raw_dir)
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            _strip_os_readonly_best_effort(raw_dir, is_dir=True)
-            if attempt == 5:
-                raise
-            time.sleep(0.01 * (attempt + 1))
-        except OSError as exc:
-            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            if is_dir and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
                 raise
             if exc.errno in (errno.EBUSY, errno.EACCES) and attempt < 5:
-                _strip_os_readonly_best_effort(raw_dir, is_dir=True)
+                _strip_os_readonly_best_effort(raw_path, is_dir=is_dir)
                 time.sleep(0.01 * (attempt + 1))
                 continue
             raise
@@ -165,9 +146,9 @@ def _robust_rmtree_nonsymlink(target: HostPath) -> None:
             else:
                 files_to_remove.append(ent.path)
     for file_p in files_to_remove:
-        _unlink_with_retry(file_p)
+        _remove_path_with_retry(file_p, is_dir=False)
     for dir_p in reversed(post_order_dirs):
-        _rmdir_with_retry(dir_p)
+        _remove_path_with_retry(dir_p, is_dir=True)
 
 
 def vfs_replace_entry_with_retry(raw_src: str, raw_dst: str) -> None:
@@ -421,9 +402,9 @@ def _physical_delete(
         if recursive:
             _robust_rmtree_nonsymlink(target)
         else:
-            _rmdir_with_retry(raw_t)
+            _remove_path_with_retry(raw_t, is_dir=True)
         return True
-    _unlink_with_retry(raw_t)
+    _remove_path_with_retry(raw_t, is_dir=False)
     return True
 
 

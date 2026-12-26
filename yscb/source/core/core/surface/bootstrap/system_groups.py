@@ -1189,13 +1189,14 @@ class EnvTaskGroup(TaskGroup):
                     if fallback_wheel_dir is None:
                         fallback_wheel_dir = w_cand
                     try:
-                        has_whl = any(
-                            ent.name.lower().endswith(".whl")
-                            and not ent.is_symlink()
-                            and ent.is_file(follow_symlinks=False)
-                            and ent.stat(follow_symlinks=False).st_size > 0
-                            for ent in os.scandir(str(w_cand))
-                        )
+                        with os.scandir(str(w_cand)) as w_it:
+                            has_whl = any(
+                                ent.name.lower().endswith(".whl")
+                                and not ent.is_symlink()
+                                and ent.is_file(follow_symlinks=False)
+                                and ent.stat(follow_symlinks=False).st_size > 0
+                                for ent in w_it
+                            )
                     except OSError:
                         has_whl = False
                     if has_whl:

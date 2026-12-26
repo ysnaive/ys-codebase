@@ -520,26 +520,34 @@ def extract_parsed_space_contributions(
                     continue
                 parsed_entry_uris = tuple(SemanticUri.parse(u) for u in entries_s)
                 is_ro_space = sid.name == "readonly"
-                ent_ptr = ctb_join_pointer(sp_ptr, "entries")
-                list_contribs = core_agg.provenance.contributors_for(ent_ptr)
-                bad_space_uri = False
-                for idx_u, u in enumerate(parsed_entry_uris):
-                    item_contribs = core_agg.provenance.contributors_for(f"{ent_ptr}/{idx_u}")
-                    u_from_proj = (
+
+                def _violates_space_uri_boundary(
+                    uri: SemanticUri,
+                    list_ptr: str,
+                    idx: int,
+                    list_contribs: frozenset[str],
+                ) -> bool:
+                    item_contribs = core_agg.provenance.contributors_for(f"{list_ptr}/{idx}")
+                    from_proj = (
                         clean_donor == "project"
                         or ("project" in item_contribs)
                         or (not item_contribs and "project" in list_contribs)
                     )
-                    eff_u_owner = "project" if u_from_proj else sid.owner
-                    u_auth = auth_map.get(eff_u_owner, frozenset()) if is_ro_space else frozenset()
-                    if (
+                    eff_owner = "project" if from_proj else sid.owner
+                    auth = auth_map.get(eff_owner, frozenset()) if is_ro_space else frozenset()
+                    return (
                         ctb_check_space_uri_boundary(
-                            u, eff_u_owner, is_readonly_space=is_ro_space, authorized_schemes=u_auth
+                            uri, eff_owner, is_readonly_space=is_ro_space, authorized_schemes=auth
                         )
                         is not None
-                    ):
-                        bad_space_uri = True
-                        break
+                    )
+
+                ent_ptr = ctb_join_pointer(sp_ptr, "entries")
+                list_contribs = core_agg.provenance.contributors_for(ent_ptr)
+                bad_space_uri = any(
+                    _violates_space_uri_boundary(u, ent_ptr, idx_u, list_contribs)
+                    for idx_u, u in enumerate(parsed_entry_uris)
+                )
                 if not bad_space_uri:
                     for r_field, r_seq in (("include", inc_s), ("exclude", exc_s)):
                         r_ptr = ctb_join_pointer(sp_ptr, r_field)
@@ -548,22 +556,7 @@ def extract_parsed_space_contributions(
                             if "://" not in r_str:
                                 continue
                             emb_u = ctb_extract_embedded_space_rule_uri(r_str)
-                            if emb_u is None:
-                                continue
-                            r_item_contribs = core_agg.provenance.contributors_for(f"{r_ptr}/{idx_r}")
-                            r_from_proj = (
-                                clean_donor == "project"
-                                or ("project" in r_item_contribs)
-                                or (not r_item_contribs and "project" in r_list_contribs)
-                            )
-                            eff_r_owner = "project" if r_from_proj else sid.owner
-                            r_auth = auth_map.get(eff_r_owner, frozenset()) if is_ro_space else frozenset()
-                            if (
-                                ctb_check_space_uri_boundary(
-                                    emb_u, eff_r_owner, is_readonly_space=is_ro_space, authorized_schemes=r_auth
-                                )
-                                is not None
-                            ):
+                            if emb_u is not None and _violates_space_uri_boundary(emb_u, r_ptr, idx_r, r_list_contribs):
                                 bad_space_uri = True
                                 break
                         if bad_space_uri:
