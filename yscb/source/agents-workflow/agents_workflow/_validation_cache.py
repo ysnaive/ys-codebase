@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -13,7 +13,7 @@ from core.surface.sdk import SemanticUri, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonValue
 from yscb.agents_workflow.sdk import AwConfig, MacroDiagnostic
 
-from ._vfs_cache import CompileDependencyRecorder
+from ._vfs_cache import CompileDependencyRecorder, _relative_entry_names
 
 _VAL_CACHE_URI: Final[SemanticUri] = SemanticUri("cache", "agents-workflow/compile_validation_cache.json")
 _VAL_CACHE_SCHEMA_VERSION: Final[int] = 1
@@ -25,7 +25,7 @@ def _blake2b16_bytes(data: bytes) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
-def _stat_tuple(ctx: TaskContext, uri: SemanticUri) -> Optional[tuple[bool, bool, int, int]]:
+def _stat_tuple(ctx: TaskContext, uri: SemanticUri | str) -> Optional[tuple[bool, bool, int, int]]:
     try:
         st = ctx.vfs.stat(uri)
     except (AttributeError, ValueError, YscbError, OSError):
@@ -252,24 +252,25 @@ def _verify_live_module_hash_entry(
     return expected_hash is not None and _blake2b16_bytes(raw_b) == expected_hash
 
 
-def revalidate_validation_disk_entry(
+def revalidate_vfs_probes(
     ctx: TaskContext,
-    entry: ValidationDiskEntry,
-    inspect_config_fn: Callable[[TaskContext, str], tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
-    compute_cfg_fp_fn: Callable[[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]], str],
+    *,
+    file_stats: Iterable[tuple[str, Optional[tuple[bool, bool, int, int]]]],
+    exists_probes: Iterable[tuple[str, bool]],
+    dir_entries: Iterable[tuple[str, bool, Optional[tuple[str, ...]]]],
 ) -> bool:
-    """Revalidate non-module probes, live configs, and all 4 module:// dep categories."""
-    for u_str, expected in entry.file_stats:
-        cur = _stat_tuple(ctx, SemanticUri.parse(u_str))
+    """Revalidate non-module VFS stat, exists, and directory listing probes."""
+    for u_str, expected in file_stats:
+        cur = _stat_tuple(ctx, u_str)
         if cur != expected:
             return False
-    for u_str, expected_ex in entry.exists_probes:
+    for u_str, expected_ex in exists_probes:
         try:
             if ctx.vfs.exists(u_str) != expected_ex:
                 return False
         except (ValueError, YscbError, OSError):
             return False
-    for u_str, recursive, expected_list in entry.dir_entries:
+    for u_str, recursive, expected_list in dir_entries:
         try:
             cur_list = tuple(str(e) for e in ctx.vfs.iter_entries(u_str, recursive=recursive))
         except (FileNotFoundError, NotADirectoryError):
@@ -280,10 +281,48 @@ def revalidate_validation_disk_entry(
             return False
         if cur_list != expected_list:
             return False
+    return True
+
+
+def _verify_dir_rel_entries_match(
+    ctx: TaskContext,
+    dir_uri: SemanticUri,
+    recursive: bool,
+    expected_rels: Optional[tuple[str, ...]],
+) -> bool:
+    try:
+        entries = tuple(ctx.vfs.iter_entries(dir_uri, recursive=recursive))
+    except (FileNotFoundError, NotADirectoryError):
+        return expected_rels is None
+    except (ValueError, YscbError, OSError):
+        return False
+    if expected_rels is None:
+        return False
+    return _relative_entry_names(dir_uri, entries) == expected_rels
+
+
+def revalidate_validation_disk_entry(
+    ctx: TaskContext,
+    entry: ValidationDiskEntry,
+    inspect_config_fn: Callable[[TaskContext, str], tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
+    compute_cfg_fp_fn: Callable[[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]], str],
+    *,
+    skip_module_deps: bool = False,
+) -> bool:
+    """Revalidate non-module probes, live configs, and optionally all 4 immutable module:// dep tables."""
+    if not revalidate_vfs_probes(
+        ctx,
+        file_stats=entry.file_stats,
+        exists_probes=entry.exists_probes,
+        dir_entries=entry.dir_entries,
+    ):
+        return False
     for mod_id, expected_fp in entry.config_fingerprints:
         live_eff, live_sc = inspect_config_fn(ctx, mod_id)
         if compute_cfg_fp_fn(live_eff, live_sc) != expected_fp:
             return False
+    if skip_module_deps:
+        return True
     now_ns = time.time_ns()
     for rel_path, exp_stat, exp_hash in entry.module_text_hashes:
         if not _verify_live_module_hash_entry(ctx, rel_path, exp_stat, exp_hash, is_text=True, now_ns=now_ns):
@@ -298,38 +337,24 @@ def revalidate_validation_disk_entry(
         except (ValueError, YscbError, OSError):
             return False
     for rel_path, recursive, exp_rels in entry.module_dir_entries:
-        uri = SemanticUri("module", rel_path)
-        try:
-            entries = tuple(ctx.vfs.iter_entries(uri, recursive=recursive))
-        except (FileNotFoundError, NotADirectoryError):
-            if exp_rels is not None:
-                return False
-            continue
-        except (ValueError, YscbError, OSError):
-            return False
-        if exp_rels is None:
-            return False
-        base_rel = uri.rel_path.rstrip("/")
-        sub_prefix = f"{base_rel}/" if base_rel else ""
-        cur_rels = tuple(
-            sorted(
-                e.rel_path[len(sub_prefix) :] if sub_prefix and e.rel_path.startswith(sub_prefix) else e.name
-                for e in entries
-            )
-        )
-        if cur_rels != exp_rels:
+        if not _verify_dir_rel_entries_match(ctx, SemanticUri("module", rel_path), recursive, exp_rels):
             return False
     return True
 
 
-def verify_donor_matches_validation_entry(
+def verify_donor_deps_against_source(
     ctx: TaskContext,
+    *,
     module_id: str,
     source_root_uri: str,
     has_donor_tasks_index: bool,
-    entry: ValidationDiskEntry,
+    text_items: Iterable[tuple[str, Optional[str]]],
+    bytes_items: Iterable[tuple[str, Optional[bytes | str]]],
+    exists_items: Iterable[tuple[str, bool]],
+    dir_items: Iterable[tuple[str, bool, Optional[tuple[str, ...]]]],
+    hash_content: bool,
 ) -> bool:
-    """Verify every recorded module://<donor>/... hashed dep matches source_root_uri."""
+    """Verify every recorded module://<donor>/... dependency matches source_root_uri."""
     prefix = f"{module_id}/"
     src_root = SemanticUri.parse(source_root_uri)
     tasks_index_rel = f"{module_id}/tasks.index.json" if has_donor_tasks_index else ""
@@ -343,61 +368,66 @@ def verify_donor_matches_validation_entry(
             return src_root.join(rel_path[len(prefix) :])
         return None
 
-    for rel_path, _st, exp_hash in entry.module_text_hashes:
+    for rel_path, expected_text in text_items:
         src_uri = _map_rel(rel_path)
         if src_uri is None:
             continue
         try:
-            cur_h: Optional[str] = _blake2b16_bytes(ctx.vfs.read_text(src_uri).encode("utf-8"))
+            raw_txt = ctx.vfs.read_text(src_uri)
+            cur_val: Optional[str] = _blake2b16_bytes(raw_txt.encode("utf-8")) if hash_content else raw_txt
         except FileNotFoundError:
-            cur_h = None
+            cur_val = None
         except (ValueError, YscbError, OSError):
             return False
-        if cur_h != exp_hash:
+        if cur_val != expected_text:
             return False
-    for rel_path, _st, exp_hash in entry.module_bytes_hashes:
+    for rel_path, expected_bytes in bytes_items:
         src_uri = _map_rel(rel_path)
         if src_uri is None:
             continue
         try:
-            cur_h = _blake2b16_bytes(ctx.vfs.read_bytes(src_uri))
+            raw_b = ctx.vfs.read_bytes(src_uri)
+            cur_b: Optional[bytes | str] = _blake2b16_bytes(raw_b) if hash_content else raw_b
         except FileNotFoundError:
-            cur_h = None
+            cur_b = None
         except (ValueError, YscbError, OSError):
             return False
-        if cur_h != exp_hash:
+        if cur_b != expected_bytes:
             return False
-    for rel_path, exp_ex in entry.module_exists_probes:
+    for rel_path, expected_exists in exists_items:
         src_uri = _map_rel(rel_path)
         if src_uri is None:
             continue
         try:
-            if ctx.vfs.exists(src_uri) != exp_ex:
+            if ctx.vfs.exists(src_uri) != expected_exists:
                 return False
         except (ValueError, YscbError, OSError):
             return False
-    for rel_path, recursive, exp_rels in entry.module_dir_entries:
+    for rel_path, recursive, expected_rels in dir_items:
         src_uri = _map_rel(rel_path)
         if src_uri is None:
             continue
-        try:
-            entries = tuple(ctx.vfs.iter_entries(src_uri, recursive=recursive))
-        except (FileNotFoundError, NotADirectoryError):
-            if exp_rels is not None:
-                return False
-            continue
-        except (ValueError, YscbError, OSError):
-            return False
-        if exp_rels is None:
-            return False
-        base_rel = src_uri.rel_path.rstrip("/")
-        sub_prefix = f"{base_rel}/" if base_rel else ""
-        cur_rels = tuple(
-            sorted(
-                e.rel_path[len(sub_prefix) :] if sub_prefix and e.rel_path.startswith(sub_prefix) else e.name
-                for e in entries
-            )
-        )
-        if cur_rels != exp_rels:
+        if not _verify_dir_rel_entries_match(ctx, src_uri, recursive, expected_rels):
             return False
     return True
+
+
+def verify_donor_matches_validation_entry(
+    ctx: TaskContext,
+    module_id: str,
+    source_root_uri: str,
+    has_donor_tasks_index: bool,
+    entry: ValidationDiskEntry,
+) -> bool:
+    """Verify every recorded module://<donor>/... hashed dep matches source_root_uri."""
+    return verify_donor_deps_against_source(
+        ctx,
+        module_id=module_id,
+        source_root_uri=source_root_uri,
+        has_donor_tasks_index=has_donor_tasks_index,
+        text_items=((r, h) for r, _st, h in entry.module_text_hashes),
+        bytes_items=((r, h) for r, _st, h in entry.module_bytes_hashes),
+        exists_items=entry.module_exists_probes,
+        dir_items=entry.module_dir_entries,
+        hash_content=True,
+    )

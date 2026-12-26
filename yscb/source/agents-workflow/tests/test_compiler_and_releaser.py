@@ -1135,3 +1135,37 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
                 ),
             )
             self.assertEqual([f for f in v2.findings if f.severity == "FAIL"], [])
+
+    def test_load_locale_key_sets_respects_donor_overlay(self) -> None:
+        """W13-BUG-02: _load_locale_key_sets reads donor_overlay locales when validating agents-workflow source."""
+        from agents_workflow.compiler import DonorCompileOverlay, _load_locale_key_sets
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import TargetSpec
+
+        files = {
+            "module://agents-workflow/locales/definition.json": '{"old_key": "desc"}',
+            "module://agents-workflow/locales/nouns-a.json": '{"old_key": "Old"}',
+            "module.source://agents-workflow/locales/definition.json": '{"old_key": "desc", "new_key": "new"}',
+            "module.source://agents-workflow/locales/nouns-a.json": '{"old_key": "Old", "new_key": "New"}',
+        }
+
+        class _FakeVfs:
+            def read_text(self, uri: SemanticUri) -> str:
+                key = str(uri)
+                if key not in files:
+                    raise FileNotFoundError(key)
+                return files[key]
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+        targets = {"t1": TargetSpec(dialect="nouns-a")}
+        overlay = DonorCompileOverlay(
+            module_id="agents-workflow",
+            source_root_uri="module.source://agents-workflow",
+            raw_contributes={},
+        )
+        def_k, dial_k, diags = _load_locale_key_sets(_FakeCtx(), targets, ("t1",), donor_overlay=overlay)  # type: ignore[arg-type]
+        self.assertEqual(diags, [])
+        self.assertIn("new_key", def_k)
+        self.assertIn("new_key", dial_k["nouns-a"])

@@ -39,7 +39,9 @@ from ._validation_cache import (
     compute_validation_env_fp,
     load_validation_disk_cache,
     revalidate_validation_disk_entry,
+    revalidate_vfs_probes,
     save_validation_disk_cache,
+    verify_donor_deps_against_source,
     verify_donor_matches_validation_entry,
 )
 from ._vfs_cache import (
@@ -204,11 +206,18 @@ def _load_locale_key_sets(
     ctx: TaskContext,
     targets: Mapping[str, TargetSpec],
     active_targets: tuple[str, ...],
+    *,
+    donor_overlay: Optional[DonorCompileOverlay] = None,
 ) -> tuple[frozenset[str], dict[str, frozenset[str]], list[MacroDiagnostic]]:
     diags: list[MacroDiagnostic] = []
     def_keys: set[str] = set()
     dialect_keys: dict[str, frozenset[str]] = {}
-    def_uri = SemanticUri("module", "agents-workflow/locales/definition.json")
+    locale_root = (
+        SemanticUri.parse(donor_overlay.source_root_uri).join("locales")
+        if (donor_overlay is not None and donor_overlay.module_id == "agents-workflow")
+        else SemanticUri("module", "agents-workflow/locales")
+    )
+    def_uri = locale_root.join("definition.json")
     try:
         raw_def_txt = vfs_read_text_cached(ctx, def_uri)
     except FileNotFoundError:
@@ -226,7 +235,7 @@ def _load_locale_key_sets(
             continue
         if tspec.dialect in dialect_keys:
             continue
-        d_uri = SemanticUri("module", f"agents-workflow/locales/{tspec.dialect}.json")
+        d_uri = locale_root.join(f"{tspec.dialect}.json")
         try:
             raw_d_txt = vfs_read_text_cached(ctx, d_uri)
         except FileNotFoundError:
@@ -936,6 +945,7 @@ class CompileBundleCache:
     validation_disk_loaded: bool = False
     validation_env_key: tuple[str, str] = ("", "")
     validation_env_fp: str = ""
+    verified_module_disk_keys: set[tuple[str, str]] = field(default_factory=set)
 
     def clear(self) -> None:
         self.entries.clear()
@@ -944,6 +954,7 @@ class CompileBundleCache:
         self.validation_disk_loaded = False
         self.validation_env_key = ("", "")
         self.validation_env_fp = ""
+        self.verified_module_disk_keys.clear()
 
 
 _COMPILE_CACHE_VAR: Final[ContextVar[Optional[CompileBundleCache]]] = ContextVar(
@@ -1014,35 +1025,13 @@ def _revalidate_compile_entry(ctx: TaskContext, entry: _CachedBundleEntry) -> bo
     deps = entry.deps
     if deps.non_cacheable:
         return False
-    for u_str, expected in deps.file_stats.items():
-        try:
-            st = ctx.vfs.stat(u_str)
-        except (ValueError, YscbError, OSError):
-            if expected is not None:
-                return False
-            continue
-        if expected is None:
-            return False
-        cur = (True, bool(st.is_dir), int(st.size_bytes), int(st.mtime_ns or 0)) if st.exists else (False, False, 0, 0)
-        if cur != expected:
-            return False
-    for u_str, expected_ex in deps.exists_probes.items():
-        try:
-            if ctx.vfs.exists(u_str) != expected_ex:
-                return False
-        except (ValueError, YscbError, OSError):
-            return False
-    for (u_str, recursive), expected_list in deps.dir_entries.items():
-        try:
-            cur_list = tuple(str(e) for e in ctx.vfs.iter_entries(u_str, recursive=recursive))
-        except (FileNotFoundError, NotADirectoryError):
-            if expected_list is not None:
-                return False
-            continue
-        except (ValueError, YscbError, OSError):
-            return False
-        if cur_list != expected_list:
-            return False
+    if not revalidate_vfs_probes(
+        ctx,
+        file_stats=deps.file_stats.items(),
+        exists_probes=deps.exists_probes.items(),
+        dir_entries=((u, rec, val) for (u, rec), val in deps.dir_entries.items()),
+    ):
+        return False
     for mod_id, expected_eff, expected_sc in entry.config_snapshots:
         live_eff, live_sc = inspect_module_config_live(ctx, mod_id)
         if live_eff != expected_eff or live_sc != expected_sc:
@@ -1117,78 +1106,17 @@ def _verify_donor_source_matches_module_deps(
     deps: CompileDependencyRecorder,
 ) -> bool:
     """Verify every recorded module://<donor>/... dependency matches source_root_uri by content/entries."""
-    d_mod = donor_overlay.module_id
-    prefix = f"{d_mod}/"
-    src_root = SemanticUri.parse(donor_overlay.source_root_uri)
-    tasks_index_rel = f"{d_mod}/tasks.index.json" if donor_overlay.donor_tasks_index is not None else ""
-
-    def _map_rel(rel_path: str) -> Optional[SemanticUri]:
-        if tasks_index_rel and rel_path == tasks_index_rel:
-            return None
-        if rel_path == d_mod:
-            return src_root
-        if rel_path.startswith(prefix):
-            return src_root.join(rel_path[len(prefix) :])
-        return None
-
-    for rel_path, expected_text in deps.module_text_reads.items():
-        src_uri = _map_rel(rel_path)
-        if src_uri is None:
-            continue
-        try:
-            cur_text: Optional[str] = ctx.vfs.read_text(src_uri)
-        except FileNotFoundError:
-            cur_text = None
-        except (ValueError, YscbError, OSError):
-            return False
-        if cur_text != expected_text:
-            return False
-    for rel_path, expected_bytes in deps.module_bytes_reads.items():
-        src_uri = _map_rel(rel_path)
-        if src_uri is None:
-            continue
-        try:
-            cur_bytes: Optional[bytes] = ctx.vfs.read_bytes(src_uri)
-        except FileNotFoundError:
-            cur_bytes = None
-        except (ValueError, YscbError, OSError):
-            return False
-        if cur_bytes != expected_bytes:
-            return False
-    for rel_path, expected_exists in deps.module_exists_probes.items():
-        src_uri = _map_rel(rel_path)
-        if src_uri is None:
-            continue
-        try:
-            if ctx.vfs.exists(src_uri) != expected_exists:
-                return False
-        except (ValueError, YscbError, OSError):
-            return False
-    for (rel_path, recursive), expected_rels in deps.module_dir_entries.items():
-        src_uri = _map_rel(rel_path)
-        if src_uri is None:
-            continue
-        try:
-            entries = tuple(ctx.vfs.iter_entries(src_uri, recursive=recursive))
-        except (FileNotFoundError, NotADirectoryError):
-            if expected_rels is not None:
-                return False
-            continue
-        except (ValueError, YscbError, OSError):
-            return False
-        if expected_rels is None:
-            return False
-        base_rel = src_uri.rel_path.rstrip("/")
-        sub_prefix = f"{base_rel}/" if base_rel else ""
-        cur_rels = tuple(
-            sorted(
-                e.rel_path[len(sub_prefix) :] if sub_prefix and e.rel_path.startswith(sub_prefix) else e.name
-                for e in entries
-            )
-        )
-        if cur_rels != expected_rels:
-            return False
-    return True
+    return verify_donor_deps_against_source(
+        ctx,
+        module_id=donor_overlay.module_id,
+        source_root_uri=donor_overlay.source_root_uri,
+        has_donor_tasks_index=donor_overlay.donor_tasks_index is not None,
+        text_items=deps.module_text_reads.items(),
+        bytes_items=deps.module_bytes_reads.items(),
+        exists_items=deps.module_exists_probes.items(),
+        dir_items=((u, rec, val) for (u, rec), val in deps.module_dir_entries.items()),
+        hash_content=False,
+    )
 
 
 def _compile_and_store_cached(
@@ -1285,6 +1213,32 @@ def _lookup_validation_disk_entry(
     return (disk_key, compile_cache.validation_entries.get(disk_key))
 
 
+def _revalidate_disk_entry_with_memo(
+    ctx: TaskContext,
+    compile_cache: CompileBundleCache,
+    root_key: str,
+    disk_key: str,
+    val_entry: ValidationDiskEntry,
+) -> bool:
+    memo_k = (root_key, disk_key)
+    skip_mod = memo_k in compile_cache.verified_module_disk_keys
+    ok = revalidate_validation_disk_entry(
+        ctx,
+        val_entry,
+        inspect_module_config_live,
+        compute_config_fingerprint,
+        skip_module_deps=skip_mod,
+    )
+    if ok:
+        if not skip_mod:
+            if len(compile_cache.verified_module_disk_keys) >= _COMPILE_CACHE_MAX_ENTRIES * 2:
+                compile_cache.verified_module_disk_keys.clear()
+            compile_cache.verified_module_disk_keys.add(memo_k)
+    else:
+        compile_cache.verified_module_disk_keys.discard(memo_k)
+    return ok
+
+
 def _persist_validation_disk_entry(
     ctx: TaskContext,
     compile_cache: CompileBundleCache,
@@ -1304,8 +1258,11 @@ def _persist_validation_disk_entry(
         sorted(bundle.config_fingerprints.items()),
     )
     if len(compile_cache.validation_entries) >= _COMPILE_CACHE_MAX_ENTRIES and disk_key not in compile_cache.validation_entries:
-        compile_cache.validation_entries.pop(next(iter(compile_cache.validation_entries)))
+        evicted_dk = next(iter(compile_cache.validation_entries))
+        compile_cache.validation_entries.pop(evicted_dk)
+        compile_cache.verified_module_disk_keys.discard((root_key, evicted_dk))
     compile_cache.validation_entries[disk_key] = entry
+    compile_cache.verified_module_disk_keys.discard((root_key, disk_key))
     save_validation_disk_cache(ctx, compile_cache.validation_entries)
 
 
@@ -1335,11 +1292,11 @@ def compile_workspace_bundle(
             ):
                 return base_entry.bundle
         elif diagnostics_only:
-            _dk, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+            disk_key, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
             if (
                 val_entry is not None
                 and not val_entry.diagnostics
-                and revalidate_validation_disk_entry(ctx, val_entry, inspect_module_config_live, compute_config_fingerprint)
+                and _revalidate_disk_entry_with_memo(ctx, compile_cache, root_key, disk_key, val_entry)
                 and verify_donor_matches_validation_entry(
                     ctx,
                     donor_overlay.module_id,
@@ -1386,9 +1343,9 @@ def compile_workspace_bundle(
         if cached_entry is not None and _revalidate_compile_entry(ctx, cached_entry):
             return cached_entry.bundle
         if diagnostics_only and donor_overlay is None:
-            _dk, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
-            if val_entry is not None and revalidate_validation_disk_entry(
-                ctx, val_entry, inspect_module_config_live, compute_config_fingerprint
+            disk_key, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+            if val_entry is not None and _revalidate_disk_entry_with_memo(
+                ctx, compile_cache, root_key, disk_key, val_entry
             ):
                 return _diagnostics_only_bundle(val_entry.diagnostics)
 
@@ -1434,7 +1391,9 @@ def _compile_workspace_bundle_uncached(
             active_targets_list.append(tid)
     active_targets = tuple(active_targets_list)
 
-    def_keys, dialect_keys, loc_diags = _load_locale_key_sets(ctx, state.targets, active_targets)
+    def_keys, dialect_keys, loc_diags = _load_locale_key_sets(
+        ctx, state.targets, active_targets, donor_overlay=donor_overlay
+    )
     diags.extend(loc_diags)
 
     entry_groups, ep_diags = _group_entry_projections(state.targets, active_targets)
