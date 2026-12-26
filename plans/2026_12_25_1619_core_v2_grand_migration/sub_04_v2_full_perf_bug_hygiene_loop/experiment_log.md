@@ -95,6 +95,9 @@
 | W10-03 | 02:47 | BUG+HYG | `agents-workflow` `plan_engine.py`, `knowledge-db` `tests/` | `plan check`/`plan archive` 防偽重驗跳過已消費 `on_resume` 步階 (`W10-BUG-02`)；清理 `kdb` 測試未用局部變數 (`W10-H-07`) | 新增 `on_resume` 防偽與歸檔單測；`aw` 34/34 + `kdb` 12/12 PASS | PASS | KEEP | `c73164fe` |
 | W11-01 | 03:20 | BUG | `core` `surface/cli/entrypoint.py`, `bootstrap/space_sync.py`, `tests/` | 修正 `_read_optional_core_layer_doc` 吞掉損毀 JSON 違反 Fail-Closed (`W11-BUG-01` P1)；處理 `notify_dynamic_space_mutation` `None` RPC (`W11-BUG-02`) | 新增 2 項單元回歸測試；`core` 102/102 PASS | PASS | KEEP | `71863796` |
 | W11-02 | 03:23 | HYG | `core` `dispatcher,models,deployer,entrypoint,aggregator,channel` (6 files) | 抽取飛行日誌追蹤、Zip 串流驗證（顯式 `except` 字面值）、CLI 派發前錯誤、`spaces` 過濾與 RPC 中止檢查 (`W11-H-01..05`) | `-40` 淨行數（消除 5 處結構複製）；`core` 102/102 PASS | PASS | KEEP | `cd2aa23f` |
+| W12-01 | 04:09 | BUG+HYG | `core` `entrypoint.py`, `profiler.py`, `installer/engine.py`, `tests/` | 共用別名 `GATED` 任務正規化採模組正式 ID (`W12-BUG-02`)；抽取 `_append_dated_jsonl`、`_restore_storage_local_backups`、`_build_noop_report` (`W12-H-01..03`) | 新增共用別名白名單單測；`core` 103/103 PASS | PASS | KEEP | `679f678a` |
+| W12-02 | 04:10 | BUG+HYG | `ast` `grammar_registry.py`, `engine.py`, `tests/` | `match_extension` 單向兩階展開 `owner/name -> /{name}` (`W12-BUG-01`)；抽取 `_PreparedL1Query` 消除 L1 查詢前置重複 (`W12-H-04`) | 新增雙層與反例單測；`ast` 49/49 PASS | PASS | KEEP | `39ce8519` |
+| W12-03 | 04:11 | PERF | `agents-workflow` `_validation_cache.py`, `compiler.py`, `dev_validator.py`, `tests/` | 持久化 18KB 診斷驗證快取 `compile_validation_cache.json`（含 `diagnostics_only` 嚴格隔離、強參照 `base_memos`、4 類 `module://` 雜湊與 fail-open，`W12-P1`） | `03_dev_check_all_cold`: `1259.01 -> 1202.38ms (-4.5%, 2.7× IQR, 累計 9.66×)`；`aw` 35/35 PASS | PASS | KEEP | `3739f9f4` |
 
 ---
 
@@ -215,6 +218,18 @@
 - **三路盲眼審計 + 盲眼假陽性審批**：效能盲審連續第 2 輪宣告 **`AUDIT_CONVERGED: 0 FINDINGS`**（全 10 場景實證無任何 ≥ 5% Exit A 瓶頸）；BUG 盲審揪出 2 項 `core` 實質缺陷（`W11-BUG-01` P1 `_read_optional_core_layer_doc` 靜默吞損毀 JSON 違反 Fail-Closed、`W11-BUG-02` `space_sync.py` 未判 `None` RPC 回傳）；潔淨度盲審確認死碼／未用匯入／只寫欄位／未用局部變數與參數／薄轉發／吞錯皆已歸零，僅餘 5 處 `core` 同檔／同子包 copy-paste 去重（`W11-H-01..05`）。盲眼 Devil's Advocate 7/7 複審核准並即時攔截 `_assert_valid_except_handlers` 禁用元組變數於 `except` 之架構規則（`W11-H-02` 改為顯式元組字面值與單一串流驗證輔助）及 Site 3 不寫 daily log 等 5 項邊界約束。
 - **Wave 11 效能驗證**（[poc/wave11_after.json](./poc/wave11_after.json)，`sha=cd2aa23f`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`）：`01` `238.63ms`、`02` `638.76ms`、`03` `1259.01ms`、`04` `5379.82ms`、`05` `289.75ms`、`06` `422.13ms`、`07` `310.52ms`、`08` `295.89ms`、`09` `500.34ms`、`10` `297.37ms`，全面穩守歷史低點，零回歸。
 - **Wave 11 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**276/276 PASS**（`core` 102/102、`dev` 74/74、`ast` 49/49、`knowledge-db` 12/12、`agents-workflow` 34/34、`agents-workflow-coding` 5/5；新增 2 項 `core` 單元回歸測試），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
+
+### Wave 12 總結（`715c63ff` -> `3739f9f4`，3 KEEP / 0 REVERT）
+- **三路盲眼審計 + 盲眼假陽性審批**：合併 7 項候選（`poc/wave12_candidates.md`：效能 1 項 `W12-P1`、BUG 2 項皆 P2 / 0 P1、潔淨度 4 項同檔 copy-paste / 其餘全維度 0），經盲眼 Devil's Advocate 7/7 複審核准並鎖定關鍵約束（`W12-P1` 強參照防 `id(agg)` ABA、`diagnostics_only` 與完整 `CompileBundleCache` 嚴格隔離、`@build` `engine_fp`、實體根與語系依賴、4 類 `module://` 2s racy-clean 驗證與 fail-open；`W12-BUG-01` 單向兩階 `exact > union > universal` 禁反向尾綴誤配；`W12-H-02` 模組級函式防無狀態方法；`W12-H-04` `_PreparedL1Query` 冷凍資料類）。
+- **Wave 12 效能驗證**（[poc/wave12_after.json](./poc/wave12_after.json)，`sha=3739f9f4`，Warmup 1× + N=5 中位數，`/tmp/yscb_perf_bench_ws`；**6 項場景刷新全閉環歷史最低紀錄**）：
+  - `01_launcher_help_cold`: **`235.96ms`**（`IQR 8.10`，累計 **-66.1% / 2.95×**）
+  - `03_dev_check_all_cold`: `1259.01 ->` **`1202.38ms`**（**-4.5% / 2.7× IQR**，累計 **-89.6% / 9.66×**，`compile_validation_cache.json` 僅 18.6 KB）
+  - `04_ast_cold_index`: **`5285.65ms`**（較 W1 9008ms 累計 **-41.3%**）
+  - `05_daemon_warm_list`: **`275.85ms`**（累計 **-60.5% / 2.53×**）
+  - `06_ast_grep_multi_warm`: **`413.31ms`**（累計 **-75.3% / 4.06×**）
+  - `10_aw_compile_warm`: **`289.74ms`**（累計 **-57.0% / 2.33×**）
+  - 其餘穩守紀錄：`02` `626.01ms`、`07` `313.05ms`、`08` `295.80ms`、`09` `495.08ms`。
+- **Wave 12 全量 Logical 回歸（`/tmp/yscb_perf_bench_ws`，零 `--all-scopes`）**：**278/278 PASS**（`core` 103/103、`dev` 74/74、`ast` 49/49、`knowledge-db` 12/12、`agents-workflow` 35/35、`agents-workflow-coding` 5/5；新增 2 項單元測試與雙層空間斷言），`dev check --all --strict` **7/7 PASS**，`kdb docs check --strict` **25/25 PASS (0 errors / 0 warns)**。
 
 ---
 
