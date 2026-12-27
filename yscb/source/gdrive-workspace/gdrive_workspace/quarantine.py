@@ -27,22 +27,35 @@ def make_batch_stamp(tag: str = "sync") -> str:
     return f"{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{tag}"
 
 
-def resolve_workspace_uri(ctx: TaskContext, rel_path: str) -> SemanticUri:
+def resolve_workspace_uri(
+    ctx: TaskContext,
+    rel_path: str,
+    *,
+    host_root: Optional[str] = None,
+    project_root: Optional[str] = None,
+    yscb_prefix: Optional[str] = None,
+) -> SemanticUri:
     """Resolve a workspace-root-relative POSIX path to its exact Core SemanticUri."""
     norm = normalize_rel_path(rel_path)
     if not norm:
         raise YscbError(ErrorCode.ACCESS_DENIED, "Empty workspace relative path.")
     trim_chars = "/\\"
-    host_hp = ctx.vfs.try_get_physical_path("yscb.host://")
-    proj_hp = ctx.vfs.try_get_physical_path("project://")
-    if host_hp is not None and proj_hp is not None and str(host_hp) != str(proj_hp):
-        proj_root = str(proj_hp).rstrip(trim_chars)
-        try:
-            return ctx.resolve_uri(f"{proj_root}/{norm}")
-        except YscbError:
-            pass
-    base_hp = host_hp or proj_hp or ctx.workspace_root
-    base_root = str(base_hp).rstrip(trim_chars)
+    if host_root is None:
+        host_hp = ctx.vfs.try_get_physical_path("yscb.host://")
+        host_root = str(host_hp).rstrip(trim_chars) if host_hp is not None else ""
+    if project_root is None:
+        proj_hp = ctx.vfs.try_get_physical_path("project://")
+        project_root = str(proj_hp).rstrip(trim_chars) if proj_hp is not None else ""
+    if host_root and project_root and host_root != project_root:
+        # Separate project_root vs host_dir: route yscb_root-resident mounts (e.g. .yscb/source/) under host_root first.
+        if yscb_prefix is None:
+            ws_str = str(ctx.workspace_root).rstrip(trim_chars)
+            yscb_name = ws_str.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            yscb_prefix = f"{yscb_name}/" if yscb_name else ""
+        if yscb_prefix and norm.startswith(yscb_prefix):
+            return ctx.resolve_uri(f"{host_root}/{norm}")
+        return ctx.resolve_uri(f"{project_root}/{norm}")
+    base_root = host_root or project_root or str(ctx.workspace_root).rstrip(trim_chars)
     return ctx.resolve_uri(f"{base_root}/{norm}")
 
 
@@ -96,6 +109,24 @@ def backup_local_file_to_quarantine(
     return True
 
 
+def _ensure_cached_folder(
+    ctx: TaskContext,
+    drive: DriveClient,
+    parent_id: str,
+    name: str,
+    folder_cache: Optional[dict[tuple[str, str], str]],
+) -> str:
+    if folder_cache is not None:
+        key = (parent_id, name)
+        cached = folder_cache.get(key)
+        if cached is not None:
+            return cached
+        fid = drive.ensure_folder(ctx, parent_id, name)
+        folder_cache[key] = fid
+        return fid
+    return drive.ensure_folder(ctx, parent_id, name)
+
+
 def quarantine_or_delete_remote_entry(
     ctx: TaskContext,
     drive: DriveClient,
@@ -106,6 +137,7 @@ def quarantine_or_delete_remote_entry(
     batch_stamp: str,
     delete: bool = False,
     quarantine_root_id: Optional[str] = None,
+    folder_cache: Optional[dict[tuple[str, str], str]] = None,
 ) -> tuple[bool, bool]:
     """Quarantine or trash remote entry with canTrash=False automatic fallback.
 
@@ -116,21 +148,23 @@ def quarantine_or_delete_remote_entry(
         return True, False
 
     tag_stamp = f"{batch_stamp}_untrashable" if (delete and not entry.can_trash) else batch_stamp
-    q_root = quarantine_root_id or drive.ensure_folder(ctx, root_folder_id, REMOTE_QUARANTINE_DIR)
-    batch_folder = drive.ensure_folder(ctx, q_root, tag_stamp)
+    q_root = quarantine_root_id or _ensure_cached_folder(
+        ctx, drive, root_folder_id, REMOTE_QUARANTINE_DIR, folder_cache
+    )
+    batch_folder = _ensure_cached_folder(ctx, drive, q_root, tag_stamp, folder_cache)
     norm = normalize_rel_path(rel_path)
     parent_rel = PurePosixPath(norm).parent
     target_parent = batch_folder
     if str(parent_rel) not in ("", "."):
         for seg in parent_rel.parts:
-            target_parent = drive.ensure_folder(ctx, target_parent, seg)
+            target_parent = _ensure_cached_folder(ctx, drive, target_parent, seg, folder_cache)
     try:
         drive.move_entry(ctx, entry.file_id, old_parents=entry.parents, new_parent_id=target_parent)
     except YscbError as exc:
         if exc.detail.code == ErrorCode.ACCESS_DENIED:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
-                f"Insufficient Google Drive permission to move '{rel_path}' into _quarantine/. "
+                f"Insufficient Google Drive permission to move '{rel_path}' into {REMOTE_QUARANTINE_DIR}/. "
                 "Verify folder Editor/Contributor permissions.",
             ) from exc
         raise

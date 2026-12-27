@@ -7,7 +7,7 @@ import hashlib
 from pathlib import PurePosixPath
 import re
 import unicodedata
-from typing import Final, Literal, Sequence
+from typing import Final, Literal, Optional, Sequence
 
 from .config import (
     DEFAULT_BUILD_EXCLUDES,
@@ -38,6 +38,19 @@ def normalize_nfc(text: str) -> str:
 
 def normalize_rel_path(rel_path: str) -> str:
     """Normalize relative POSIX path to NFC without leading/trailing slashes."""
+    if (
+        rel_path
+        and rel_path.isascii()
+        and "\\" not in rel_path
+        and "//" not in rel_path
+        and rel_path[0] != "/"
+        and rel_path[-1] != "/"
+        and rel_path != "."
+        and not rel_path.startswith("./")
+        and not rel_path.endswith("/.")
+        and "/./" not in rel_path
+    ):
+        return rel_path
     raw = normalize_nfc(rel_path.replace("\\", "/")).strip("/")
     if not raw or raw == ".":
         return ""
@@ -75,53 +88,117 @@ def extract_folder_id(folder_id_or_url: str) -> str:
     return ""
 
 
-def _match_glob(rel_path: str, pattern: str) -> bool:
-    pat = normalize_nfc(pattern.replace("\\", "/")).strip("/")
-    if not pat:
-        return False
-    if fnmatch.fnmatchcase(rel_path, pat):
+def _compile_glob_group(patterns: tuple[str, ...]) -> tuple[
+    tuple[str, ...],
+    frozenset[str],
+    tuple[str, ...],
+    Optional[re.Pattern[str]],
+]:
+    """Precompile a glob pattern tuple into exact prefixes, segment set, exact literals, and combined regex."""
+    dir_prefixes: list[str] = []
+    any_segments: set[str] = set()
+    exact_literals: list[str] = []
+    regex_parts: list[str] = []
+
+    for raw_pat in patterns:
+        pat = normalize_nfc(raw_pat.replace("\\", "/")).strip("/")
+        if not pat:
+            continue
+        has_wild = any(ch in pat for ch in ("*", "?", "["))
+        if not has_wild:
+            exact_literals.append(pat)
+            continue
+        if pat.endswith("/**") and not any(ch in pat[:-3] for ch in ("*", "?", "[")):
+            dir_prefixes.append(pat[:-3])
+            continue
+        if pat.startswith("**/") and pat.endswith("/**"):
+            seg = pat[3:-3]
+            if seg and "/" not in seg and not any(ch in seg for ch in ("*", "?", "[")):
+                any_segments.add(seg)
+                continue
+        # General glob fallback: faithfully reproduce all 3 branches of _match_glob
+        regex_parts.append(fnmatch.translate(pat))
+        if pat.endswith("/**"):
+            pfx = re.escape(pat[:-3])
+            regex_parts.append(rf"\A{pfx}(?:/.*)?\Z")
+        if pat.startswith("**/"):
+            sub = pat[3:]
+            regex_parts.append(fnmatch.translate(sub))
+            if sub.endswith("/**"):
+                seg = sub[:-3]
+                if seg and "/" not in seg:
+                    any_segments.add(seg)
+
+    combined = re.compile("|".join(f"(?:{p})" for p in regex_parts)) if regex_parts else None
+    return tuple(dir_prefixes), frozenset(any_segments), tuple(exact_literals), combined
+
+
+def _matches_compiled(
+    norm: str,
+    compiled: tuple[tuple[str, ...], frozenset[str], tuple[str, ...], Optional[re.Pattern[str]]],
+) -> bool:
+    dir_prefixes, any_segments, exact_literals, combined = compiled
+    if exact_literals and norm in exact_literals:
         return True
-    if pat.endswith("/**"):
-        prefix = pat[:-3]
-        if rel_path == prefix or rel_path.startswith(prefix + "/"):
+    for pfx in dir_prefixes:
+        if norm == pfx or norm.startswith(pfx + "/"):
             return True
-    if pat.startswith("**/"):
-        sub = pat[3:]
-        if fnmatch.fnmatchcase(rel_path, sub):
+    if any_segments:
+        if "/" in norm:
+            for seg in norm.split("/"):
+                if seg in any_segments:
+                    return True
+        elif norm in any_segments:
             return True
-        if sub.endswith("/**"):
-            seg = sub[:-3]
-            if seg in rel_path.split("/"):
-                return True
+    if combined is not None and combined.match(norm) is not None:
+        return True
     return False
+
+
+_COMPILED_HARD_SECURITY: Final = _compile_glob_group(HARD_SECURITY_EXCLUDES)
+_COMPILED_DEFAULT_BUILD: Final = _compile_glob_group(DEFAULT_BUILD_EXCLUDES)
+_EMPTY_COMPILED_RULES: Final = ((), frozenset(), (), None)
+
+
+class CompiledEligibilityClassifier:
+    """Per-operation compiled eligibility matcher (zero process-global mutable cache)."""
+
+    __slots__ = ("_has_include", "_has_exclude", "_comp_inc", "_comp_exc")
+
+    def __init__(self, cfg: GdriveWorkspaceConfig) -> None:
+        self._has_include = bool(cfg.include)
+        self._has_exclude = bool(cfg.exclude)
+        self._comp_inc = _compile_glob_group(cfg.include) if self._has_include else _EMPTY_COMPILED_RULES
+        self._comp_exc = _compile_glob_group(cfg.exclude) if self._has_exclude else _EMPTY_COMPILED_RULES
+
+    def classify(
+        self,
+        rel_path: str,
+        *,
+        already_normalized: bool = False,
+    ) -> Literal["eligible", "hard_security", "soft_excluded"]:
+        norm = rel_path if already_normalized else normalize_rel_path(rel_path)
+        if not norm:
+            return "hard_security"
+        if _matches_compiled(norm, _COMPILED_HARD_SECURITY):
+            return "hard_security"
+        if self._has_include and _matches_compiled(norm, self._comp_inc):
+            return "eligible"
+        if _matches_compiled(norm, _COMPILED_DEFAULT_BUILD):
+            return "soft_excluded"
+        if self._has_exclude and _matches_compiled(norm, self._comp_exc):
+            return "soft_excluded"
+        return "eligible"
 
 
 def classify_eligibility(
     rel_path: str,
     cfg: GdriveWorkspaceConfig,
+    *,
+    already_normalized: bool = False,
 ) -> Literal["eligible", "hard_security", "soft_excluded"]:
     """Symmetric eligibility classification applied identically to local L and remote R."""
-    norm = normalize_rel_path(rel_path)
-    if not norm:
-        return "hard_security"
-    for pat in HARD_SECURITY_EXCLUDES:
-        if _match_glob(norm, pat):
-            return "hard_security"
-    for pat in cfg.include:
-        if _match_glob(norm, pat):
-            return "eligible"
-    for pat in DEFAULT_BUILD_EXCLUDES:
-        if _match_glob(norm, pat):
-            return "soft_excluded"
-    for pat in cfg.exclude:
-        if _match_glob(norm, pat):
-            return "soft_excluded"
-    return "eligible"
-
-
-def is_sync_eligible(rel_path: str, cfg: GdriveWorkspaceConfig) -> bool:
-    """Return True iff rel_path passes symmetric security and build/exclude masks."""
-    return classify_eligibility(rel_path, cfg) == "eligible"
+    return CompiledEligibilityClassifier(cfg).classify(rel_path, already_normalized=already_normalized)
 
 
 def is_illegal_windows_rel_path(rel_path: str) -> bool:

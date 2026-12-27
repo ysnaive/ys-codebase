@@ -337,6 +337,7 @@ class FakeSyncTaskContext:
     ) -> None:
         self.vfs = vfs
         self._cfg = cfg
+        self.profiler = None
         self.cancel_token = CancellationToken()
         self._run_process_fn = run_process_fn
         self.workspace_root = vfs.try_get_physical_path("project://")

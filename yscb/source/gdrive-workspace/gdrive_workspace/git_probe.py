@@ -244,6 +244,8 @@ def detect_large_git_file_warnings(
     local_sizes: Mapping[str, int],
     *,
     warn_threshold_mb: int,
+    default_branch: str = "main",
+    precomputed_ignored: Optional[frozenset[str]] = None,
 ) -> tuple[LargeFileWarning, ...]:
     """Advisory two-state large-file VCS guard with zero-cost early exit and native Git LFS exemption."""
     if warn_threshold_mb <= 0 or not branch_state.has_git:
@@ -253,7 +255,7 @@ def detect_large_git_file_warnings(
     if not oversized:
         return ()
 
-    ignored = find_gitignored_paths(ctx, oversized, strict=False)
+    ignored = precomputed_ignored if precomputed_ignored is not None else find_gitignored_paths(ctx, oversized, strict=False)
     unignored = [p for p in oversized if p not in ignored]
     if not unignored:
         return ()
@@ -265,6 +267,7 @@ def detect_large_git_file_warnings(
     lfs_set = _find_lfs_tracked_paths(ctx, tracked_list) if tracked_list else frozenset()
 
     warnings: list[LargeFileWarning] = []
+    base_label = normalize_nfc(default_branch)
     for p in unignored:
         if p in tracked:
             if p in lfs_set:
@@ -283,7 +286,7 @@ def detect_large_git_file_warnings(
                     rel_path=p,
                     size_bytes=local_sizes[p],
                     git_state="UNTRACKED_UNIGNORED",
-                    remediation=f'Add "{p}" to .gitignore so gdws routes it to shared main/ without bloating Git.',
+                    remediation=f'Add "{p}" to .gitignore so gdrive-workspace routes it to shared {base_label}/ without bloating Git.',
                 )
             )
     return tuple(warnings)

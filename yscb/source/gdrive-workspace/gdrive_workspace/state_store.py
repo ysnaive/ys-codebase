@@ -285,10 +285,50 @@ def upsert_baseline(db: ModuleDatabase, row: BaselineRow) -> None:
         )
 
 
+def upsert_baselines_batch(db: ModuleDatabase, rows: Sequence[BaselineRow]) -> None:
+    """Insert or replace multiple branch_baselines rows in a single ACID write transaction."""
+    if not rows:
+        return
+    with db.write_transaction() as tx:
+        for row in rows:
+            tx.execute(
+                "INSERT OR REPLACE INTO branch_baselines"
+                "(branch, rel_path, baseline_sha256, seen_seq, remote_file_id, remote_is_overlay, pending_pushed_sha) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    row.branch,
+                    row.rel_path,
+                    row.baseline_sha256,
+                    row.seen_seq,
+                    row.remote_file_id,
+                    1 if row.remote_is_overlay else 0,
+                    row.pending_pushed_sha,
+                ),
+            )
+
+
 def delete_baseline(db: ModuleDatabase, branch: str, rel_path: str) -> None:
     """Delete a baseline row (never called on pending-delete rows during --pull/--dry-run)."""
     with db.write_transaction() as tx:
         tx.execute("DELETE FROM branch_baselines WHERE branch = ? AND rel_path = ?", (branch, rel_path))
+
+
+def delete_baselines_batch(db: ModuleDatabase, keys: Sequence[tuple[str, str]]) -> None:
+    """Delete multiple baseline rows in a single ACID write transaction."""
+    if not keys:
+        return
+    with db.write_transaction() as tx:
+        for branch, rel_path in keys:
+            tx.execute("DELETE FROM branch_baselines WHERE branch = ? AND rel_path = ?", (branch, rel_path))
+
+
+def load_tracked_remote_file_ids(db: ModuleDatabase) -> frozenset[str]:
+    """Return known remote_file_id set from branch_baselines for incremental Drive change filtering."""
+    with db.read_snapshot() as snap:
+        rows = snap.query_all(
+            "SELECT DISTINCT remote_file_id FROM branch_baselines WHERE remote_file_id IS NOT NULL AND remote_file_id != ''"
+        )
+    return frozenset(str(r[0]) for r in rows if r[0])
 
 
 def load_pending_baselines(db: ModuleDatabase) -> list[BaselineRow]:

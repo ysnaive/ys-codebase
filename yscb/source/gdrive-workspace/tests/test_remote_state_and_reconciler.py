@@ -298,4 +298,125 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
             ov_node = next(n for n in drive.nodes.values() if n.name == slug and repo_node.file_id in n.parents)
             feat_file = next(n for n in drive.nodes.values() if n.name == "feat.txt" and ov_node.file_id in n.parents)
             self.assertEqual(feat_file.content, b"FEAT_ONLY")
+            self.assertFalse(ov_node.trashed)
+            self.assertEqual(out_feat.evaporated_count, 0)
             self.assertFalse(any(n.name == "branches" and not n.trashed for n in drive.nodes.values()))
+            # Feature branch sync must preserve base branch baselines
+            self.assertIn(("core_v2", "base.txt"), load_baselines_snapshot(db))
+
+    def test_overlay_tombstone_lifecycle_and_gitignore_symmetric_protection(self) -> None:
+        """Verify branch delete of main+overlay file writes main tombstone, equal evaporation cancels tombstone, and .gitignore stays protected."""
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        self._clear_project_files(vfs)
+        git_dir = self.sandbox.project_dir / ".git"
+        git_dir.mkdir(parents=True, exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", default_branch="main")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+
+        gi_path = self.sandbox.project_dir / ".gitignore"
+        try:
+            with open_state_db(vfs, "storage.local://@/state_overlay_tomb.db") as db:
+                rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+
+                # Push app.py (M1) and .gitignore on main (seed .gitignore via host disk since VFS guards .gitignore)
+                vfs.write_bytes("project://app.py", b"M1")
+                gi_path.write_bytes(b"*.tmp\n")
+                run_reconcile(ctx, db, drive, cfg, SyncInput())
+                main_sha = hashlib.sha256(b"M1").hexdigest()
+
+                # Switch to feat/x, establish feat/x baseline at M1, modify app.py -> O1 (creates overlay), then delete -> must tombstone main_sha!
+                (git_dir / "HEAD").write_text("ref: refs/heads/feat/x\n", encoding="utf-8")
+                run_reconcile(ctx, db, drive, cfg, SyncInput())
+                vfs.write_bytes("project://app.py", b"O1")
+                out_ov, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertEqual(out_ov.pushed_count, 1)
+                self.assertEqual(out_ov.evaporated_count, 0)
+
+                vfs.delete("project://app.py")
+                out_del, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertGreaterEqual(out_del.quarantined_count, 1)
+                state_node = next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and not n.trashed)
+                tomb = parse_workspace_state(state_node.content).get_tombstone("feat/x", "app.py")
+                self.assertIsNotNone(tomb)
+                self.assertEqual(tomb.s, main_sha)
+
+                # Next sync must NOT resurrect app.py from main/
+                out_next, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertEqual(out_next.pulled_count, 0)
+                self.assertFalse(vfs.exists("project://app.py"))
+
+                # Remote collaborator recreates overlay with exact main content M1 while tombstone still exists -> pull then equal-evaporate cancels tombstone!
+                slug = encode_branch_slug("feat/x")
+                repo_node = next(n for n in drive.nodes.values() if n.name == "repo" and not n.trashed)
+                ov_dirs = [n for n in drive.nodes.values() if n.name == slug and repo_node.file_id in n.parents and not n.trashed]
+                ov_id = ov_dirs[0].file_id if ov_dirs else drive.add_folder(repo_node.file_id, slug)
+                drive.add_file(ov_id, "app.py", b"M1")
+                out_recreate, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertEqual(out_recreate.pulled_count, 1)
+                self.assertEqual(vfs.read_bytes("project://app.py"), b"M1")
+
+                out_evap, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertGreaterEqual(out_evap.evaporated_count, 1)
+                state_after = parse_workspace_state(
+                    next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and not n.trashed).content
+                )
+                self.assertIsNone(state_after.get_tombstone("feat/x", "app.py").s)
+                # Third sync keeps app.py intact (no deletion from stale tombstone)
+                out_stable, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertEqual(out_stable.quarantined_count, 0)
+                self.assertTrue(vfs.exists("project://app.py"))
+
+                # Remote deletes .gitignore on main -> local .gitignore must stay protected
+                (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                gi_node = next(n for n in drive.nodes.values() if n.name == ".gitignore" and not n.trashed)
+                gi_node.trashed = True
+                out_gi, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+                self.assertIn(".gitignore", out_gi.skipped_protected)
+                self.assertEqual(vfs.read_bytes("project://.gitignore"), b"*.tmp\n")
+        finally:
+            if gi_path.exists():
+                gi_path.unlink()
+
+    def test_noop_state_short_circuit_dry_run_prefer_and_pull_preserves_pending(self) -> None:
+        """Verify no-op full sync skips redundant state upload, --dry-run --prefer reports counts, and --pull preserves pending_pushed_sha."""
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        self._clear_project_files(vfs)
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+
+        with open_state_db(vfs, "storage.local://@/state_noop_perf.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            vfs.write_bytes("project://a.txt", b"V1")
+            run_reconcile(ctx, db, drive, cfg, SyncInput())
+
+            # Second steady-state full sync: state file SHA already matches -> 0 state uploads (no-op short-circuit)
+            state_node = next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and not n.trashed)
+            revs_before = len(state_node.revisions)
+            out_noop, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+            self.assertEqual(out_noop.pushed_count, 0)
+            self.assertEqual(len(state_node.revisions), revs_before)
+
+            # Simulate crash-leftover pending_pushed_sha and verify --pull preserves it on rule==equal
+            a_row = load_baselines_snapshot(db)[("main", "a.txt")]
+            upsert_baseline(
+                db,
+                BaselineRow(
+                    branch="main", rel_path="a.txt", baseline_sha256=a_row.baseline_sha256,
+                    seen_seq=a_row.seen_seq, remote_file_id=a_row.remote_file_id,
+                    remote_is_overlay=False, pending_pushed_sha=a_row.baseline_sha256,
+                ),
+            )
+            run_reconcile(ctx, db, drive, cfg, SyncInput(direction="pull"))
+            self.assertEqual(load_baselines_snapshot(db)[("main", "a.txt")].pending_pushed_sha, a_row.baseline_sha256)
+
+            # Create conflict and verify --dry-run --prefer local reports non-zero preview counts
+            vfs.write_bytes("project://a.txt", b"LOCAL_V2")
+            a_node = next(n for n in drive.nodes.values() if n.name == "a.txt" and not n.trashed)
+            drive.update_file_bytes(a_node.file_id, b"REMOTE_V2")
+            out_dry_pref, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(prefer="local", dry_run=True))
+            self.assertEqual(out_dry_pref.pushed_count, 1)
+            self.assertEqual(out_dry_pref.quarantined_count, 1)

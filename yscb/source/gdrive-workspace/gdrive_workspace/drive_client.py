@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Sequence
+import uuid
 
 from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, YscbError
 from core.surface.sdk.advanced import JsonObject
 from yscb.gcp_support.sdk import GcpRestRequest, GcpRestResponse, GcpTransport
 
+from ._prof import prof_scope
 from .classifier import normalize_nfc
 from .config import (
     DRIVE_API_BASE,
@@ -105,15 +107,17 @@ class DriveClient:
         wait = self._min_write_interval - (now - self._last_write_mono)
         if wait > 0.0:
             ctx.cancel_token.raise_if_cancelled()
-            time.sleep(wait)
+            with prof_scope(ctx, "Gdws/Drive/PaceWrite"):
+                time.sleep(wait)
         self._last_write_mono = time.monotonic()
 
-    def _base_params(self, *, is_list: bool = False) -> dict[str, str]:
+    def _base_params(self, *, is_list: bool = False, include_corpora: bool = True) -> dict[str, str]:
         params: dict[str, str] = {"supportsAllDrives": "true"}
         if is_list:
             params["includeItemsFromAllDrives"] = "true"
             if self._drive_id:
-                params["corpora"] = "drive"
+                if include_corpora:
+                    params["corpora"] = "drive"
                 params["driveId"] = self._drive_id
         elif self._drive_id:
             params["driveId"] = self._drive_id
@@ -182,7 +186,7 @@ class DriveClient:
                 ),
             )
             if not isinstance(resp.body, Mapping):
-                break
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Unexpected Drive files.list payload for parent {parent_id}.")
             raw_files = resp.body.get("files")
             if isinstance(raw_files, list):
                 for item in raw_files:
@@ -195,6 +199,83 @@ class DriveClient:
                 break
         entries.sort(key=lambda e: (e.created_time, e.file_id))
         return entries
+
+    def list_children_batch(
+        self,
+        ctx: TaskContext,
+        parent_ids: Sequence[str],
+        *,
+        max_batch_ids: int = 25,
+        max_query_chars: int = 2048,
+    ) -> dict[str, list[DriveEntry]]:
+        """List non-trashed children across multiple parent folders in chunked Drive v3 OR queries."""
+        unique_ids = list(dict.fromkeys(pid for pid in parent_ids if pid))
+        if not unique_ids:
+            return {}
+        if len(unique_ids) == 1:
+            return {unique_ids[0]: self.list_children(ctx, unique_ids[0])}
+
+        grouped: dict[str, list[DriveEntry]] = {pid: [] for pid in unique_ids}
+        fields = (
+            "nextPageToken,files(id,name,mimeType,sha256Checksum,size,parents,trashed,"
+            "createdTime,modifiedTime,headRevisionId,driveId,capabilities(canTrash))"
+        )
+        idx = 0
+        while idx < len(unique_ids):
+            batch: list[str] = []
+            clauses: list[str] = []
+            q_len = 24
+            while idx < len(unique_ids) and len(batch) < max_batch_ids:
+                pid = unique_ids[idx]
+                clause = f"'{_escape_drive_q(pid)}' in parents"
+                added_len = len(clause) + (4 if clauses else 0)
+                if batch and q_len + added_len > max_query_chars:
+                    break
+                batch.append(pid)
+                clauses.append(clause)
+                q_len += added_len
+                idx += 1
+
+            batch_set = set(batch)
+            query = f"({' or '.join(clauses)}) and trashed = false"
+            page_token: Optional[str] = None
+            with prof_scope(ctx, "Gdws/Drive/ListChildrenBatch"):
+                while True:
+                    ctx.cancel_token.raise_if_cancelled()
+                    params = self._base_params(is_list=True)
+                    params["q"] = query
+                    params["pageSize"] = "1000"
+                    params["fields"] = fields
+                    if page_token:
+                        params["pageToken"] = page_token
+                    resp = self._transport.request_json(
+                        ctx,
+                        GcpRestRequest(
+                            method="GET",
+                            url=f"{DRIVE_API_BASE}/files",
+                            params=params,
+                            include_quota_project=False,
+                            required_scopes=(DRIVE_SCOPE,),
+                        ),
+                    )
+                    if not isinstance(resp.body, Mapping):
+                        raise YscbError(ErrorCode.BUSINESS_FAILURE, "Unexpected Drive batch files.list payload.")
+                    raw_files = resp.body.get("files")
+                    if isinstance(raw_files, list):
+                        for item in raw_files:
+                            if isinstance(item, Mapping):
+                                entry = _parse_drive_entry(item)
+                                for pid in entry.parents:
+                                    if pid in batch_set:
+                                        grouped[pid].append(entry)
+                    nxt = resp.body.get("nextPageToken")
+                    if isinstance(nxt, str) and nxt:
+                        page_token = nxt
+                    else:
+                        break
+        for pid in grouped:
+            grouped[pid].sort(key=lambda e: (e.created_time, e.file_id))
+        return grouped
 
     def ensure_folder(self, ctx: TaskContext, parent_id: str, name: str) -> str:
         """Find or create folder under parent_id with post-create duplicate check choosing oldest (createdTime, id)."""
@@ -215,7 +296,11 @@ class DriveClient:
                 required_scopes=(DRIVE_SCOPE,),
             ),
         )
-        created_id = str(resp.body.get("id") or "") if isinstance(resp.body, Mapping) else ""
+        if not isinstance(resp.body, Mapping):
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Unexpected Drive folder create payload for {nfc_name}.")
+        created_id = str(resp.body.get("id") or "")
+        if not created_id:
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Drive folder create omitted 'id' for {nfc_name}.")
         # Post-create double check to deterministically converge concurrent folder creation
         after = self.list_children(ctx, parent_id, name=nfc_name, mime_type=DRIVE_FOLDER_MIME)
         if after:
@@ -272,9 +357,9 @@ class DriveClient:
         existing_file_id: Optional[str] = None,
         content_type: str = "application/json; charset=UTF-8",
     ) -> DriveEntry:
-        """Create or media-PATCH small control JSON file (e.g. _workspace_state.json) without keepRevisionForever."""
+        """Create or media-PATCH small control JSON file (e.g. .yscb_workspace_state.json) without keepRevisionForever."""
         self._pace_write(ctx)
-        tmp_uri = f"storage.local://@/staging/state_{int(time.time() * 1000)}.json"
+        tmp_uri = f"storage.local://@/staging/state_{uuid.uuid4().hex}.json"
         ctx.vfs.write_bytes(tmp_uri, payload)
         try:
             fields = "id,name,mimeType,sha256Checksum,size,parents,trashed,createdTime,modifiedTime,headRevisionId,driveId,capabilities(canTrash)"
@@ -331,13 +416,14 @@ class DriveClient:
 
     def download_small_bytes(self, ctx: TaskContext, file_id: str) -> bytes:
         """Download small JSON file bytes via staging VFS."""
-        tmp_uri = f"storage.local://@/staging/dl_{file_id}_{int(time.time() * 1000)}.tmp"
-        try:
-            self.download_file_to_vfs(ctx, file_id, tmp_uri)
-            return ctx.vfs.read_bytes(tmp_uri)
-        finally:
-            if ctx.vfs.exists(tmp_uri):
-                ctx.vfs.delete(tmp_uri)
+        tmp_uri = f"storage.local://@/staging/dl_{file_id}_{uuid.uuid4().hex}.tmp"
+        with prof_scope(ctx, "Gdws/Drive/DownloadSmall"):
+            try:
+                self.download_file_to_vfs(ctx, file_id, tmp_uri)
+                return ctx.vfs.read_bytes(tmp_uri)
+            finally:
+                if ctx.vfs.exists(tmp_uri):
+                    ctx.vfs.delete(tmp_uri)
 
     def move_entry(self, ctx: TaskContext, file_id: str, *, old_parents: tuple[str, ...], new_parent_id: str) -> None:
         """Relocate a Drive file or folder by updating addParents/removeParents."""
@@ -397,7 +483,7 @@ class DriveClient:
                 ),
             )
             if not isinstance(resp.body, Mapping):
-                break
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Unexpected Drive revisions.list payload for {file_id}.")
             items = resp.body.get("revisions")
             if isinstance(items, list):
                 for item in items:
@@ -415,7 +501,7 @@ class DriveClient:
 
     def download_revision_bytes(self, ctx: TaskContext, file_id: str, revision_id: str) -> bytes:
         """Best-effort download of a specific Drive file revision media body."""
-        tmp_uri = f"storage.local://@/staging/rev_{file_id}_{revision_id}.tmp"
+        tmp_uri = f"storage.local://@/staging/rev_{file_id}_{revision_id}_{uuid.uuid4().hex}.tmp"
         try:
             self._transport.download_to_vfs(
                 ctx,
@@ -454,7 +540,7 @@ class DriveClient:
         new_start_token = page_token
         while True:
             ctx.cancel_token.raise_if_cancelled()
-            params = self._base_params(is_list=True)
+            params = self._base_params(is_list=True, include_corpora=False)
             params["pageToken"] = cur_token
             params["pageSize"] = "1000"
             params["fields"] = (
@@ -472,7 +558,7 @@ class DriveClient:
                 ),
             )
             if not isinstance(resp.body, Mapping):
-                break
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, "Unexpected Drive changes.list payload.")
             raw_changes = resp.body.get("changes")
             if isinstance(raw_changes, list):
                 for ch in raw_changes:

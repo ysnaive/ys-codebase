@@ -1,4 +1,4 @@
-"""L2 _workspace_state.json monotonic {s,q} merge, post-write verify, best-effort revision rescue, and GC."""
+"""L2 .yscb_workspace_state.json monotonic {s,q} merge, post-write verify, best-effort revision rescue, and GC."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import time
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 
@@ -80,22 +80,22 @@ class RemoteWorkspaceState:
         }
         raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         if len(raw) > MAX_JSON_FILE_BYTES:
-            raise YscbError(ErrorCode.PAYLOAD_TOO_LARGE, "_workspace_state.json exceeded 4 MiB safety cap.")
+            raise YscbError(ErrorCode.PAYLOAD_TOO_LARGE, f"{REMOTE_STATE_FILENAME} exceeded 4 MiB safety cap.")
         return raw
 
 
 def parse_workspace_state(raw_bytes: bytes) -> RemoteWorkspaceState:
-    """Parse _workspace_state.json bytes safely; return empty state for empty/missing payload."""
+    """Parse .yscb_workspace_state.json bytes safely; return empty state for empty/missing payload."""
     if not raw_bytes.strip():
         return RemoteWorkspaceState.empty()
     if len(raw_bytes) > MAX_JSON_FILE_BYTES:
-        raise YscbError(ErrorCode.PAYLOAD_TOO_LARGE, "_workspace_state.json exceeded 4 MiB safety cap.")
+        raise YscbError(ErrorCode.PAYLOAD_TOO_LARGE, f"{REMOTE_STATE_FILENAME} exceeded 4 MiB safety cap.")
     try:
         obj = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise YscbError(ErrorCode.STORAGE_CORRUPT, f"Corrupt _workspace_state.json: {exc}") from exc
+        raise YscbError(ErrorCode.STORAGE_CORRUPT, f"Corrupt {REMOTE_STATE_FILENAME}: {exc}") from exc
     if not isinstance(obj, Mapping):
-        raise YscbError(ErrorCode.STORAGE_CORRUPT, "_workspace_state.json root must be an object.")
+        raise YscbError(ErrorCode.STORAGE_CORRUPT, f"{REMOTE_STATE_FILENAME} root must be an object.")
 
     st = RemoteWorkspaceState.empty()
     raw_next = obj.get("next_seq", 1)
@@ -174,36 +174,49 @@ class StateMutation:
     sha256: Optional[str]
 
 
+def load_canonical_remote_state_with_dups(
+    ctx: TaskContext,
+    drive: DriveClient,
+    root_folder_id: str,
+    *,
+    prelisted_entries: Optional[Sequence[DriveEntry]] = None,
+) -> tuple[Optional[DriveEntry], RemoteWorkspaceState, tuple[DriveEntry, ...]]:
+    """Read .yscb_workspace_state.json; merge concurrent duplicates in memory without mutating remote state."""
+    found = (
+        list(prelisted_entries)
+        if prelisted_entries is not None
+        else drive.list_children(ctx, root_folder_id, name=REMOTE_STATE_FILENAME)
+    )
+    if not found:
+        return None, RemoteWorkspaceState.empty(), ()
+    canonical = found[0]
+    state = parse_workspace_state(drive.download_small_bytes(ctx, canonical.file_id))
+    dup_entries = tuple(found[1:])
+    for dup in dup_entries:
+        try:
+            dup_state = parse_workspace_state(drive.download_small_bytes(ctx, dup.file_id))
+            state = merge_workspace_states(state, dup_state)
+        except YscbError as exc:
+            if exc.detail.code == ErrorCode.STORAGE_CORRUPT:
+                ctx.logger.warning(f"[gdrive-workspace] Ignoring corrupt duplicate state file {dup.file_id}: {exc.detail.message}")
+                continue
+            raise
+    return canonical, state, dup_entries
+
+
 def load_canonical_remote_state(
     ctx: TaskContext,
     drive: DriveClient,
     root_folder_id: str,
     *,
     consolidate_duplicates: bool,
+    prelisted_entries: Optional[Sequence[DriveEntry]] = None,
 ) -> tuple[Optional[DriveEntry], RemoteWorkspaceState]:
-    """Read _workspace_state.json; if concurrent duplicates exist, merge all and quarantine extras when writable."""
-    found = drive.list_children(ctx, root_folder_id, name=REMOTE_STATE_FILENAME)
-    if not found:
-        return None, RemoteWorkspaceState.empty()
-    canonical = found[0]
-    state = parse_workspace_state(drive.download_small_bytes(ctx, canonical.file_id))
-    if len(found) > 1:
-        for dup in found[1:]:
-            try:
-                dup_state = parse_workspace_state(drive.download_small_bytes(ctx, dup.file_id))
-                state = merge_workspace_states(state, dup_state)
-            except YscbError:
-                pass
-            if consolidate_duplicates:
-                quarantine_or_delete_remote_entry(
-                    ctx,
-                    drive,
-                    root_folder_id=root_folder_id,
-                    entry=dup,
-                    rel_path=f"_state_dup_{dup.file_id}.json",
-                    batch_stamp=make_batch_stamp("state_dup"),
-                    delete=False,
-                )
+    """Read .yscb_workspace_state.json merging duplicates in memory (duplicate quarantine is deferred until verified write)."""
+    _ = consolidate_duplicates
+    canonical, state, _dups = load_canonical_remote_state_with_dups(
+        ctx, drive, root_folder_id, prelisted_entries=prelisted_entries
+    )
     return canonical, state
 
 
@@ -304,8 +317,8 @@ def commit_state_mutations_with_verify(
 
     base_branch = normalize_nfc(default_branch)
     for _attempt in range(max_retries):
-        canonical, remote_state = load_canonical_remote_state(
-            ctx, drive, root_folder_id, consolidate_duplicates=True
+        canonical, remote_state, dup_entries = load_canonical_remote_state_with_dups(
+            ctx, drive, root_folder_id
         )
         base_rev = canonical.head_revision_id if canonical is not None else None
         next_q = max(remote_state.next_seq, remote_state.max_existing_q() + 1)
@@ -331,6 +344,16 @@ def commit_state_mutations_with_verify(
 
         payload_bytes = remote_state.to_json_bytes()
         expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+        # No-op short-circuit: skip upload + revisions + settle sleep when canonical state is already byte-identical
+        if (
+            not mutations
+            and not dup_entries
+            and canonical is not None
+            and canonical.sha256 is not None
+            and canonical.sha256 == expected_sha
+        ):
+            return remote_state, assigned
+
         written = drive.upload_raw_bytes(
             ctx,
             payload=payload_bytes,
@@ -363,22 +386,46 @@ def commit_state_mutations_with_verify(
         if verified.trashed or root_folder_id not in verified.parents:
             continue
         if verified.sha256 == expected_sha:
+            if dup_entries:
+                dup_stamp = make_batch_stamp("state_dup")
+                for dup in dup_entries:
+                    quarantine_or_delete_remote_entry(
+                        ctx,
+                        drive,
+                        root_folder_id=root_folder_id,
+                        entry=dup,
+                        rel_path=f"_state_dup_{dup.file_id}.json",
+                        batch_stamp=dup_stamp,
+                        delete=False,
+                    )
             return rescued, assigned
 
-        # Another writer overwrote concurrently; re-read and check whether all our keys survived
+        # Another writer overwrote concurrently; re-read and check whether all our keys survived with exact values
         latest = parse_workspace_state(drive.download_small_bytes(ctx, written.file_id))
         all_present = True
         for mut in mutations:
             tbl = latest.pushed if mut.kind == "pushed" else latest.tombstones
             cur_entry = tbl.get(mut.branch, {}).get(mut.rel_path)
             want_q = assigned[(mut.kind, mut.branch, mut.rel_path)]
-            if cur_entry is None or cur_entry.q < want_q:
+            if cur_entry is None or cur_entry.q < want_q or (cur_entry.q == want_q and cur_entry.s != mut.sha256):
                 all_present = False
                 break
         if all_present:
+            if dup_entries:
+                dup_stamp = make_batch_stamp("state_dup")
+                for dup in dup_entries:
+                    quarantine_or_delete_remote_entry(
+                        ctx,
+                        drive,
+                        root_folder_id=root_folder_id,
+                        entry=dup,
+                        rel_path=f"_state_dup_{dup.file_id}.json",
+                        batch_stamp=dup_stamp,
+                        delete=False,
+                    )
             return latest, assigned
 
     raise YscbError(
         ErrorCode.BUSINESS_FAILURE,
-        "Concurrent _workspace_state.json write contention exceeded retry budget; pending markers retained for next sync.",
+        f"Concurrent {REMOTE_STATE_FILENAME} write contention exceeded retry budget; pending markers retained for next sync.",
     )

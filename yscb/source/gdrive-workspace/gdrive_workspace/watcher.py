@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Mapping, Optional
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 
-from .config import ANCESTRY_CACHE_MAX_ENTRIES, DRIVE_FOLDER_MIME
+from ._prof import prof_scope
+from .config import ANCESTRY_CACHE_MAX_ENTRIES, DRIVE_FOLDER_MIME, REMOTE_STATE_FILENAME
 from .drive_client import DriveClient
 
 
@@ -90,67 +91,75 @@ def poll_drive_changes(
     *,
     page_token: str,
     ancestry: AncestryNoiseFilter,
+    root_folder_id: Optional[str] = None,
+    tracked_file_ids: frozenset[str] = frozenset(),
 ) -> PollChangesResult:
     """Poll Drive changes.list and classify whether managed workspace requires sync or full rescan."""
-    if not page_token:
-        fresh_token = drive.get_start_page_token(ctx)
-        return PollChangesResult(
-            needs_sync=True,
-            needs_full_rescan=True,
-            new_page_token=fresh_token,
-            cache_invalidated=False,
-            matched_file_ids=(),
-        )
-
-    try:
-        changes, new_token = drive.list_changes(ctx, page_token)
-    except YscbError as exc:
-        if "410" in exc.detail.message or exc.detail.code == ErrorCode.TRANSPORT_LOST:
-            ancestry.invalidate_all()
+    with prof_scope(ctx, "Gdws/Watcher/PollChanges"):
+        if not page_token:
+            fresh_token = drive.get_start_page_token(ctx)
             return PollChangesResult(
                 needs_sync=True,
                 needs_full_rescan=True,
-                new_page_token="",
-                cache_invalidated=True,
+                new_page_token=fresh_token,
+                cache_invalidated=False,
                 matched_file_ids=(),
             )
-        raise
 
-    cache_invalidated = False
-    for ch in changes:
-        removed = bool(ch.get("removed", False))
-        f_obj = ch.get("file")
-        mime = str(f_obj.get("mimeType") or "") if isinstance(f_obj, Mapping) else ""
-        if removed or mime == DRIVE_FOLDER_MIME:
-            ancestry.invalidate_all()
-            cache_invalidated = True
-            break
+        try:
+            changes, new_token = drive.list_changes(ctx, page_token)
+        except YscbError as exc:
+            if "410" in exc.detail.message or exc.detail.code == ErrorCode.TRANSPORT_LOST:
+                ancestry.invalidate_all()
+                return PollChangesResult(
+                    needs_sync=True,
+                    needs_full_rescan=True,
+                    new_page_token="",
+                    cache_invalidated=True,
+                    matched_file_ids=(),
+                )
+            raise
 
-    matched: list[str] = []
-    needs_rescan = False
-    for ch in changes:
-        fid = str(ch.get("fileId") or "")
-        removed = bool(ch.get("removed", False))
-        f_obj = ch.get("file")
-        if removed or not isinstance(f_obj, Mapping):
-            needs_rescan = True
-            if fid:
-                matched.append(fid)
-            continue
-        mime = str(f_obj.get("mimeType") or "")
-        parents = f_obj.get("parents")
-        parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
-        in_scope = any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
-        if in_scope:
-            if fid:
-                matched.append(fid)
-            if mime == DRIVE_FOLDER_MIME or bool(f_obj.get("trashed", False)):
+        cache_invalidated = False
+        for ch in changes:
+            removed = bool(ch.get("removed", False))
+            f_obj = ch.get("file")
+            mime = str(f_obj.get("mimeType") or "") if isinstance(f_obj, Mapping) else ""
+            if removed or mime == DRIVE_FOLDER_MIME:
+                ancestry.invalidate_all()
+                cache_invalidated = True
+                break
+
+        matched: list[str] = []
+        needs_rescan = False
+        for ch in changes:
+            fid = str(ch.get("fileId") or "")
+            removed = bool(ch.get("removed", False))
+            f_obj = ch.get("file")
+            if removed or not isinstance(f_obj, Mapping):
                 needs_rescan = True
+                if fid:
+                    matched.append(fid)
+                continue
+            mime = str(f_obj.get("mimeType") or "")
+            name = str(f_obj.get("name") or "")
+            parents = f_obj.get("parents")
+            parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
+            in_scope = any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
+            is_tracked_moved_out = bool(fid and fid in tracked_file_ids)
+            is_root_state_update = bool(
+                root_folder_id and name == REMOTE_STATE_FILENAME and root_folder_id in parent_ids
+            )
+            if in_scope or is_tracked_moved_out or is_root_state_update:
+                if fid:
+                    matched.append(fid)
+                if mime == DRIVE_FOLDER_MIME or bool(f_obj.get("trashed", False)) or is_tracked_moved_out:
+                    needs_rescan = True
 
-    return PollChangesResult(
-        needs_sync=bool(matched) or needs_rescan,
-        needs_full_rescan=needs_rescan,
-        new_page_token=new_token,
-        cache_invalidated=cache_invalidated,
-        matched_file_ids=tuple(matched),
-    )
+        return PollChangesResult(
+            needs_sync=bool(matched) or needs_rescan,
+            needs_full_rescan=needs_rescan,
+            new_page_token=new_token,
+            cache_invalidated=cache_invalidated,
+            matched_file_ids=tuple(matched),
+        )

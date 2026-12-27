@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import re
 import time
-from typing import Annotated, Optional, Sequence
+from typing import Annotated, Final, Optional, Sequence
 
 from core.surface.sdk import (
     CORE_CONFIG_SET_REF,
@@ -30,6 +32,7 @@ from core.surface.sdk import (
 )
 from yscb.gcp_support.sdk import GcpTransport
 
+from gdrive_workspace._prof import prof_scope
 from gdrive_workspace.classifier import extract_folder_id
 from gdrive_workspace.config import (
     DRIVE_FOLDER_MIME,
@@ -49,6 +52,7 @@ from gdrive_workspace.state_store import (
     STATE_DB_MIGRATIONS,
     clean_expired_upload_sessions,
     initialize_watermarks,
+    load_tracked_remote_file_ids,
     open_state_db,
     read_watermarks_snapshot,
     rebind_watermarks,
@@ -133,6 +137,29 @@ class InitOutput(HumanRenderable):
         )
 
 
+_BATCH_STAMP_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{8}_\d{6})(?:_|$)")
+
+
+def _is_remote_trash_entry_expired(entry_name: str, modified_time: str, created_time: str, *, days: int, cutoff_epoch: float, cutoff_stamp: str) -> bool:
+    """Safely determine whether a .trash/ entry is older than the retention window without naive string comparison."""
+    if days <= 0:
+        return True
+    m = _BATCH_STAMP_RE.match(entry_name)
+    if m is not None:
+        return m.group(1) <= cutoff_stamp
+    raw_ts = modified_time or created_time
+    if not raw_ts:
+        return False
+    try:
+        iso = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() <= cutoff_epoch
+    except ValueError:
+        return False
+
+
 def _map_sync_space_updated(payloads: Sequence[SpaceUpdatedEventPayload]) -> Optional[Empty]:
     """Wake background sync when the /gdws_sync union space or any <owner>/gdws_sync member changes."""
     suffix = f"/{SYNC_SPACE_NAME}"
@@ -214,7 +241,7 @@ class GdriveWorkspaceModule(Module):
         try:
             wm = read_watermarks_snapshot(db)
             drive = self._make_drive(wm.drive_id)
-            out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req)
+            out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req, initial_wm=wm)
             if self._ancestry is not None and managed_folders:
                 self._ancestry.seed_managed_folders(managed_folders)
             self._watch_auth_paused = False
@@ -238,7 +265,7 @@ class GdriveWorkspaceModule(Module):
         try:
             wm = read_watermarks_snapshot(db)
             drive = self._make_drive(wm.drive_id) if req.remote else None
-            return compute_status(ctx, db, cfg, req, drive=drive)
+            return compute_status(ctx, db, cfg, req, drive=drive, initial_wm=wm)
         finally:
             if owned_db:
                 db.close()
@@ -283,46 +310,46 @@ class GdriveWorkspaceModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def init(self, req: InitCliInput, ctx: TaskContext) -> InitOutput:
-        """Verify Drive root folder access, ensure repo/<default_branch> + _quarantine + READMEs, and enforce rebind fence."""
-        cfg = ctx.load_config(GdriveWorkspaceConfig)
-        folder_id = extract_folder_id(req.folder)
-        if not folder_id:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid Google Drive folder ID or URL: {req.folder!r}")
-        drive = self._make_drive()
-        meta = drive.get_file(ctx, folder_id)
-        if meta.trashed or meta.mime_type != DRIVE_FOLDER_MIME:
-            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Drive target '{folder_id}' is trashed or not a folder.")
-        drive.set_drive_id(meta.drive_id)
-        repo_id, main_id, quarantine_id = ensure_remote_repo_scaffold(
-            ctx, drive, root_folder_id=folder_id, cfg=cfg
-        )
+        """Verify local rebind fence & Drive root folder access, ensure repo/<default_branch> + .trash + README, and persist watermarks."""
+        with prof_scope(ctx, "Gdws/Init"):
+            cfg = ctx.load_config(GdriveWorkspaceConfig)
+            folder_id = extract_folder_id(req.folder)
+            if not folder_id:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid Google Drive folder ID or URL: {req.folder!r}")
 
-        owned_db = self._db is None
-        db = self._get_db(ctx)
-        rebound = False
-        try:
-            wm = read_watermarks_snapshot(db)
-            if wm.root_folder_id and wm.root_folder_id != folder_id:
-                if not req.rebind:
-                    raise YscbError(
-                        ErrorCode.BUSINESS_FAILURE,
-                        f"Workspace is already bound to '{wm.root_folder_id}'. "
-                        f"Pass '--rebind' to safely reset baselines and switch to '{folder_id}'.",
-                    )
-                rebind_watermarks(
-                    db,
-                    new_root_folder_id=folder_id,
-                    new_drive_id=meta.drive_id,
-                    new_repo_folder_id=repo_id,
-                )
-                rebound = True
-            elif not wm.root_folder_id:
-                if wm.baseline_count > 0:
+            owned_db = self._db is None
+            db = self._get_db(ctx)
+            rebound = False
+            try:
+                # Check local rebind/orphaned-baseline fence BEFORE mutating remote Drive
+                wm = read_watermarks_snapshot(db)
+                needs_rebind = False
+                if wm.root_folder_id and wm.root_folder_id != folder_id:
+                    if not req.rebind:
+                        raise YscbError(
+                            ErrorCode.BUSINESS_FAILURE,
+                            f"Workspace is already bound to '{wm.root_folder_id}'. "
+                            f"Pass '--rebind' to safely reset baselines and switch to '{folder_id}'.",
+                        )
+                    needs_rebind = True
+                elif not wm.root_folder_id and wm.baseline_count > 0:
                     if not req.rebind:
                         raise YscbError(
                             ErrorCode.BUSINESS_FAILURE,
                             "Existing baselines found with empty watermark; pass '--rebind' to reset safely.",
                         )
+                    needs_rebind = True
+
+                drive = self._make_drive()
+                meta = drive.get_file(ctx, folder_id)
+                if meta.trashed or meta.mime_type != DRIVE_FOLDER_MIME:
+                    raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Drive target '{folder_id}' is trashed or not a folder.")
+                drive.set_drive_id(meta.drive_id)
+                repo_id, main_id, quarantine_id = ensure_remote_repo_scaffold(
+                    ctx, drive, root_folder_id=folder_id, cfg=cfg
+                )
+
+                if needs_rebind:
                     rebind_watermarks(
                         db,
                         new_root_folder_id=folder_id,
@@ -330,30 +357,30 @@ class GdriveWorkspaceModule(Module):
                         new_repo_folder_id=repo_id,
                     )
                     rebound = True
-                else:
+                elif not wm.root_folder_id:
                     initialize_watermarks(
                         db,
                         root_folder_id=folder_id,
                         drive_id=meta.drive_id,
                         repo_folder_id=repo_id,
                     )
-            elif wm.repo_folder_id != repo_id:
-                update_sync_watermarks(db, repo_folder_id=repo_id)
-        finally:
-            if owned_db:
-                db.close()
+                elif wm.repo_folder_id != repo_id:
+                    update_sync_watermarks(db, repo_folder_id=repo_id)
+            finally:
+                if owned_db:
+                    db.close()
 
-        _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
-        return InitOutput(
-            root_folder_id=folder_id,
-            drive_id=meta.drive_id,
-            repo_folder_id=repo_id,
-            main_folder_id=main_id,
-            quarantine_folder_id=quarantine_id,
-            repo_dir=cfg.repo_dir,
-            default_branch=cfg.default_branch,
-            rebound=rebound,
-        )
+            _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
+            return InitOutput(
+                root_folder_id=folder_id,
+                drive_id=meta.drive_id,
+                repo_folder_id=repo_id,
+                main_folder_id=main_id,
+                quarantine_folder_id=quarantine_id,
+                repo_dir=cfg.repo_dir,
+                default_branch=cfg.default_branch,
+                rebound=rebound,
+            )
 
     @task(
         cli="clean",
@@ -366,37 +393,56 @@ class GdriveWorkspaceModule(Module):
     )
     def clean(self, req: CleanInput, ctx: TaskContext) -> CleanOutput:
         """Remove quarantine entries older than req.days and upload_sessions older than 7 days."""
-        local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days)
-        remote_removed = 0
-        cfg = ctx.load_config(GdriveWorkspaceConfig)
-        owned_db = self._db is None
-        db = self._get_db(ctx)
-        try:
-            cutoff_ms = int((time.time() - UPLOAD_SESSION_EXPIRY_DAYS * 86400.0) * 1000)
-            expired_sessions = clean_expired_upload_sessions(db, cutoff_ms=cutoff_ms)
-            wm = read_watermarks_snapshot(db)
-            if cfg.root_folder_id.strip():
-                drive = self._make_drive(wm.drive_id)
-                q_dirs = drive.list_children(
-                    ctx, cfg.root_folder_id.strip(), name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME
-                )
-                if q_dirs:
-                    cutoff_stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time() - max(0, req.days) * 86400.0))
-                    for batch in drive.list_children(ctx, q_dirs[0].file_id):
-                        if req.days <= 0 or batch.name[:15] <= cutoff_stamp:
-                            if batch.can_trash:
-                                drive.trash_file(ctx, batch.file_id)
-                                remote_removed += 1
-        finally:
-            if owned_db:
-                db.close()
-        return CleanOutput(
-            local_removed_count=local_removed,
-            remote_removed_count=remote_removed,
-            expired_sessions_removed=expired_sessions,
-            reclaimed_bytes=reclaimed,
-        )
+        with prof_scope(ctx, "Gdws/Clean"):
+            local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days)
+            remote_removed = 0
+            cfg = ctx.load_config(GdriveWorkspaceConfig)
+            owned_db = self._db is None
+            db = self._get_db(ctx)
+            try:
+                now_sec = time.time()
+                cutoff_ms = int((now_sec - UPLOAD_SESSION_EXPIRY_DAYS * 86400.0) * 1000)
+                expired_sessions = clean_expired_upload_sessions(db, cutoff_ms=cutoff_ms)
+                wm = read_watermarks_snapshot(db)
+                if cfg.root_folder_id.strip():
+                    drive = self._make_drive(wm.drive_id)
+                    q_dirs = drive.list_children(
+                        ctx, cfg.root_folder_id.strip(), name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME
+                    )
+                    if q_dirs:
+                        cutoff_epoch = now_sec - max(0, req.days) * 86400.0
+                        cutoff_stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(cutoff_epoch))
+                        for batch in drive.list_children(ctx, q_dirs[0].file_id):
+                            if _is_remote_trash_entry_expired(
+                                batch.name,
+                                batch.modified_time,
+                                batch.created_time,
+                                days=req.days,
+                                cutoff_epoch=cutoff_epoch,
+                                cutoff_stamp=cutoff_stamp,
+                            ):
+                                if batch.can_trash:
+                                    drive.trash_file(ctx, batch.file_id)
+                                    remote_removed += 1
+            finally:
+                if owned_db:
+                    db.close()
+            return CleanOutput(
+                local_removed_count=local_removed,
+                remote_removed_count=remote_removed,
+                expired_sessions_removed=expired_sessions,
+                reclaimed_bytes=reclaimed,
+            )
 
+    @task(
+        cli=None,
+        name="gdrive-workspace.on_local_space_updated",
+        summary="Internal serialized background sync on /gdws_sync local change",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.DAEMON_ONLY,
+        lock="gdws:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
     @on_event(SPACE_UPDATED_EVENT, mapper=_map_sync_space_updated, background_only=True)
     def on_local_space_updated(self, ctx: TaskContext) -> None:
         """Background sync triggered on local non-echo workspace edits when watch_enabled=True."""
@@ -416,7 +462,18 @@ class GdriveWorkspaceModule(Module):
             if exc.detail.code == ErrorCode.ACCESS_DENIED:
                 self._watch_auth_paused = True
                 ctx.logger.warning("gdrive-workspace background watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
+            else:
+                ctx.logger.warning(f"[gdrive-workspace] Background space-sync error ({exc.detail.code.value}): {exc.detail.message}")
 
+    @task(
+        cli=None,
+        name="gdrive-workspace.poll_remote_periodic",
+        summary="Internal serialized periodic Drive changes.list poller",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.DAEMON_ONLY,
+        lock="gdws:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
     @periodic(interval_sec=WATCH_INTERVAL_SEC, enabled_config_key="watch_enabled")
     def poll_remote_periodic(self, ctx: TaskContext) -> None:
         """Periodic Drive changes.list polling with dynamic ancestry_cache invalidation."""
@@ -433,7 +490,15 @@ class GdriveWorkspaceModule(Module):
             if self._ancestry is None or self._ancestry._root_folder_id != watch_root_id:
                 self._ancestry = AncestryNoiseFilter(watch_root_id)
             drive = self._make_drive(wm.drive_id)
-            poll = poll_drive_changes(ctx, drive, page_token=wm.changes_page_token, ancestry=self._ancestry)
+            tracked_ids = load_tracked_remote_file_ids(db)
+            poll = poll_drive_changes(
+                ctx,
+                drive,
+                page_token=wm.changes_page_token,
+                ancestry=self._ancestry,
+                root_folder_id=cfg.root_folder_id.strip(),
+                tracked_file_ids=tracked_ids,
+            )
             if poll.needs_sync:
                 self._run_sync_internal(SyncInput(), ctx)
             elif poll.new_page_token and poll.new_page_token != wm.changes_page_token:
@@ -442,6 +507,8 @@ class GdriveWorkspaceModule(Module):
             if exc.detail.code == ErrorCode.ACCESS_DENIED:
                 self._watch_auth_paused = True
                 ctx.logger.warning("gdrive-workspace periodic watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
+            else:
+                ctx.logger.warning(f"[gdrive-workspace] Periodic Drive poll error ({exc.detail.code.value}): {exc.detail.message}")
         finally:
             if owned_db:
                 db.close()

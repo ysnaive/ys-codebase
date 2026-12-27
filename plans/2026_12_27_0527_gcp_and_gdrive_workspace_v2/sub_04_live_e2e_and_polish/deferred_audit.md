@@ -11,10 +11,35 @@
 
 | 編號 | 類別 | 目標模組 / 符號 | 實測熱點摘要 | 觸及不變性原因 | 預估效益 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 無待審計項目 | — | — | 目前尚未收錄 Exit B 項目 | — | — |
+| DA-01 | 測試調整 | `gdrive_workspace/config.py::GIT_BATCH_MAX_PATHS` | 611 檔（stdin ~22 KiB）因單批上限 500 拆為 2 次 `git check-ignore` 子行程（多 ~17ms） | `tests/test_classifier_git_and_state.py:116-119` 顯式斷言 `len(batches) >= 80` 且單批 `<= 500` | `status` / `sync` 各省 ~17ms（減少 1 次子行程） |
+| DA-02 | API 擴展 | `sdk.py::GDWS_SYNC_REF` 與 `module_entry.py::sync_cli` | `GDWS_SYNC_REF` 宣告 `SyncInput`（`direction`/`yes`），但註冊任務 `gdrive-workspace.sync` 接收 `SyncCliInput`（`pull`/`push`/`confirm_large`），跨模組 SDK 呼叫會 `CODEC_VALIDATION_FAILED` | 統一 `SyncInput` 需變更公開 SDK DTO 欄位與 CLI `--help` 介面（新增可選 `pull`/`push` 與 `--direction`） | 修復跨模組 `ctx.call(GDWS_SYNC_REF, ...)` 公開契約可用性 |
+| DA-03 | 語意變更 | `gdrive_workspace/reconciler.py`（無 Git 工作區 `fast_forward` 備份） | 無 `.git` 工作區（`has_git=False`）下遠端快轉覆寫不會自動將舊版備份至本地隔離區 | `tests/test_remote_state_and_reconciler.py:46,78` 於無 `.git` 下明確斷言 `out_b.quarantined_count == 0` | 強化無版控工作區快轉覆寫之本地可回滾保護 |
+| DA-04 | API 擴展 | `sdk.py::CleanInput.delete` 與 `module_entry.py::clean` | `CleanInput` 與 CLI 公開宣告 `--delete`，但 `clean()` 全函式未讀取 `req.delete` | 決定改為永久硬刪（須增 `DELETE /files/{id}` 並評估安全等級）、預設 dry-run 或移除欄位皆屬公開契約變更 | 消除公開契約無效參數並對齊文檔與實作語意 |
 
 ---
 
 ## 2. 詳細條目 (Detailed Entries)
 
-無待審計項目。
+### DA-01：調高 `GIT_BATCH_MAX_PATHS` 減少 `git check-ignore` 子行程次數
+- **目標模組 / 符號**：`yscb/source/gdrive-workspace/gdrive_workspace/config.py::GIT_BATCH_MAX_PATHS`
+- **實測瓶頸證據**：實機 611 檔（NUL 編碼僅 ~22 KiB，遠低於 128 KiB stdin 上限）因 `GIT_BATCH_MAX_PATHS = 500` 被迫啟動 2 次 `git check-ignore`（`Proc/Run` 34.2–42.5ms，單次約 17–21ms）。
+- **為何觸及不變性（Exit B 依據）**：`tests/test_classifier_git_and_state.py:116-119` 顯式斷言 40,000 筆路徑經 `iter_nul_path_batches` 須至少切分為 80 批且每批 `<= 500`。
+- **建議後續處置**：開發者確認後透過 `aw.revision` 或 `code.iterate` 放寬為以 `GIT_BATCH_MAX_STDIN_BYTES` 為主（或調至 `2000`）並同步更新該單測斷言。
+
+### DA-02：統一 `GDWS_SYNC_REF`（`SyncInput`）與 `gdrive-workspace.sync` CLI 輸入契約
+- **目標模組 / 符號**：`yscb/source/gdrive-workspace/sdk.py::SyncInput`, `GDWS_SYNC_REF`；`module_entry.py::sync_cli`
+- **實測瓶頸證據**：`GDWS_SYNC_REF = TaskRef("gdrive-workspace.sync", SyncInput, SyncOutput)`，但 `sync_cli` 宣告 `req: SyncCliInput`（欄位 `pull`/`push`/`confirm_large`），Core `DataclassCodec.decode` 拒收 `SyncInput` 欄位 `direction`/`yes` 致跨模組 SDK 調用必失敗。
+- **為何觸及不變性（Exit B 依據）**：統一令 `gdrive-workspace.sync` 接收 `sdk.SyncInput`（附 `Option(long_name="confirm-large")` 與可選 `pull`/`push` 旗標）會更動公開 `SyncInput` 欄位與 CLI `--help`。
+- **建議後續處置**：於 `code.perf-review` 後返回 `sub_04` `code.iterate-dev` 落地統一 `SyncInput` 並補跨模組 `ctx.call(GDWS_SYNC_REF, ...)` 整合測試。
+
+### DA-03：無 Git 工作區（`has_git=False`）快轉覆寫是否預設本地隔離備份
+- **目標模組 / 符號**：`yscb/source/gdrive-workspace/gdrive_workspace/reconciler.py::run_reconcile`
+- **實測瓶頸證據**：`has_git=True` 在 `main` 分支之 `.gitignore` 檔已於 Exit A 補齊延遲備份；惟 `has_git=False` 純非版控專案快轉覆寫仍維持直接覆寫不備份。
+- **為何觸及不變性（Exit B 依據）**：`tests/test_remote_state_and_reconciler.py:46,78` 顯式斷言無 `.git` 時 `out_b.quarantined_count == 0`。
+- **建議後續處置**：評估無 Git 專案是否維持不備份（免本地隔離區膨脹）或另立需求調整語意。
+
+### DA-04：釐清並落地或移除 `CleanInput.delete` 公開參數
+- **目標模組 / 符號**：`yscb/source/gdrive-workspace/sdk.py::CleanInput`、`module_entry.py::GdriveWorkspaceModule.clean`
+- **實測瓶頸證據**：`clean()` 無論傳入 `--delete` 與否均執行相同本地刪除與遠端 `trash_file` 行為。
+- **為何觸及不變性（Exit B 依據）**：調整 `--delete` 語意（或移除欄位）屬 Public SDK 與 CLI 契約變更。
+- **建議後續處置**：於 `sub_04` `code.iterate-dev` 確認是要移除 `--delete`、或讓無 `--delete` 時為 dry-run 預覽、或以 `--delete` 執行永久刪除。

@@ -241,3 +241,87 @@ class TestWatcherAndCli(WorkspaceTestFixture):
             phases = {ev.phase for ev in progress_log}
             self.assertIn("scan", phases)
             self.assertIn("sync", phases)
+
+    def test_shared_drive_changes_batch_list_watcher_moves_and_clean_timestamp_safety(self) -> None:
+        """Verify Shared Drive list_changes omits corpora, list_children_batch chunks OR queries, watcher catches .trash moves & root state, and clean guards non-batch filenames."""
+        import time
+        from types import SimpleNamespace
+        from gdrive_workspace.drive_client import DriveClient
+        from module_entry import _is_remote_trash_entry_expired
+
+        # 1. Shared Drive list_changes must NOT send 'corpora' param, while list_children_batch chunks 30 IDs into 2 queries
+        recorded_reqs: list[object] = []
+
+        class _StubTransport:
+            def request_json(self, _ctx: object, req: object) -> object:
+                recorded_reqs.append(req)
+                if req.url.endswith("/changes"):
+                    return SimpleNamespace(body={"changes": [], "newStartPageToken": "tok_2"})
+                return SimpleNamespace(
+                    body={
+                        "files": [
+                            {
+                                "id": "f_shared",
+                                "name": "multi.txt",
+                                "mimeType": "text/plain",
+                                "parents": ["p_00", "p_01"],
+                                "createdTime": "2026-12-27T00:00:00Z",
+                            }
+                        ]
+                    }
+                )
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+        dc = DriveClient(_StubTransport(), drive_id="0A_shared_drive")
+
+        changes, nxt = dc.list_changes(ctx, "tok_1")
+        self.assertEqual((changes, nxt), ([], "tok_2"))
+        self.assertNotIn("corpora", recorded_reqs[-1].params)
+        self.assertEqual(recorded_reqs[-1].params.get("driveId"), "0A_shared_drive")
+
+        recorded_reqs.clear()
+        grouped = dc.list_children_batch(ctx, [f"p_{i:02d}" for i in range(30)], max_batch_ids=25)
+        self.assertEqual(len(recorded_reqs), 2)
+        self.assertEqual(len(grouped["p_00"]), 1)
+        self.assertEqual(len(grouped["p_01"]), 1)
+
+        # 2. Watcher detects tracked file moved out of repo/ (e.g. into .trash/) and root .yscb_workspace_state.json update
+        drive = FakeDriveClient(root_id="root_folder_1")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        trash_id = drive.add_folder("root_folder_1", REMOTE_QUARANTINE_DIR)
+        ancestry = AncestryNoiseFilter(repo_id)
+        drive.changes_log.append(
+            {
+                "fileId": "fil_tracked_1",
+                "removed": False,
+                "file": {"id": "fil_tracked_1", "name": "a.md", "mimeType": "text/markdown", "parents": [trash_id], "trashed": False},
+            }
+        )
+        poll_move = poll_drive_changes(
+            ctx, drive, page_token="100", ancestry=ancestry, root_folder_id="root_folder_1", tracked_file_ids=frozenset({"fil_tracked_1"})
+        )
+        self.assertTrue(poll_move.needs_sync)
+        self.assertTrue(poll_move.needs_full_rescan)
+
+        drive.changes_log.append(
+            {
+                "fileId": "fil_state_1",
+                "removed": False,
+                "file": {"id": "fil_state_1", "name": REMOTE_STATE_FILENAME, "mimeType": "application/json", "parents": ["root_folder_1"], "trashed": False},
+            }
+        )
+        poll_state = poll_drive_changes(
+            ctx, drive, page_token="101", ancestry=ancestry, root_folder_id="root_folder_1"
+        )
+        self.assertTrue(poll_state.needs_sync)
+
+        # 3. clean retention guard never deletes freshly added '01_draft.png' while expiring aged batches & RFC 3339 files
+        now_sec = time.time()
+        cutoff_epoch = now_sec - 30 * 86400.0
+        cutoff_stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(cutoff_epoch))
+        fresh_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_sec - 60))
+        self.assertFalse(_is_remote_trash_entry_expired("01_draft.png", fresh_iso, fresh_iso, days=30, cutoff_epoch=cutoff_epoch, cutoff_stamp=cutoff_stamp))
+        self.assertTrue(_is_remote_trash_entry_expired("20200101_000000_sync", fresh_iso, fresh_iso, days=30, cutoff_epoch=cutoff_epoch, cutoff_stamp=cutoff_stamp))
+        self.assertTrue(_is_remote_trash_entry_expired("old_notes.md", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z", days=30, cutoff_epoch=cutoff_epoch, cutoff_stamp=cutoff_stamp))
