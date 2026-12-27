@@ -17,6 +17,7 @@
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-27 05:21 | ARCHIVE | Gemini Neon (High) | 結案封存至 project://plans/archived/2026/12/2026_12_26_1739_v2_vscode_perf_and_profiling_loop |
 | 2026-12-27 04:29 | PASS aw.close | Gemini Neon (High) | 完成計畫結案守門 |
 | 2026-12-27 04:29 | PLAN_ADD | Gemini Neon (High) | 追加步階：aw.close |
 | 2026-12-27 04:29 | PASS aw.revision@win_worker_pid#02 | Gemini Neon (High) | 快速迭代推進：win_worker_pid |
