@@ -7,9 +7,8 @@
       "render_mode": "dashboard",
       "offline_snapshot_uri": "cache://gdrive-workspace/vscode_view.json",
       "watch_globs": [
-        "**/config.project.json",
-        "**/.cache/gdrive-workspace/last_sync_summary.json",
-        "**/.cache/gdrive-workspace/vscode_view.json"
+        "**/gdrive-workspace/config.project.json",
+        "**/.cache/gdrive-workspace/last_sync_summary.json"
       ],
       "header_actions": [
         {
@@ -64,13 +63,6 @@
           "icon": "arrow-down",
           "inline": false,
           "confirm_message": "Resolve this conflict by overwriting your local file with the REMOTE Google Drive version?"
-        },
-        {
-          "id": "push_single_file",
-          "title": "Push File to Drive",
-          "task_id": "gdrive-workspace.sync_cli",
-          "icon": "cloud-upload",
-          "inline": false
         }
       ]
     }
@@ -80,8 +72,7 @@
       "provider_task": "gdrive-workspace.vscode_status_bar",
       "offline_snapshot_uri": "cache://gdrive-workspace/vscode_status_bar.json",
       "watch_globs": [
-        "**/.cache/gdrive-workspace/last_sync_summary.json",
-        "**/.cache/gdrive-workspace/vscode_status_bar.json"
+        "**/.cache/gdrive-workspace/last_sync_summary.json"
       ],
       "alignment": "left",
       "priority": 40

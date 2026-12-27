@@ -654,6 +654,24 @@ class TestWatcherAndCli(WorkspaceTestFixture):
         snap_sb = json.loads(vfs.read_text(VSCODE_STATUS_BAR_SNAPSHOT_URI))
         self.assertTrue(snap_sb["visible"])
 
+        # 4. Pre-existing state.db (as created by Daemon on_init) must still render UNBOUND and rebind mismatch cleanly
+        db2 = open_state_db(vfs)
+        try:
+            v_unbound_with_db = build_workspace_view_response(unbound_ctx, db=db2)
+            assert v_unbound_with_db.header_card is not None
+            self.assertEqual(v_unbound_with_db.header_card.badge, "UNBOUND")
+            self.assertIn("Not Bound", v_unbound_with_db.header_card.title)
+
+            from gdrive_workspace.state_store import initialize_watermarks
+            initialize_watermarks(db2, root_folder_id="rf_old", drive_id="")
+            mismatch_ctx = FakeSyncTaskContext(vfs, GdriveWorkspaceConfig(root_folder_id="rf_new"))
+            v_mismatch = build_workspace_view_response(mismatch_ctx, db=db2)
+            assert v_mismatch.header_card is not None
+            self.assertEqual(v_mismatch.header_card.badge, "WATCH PAUSED")
+            self.assertIn("rebind", v_mismatch.header_card.alert_text.lower())
+        finally:
+            db2.close()
+
         # watch toggle flips watch_enabled and rejects invalid mode with CONFIG_INVALID
         from core.surface.sdk import ErrorCode, TaskOutcome, YscbError
         from module_entry import GdriveWorkspaceModule, WatchCliInput

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import json
 from typing import Final, Literal, Optional
 
-from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, YscbError
+from core.surface.sdk import ErrorCode, ModuleDatabase, SemanticUri, TaskContext, YscbError
 from core.surface.sdk.advanced import TaskId
 from sdk import ConflictItem, StatusInput, StatusOutput
 
@@ -146,17 +146,32 @@ def persist_last_sync_conflicts(
         "root_folder_id": clean_root,
         "conflicts": [_serialize_conflict(c) for c in merged],
     }
-    payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     try:
-        if ctx.vfs.exists(LAST_SYNC_SUMMARY_URI):
-            try:
-                if ctx.vfs.read_text(LAST_SYNC_SUMMARY_URI) == payload:
-                    return
-            except (OSError, UnicodeDecodeError, YscbError):
-                pass
-        ctx.vfs.write_text(LAST_SYNC_SUMMARY_URI, payload)
+        _write_json_if_changed(ctx, LAST_SYNC_SUMMARY_URI, doc)
     except (OSError, UnicodeDecodeError, YscbError) as exc:
         ctx.logger.warning("Failed to persist gdrive-workspace conflict summary: %s", exc)
+
+
+def _summarize_local_sizes(
+    local_sizes: Mapping[str, int],
+    *,
+    warn_mb: int,
+) -> tuple[int, tuple[tuple[str, int, int], ...], int, int]:
+    """Summarize already-classified local file sizes by top-level directory plus large-file stats."""
+    threshold_bytes = max(1, warn_mb) * 1024 * 1024
+    buckets: dict[str, list[int]] = {}
+    large_count = 0
+    large_bytes = 0
+    for norm, size_b in local_sizes.items():
+        if size_b >= threshold_bytes:
+            large_count += 1
+            large_bytes += size_b
+        top = norm.split("/", 1)[0] if "/" in norm else "(root)"
+        stat = buckets.setdefault(top, [0, 0])
+        stat[0] += 1
+        stat[1] += size_b
+    summary = tuple((k, v[0], v[1]) for k, v in sorted(buckets.items()))
+    return (len(local_sizes), summary, large_count, large_bytes)
 
 
 def _collect_synced_space_groups(
@@ -166,31 +181,16 @@ def _collect_synced_space_groups(
     """Summarize opted-in /gdws_sync files grouped by top-level directory plus large-file stats (pure read-only)."""
     try:
         entries = ctx.spaces.list_files(SYNC_SPACE_ID)
-    except YscbError as exc:
-        if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
-            return (0, (), 0, 0)
+    except YscbError:
         return (0, (), 0, 0)
     classifier = CompiledEligibilityClassifier(cfg)
-    threshold_bytes = max(1, cfg.git_large_file_warn_mb) * 1024 * 1024
-    buckets: dict[str, list[int]] = {}
-    total_eligible = 0
-    large_count = 0
-    large_bytes = 0
+    local_sizes: dict[str, int] = {}
     for ent in entries:
         norm = normalize_rel_path(str(ent.rel_path))
         if not norm or classifier.classify(norm) != "eligible":
             continue
-        size_b = int(ent.size_bytes)
-        total_eligible += 1
-        if size_b >= threshold_bytes:
-            large_count += 1
-            large_bytes += size_b
-        top = norm.split("/", 1)[0] if "/" in norm else "(root)"
-        stat = buckets.setdefault(top, [0, 0])
-        stat[0] += 1
-        stat[1] += size_b
-    summary = tuple((k, v[0], v[1]) for k, v in sorted(buckets.items()))
-    return (total_eligible, summary, large_count, large_bytes)
+        local_sizes[norm] = int(ent.size_bytes)
+    return _summarize_local_sizes(local_sizes, warn_mb=cfg.git_large_file_warn_mb)
 
 
 def _collect_readonly_status(
@@ -198,26 +198,54 @@ def _collect_readonly_status(
     cfg: GdriveWorkspaceConfig,
     *,
     watch_paused_reason: str = "",
+    db: Optional[ModuleDatabase] = None,
 ) -> tuple[StatusOutput, tuple[str, ...], tuple[tuple[str, int, int], ...], int, int]:
     """Compute strictly read-only offline status without creating state.db when absent."""
+    clean_root = cfg.root_folder_id.strip()
+    rebind_reason = ""
+    if clean_root:
+        db_uri = SemanticUri.parse(STATE_DB_URI)
+        eff_db: Optional[ModuleDatabase] = db
+        owned_db = False
+        if eff_db is None and ctx.vfs.exists(db_uri):
+            with prof_scope(ctx, "Gdws/VscodeView/OpenStateDb"):
+                eff_db = open_state_db(ctx.vfs)
+                owned_db = True
+        if eff_db is not None:
+            local_sizes: dict[str, int] = {}
+            try:
+                with prof_scope(ctx, "Gdws/VscodeView/ReadonlyStatus"):
+                    st_out, pending_paths = compute_status_with_details(
+                        ctx,
+                        eff_db,
+                        cfg,
+                        StatusInput(remote=False),
+                        include_large_file_warnings=False,
+                        collect_local_sizes=local_sizes,
+                    )
+                with prof_scope(ctx, "Gdws/VscodeView/SpaceGroups"):
+                    _, space_groups, large_cnt, large_bytes = _summarize_local_sizes(
+                        local_sizes, warn_mb=cfg.git_large_file_warn_mb
+                    )
+                return (st_out, pending_paths, space_groups, large_cnt, large_bytes)
+            except YscbError as exc:
+                if exc.detail.code in (ErrorCode.CONFIG_INVALID, ErrorCode.BUSINESS_FAILURE) and (
+                    "rebind" in exc.detail.message.lower() or "root_folder_id" in exc.detail.message.lower()
+                ):
+                    rebind_reason = exc.detail.message
+                else:
+                    raise
+            finally:
+                if owned_db:
+                    eff_db.close()
+
     with prof_scope(ctx, "Gdws/VscodeView/SpaceGroups"):
         opted_count, space_groups, large_cnt, large_bytes = _collect_synced_space_groups(ctx, cfg)
-    db_uri = SemanticUri.parse(STATE_DB_URI)
-    if ctx.vfs.exists(db_uri):
-        with prof_scope(ctx, "Gdws/VscodeView/OpenStateDb"):
-            db = open_state_db(ctx.vfs)
-        try:
-            with prof_scope(ctx, "Gdws/VscodeView/ReadonlyStatus"):
-                st_out, pending_paths = compute_status_with_details(ctx, db, cfg, StatusInput(remote=False))
-            return (st_out, pending_paths, space_groups, large_cnt, large_bytes)
-        finally:
-            db.close()
-
     with prof_scope(ctx, "Gdws/VscodeView/FallbackProbe"):
         branch_state = probe_git_branch(ctx, cfg)
         q_stats = inspect_local_quarantine(ctx)
     fallback = StatusOutput(
-        root_folder_id=cfg.root_folder_id.strip(),
+        root_folder_id=clean_root,
         drive_id="",
         watermark_initialized=False,
         active_branch=branch_state.active_branch,
@@ -231,7 +259,7 @@ def _collect_readonly_status(
         skipped_security_excluded=(),
         conflicts=(),
         large_git_file_warnings=(),
-        watch_paused_reason=watch_paused_reason,
+        watch_paused_reason=rebind_reason or watch_paused_reason,
         remote_checked=False,
         opted_in_files=opted_count,
     )
@@ -242,12 +270,13 @@ def build_workspace_view_response(
     ctx: TaskContext,
     *,
     watch_paused_reason: str = "",
+    db: Optional[ModuleDatabase] = None,
 ) -> ViewTreeResponse:
     """Build the strictly read-only Google Drive Workspace TreeView payload (zero network, zero DB creation)."""
     with prof_scope(ctx, "Gdws/VscodeView"):
         cfg = ctx.load_config(GdriveWorkspaceConfig)
         st, pending_paths, space_groups, large_cnt, large_bytes = _collect_readonly_status(
-            ctx, cfg, watch_paused_reason=watch_paused_reason
+            ctx, cfg, watch_paused_reason=watch_paused_reason, db=db
         )
         with prof_scope(ctx, "Gdws/VscodeView/LoadConflicts"):
             conflicts = load_last_sync_conflicts(ctx, st.root_folder_id)
@@ -506,11 +535,16 @@ def _encode_header_card(hc: Optional[ViewHeaderCard]) -> Optional[dict[str, obje
     }
 
 
-def refresh_vscode_snapshots(ctx: TaskContext, *, watch_paused_reason: str = "") -> None:
+def refresh_vscode_snapshots(
+    ctx: TaskContext,
+    *,
+    watch_paused_reason: str = "",
+    db: Optional[ModuleDatabase] = None,
+) -> None:
     """Persist VS Code TreeView and conditional status bar snapshots for zero-wake offline reads."""
     with prof_scope(ctx, "Gdws/VscodeRefreshSnapshots"):
         try:
-            view_resp = build_workspace_view_response(ctx, watch_paused_reason=watch_paused_reason)
+            view_resp = build_workspace_view_response(ctx, watch_paused_reason=watch_paused_reason, db=db)
             sb_resp = build_status_bar_response(ctx, watch_paused_reason=watch_paused_reason)
             with prof_scope(ctx, "Gdws/VscodeRefreshSnapshots/WriteSnapshots"):
                 _write_json_if_changed(

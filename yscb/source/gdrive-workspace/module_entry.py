@@ -255,7 +255,7 @@ class GdriveWorkspaceModule(Module):
         self._watch_auth_paused = True
         self._watch_paused_reason = reason
         self._paused_auth_expires_ms = exp_ms
-        refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
+        refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
 
     def _clear_watch_auth_pause(self) -> None:
         self._watch_auth_paused = False
@@ -269,7 +269,7 @@ class GdriveWorkspaceModule(Module):
         now_ms = int(time.time() * 1000)
         if ready and (exp_ms != self._paused_auth_expires_ms or exp_ms > now_ms):
             self._clear_watch_auth_pause()
-            refresh_vscode_snapshots(ctx, watch_paused_reason="")
+            refresh_vscode_snapshots(ctx, watch_paused_reason="", db=self._db)
             ctx.logger.info("gdrive-workspace background watch resumed after GCP credential refresh.")
             return True
         return False
@@ -343,7 +343,7 @@ class GdriveWorkspaceModule(Module):
                         persist_last_sync_conflicts(
                             ctx, cfg.root_folder_id.strip(), out.conflicts, target_paths=sync_req.paths
                         )
-                    refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
+                    refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=db)
                 return out
             finally:
                 if owned_db:
@@ -417,7 +417,7 @@ class GdriveWorkspaceModule(Module):
         try:
             wm = read_watermarks_snapshot(db)
             if req.mode is not None:
-                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
+                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=db)
             return WatchOutput(
                 watch_enabled=enabled,
                 last_full_sync_ms=wm.last_full_sync_ms,
@@ -504,7 +504,7 @@ class GdriveWorkspaceModule(Module):
             _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
             self._clear_watch_auth_pause()
             persist_last_sync_conflicts(ctx, folder_id, ())
-            refresh_vscode_snapshots(ctx, watch_paused_reason="")
+            refresh_vscode_snapshots(ctx, watch_paused_reason="", db=self._db)
             init_notes: list[str] = []
             try:
                 if not ctx.spaces.list_files(SYNC_SPACE_ID):
@@ -577,7 +577,7 @@ class GdriveWorkspaceModule(Module):
                 if owned_db:
                     db.close()
             if not req.dry_run:
-                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
+                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
             return CleanOutput(
                 local_removed_count=local_removed,
                 remote_removed_count=remote_removed,
@@ -706,7 +706,7 @@ class GdriveWorkspaceModule(Module):
     )
     def vscode_view(self, ctx: TaskContext) -> ViewTreeResponse:
         """Return strictly read-only Google Drive Workspace sidebar tree (zero network, zero DB creation)."""
-        return build_workspace_view_response(ctx, watch_paused_reason=self._watch_paused_reason)
+        return build_workspace_view_response(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
 
     @task(
         cli=None,

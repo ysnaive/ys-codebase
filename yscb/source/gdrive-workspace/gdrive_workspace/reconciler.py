@@ -1894,6 +1894,8 @@ def compute_status_with_details(
     drive: Optional[DriveClient] = None,
     initial_wm: Optional[WatermarkSnapshot] = None,
     case_sensitive_fs: Optional[bool] = None,
+    include_large_file_warnings: bool = True,
+    collect_local_sizes: Optional[dict[str, int]] = None,
 ) -> tuple[StatusOutput, tuple[str, ...]]:
     """100% read-only MVCC status computation returning (StatusOutput, sorted pending_push_paths)."""
     if initial_wm is not None:
@@ -1905,10 +1907,15 @@ def compute_status_with_details(
     with prof_scope(ctx, "Gdws/GitProbe/Head"):
         branch_state = probe_git_branch(ctx, cfg)
     local_files, local_sizes, _ = scan_local_workspace(ctx, db, cfg, allow_cache_write=False)
-    with prof_scope(ctx, "Gdws/GitProbe/LargeWarnings"):
-        large_warnings = detect_large_git_file_warnings(
-            ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb, default_branch=cfg.default_branch
-        )
+    if collect_local_sizes is not None:
+        collect_local_sizes.update(local_sizes)
+    if include_large_file_warnings:
+        with prof_scope(ctx, "Gdws/GitProbe/LargeWarnings"):
+            large_warnings = detect_large_git_file_warnings(
+                ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb, default_branch=cfg.default_branch
+            )
+    else:
+        large_warnings = ()
     with prof_scope(ctx, "Gdws/Status/BaselinesLoad"):
         baselines = load_baselines_snapshot(db)
     with prof_scope(ctx, "Gdws/Status/QuarantineInspect"):

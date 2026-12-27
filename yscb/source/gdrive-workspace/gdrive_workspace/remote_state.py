@@ -488,18 +488,6 @@ def commit_state_mutations_with_verify(
                 all_present = False
                 break
         if all_present:
-            if dup_entries:
-                dup_stamp = make_batch_stamp("state_dup")
-                for dup in dup_entries:
-                    quarantine_or_delete_remote_entry(
-                        ctx,
-                        drive,
-                        root_folder_id=root_folder_id,
-                        entry=dup,
-                        rel_path=f"_state_dup_{dup.file_id}.json",
-                        batch_stamp=dup_stamp,
-                        delete=False,
-                    )
             return latest, assigned
 
     raise YscbError(
