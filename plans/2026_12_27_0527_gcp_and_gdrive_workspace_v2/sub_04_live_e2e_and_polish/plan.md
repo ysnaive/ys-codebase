@@ -8,8 +8,8 @@
 
 - [x] `aw.revision@gcp_json_thaw#01` — [revision_log.md](./revision_log.md)
 - [x] `aw.handoff#01`
-- [/] `code.perf-preflight`
-- [ ] `code.perf-run`
+- [x] `code.perf-preflight` — [perf_charter.md](./perf_charter.md)
+- [/] `code.perf-run`
 - [ ] `code.perf-review`
 - [ ] `code.iterate-dev`
 - [ ] `code.p06`
@@ -20,6 +20,7 @@
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-27 11:21 | PASS code.perf-preflight | Unknown | 效能閉環前置自檢全過並獲開發者啟動簽核 |
 | 2026-12-27 11:16 | PLAN_INSERT | Unknown | 前沿插隊：code.perf-preflight, code.perf-run, code.perf-review |
 | 2026-12-27 10:17 | RESUME aw.handoff#01 | Unknown | 中斷現場凍結交接（已消費清除） |
 | 2026-12-27 08:25 | PLAN_INSERT | Gemini Neon (High) | 前沿插隊：aw.handoff#01 |

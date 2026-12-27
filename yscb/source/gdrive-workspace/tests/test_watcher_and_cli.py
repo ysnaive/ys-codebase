@@ -181,3 +181,63 @@ class TestWatcherAndCli(WorkspaceTestFixture):
             out_pull, _ = run_reconcile(ctx_src, db, drive, cfg, SyncInput())
             self.assertIn(rel_hello, out_pull.skipped_protected)
             self.assertEqual((src_mod_dir / "hello.py").read_bytes(), b"VALUE = 1\n")
+
+    def test_path_scoped_remote_scan_pruning_progress_events_and_prof_zero_overhead(self) -> None:
+        """Path-scoped sync prunes unrelated remote subtrees, emits ProgressEvent updates, and _prof returns nullcontext when disabled."""
+        from gdrive_workspace._prof import prof_scope
+        from gdrive_workspace.reconciler import run_reconcile
+        from gdrive_workspace.state_store import open_state_db, rebind_watermarks
+        from sdk import SyncInput
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
+
+        # Build 12 sibling folders with nested subfolders on remote Drive
+        for i in range(12):
+            top = drive.add_folder(main_id, f"dir_{i:02d}")
+            sub = drive.add_folder(top, "nested")
+            drive.add_file(sub, f"item_{i:02d}.txt", f"payload-{i}".encode("utf-8"))
+
+        progress_log: list[object] = []
+
+        class _ProgressCtx(FakeSyncTaskContext):
+            def report_progress(self, progress: object) -> None:
+                progress_log.append(progress)
+
+        ctx = _ProgressCtx(vfs, cfg)
+        # Verify prof_scope safely degrades to nullcontext when profiler is absent
+        with prof_scope(ctx, "Gdws/Test"):
+            pass
+
+        with open_state_db(vfs, "storage.local://@/state_prune.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="", new_repo_folder_id=repo_id)
+
+            # Full dry-run visits all 12*2 + 1 = 25 folders
+            drive.network_calls = 0
+            run_reconcile(ctx, db, drive, cfg, SyncInput(dry_run=True))
+            full_calls = drive.network_calls
+
+            # Single-path dry-run visits only root + repo + main + dir_03 + nested (prunes 11 sibling subtrees)
+            drive.network_calls = 0
+            progress_log.clear()
+            out_single, _ = run_reconcile(
+                ctx, db, drive, cfg, SyncInput(paths=("dir_03/nested/item_03.txt",), dry_run=True)
+            )
+            pruned_calls = drive.network_calls
+            self.assertEqual(out_single.pulled_count, 1)
+            self.assertLess(pruned_calls, full_calls // 2)
+            self.assertGreaterEqual(len(progress_log), 1)
+
+            # Real single-path pull emits scan + sync progress events and downloads only target file
+            progress_log.clear()
+            out_pull, _ = run_reconcile(
+                ctx, db, drive, cfg, SyncInput(paths=("dir_03/nested/item_03.txt",), direction="pull")
+            )
+            self.assertEqual(out_pull.pulled_count, 1)
+            self.assertEqual(vfs.read_bytes("project://dir_03/nested/item_03.txt"), b"payload-3")
+            phases = {ev.phase for ev in progress_log}
+            self.assertIn("scan", phases)
+            self.assertIn("sync", phases)

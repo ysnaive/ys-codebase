@@ -11,6 +11,7 @@ from typing import Literal, Optional
 from core.surface.sdk import (
     ErrorCode,
     ModuleDatabase,
+    ProgressEvent,
     SpaceFileEntry,
     TaskContext,
     YscbError,
@@ -18,6 +19,8 @@ from core.surface.sdk import (
 from yscb.gcp_support.sdk import GcpResumableSessionExpiredError
 
 from sdk import ConflictItem, StatusOutput, SyncInput, SyncOutput
+
+from ._prof import prof_scope
 
 from .classifier import (
     classify_eligibility,
@@ -158,6 +161,25 @@ def _is_path_in_sync_space(
     return verdict
 
 
+def _emit_progress(ctx: TaskContext, phase: str, completed: int, total: int, message: str) -> None:
+    """Emit structured progress event when ctx supports report_progress (safe for minimal test fakes)."""
+    try:
+        ctx.report_progress(ProgressEvent(phase=phase, completed=completed, total=total, message=message))
+    except AttributeError:
+        return
+
+
+def _dir_intersects_filters(dir_rel: str, filters: tuple[str, ...]) -> bool:
+    """Return True iff dir_rel may contain or lie within any normalized path filter."""
+    if not filters:
+        return True
+    dir_slash = f"{dir_rel}/"
+    for f in filters:
+        if f == dir_rel or f.startswith(dir_slash) or dir_rel.startswith(f"{f}/"):
+            return True
+    return False
+
+
 def scan_local_workspace(
     ctx: TaskContext,
     db: ModuleDatabase,
@@ -166,47 +188,52 @@ def scan_local_workspace(
     allow_cache_write: bool,
 ) -> tuple[dict[str, LocalFileInfo], dict[str, int], list[str]]:
     """Scan local files opted into /gdws_sync via SpaceClient with 2-stage SHA-256 hash cache (zero-default fail-safe)."""
-    raw_entries: list[tuple[str, int, int, str]] = []
-    try:
-        space_entries: tuple[SpaceFileEntry, ...] = ctx.spaces.list_files(SYNC_SPACE_ID)
-    except YscbError as exc:
-        if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
-            space_entries = ()
-        else:
-            raise
-    for se in space_entries:
-        norm = normalize_rel_path(str(se.rel_path))
-        if norm:
-            raw_entries.append((norm, int(se.size_bytes), int(se.mtime_ns), str(se.content_hash)))
+    with prof_scope(ctx, "Gdws/ScanLocal"):
+        raw_entries: list[tuple[str, int, int, str]] = []
+        with prof_scope(ctx, "SpaceFiles"):
+            try:
+                space_entries: tuple[SpaceFileEntry, ...] = ctx.spaces.list_files(SYNC_SPACE_ID)
+            except YscbError as exc:
+                if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
+                    space_entries = ()
+                else:
+                    raise
+            for se in space_entries:
+                norm = normalize_rel_path(str(se.rel_path))
+                if norm:
+                    raw_entries.append((norm, int(se.size_bytes), int(se.mtime_ns), str(se.content_hash)))
 
-    hash_cache = load_hash_cache_snapshot(db)
-    local_files: dict[str, LocalFileInfo] = {}
-    local_sizes: dict[str, int] = {}
-    soft_excluded_paths: list[str] = []
-    cache_updates: list[tuple[str, int, int, str, str]] = []
+        with prof_scope(ctx, "HashCacheLoad"):
+            hash_cache = load_hash_cache_snapshot(db)
+        local_files: dict[str, LocalFileInfo] = {}
+        local_sizes: dict[str, int] = {}
+        soft_excluded_paths: list[str] = []
+        cache_updates: list[tuple[str, int, int, str, str]] = []
 
-    for norm, size_b, mtime_ns, blake in raw_entries:
-        cls = classify_eligibility(norm, cfg)
-        if cls == "hard_security":
-            continue
-        if cls == "soft_excluded":
-            soft_excluded_paths.append(norm)
-            continue
-        local_sizes[norm] = size_b
-        cached = hash_cache.get(norm)
-        if cached is not None and cached[0] == size_b and cached[1] == mtime_ns and cached[2] == blake and blake != "":
-            sha = cached[3]
-        elif cached is not None and cached[0] == size_b and cached[1] == mtime_ns and blake == "":
-            sha = cached[3]
-        else:
-            file_uri = resolve_workspace_uri(ctx, norm)
-            sha = _sha256_vfs_file(ctx, str(file_uri))
-            cache_updates.append((norm, size_b, mtime_ns, blake, sha))
-        local_files[norm] = LocalFileInfo(rel_path=norm, sha256=sha, size_bytes=size_b)
+        with prof_scope(ctx, "ClassifyAndHash"):
+            for norm, size_b, mtime_ns, blake in raw_entries:
+                cls = classify_eligibility(norm, cfg)
+                if cls == "hard_security":
+                    continue
+                if cls == "soft_excluded":
+                    soft_excluded_paths.append(norm)
+                    continue
+                local_sizes[norm] = size_b
+                cached = hash_cache.get(norm)
+                if cached is not None and cached[0] == size_b and cached[1] == mtime_ns and cached[2] == blake and blake != "":
+                    sha = cached[3]
+                elif cached is not None and cached[0] == size_b and cached[1] == mtime_ns and blake == "":
+                    sha = cached[3]
+                else:
+                    file_uri = resolve_workspace_uri(ctx, norm)
+                    sha = _sha256_vfs_file(ctx, str(file_uri))
+                    cache_updates.append((norm, size_b, mtime_ns, blake, sha))
+                local_files[norm] = LocalFileInfo(rel_path=norm, sha256=sha, size_bytes=size_b)
 
-    if allow_cache_write and cache_updates:
-        upsert_hash_cache_entries(db, cache_updates)
-    return local_files, local_sizes, soft_excluded_paths
+        if allow_cache_write and cache_updates:
+            with prof_scope(ctx, "HashCacheSave"):
+                upsert_hash_cache_entries(db, cache_updates)
+        return local_files, local_sizes, soft_excluded_paths
 
 
 def _scan_remote_subtree(
@@ -225,13 +252,24 @@ def _scan_remote_subtree(
     skipped_security_excluded: list[str],
     known_local_paths: frozenset[str],
     space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]],
+    path_filters: tuple[str, ...] = (),
 ) -> dict[str, DriveEntry]:
-    """Recursively scan a Drive folder tree with duplicate folder/file convergence and symmetric eligibility mask."""
+    """Recursively scan a Drive folder tree with duplicate folder/file convergence, path pruning, and symmetric eligibility mask."""
     result: dict[str, DriveEntry] = {}
     stack: list[tuple[str, str]] = [(subtree_folder_id, "")]
+    folders_scanned = 0
     while stack:
         folder_id, prefix = stack.pop()
         managed_folder_ids.append(folder_id)
+        folders_scanned += 1
+        if folders_scanned == 1 or folders_scanned % 5 == 0:
+            _emit_progress(
+                ctx,
+                "scan",
+                folders_scanned,
+                folders_scanned + len(stack),
+                f"scanning remote {branch_label}/{prefix or '.'}",
+            )
         children = drive.list_children(ctx, folder_id)
         by_name: dict[str, list[DriveEntry]] = {}
         for ch in children:
@@ -242,7 +280,7 @@ def _scan_remote_subtree(
             folders = [it for it in items if it.is_folder]
             files = [it for it in items if not it.is_folder]
 
-            if folders:
+            if folders and _dir_intersects_filters(rel_path, path_filters):
                 canonical_dir = folders[0]
                 if len(folders) > 1 and allow_dedupe_write:
                     # Merge duplicate folders deterministically into oldest canonical folder
@@ -279,6 +317,8 @@ def _scan_remote_subtree(
                 stack.append((canonical_dir.file_id, rel_path))
 
             if not files:
+                continue
+            if path_filters and not _matches_path_filter(rel_path, path_filters):
                 continue
 
             # Filter Google native Docs (non-folder application/vnd.google-apps.*)
@@ -344,79 +384,87 @@ def scan_remote_tree(
     batch_stamp: str,
     known_local_paths: frozenset[str] = frozenset(),
     space_match_cache: Optional[dict[str, Literal["in_space", "out_of_space", "security_denied"]]] = None,
+    path_filters: tuple[str, ...] = (),
 ) -> RemoteTreeSnapshot:
     """Scan <root>/<repo_dir>/<base_dir>/ and active <root>/<repo_dir>/<slug>/ on Google Drive."""
-    base_branch = normalize_nfc(cfg.default_branch)
-    base_dir_name = encode_base_branch_dir(base_branch)
-    eff_cache = space_match_cache if space_match_cache is not None else {}
-    root_top = drive.list_children(ctx, root_folder_id)
-    repo_dir_entry = next((e for e in root_top if e.is_folder and e.name == cfg.repo_dir), None)
-    if repo_dir_entry is None:
+    with prof_scope(ctx, "Gdws/ScanRemote"):
+        base_branch = normalize_nfc(cfg.default_branch)
+        base_dir_name = encode_base_branch_dir(base_branch)
+        eff_cache = space_match_cache if space_match_cache is not None else {}
+        with prof_scope(ctx, "ListRoot"):
+            root_top = drive.list_children(ctx, root_folder_id)
+        repo_dir_entry = next((e for e in root_top if e.is_folder and e.name == cfg.repo_dir), None)
+        if repo_dir_entry is None:
+            return RemoteTreeSnapshot(
+                repo_folder_id=None,
+                main_folder_id=None,
+                active_overlay_folder_id=None,
+                live_branch_slugs=frozenset(),
+                main_files={},
+                overlay_files={},
+                managed_folder_ids=[],
+                duplicate_conflicts=[],
+                skipped_native_docs=[],
+                skipped_security_excluded=[],
+            )
+
+        repo_id = repo_dir_entry.file_id
+        with prof_scope(ctx, "ListRepo"):
+            repo_children = drive.list_children(ctx, repo_id)
+        main_dir = next((e for e in repo_children if e.is_folder and e.name == base_dir_name), None)
+
+        managed: list[str] = [repo_id]
+        dup_conflicts: list[ConflictItem] = []
+        skipped_native: list[str] = []
+        skipped_sec: list[str] = []
+
+        main_files: dict[str, DriveEntry] = {}
+        if main_dir is not None:
+            with prof_scope(ctx, "BaseSubtree"):
+                main_files = _scan_remote_subtree(
+                    ctx, drive, cfg,
+                    root_folder_id=root_folder_id, subtree_folder_id=main_dir.file_id,
+                    branch_label=base_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
+                    managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
+                    skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+                    known_local_paths=known_local_paths, space_match_cache=eff_cache,
+                    path_filters=path_filters,
+                )
+
+        live_slugs: set[str] = set()
+        overlay_dir: Optional[DriveEntry] = None
+        overlay_files: dict[str, DriveEntry] = {}
+        active_slug = encode_branch_slug(active_branch) if active_branch != base_branch else ""
+        for child in repo_children:
+            if not child.is_folder or child.name in (base_dir_name, REMOTE_QUARANTINE_DIR):
+                continue
+            live_slugs.add(child.name)
+            if active_slug and child.name == active_slug and overlay_dir is None:
+                overlay_dir = child
+        if overlay_dir is not None:
+            with prof_scope(ctx, "OverlaySubtree"):
+                overlay_files = _scan_remote_subtree(
+                    ctx, drive, cfg,
+                    root_folder_id=root_folder_id, subtree_folder_id=overlay_dir.file_id,
+                    branch_label=active_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
+                    managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
+                    skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+                    known_local_paths=known_local_paths, space_match_cache=eff_cache,
+                    path_filters=path_filters,
+                )
+
         return RemoteTreeSnapshot(
-            repo_folder_id=None,
-            main_folder_id=None,
-            active_overlay_folder_id=None,
-            live_branch_slugs=frozenset(),
-            main_files={},
-            overlay_files={},
-            managed_folder_ids=[],
-            duplicate_conflicts=[],
-            skipped_native_docs=[],
-            skipped_security_excluded=[],
+            repo_folder_id=repo_id,
+            main_folder_id=main_dir.file_id if main_dir is not None else None,
+            active_overlay_folder_id=overlay_dir.file_id if overlay_dir is not None else None,
+            live_branch_slugs=frozenset(live_slugs),
+            main_files=main_files,
+            overlay_files=overlay_files,
+            managed_folder_ids=managed,
+            duplicate_conflicts=dup_conflicts,
+            skipped_native_docs=sorted(set(skipped_native)),
+            skipped_security_excluded=sorted(set(skipped_sec)),
         )
-
-    repo_id = repo_dir_entry.file_id
-    repo_children = drive.list_children(ctx, repo_id)
-    main_dir = next((e for e in repo_children if e.is_folder and e.name == base_dir_name), None)
-
-    managed: list[str] = [repo_id]
-    dup_conflicts: list[ConflictItem] = []
-    skipped_native: list[str] = []
-    skipped_sec: list[str] = []
-
-    main_files: dict[str, DriveEntry] = {}
-    if main_dir is not None:
-        main_files = _scan_remote_subtree(
-            ctx, drive, cfg,
-            root_folder_id=root_folder_id, subtree_folder_id=main_dir.file_id,
-            branch_label=base_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
-            managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
-            skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
-            known_local_paths=known_local_paths, space_match_cache=eff_cache,
-        )
-
-    live_slugs: set[str] = set()
-    overlay_dir: Optional[DriveEntry] = None
-    overlay_files: dict[str, DriveEntry] = {}
-    active_slug = encode_branch_slug(active_branch) if active_branch != base_branch else ""
-    for child in repo_children:
-        if not child.is_folder or child.name in (base_dir_name, REMOTE_QUARANTINE_DIR):
-            continue
-        live_slugs.add(child.name)
-        if active_slug and child.name == active_slug and overlay_dir is None:
-            overlay_dir = child
-    if overlay_dir is not None:
-        overlay_files = _scan_remote_subtree(
-            ctx, drive, cfg,
-            root_folder_id=root_folder_id, subtree_folder_id=overlay_dir.file_id,
-            branch_label=active_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
-            managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
-            skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
-            known_local_paths=known_local_paths, space_match_cache=eff_cache,
-        )
-
-    return RemoteTreeSnapshot(
-        repo_folder_id=repo_id,
-        main_folder_id=main_dir.file_id if main_dir is not None else None,
-        active_overlay_folder_id=overlay_dir.file_id if overlay_dir is not None else None,
-        live_branch_slugs=frozenset(live_slugs),
-        main_files=main_files,
-        overlay_files=overlay_files,
-        managed_folder_ids=managed,
-        duplicate_conflicts=dup_conflicts,
-        skipped_native_docs=sorted(set(skipped_native)),
-        skipped_security_excluded=sorted(set(skipped_sec)),
-    )
 
 
 def resolve_effective_remote_entry(
@@ -785,7 +833,8 @@ def run_reconcile(
     elif wm.drive_id:
         drive.set_drive_id(wm.drive_id)
 
-    branch_state: GitBranchState = probe_git_branch(ctx, cfg)
+    with prof_scope(ctx, "Gdws/GitProbe/Head"):
+        branch_state: GitBranchState = probe_git_branch(ctx, cfg)
     if branch_state.detached_head and req.direction != "pull":
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,
@@ -799,11 +848,14 @@ def run_reconcile(
     batch_stamp = make_batch_stamp("sync")
 
     base_branch = normalize_nfc(cfg.default_branch)
+    norm_path_filters = tuple(p for p in (normalize_rel_path(r) for r in req.paths) if p)
     local_files, local_sizes, soft_excluded_local = scan_local_workspace(
         ctx, db, cfg, allow_cache_write=(not req.dry_run)
     )
     known_local_paths = frozenset(local_files.keys())
     space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]] = {}
+    has_pending_crash_rows = can_write_remote and bool(load_pending_baselines(db))
+    eff_scan_filters = () if has_pending_crash_rows else norm_path_filters
 
     pre_scan_token = drive.get_start_page_token(ctx) if is_full_both else ""
     tree = scan_remote_tree(
@@ -811,27 +863,31 @@ def run_reconcile(
         root_folder_id=root_id, active_branch=branch_state.active_branch,
         allow_dedupe_write=can_write_remote, batch_stamp=batch_stamp,
         known_local_paths=known_local_paths, space_match_cache=space_match_cache,
+        path_filters=eff_scan_filters,
     )
     if tree.repo_folder_id is None and can_write_remote:
         tree.repo_folder_id = drive.ensure_folder(ctx, root_id, cfg.repo_dir)
         tree.managed_folder_ids.append(tree.repo_folder_id)
 
-    _, remote_state = load_canonical_remote_state(
-        ctx, drive, root_id, consolidate_duplicates=can_write_remote
-    )
-
-    if can_write_remote:
-        remote_state = _flush_pending_baselines_step0(
-            ctx, db, drive,
-            repo_folder_id=root_id,
-            active_branch=branch_state.active_branch,
-            default_branch=base_branch,
-            tree=tree, remote_state=remote_state,
+    with prof_scope(ctx, "Gdws/RemoteState/Load"):
+        _, remote_state = load_canonical_remote_state(
+            ctx, drive, root_id, consolidate_duplicates=can_write_remote
         )
 
-    large_warnings = detect_large_git_file_warnings(
-        ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
-    )
+    if can_write_remote and has_pending_crash_rows:
+        with prof_scope(ctx, "Gdws/Reconcile/Step0Pending"):
+            remote_state = _flush_pending_baselines_step0(
+                ctx, db, drive,
+                repo_folder_id=root_id,
+                active_branch=branch_state.active_branch,
+                default_branch=base_branch,
+                tree=tree, remote_state=remote_state,
+            )
+
+    with prof_scope(ctx, "Gdws/GitProbe/LargeWarnings"):
+        large_warnings = detect_large_git_file_warnings(
+            ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
+        )
     all_baselines = load_baselines_snapshot(db)
 
     # Soft-excluded paths: drop stale local baseline rows without deleting remote files or writing tombstones
@@ -857,9 +913,10 @@ def run_reconcile(
                 delete_baseline(db, bk, rp)
                 all_baselines.pop((bk, rp), None)
 
-    path_to_branch, gitignored_set = resolve_branch_keys(
-        ctx, branch_state, sorted(all_paths), default_branch=base_branch
-    )
+    with prof_scope(ctx, "Gdws/GitProbe/BranchKeys"):
+        path_to_branch, gitignored_set = resolve_branch_keys(
+            ctx, branch_state, sorted(all_paths), default_branch=base_branch
+        )
     filtered_paths = sorted(p for p in all_paths if _matches_path_filter(p, req.paths))
 
     # Pre-check: case collisions, route shadows, duplicate conflicts
@@ -951,6 +1008,18 @@ def run_reconcile(
     pending_to_commit: list[tuple[str, str, bool]] = []
     folder_cache: dict[tuple[str, str], str] = {}
 
+    total_actions = 0
+    if not req.dry_run:
+        for _p, _bk, _rule, _li, _re, _rov, _br, _me in planned:
+            if _rule in ("fast_forward", "remote_only") and req.direction != "push":
+                total_actions += 1
+            elif _rule == "local_only" and req.direction != "pull":
+                total_actions += 1
+            elif _rule == "conflict" and req.prefer is not None:
+                if (req.prefer == "local" and can_write_remote) or (req.prefer == "remote" and can_write_local):
+                    total_actions += 1
+    action_done = 0
+
     for p, bk, rule, l_info, r_entry, r_is_ov, b_row, m_entry in planned:
         l_sha = l_info.sha256 if l_info is not None else None
         r_sha = r_entry.sha256 if r_entry is not None else None
@@ -995,10 +1064,13 @@ def run_reconcile(
                     skipped_illegal.append(p)
                     continue
                 if can_write_local:
+                    action_done += 1
+                    _emit_progress(ctx, "sync", action_done, total_actions, f"pull {p}")
                     if rule == "fast_forward" and l_info is not None and (p in gitignored_set) and not req.delete:
                         backup_local_file_to_quarantine(ctx, p, batch_stamp=batch_stamp)
                         quarantined_count += 1
-                    ok_dl, dl_sha = _download_with_protection(ctx, drive, entry=r_entry, rel_path=p)
+                    with prof_scope(ctx, "Gdws/Reconcile/Download"):
+                        ok_dl, dl_sha = _download_with_protection(ctx, drive, entry=r_entry, rel_path=p)
                     if not ok_dl:
                         skipped_protected.append(p)
                         continue
@@ -1040,16 +1112,19 @@ def run_reconcile(
                 continue
             if l_info is not None:
                 if can_write_remote:
+                    action_done += 1
+                    _emit_progress(ctx, "sync", action_done, total_actions, f"push {p}")
                     target_existing = r_entry if (bk == base_branch or r_is_ov) else None
-                    parent_id = _ensure_remote_parent_chain(
-                        ctx, drive, root_folder_id=root_id, cfg=cfg, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
-                    )
-                    uploaded = _upload_with_resumable_session(
-                        ctx, db, drive,
-                        branch_key=bk, rel_path=p, local_info=l_info,
-                        parent_id=parent_id, existing_entry=target_existing,
-                        expected_remote_sha=target_existing.sha256 if target_existing is not None else None,
-                    )
+                    with prof_scope(ctx, "Gdws/Reconcile/Upload"):
+                        parent_id = _ensure_remote_parent_chain(
+                            ctx, drive, root_folder_id=root_id, cfg=cfg, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
+                        )
+                        uploaded = _upload_with_resumable_session(
+                            ctx, db, drive,
+                            branch_key=bk, rel_path=p, local_info=l_info,
+                            parent_id=parent_id, existing_entry=target_existing,
+                            expected_remote_sha=target_existing.sha256 if target_existing is not None else None,
+                        )
                     upsert_baseline(
                         db,
                         BaselineRow(
@@ -1193,15 +1268,17 @@ def run_reconcile(
     # Commit .yscb_workspace_state.json mutations at root_id with post-write verify & authoritative local WAL clear
     can_advance_cursor = is_full_both and not conflicts
     if can_write_remote and (state_mutations or can_advance_cursor):
-        _, assigned = commit_state_mutations_with_verify(
-            ctx,
-            drive,
-            root_folder_id=root_id,
-            mutations=state_mutations,
-            active_branch=branch_state.active_branch,
-            default_branch=base_branch,
-            prune_live_slugs=tree.live_branch_slugs if can_advance_cursor else None,
-        )
+        _emit_progress(ctx, "commit", total_actions, total_actions, "committing .yscb_workspace_state.json")
+        with prof_scope(ctx, "Gdws/RemoteState/Commit"):
+            _, assigned = commit_state_mutations_with_verify(
+                ctx,
+                drive,
+                root_folder_id=root_id,
+                mutations=state_mutations,
+                active_branch=branch_state.active_branch,
+                default_branch=base_branch,
+                prune_live_slugs=tree.live_branch_slugs if can_advance_cursor else None,
+            )
         committed = [
             (b, p, assigned[("pushed", b, p)], was_del)
             for b, p, was_del in pending_to_commit
@@ -1255,13 +1332,16 @@ def compute_status(
     """100% read-only MVCC status computation (zero DB writes; zero network when req.remote=False)."""
     wm = read_watermarks_snapshot(db)
     wm_init = enforce_rebind_fence(cfg.root_folder_id, wm)
-    branch_state = probe_git_branch(ctx, cfg)
+    with prof_scope(ctx, "Gdws/GitProbe/Head"):
+        branch_state = probe_git_branch(ctx, cfg)
     local_files, local_sizes, _ = scan_local_workspace(ctx, db, cfg, allow_cache_write=False)
-    large_warnings = detect_large_git_file_warnings(
-        ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
-    )
-    baselines = load_baselines_snapshot(db)
-    q_stats = inspect_local_quarantine(ctx)
+    with prof_scope(ctx, "Gdws/GitProbe/LargeWarnings"):
+        large_warnings = detect_large_git_file_warnings(
+            ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
+        )
+    with prof_scope(ctx, "Gdws/Status/BaselinesAndQuarantine"):
+        baselines = load_baselines_snapshot(db)
+        q_stats = inspect_local_quarantine(ctx)
 
     base_branch = normalize_nfc(cfg.default_branch)
     known_local_paths = frozenset(local_files.keys())
@@ -1276,7 +1356,8 @@ def compute_status(
             and _is_path_in_sync_space(ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache) == "in_space"
         }
     )
-    path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths, default_branch=base_branch)
+    with prof_scope(ctx, "Gdws/GitProbe/BranchKeys"):
+        path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths, default_branch=base_branch)
 
     pending_push = 0
     pending_pull = 0
