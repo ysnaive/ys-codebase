@@ -10,8 +10,8 @@
 - [x] `aw.handoff#01`
 - [x] `code.perf-preflight` — [perf_charter.md](./perf_charter.md)
 - [x] `code.perf-run` — [experiment_log.md](./experiment_log.md), [deferred_audit.md](./deferred_audit.md)
-- [/] `code.perf-review`
-- [ ] `code.iterate-dev`
+- [x] `code.perf-review` — [perf_summary.md](./perf_summary.md)
+- [/] `code.iterate-dev`
 - [ ] `code.p06`
 - [ ] `kdb.sync-docs`
 - [ ] `code.p07`
@@ -20,6 +20,7 @@
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-27 12:55 | PASS code.perf-review | Unknown | 效能閉環全量回歸與量化成果已獲開發者驗收通過 |
 | 2026-12-27 12:37 | PASS code.perf-run | Unknown | 效能閉環實驗完成並已宣告停機收官 |
 | 2026-12-27 11:21 | PASS code.perf-preflight | Unknown | 效能閉環前置自檢全過並獲開發者啟動簽核 |
 | 2026-12-27 11:16 | PLAN_INSERT | Unknown | 前沿插隊：code.perf-preflight, code.perf-run, code.perf-review |

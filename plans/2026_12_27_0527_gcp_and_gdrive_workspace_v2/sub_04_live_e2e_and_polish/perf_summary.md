@@ -53,13 +53,13 @@
 
 詳見 [deferred_audit.md](./deferred_audit.md)，共 5 筆待開發者裁決後續去向：
 
-| 編號 | 類別 | 摘要 | 建議處置選項 |
+| 編號 | 類別 | 摘要 | 開發者裁決 |
 | :--- | :---: | :--- | :--- |
-| **DA-01** | 測試調整 | 調高 `GIT_BATCH_MAX_PATHS`（500 -> 2000 或依 128 KiB stdin 上限）省 1 次 `git check-ignore`（~17ms），觸及既測單批 `<=500` 斷言 | ① 返回 `sub_04` `code.iterate-dev` 同步調整常數與單測；② 記入 `TODO.md`；③ 暫不處理 |
-| **DA-02** | API 擴展 | 統一 `GDWS_SYNC_REF`（`SyncInput`）與 `sync_cli`（`SyncCliInput`）修復跨模組 `ctx.call` 失敗 | ① **建議**：返回 `sub_04` `code.iterate-dev` 優先修補並補跨模組呼叫整合測試；② 另立計畫 |
-| **DA-03** | 語意變更 | 無 `.git` 工作區（`has_git=False`）快轉覆寫是否預設本地隔離備份（觸及既測 `quarantined_count == 0` 斷言） | ① 維持現況不備份免隔離區膨脹；② 另立需求調整語意 |
-| **DA-04** | API 擴展 | 釐清公開參數 `CleanInput.delete`（目前實作未讀取該欄位） | ① **建議**：返回 `sub_04` `code.iterate-dev` 決定移除或賦予明確語意（如預設 dry-run / 永久刪除）；② 記入 `TODO.md` |
-| **DA-05** | 架構擴展 | 基於 `changes.list` 之遠端目錄樹增量快取（需 SQLite Schema v2 與雙游標不變量） | ① **建議**：存入 `plans/roadmap/` 作為未來超大型倉庫（數千目錄以上）擴充儲備；② 暫不處理 |
+| **DA-01** | 測試調整 | 調高 `GIT_BATCH_MAX_PATHS`（500 -> 2000）省 1 次 `git check-ignore`（~17ms），觸及既測單批 `<=500` 斷言 | **選項 A**：納入 `sub_04` `code.iterate-dev` 收尾落地 |
+| **DA-02** | API 擴展 | 統一／分離 `GDWS_SYNC_REF`（`SyncInput`）與 `sync_cli`（`SyncCliInput`）修復跨模組 `ctx.call` 失敗 | **選項 A**：納入 `sub_04` `code.iterate-dev` 收尾落地（CLI／SDK 雙任務分離） |
+| **DA-03** | 語意變更 | 無 `.git` 工作區（`has_git=False`）快轉覆寫是否預設本地隔離備份 | **Drop**（維持現況不變） |
+| **DA-04** | API 擴展 | 釐清公開參數 `CleanInput.delete`（目前實作未讀取該欄位） | **選項 A**：納入 `sub_04` `code.iterate-dev` 收尾落地（移除 `--delete`，改提供 `--dry-run`） |
+| **DA-05** | 架構擴展 | 基於 `changes.list` 之遠端目錄樹增量快取（需 SQLite Schema v2 與雙游標不變量） | **Drop** |
 
 ---
 
@@ -67,5 +67,5 @@
 
 > **嚴禁代理自行簽核**：請呈現 §1~§3 回歸證據、量化成果與 Exit B 清單給開發者審閱；獲明確拍板後始可勾選下方其中一項（嚴禁兩項同時勾選）。
 
-- [ ] `[驗收通過]`：確認全量回歸全綠、不變性未破、暫態錨點已清除且量化成果達標，通過 `code.perf-review` 驗收（不含自動合併實驗分支或 `aw.close` 授權）。
+- [x] `[驗收通過]`：確認全量回歸全綠、不變性未破、暫態錨點已清除且量化成果達標，通過 `code.perf-review` 驗收（不含自動合併實驗分支或 `aw.close` 授權）。
 - [ ] `[退回重修]`：驗收未通過，退回補齊回歸證據或修正效能／合規缺口。
