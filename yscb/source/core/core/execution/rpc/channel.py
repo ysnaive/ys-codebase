@@ -650,6 +650,7 @@ class MultiplexedChannel:
         max_frame_bytes: int = MAX_FRAME_BYTES,
         on_closed: Optional[Callable[[MultiplexedChannel], None]] = None,
         write_stall_timeout_sec: float = 15.0,
+        peer_pid: Optional[int] = None,
     ) -> None:
         """入sock->驗權啟讀寫->回通道"""
         stall_v = clamp_positive_sec(write_stall_timeout_sec, min_sec=0.2, allow_inf=False, label="write_stall_timeout_sec")
@@ -657,6 +658,9 @@ class MultiplexedChannel:
         _enable_tcp_nodelay(self._sock)
         self._sock.setblocking(False)
         self._handler = handler
+        self._peer_pid: Optional[int] = (
+            peer_pid if (isinstance(peer_pid, int) and not isinstance(peer_pid, bool) and peer_pid > 0) else None
+        )
         self._max_frame_bytes = require_pure_int(max_frame_bytes, "max_frame_bytes", min_val=1, max_val=None)
         self._write_stall_sec = stall_v
         self._on_closed = on_closed
@@ -699,6 +703,11 @@ class MultiplexedChannel:
         except BaseException:
             self.close()
             raise
+
+    @property
+    def peer_pid(self) -> Optional[int]:
+        """入通道->讀握手回報對端PID->回int或None"""
+        return self._peer_pid
 
     @property
     def is_closed(self) -> bool:
@@ -1632,6 +1641,12 @@ def _send_reject_ack_quietly(conn: socket.socket, max_frame_bytes: int) -> None:
         pass
 
 
+def _extract_optional_peer_pid(payload: Mapping[str, object]) -> Optional[int]:
+    """入HELLO->擷取選配正整數對端PID->回int或None"""
+    raw = payload.get("peer_pid")
+    return raw if (isinstance(raw, int) and not isinstance(raw, bool) and raw > 0) else None
+
+
 def _verify_inbound_hello(
     conn: socket.socket,
     expected_auth_token: str,
@@ -1639,25 +1654,25 @@ def _verify_inbound_hello(
     expected_workspace_root: Optional[HostPath],
     max_frame_bytes: int,
     timeout_sec: float = 2.0,
-) -> bool:
-    """入sock->讀HELLO驗身分->回bool"""
+) -> tuple[bool, Optional[int]]:
+    """入sock->讀HELLO驗身分與對端PID->回(ok, peer_pid)"""
     try:
         _enable_tcp_nodelay(conn)
         hs_cap = min(max_frame_bytes, _MAX_HANDSHAKE_FRAME_BYTES)
         hello = _read_raw_frame(conn, max_frame_bytes=hs_cap, deadline=time.monotonic() + timeout_sec)
         if hello is None or hello.kind != FrameKind.HELLO or hello.stream_id != 0:
             _shutdown_and_close_sock(conn)
-            return False
+            return (False, None)
         if not _is_valid_hello_payload(
             hello.payload, expected_auth_token, expected_boot_id, expected_workspace_root
         ):
             _send_reject_ack_quietly(conn, max_frame_bytes)
             _shutdown_and_close_sock(conn)
-            return False
-        return True
+            return (False, None)
+        return (True, _extract_optional_peer_pid(hello.payload))
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, YscbError):
         _shutdown_and_close_sock(conn)
-        return False
+        return (False, None)
     except BaseException:
         _shutdown_and_close_sock(conn)
         raise
@@ -1669,6 +1684,8 @@ def _open_accepted_peer_channel(
     handler: InboundCallHandler,
     max_frame_bytes: int,
     on_closed: Optional[Callable[[MultiplexedChannel], None]] = None,
+    *,
+    peer_pid: Optional[int] = None,
 ) -> Optional[MultiplexedChannel]:
     """入sock->發ACK建通道->回通道"""
     try:
@@ -1688,6 +1705,7 @@ def _open_accepted_peer_channel(
             handler=handler,
             max_frame_bytes=max_frame_bytes,
             on_closed=on_closed,
+            peer_pid=peer_pid,
         )
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, YscbError):
         _shutdown_and_close_sock(conn)
@@ -1718,9 +1736,12 @@ def accept_worker_handshake(
     except BaseException:
         _shutdown_and_close_sock(conn)
         raise
-    if not _verify_inbound_hello(conn, expected_auth_token, boot_id, expected_workspace_root, safe_max, safe_hs):
+    hello_ok, peer_pid = _verify_inbound_hello(
+        conn, expected_auth_token, boot_id, expected_workspace_root, safe_max, safe_hs
+    )
+    if not hello_ok:
         return None
-    return _open_accepted_peer_channel(conn, boot_id, handler, safe_max)
+    return _open_accepted_peer_channel(conn, boot_id, handler, safe_max, peer_pid=peer_pid)
 
 
 def _connect_and_handshake_socket(
@@ -1753,6 +1774,7 @@ def _connect_and_handshake_socket(
                     "auth_token": endpoint.auth_token,
                     "boot_id": endpoint.boot_id,
                     "workspace_root": str(endpoint.workspace_root),
+                    "peer_pid": endpoint.pid,
                 },
             ),
             max_frame_bytes=hs_cap,
@@ -2541,9 +2563,10 @@ class RpcServerListener:
             if info is None:
                 _shutdown_and_close_sock(conn)
                 return
-            if not _verify_inbound_hello(
+            hello_ok, peer_pid = _verify_inbound_hello(
                 conn, info.auth_token, info.boot_id, info.workspace_root, self._max_frame_bytes
-            ):
+            )
+            if not hello_ok:
                 return
             if not self._try_admit_handshake_sock(conn):
                 _send_reject_ack_quietly(conn, self._max_frame_bytes)
@@ -2557,6 +2580,7 @@ class RpcServerListener:
                     self._handler,
                     self._max_frame_bytes,
                     on_closed=self._remove_closed_channel,
+                    peer_pid=peer_pid,
                 )
             finally:
                 self._finish_admitted_handshake(ch)

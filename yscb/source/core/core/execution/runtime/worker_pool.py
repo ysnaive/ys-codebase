@@ -142,6 +142,14 @@ class _ActiveWorkerHandle(InboundCallHandler):
         """入()->取RPC通道->回Ch/拋Err"""
         return require_non_none(self._channel)
 
+    @property
+    def effective_pid(self) -> int:
+        """入()->取真實Worker子進程PID（Windows避免回報venvlauncher外殼PID）->回int"""
+        ch = self._channel
+        if ch is not None and ch.peer_pid is not None and ch.peer_pid > 0:
+            return ch.peer_pid
+        return self.proc_tree.pid
+
     def bind_channel(self, channel: MultiplexedChannel) -> None:
         """入ch->綁雙向通道->回None"""
         self._channel = channel
@@ -1547,7 +1555,8 @@ class HotWorkerPool:
         snaps: list[WorkerProcessSnapshot] = []
         for k, h, mon in entries:
             alive = h.proc_tree.poll() is None and h.is_alive
-            live_rss_mb = (read_pid_rss_kb(h.proc_tree.pid) / 1024.0) if alive else 0.0
+            eff_pid = h.effective_pid
+            live_rss_mb = (read_pid_rss_kb(eff_pid) / 1024.0) if alive else 0.0
             if mon is not None:
                 telem = mon.snapshot_telemetry(live_rss_mb=live_rss_mb)
                 rss_mb = telem.rss_mb
@@ -1564,7 +1573,7 @@ class HotWorkerPool:
             snaps.append(
                 WorkerProcessSnapshot(
                     group=k,
-                    pid=h.proc_tree.pid,
+                    pid=eff_pid,
                     alive=alive,
                     rss_mb=rss_mb,
                     baseline_rss_mb=base_mb,
@@ -1591,7 +1600,7 @@ class HotWorkerPool:
         host_mem_loaded = host_mem is not None
         detached: list[tuple[str, _ActiveWorkerHandle, _GroupMemoryHealthMonitor, int, float, str]] = []
         for gkey, handle, mon in entries:
-            pid = handle.proc_tree.pid
+            pid = handle.effective_pid
             rss_kb = read_pid_rss_kb(pid)
             if rss_kb <= 0:
                 continue
@@ -1673,7 +1682,7 @@ class HotWorkerPool:
     ) -> Optional[_ActiveWorkerHandle]:
         """入群組鍵、描述子、新句柄與起始世代 -> 核對未關閉、未靜默且世代未變後提交入池並註冊LIFO，否則強殺廢棄 -> 回句柄或None。"""
         quiesced_now = self._any_quiesced(descriptors)
-        init_rss_mb = read_pid_rss_kb(spawned.proc_tree.pid) / 1024.0
+        init_rss_mb = read_pid_rss_kb(spawned.effective_pid) / 1024.0
         with self._state_cond:
             closed_or_q = self._closed or quiesced_now
             if (

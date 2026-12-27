@@ -130,6 +130,23 @@ if IS_WINDOWS:
     _WIN_TERM_JOB.argtypes = (wintypes.HANDLE, wintypes.UINT)
     _WIN_TERM_JOB.restype = wintypes.BOOL
 
+    _WIN_QUERY_JOB_INFO = _WIN_K32.QueryInformationJobObject
+    _WIN_QUERY_JOB_INFO.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    _WIN_QUERY_JOB_INFO.restype = wintypes.BOOL
+
+    class _JobObjectBasicProcessIdList(ctypes.Structure):
+        _fields_ = (
+            ("NumberOfAssignedProcesses", wintypes.DWORD),
+            ("NumberOfProcessIdsInList", wintypes.DWORD),
+            ("ProcessIdList", ctypes.c_size_t * 64),
+        )
+
     _WIN_GET_CONSOLE_WINDOW = _WIN_K32.GetConsoleWindow
     _WIN_GET_CONSOLE_WINDOW.argtypes = ()
     _WIN_GET_CONSOLE_WINDOW.restype = wintypes.HWND
@@ -381,6 +398,40 @@ def _create_win32_kill_on_close_job(pid: int) -> Optional[int]:
         return int(job)
     finally:
         _WIN_CLOSE_HANDLE(proc_handle)
+
+
+def _snapshot_win32_job_pids(job_handle: int) -> tuple[int, ...]:
+    """查詢 Win32 Job Object 內當前全部活躍進程 PID（`JobObjectBasicProcessIdList = 3`）。"""
+    if not IS_WINDOWS:
+        return ()
+    job_h = wintypes.HANDLE(job_handle)
+    pid_list = _JobObjectBasicProcessIdList()
+    if not _WIN_QUERY_JOB_INFO(job_h, 3, ctypes.byref(pid_list), ctypes.sizeof(pid_list), None):
+        if int(ctypes.get_last_error()) != 234:  # ERROR_MORE_DATA
+            return ()
+    count = min(int(pid_list.NumberOfProcessIdsInList), len(pid_list.ProcessIdList))
+    return tuple(int(pid_list.ProcessIdList[i]) for i in range(count) if int(pid_list.ProcessIdList[i]) > 0)
+
+
+def _terminate_and_drain_win32_job(job_handle: int, timeout_sec: float = 1.5) -> None:
+    """對齊 POSIX `_await_posix_descendants_dead`：先取 Job 內進程 `SYNCHRONIZE` 句柄再呼叫 `TerminateJobObject` 並等待核心完成全部子進程終止。"""
+    if not IS_WINDOWS:
+        return
+    job_h = wintypes.HANDLE(job_handle)
+    proc_handles: list[int] = []
+    try:
+        for pid in _snapshot_win32_job_pids(job_handle):
+            h = _WIN_OPEN_PROC(0x00100000, False, pid)
+            if h:
+                proc_handles.append(int(h))
+        _WIN_TERM_JOB(job_h, 1)
+        deadline = time.monotonic() + max(0.05, timeout_sec)
+        for ph in proc_handles:
+            rem_ms = int(max(0.0, (deadline - time.monotonic()) * 1000.0))
+            _WIN_WAIT_SINGLE(wintypes.HANDLE(ph), rem_ms)
+    finally:
+        for ph in proc_handles:
+            _WIN_CLOSE_HANDLE(wintypes.HANDLE(ph))
 
 
 def _is_process_alive_windows(pid: int) -> bool:
@@ -1707,12 +1758,15 @@ class ManagedProcessTree:
         return True
 
     def _kill_residual_group(self) -> None:
-        """輸入前提：呼叫端已持有 `self._lock`。OS 互動：Windows 呼叫 `TerminateJobObject` 連坐終止整個 Job 內所有進程並立即 `CloseHandle` 釋放核心句柄；POSIX 對根進程 PGID 發送 `SIGKILL`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
+        """輸入前提：呼叫端已持有 `self._lock`。OS 互動：Windows 呼叫 `TerminateJobObject` 連坐終止整個 Job 內所有進程、等待子進程群組完成核心回收後再 `CloseHandle` 釋放核心句柄；POSIX 對根進程 PGID 發送 `SIGKILL`。回傳保證與拋錯條件：回傳 `None`，不拋出例外。"""
         if IS_WINDOWS:
-            if self._job_handle is not None:
-                _WIN_TERM_JOB(wintypes.HANDLE(self._job_handle), 1)
-                _WIN_CLOSE_HANDLE(wintypes.HANDLE(self._job_handle))
+            job = self._job_handle
+            if job is not None:
                 self._job_handle = None
+                try:
+                    _terminate_and_drain_win32_job(job)
+                finally:
+                    _WIN_CLOSE_HANDLE(wintypes.HANDLE(job))
             return
         try:
             os.killpg(self._proc.pid, signal.SIGKILL)

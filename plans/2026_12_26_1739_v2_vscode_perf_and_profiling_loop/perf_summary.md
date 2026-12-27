@@ -80,17 +80,17 @@
 
 詳見 [deferred_audit.md](./deferred_audit.md)（共 9 筆，閉環內均零改碼）：
 
-| 編號 | 目標 | 預估效益 | 建議處置選項 |
+| 編號 | 目標 | 預估效益 | 最終裁決與處置去向 |
 | :--- | :--- | :--- | :--- |
-| **EB-01** | `yscb/config/core/contribute.json`（排除 `node_modules`） | `ast grep` 再降 ~45ms、`ast/index.db` 縮減 ~170 MB（-63.7% 符號） | **強烈建議**：驗收後立即以單行組態調整＋`ast sync --rebuild` 處理 |
-| **EB-02** | `core` `SpaceFilesInput` 選配 `include_hashes: bool = True` | 每次 `ast grep` 再省 5–15ms | 記入待辦（`/todo`）或納入後續 `core` SDK 小版演進 |
-| **EB-03** | `dev` `CheckValidatorInput` 透傳預編譯 `tasks_index` | `dev check --all` 再降 ~32–60ms | 記入待辦（`/todo`）或納入 `dev` SDK 演進計畫 |
-| **EB-04** | `core` 拆分 `ephemeral_client.py` / 熱路徑延遲載入 | 全倉每條 CLI 再降 ~12–20ms | 納入長期路線圖（`/roadmap`）或獨立 `code.full` |
-| **EB-05** | `core` `atomic_write_json` 選配 `fsync=False`（限 `cache://`） | 快取冷落盤省 ~100–130ms | 記入待辦（`/todo`）評估 |
-| **EB-06** | `ast` Schema v5 索引與 `kdb` `index.db` `auto_vacuum` | 回收 `kdb/index.db` ~82 MB freelist | 納入維護計畫或 `/todo` |
-| **EB-07** | `agents-workflow` 逐目標 `live_skills` 與歸檔回滾契約 | 強化多目標診斷精準度與原子歸檔 | 視多宿主需求再另立 `code.full` |
-| **EB-08** | `knowledge-db` `gate_sync_docs` 快通納入程式碼世代 | 防純源碼重構後漏重檢已過文檔門禁 | 記入待辦（`/todo`）評估效能取捨 |
-| **EB-09** | `ast` Linker Pass 2 非 Barrel 再匯出與 Tier 2 繼承欄位派發 | 提升跨檔再匯出與繼承欄位解析率 | 納入 `ast` Linker 增強路線圖 |
+| **EB-01** | `yscb/config/core/contribute.json`（排除 `node_modules`） | `ast grep` 再降 ~45ms、`ast/index.db` 縮減 ~170 MB（-63.7% 符號） | **本計畫附加 `aw.revision` 立即落地** |
+| **EB-02** | `core` `SpaceFilesInput` 選配 `include_hashes: bool = True` | 每次 `ast grep` 再省 5–15ms | **已轉記 `TODO-45`** |
+| **EB-03** | `dev` `CheckValidatorInput` 透傳預編譯 `tasks_index` | `dev check --all` 再降 ~32–60ms | **已轉記 `TODO-46`** |
+| **EB-04** | `core` 拆分 `ephemeral_client.py` / 熱路徑延遲載入 | 全倉每條 CLI 再降 ~12–20ms | **不處理（Drop）**：保留單一 `MultiplexedChannel` 實作 |
+| **EB-05** | `core` `atomic_write_json` 選配 `fsync=False`（限 `cache://`） | 快取冷落盤省 ~100–130ms | **不處理（Drop）**：維持全系統統一強持久 `atomic_write` |
+| **EB-06** | `ast` Schema v5 索引與 `kdb` `index.db` `auto_vacuum` | 回收 `kdb/index.db` ~82 MB freelist | **不處理（Drop）**：歷史遺留可由 `kdb clean` 清除，熱態已由 `RefIndexCache` 加速 |
+| **EB-07** | `agents-workflow` 逐目標 `live_skills`（7B）與歸檔回滾契約（7A） | 強化多目標診斷精準度與原子歸檔 | **`7A` 併入本計畫 `aw.revision` 立即落地**；**`7B` 不處理（Drop）** |
+| **EB-08** | `knowledge-db` `gate_sync_docs` 快通納入程式碼世代 | 防純源碼重構後漏重檢已過文檔門禁 | **不處理（Drop）** |
+| **EB-09** | `ast` Linker Pass 2 非 Barrel 再匯出與 Tier 2 繼承欄位派發 | 提升跨檔再匯出與繼承欄位解析率 | **已轉記 `TODO-47`** |
 
 ---
 
@@ -98,5 +98,5 @@
 
 > **嚴禁代理自行簽核**：請呈現 §1~§3 回歸證據、量化成果與 Exit B 清單給開發者審閱；獲明確拍板後始可勾選下方其中一項（嚴禁兩項同時勾選）。
 
-- [ ] `[驗收通過]`：確認全量回歸全綠、不變性未破、暫態錨點已清除且量化成果達標，通過 `code.perf-review` 驗收（不含自動合併實驗分支或 `aw.close` 授權）。
+- [x] `[驗收通過]`：確認全量回歸全綠、不變性未破、暫態錨點已清除且量化成果達標，通過 `code.perf-review` 驗收（不含自動合併實驗分支或 `aw.close` 授權）。
 - [ ] `[退回重修]`：驗收未通過，退回補齊回歸證據或修正效能／合規缺口。
