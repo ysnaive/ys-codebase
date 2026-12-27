@@ -381,3 +381,93 @@ class TestWatcherAndCli(WorkspaceTestFixture):
         self.assertEqual(err_ctx.exception.detail.code, ErrorCode.ACCESS_DENIED)
         flaky.fail = False
         self.assertTrue(ancestry.is_under_root(ctx, flaky, main_id))
+
+    def test_sdk_sync_ref_contract_separation_and_clean_dry_run_preview(self) -> None:
+        """Verify GDWS_SYNC_REF aligns with gdrive-workspace.sync (SyncInput) while CLI uses sync_cli, and clean --dry-run previews without deleting."""
+        from gdrive_workspace.config import LOCAL_QUARANTINE_PREFIX
+        from gdrive_workspace.state_store import (
+            UploadSessionRow,
+            load_upload_session,
+            open_state_db,
+            rebind_watermarks,
+            save_upload_session,
+        )
+        from module_entry import GdriveWorkspaceModule
+        from sdk import CleanInput, SyncInput
+
+        # 1. Task contract alignment: gdrive-workspace.sync accepts SyncInput (cli=None); gdrive-workspace.sync_cli owns cli='sync'
+        mod = GdriveWorkspaceModule()
+        tasks_by_name = {
+            bt.metadata.task_id.value: bt.metadata
+            for bt in mod.to_yscb_module().tasks()
+        }
+        self.assertIn("gdrive-workspace.sync", tasks_by_name)
+        self.assertIn("gdrive-workspace.sync_cli", tasks_by_name)
+        sdk_meta = tasks_by_name["gdrive-workspace.sync"]
+        cli_meta = tasks_by_name["gdrive-workspace.sync_cli"]
+        self.assertIsNone(sdk_meta.cli)
+        self.assertIsNotNone(cli_meta.cli)
+        self.assertEqual(cli_meta.cli.command_path, ("sync",))
+        self.assertIs(sdk_meta.input_type, SyncInput)
+        self.assertIs(sdk_meta.output_type, GDWS_SYNC_REF.output_type)
+        self.assertIs(GDWS_SYNC_REF.input_type, SyncInput)
+        self.assertEqual(sdk_meta.resource_key, "gdws:sync")
+        self.assertEqual(cli_meta.resource_key, "gdws:sync")
+
+        # 2. clean --dry-run reports local/remote/session counts without mutating VFS, SQLite, or Drive
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+        drive = FakeDriveClient(root_id="root_folder_1")
+        q_dir = drive.add_folder("root_folder_1", REMOTE_QUARANTINE_DIR)
+        old_batch = drive.add_folder(q_dir, "20200101_000000_sync")
+
+        local_q_file = f"{LOCAL_QUARANTINE_PREFIX}/20200101_000000_sync/old.bin"
+        vfs.write_bytes(local_q_file, b"1234567890")
+
+        with open_state_db(vfs, "storage.local://@/state_clean_dry.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            save_upload_session(
+                db,
+                UploadSessionRow(
+                    branch="main",
+                    rel_path="big.bin",
+                    local_sha256="a" * 64,
+                    expected_remote_sha256=None,
+                    remote_file_id=None,
+                    session_uri="https://upload.example/expired",
+                    created_at_ms=1000,
+                ),
+            )
+
+            class _CleanTestModule(GdriveWorkspaceModule):
+                def _get_db(self, _ctx: object) -> object:
+                    return db
+
+                def _make_drive(self, _drive_id: str = "") -> object:
+                    return drive
+
+            clean_mod = _CleanTestModule()
+            clean_mod._db = db
+
+            preview = clean_mod.clean(CleanInput(days=0, dry_run=True), ctx)
+            self.assertTrue(preview.dry_run)
+            self.assertEqual(preview.local_removed_count, 1)
+            self.assertEqual(preview.remote_removed_count, 1)
+            self.assertEqual(preview.expired_sessions_removed, 1)
+            self.assertEqual(preview.reclaimed_bytes, 10)
+            self.assertIn("[DRY-RUN]", preview.render_text())
+            # Everything must still exist after dry-run
+            self.assertTrue(vfs.exists(local_q_file))
+            self.assertFalse(drive.nodes[old_batch].trashed)
+            self.assertIsNotNone(load_upload_session(db, "main", "big.bin"))
+
+            # Real clean removes local, remote, and expired session
+            real = clean_mod.clean(CleanInput(days=0, dry_run=False), ctx)
+            self.assertFalse(real.dry_run)
+            self.assertEqual(real.local_removed_count, 1)
+            self.assertEqual(real.remote_removed_count, 1)
+            self.assertEqual(real.expired_sessions_removed, 1)
+            self.assertFalse(vfs.exists(local_q_file))
+            self.assertTrue(drive.nodes[old_batch].trashed)
+            self.assertIsNone(load_upload_session(db, "main", "big.bin"))

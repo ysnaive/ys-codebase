@@ -17,7 +17,11 @@ from gdrive_workspace.classifier import (
     is_illegal_windows_rel_path,
     normalize_rel_path,
 )
-from gdrive_workspace.config import GdriveWorkspaceConfig
+from gdrive_workspace.config import (
+    GIT_BATCH_MAX_PATHS,
+    GIT_BATCH_MAX_STDIN_BYTES,
+    GdriveWorkspaceConfig,
+)
 from gdrive_workspace.git_probe import (
     GitBranchState,
     detect_large_git_file_warnings,
@@ -112,13 +116,13 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
             self.assertEqual(classify_eligibility(".env", GdriveWorkspaceConfig(include=(".env",))), "hard_security")
 
     def test_scenario_g_batched_git_routing_and_large_file_warnings(self) -> None:
-        # 1. Verify > 2 MiB path list splits into bounded batches <= 500 paths & <= 128 KiB stdin
+        # 1. Verify > 2 MiB path list splits into bounded batches <= GIT_BATCH_MAX_PATHS & <= GIT_BATCH_MAX_STDIN_BYTES
         huge_paths = [f"assets/textures/level_{i // 100:03d}/sprite_texture_asset_name_{i:05d}.png" for i in range(40000)]
         batches = iter_nul_path_batches(huge_paths)
-        self.assertGreaterEqual(len(batches), 80)
+        self.assertGreaterEqual(len(batches), 40000 // GIT_BATCH_MAX_PATHS)
         for batch_paths, stdin_bytes in batches:
-            self.assertLessEqual(len(batch_paths), 500)
-            self.assertLessEqual(len(stdin_bytes), 131072)
+            self.assertLessEqual(len(batch_paths), GIT_BATCH_MAX_PATHS)
+            self.assertLessEqual(len(stdin_bytes), GIT_BATCH_MAX_STDIN_BYTES)
 
         vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
         cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", git_large_file_warn_mb=50)

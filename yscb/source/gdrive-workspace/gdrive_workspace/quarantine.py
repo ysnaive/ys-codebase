@@ -186,8 +186,8 @@ def inspect_local_quarantine(ctx: TaskContext) -> LocalQuarantineStats:
     return LocalQuarantineStats(file_count=count, total_bytes=total)
 
 
-def clean_local_quarantine(ctx: TaskContext, *, older_than_days: int) -> tuple[int, int]:
-    """Remove local quarantine batch directories older than older_than_days; return (removed_files, reclaimed_bytes)."""
+def clean_local_quarantine(ctx: TaskContext, *, older_than_days: int, dry_run: bool = False) -> tuple[int, int]:
+    """Remove (or preview when dry_run=True) local quarantine batch directories older than older_than_days."""
     if not ctx.vfs.exists(LOCAL_QUARANTINE_PREFIX):
         return 0, 0
     cutoff_ns = int((time.time() - max(0, older_than_days) * 86400.0) * 1_000_000_000)
@@ -205,9 +205,11 @@ def clean_local_quarantine(ctx: TaskContext, *, older_than_days: int) -> tuple[i
                 if c_st.exists and not c_st.is_dir:
                     removed += 1
                     reclaimed += int(c_st.size_bytes)
-            ctx.vfs.delete(batch_uri, recursive=True)
+            if not dry_run:
+                ctx.vfs.delete(batch_uri, recursive=True)
         else:
             removed += 1
             reclaimed += int(b_st.size_bytes)
-            ctx.vfs.delete(batch_uri)
+            if not dry_run:
+                ctx.vfs.delete(batch_uri)
     return removed, reclaimed

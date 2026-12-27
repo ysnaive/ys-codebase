@@ -429,12 +429,12 @@ def delete_upload_session(db: ModuleDatabase, branch: str, rel_path: str) -> Non
         tx.execute("DELETE FROM upload_sessions WHERE branch = ? AND rel_path = ?", (branch, rel_path))
 
 
-def clean_expired_upload_sessions(db: ModuleDatabase, *, cutoff_ms: int) -> int:
-    """Remove upload_sessions older than cutoff_ms and return removed row count."""
+def clean_expired_upload_sessions(db: ModuleDatabase, *, cutoff_ms: int, dry_run: bool = False) -> int:
+    """Remove (or count when dry_run=True) upload_sessions older than cutoff_ms and return row count."""
     with db.read_snapshot() as snap:
         row = snap.query_one("SELECT COUNT(*) FROM upload_sessions WHERE created_at_ms < ?", (cutoff_ms,))
         cnt = int(row[0]) if row is not None else 0
-    if cnt > 0:
+    if cnt > 0 and not dry_run:
         with db.write_transaction() as tx:
             tx.execute("DELETE FROM upload_sessions WHERE created_at_ms < ?", (cutoff_ms,))
     return cnt

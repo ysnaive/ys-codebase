@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final, Literal, Optional
+from typing import Annotated, Final, Literal, Optional
 
-from core.surface.sdk import ExitCodeProvider, HumanRenderable, TaskRef
+from core.surface.sdk import ExitCodeProvider, HumanRenderable, Option, TaskRef
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,8 +136,8 @@ class StatusOutput(HumanRenderable, ExitCodeProvider):
 class CleanInput:
     """Input contract for gdrive-workspace.clean."""
 
-    days: int = 30
-    delete: bool = False
+    days: Annotated[int, Option(summary="Remove quarantine batches older than N days")] = 30
+    dry_run: Annotated[bool, Option(summary="Preview eligible clean counts without deleting anything")] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,10 +148,12 @@ class CleanOutput(HumanRenderable):
     remote_removed_count: int
     expired_sessions_removed: int
     reclaimed_bytes: int
+    dry_run: bool = False
 
     def render_text(self) -> str:
+        mode_tag = " [DRY-RUN]" if self.dry_run else ""
         return (
-            f"[gdrive-workspace clean] local_removed={self.local_removed_count} remote_removed={self.remote_removed_count} "
+            f"[gdrive-workspace clean{mode_tag}] local_removed={self.local_removed_count} remote_removed={self.remote_removed_count} "
             f"expired_sessions={self.expired_sessions_removed} reclaimed_bytes={self.reclaimed_bytes}"
         )
 

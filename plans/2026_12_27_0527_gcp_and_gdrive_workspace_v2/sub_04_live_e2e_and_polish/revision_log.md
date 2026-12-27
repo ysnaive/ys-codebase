@@ -50,8 +50,16 @@
   - 實機確認 `yscb gdws status` 已回報 `Unknown command 'gdws'`；`yscb gdrive-workspace init` 更新雲端 `<root>/README.md`；`sync --dry-run` 與 Mass-Push Brake 精準攔截 `611 files / 10.9 MiB`；`sync --confirm-large` 首輪完整推送 **611 / 611** 檔零錯完成並落盤 `<root>/.yscb_workspace_state.json`。
   - 實機完整 6 階段 E2E 閉環（暫時探針 `docs/_e2e_probe_tmp.md`）：① 遠端 HTTP 200 改檔 → `sync --pull`（`pulled=1` 內容一致）→ ② 雙向改檔衝突偵測（`exit_code=1`、`CONTENT_CONFLICT`、零 `.bak`）→ ③ `--prefer local` 裁決（`pushed=1 quarantined=1` 敗方進 `.trash/`）→ ④ 本地刪除同步隔離（`quarantined=1`）→ ⑤ `clean --days 0`（`remote_removed=2` 清空 `.trash/`）→ ⑥ `watch on/off` 與最終 `status` 歸零（`pending_push=0, pending_pull=0, local_quarantine=0`）。
 
+### [REV-05] perf_loop_deferred_audit_fixes (DA-01 / DA-02 / DA-04)
+- **異動檔案**：`yscb/source/gdrive-workspace/{sdk,module_entry}.py`、`yscb/source/gdrive-workspace/gdrive_workspace/{config,quarantine,state_store}.py`、`yscb/source/gdrive-workspace/{README.md,assets/usage_guide.md,assets/skills/gdrive-workspace/SKILL.md}`、`yscb/source/gdrive-workspace/tests/{test_classifier_git_and_state,test_watcher_and_cli}.py`
+- **變更摘要**：
+  1. **`DA-01`（`GIT_BATCH_MAX_PATHS = 2000`）**：調高 `git check-ignore` 單批路徑上限由 500 至 2000（維持 128 KiB stdin 上限不變，611 檔收斂為單次 `git` 子行程省 ~17ms），並將單測改為對齊常數斷言。
+  2. **`DA-02`（CLI／SDK 雙任務分離）**：新增 `@task(cli=None, name="gdrive-workspace.sync")` 接收 `sdk.SyncInput` 正式對齊 `GDWS_SYNC_REF`；原 CLI 入口更名 `gdrive-workspace.sync_cli`（維持 `cli="sync"` 與 `--pull`/`--push`/`--confirm-large`），並同步更新 `assets/usage_guide.md` 與 `assets/skills/gdrive-workspace/SKILL.md` 之 `@{task}` 巨集參考。
+  3. **`DA-04`（`CleanInput` 改提供 `--dry-run`）**：移除空轉參數 `CleanInput.delete`，改提供 `CleanInput(days=30, dry_run=False)` 與 `CleanOutput.dry_run`，於 `clean_local_quarantine`、`clean_expired_upload_sessions` 與 `clean()` 實作零副作用預覽並更新 `README.md` 與隨包技能手冊。
+- **實機驗證結果**：`python yscb.py dev check gdrive-workspace --strict` PASS（19 files, 0 fails/warns）；`python yscb.py dev test gdrive-workspace --all-scopes -j 2` PASS（**26/26**, 0 ResourceWarning）；`dev build` + `install gdrive-workspace@build --force` + `aw release` 通過；實機 `yscb gdrive-workspace clean -h` 與 `clean --days 0 --dry-run` 驗證 `--dry-run` 正常回報 `[DRY-RUN]`。
+
 ---
 
 ## 2. 迭代結束與進入驗收確認 (Iteration Handoff Gate)
 
-- [ ] 開發者確認高頻迭代結束，進入 code.p06 驗收
+- [x] 開發者確認高頻迭代結束，進入 code.p06 驗收

@@ -12,10 +12,10 @@ description: 透過 gdrive-workspace 2.0 執行 Google Drive 雙向三方同步�
 | 指令 | 權限 / 鎖 | 用途 |
 | :--- | :--- | :--- |
 | `@{task}("gdrive-workspace.status") [--remote]` | `[SAFE]` / 無鎖 | 100% 唯讀檢視當前分支、水位、待推待拉、衝突與大檔版控告警（預設離線） |
-| `@{task}("gdrive-workspace.sync") [paths...] [--pull\|--push] [--prefer local\|remote] [--delete] [--dry-run] [--confirm-large]` | `[CONDITIONAL]` / `gdws:sync` | 雙向或單向三方對帳同步；衝突時以 `--prefer local\|remote` 裁決 |
+| `@{task}("gdrive-workspace.sync_cli") [paths...] [--pull\|--push] [--prefer local\|remote] [--delete] [--dry-run] [--confirm-large]` | `[CONDITIONAL]` / `gdws:sync` | 雙向或單向三方對帳同步；衝突時以 `--prefer local\|remote` 裁決 |
 | `@{task}("gdrive-workspace.watch") [on\|off]` | `[CONDITIONAL]` | 檢視或開關本機背景增量輪詢與本地監聽同步 |
 | `@{task}("gdrive-workspace.init") <folder_id_or_url> [--local] [--rebind]` | `[CONDITIONAL]` / `gdws:sync` | 綁定 Google Drive 根目錄並預建 `<repo_dir>/<default_branch>/`、`.trash/` 與 `<root>/README.md`（更換既有綁定須加 `--rebind`） |
-| `@{task}("gdrive-workspace.clean") [--days 30] [--delete]` | `[CONDITIONAL]` / `gdws:sync` | 清理逾期雙向隔離區（`storage.local://gdrive-workspace/quarantine/` 與 `<root>/.trash/`）及過期續傳紀錄 |
+| `@{task}("gdrive-workspace.clean") [--days 30] [--dry-run]` | `[CONDITIONAL]` / `gdws:sync` | 清理（或 `--dry-run` 預覽）逾期雙向隔離區（`storage.local://gdrive-workspace/quarantine/` 與 `<root>/.trash/`）及過期續傳紀錄 |
 
 ## 2. Agent 嚴格防呆紅線
 

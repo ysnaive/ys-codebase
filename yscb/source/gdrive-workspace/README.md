@@ -19,8 +19,8 @@ Zero-dependency Tier 0 Google Drive collaborative workspace, remote backup, and 
 
 - `yscb gdrive-workspace init <folder_id_or_url> [--local] [--rebind]`
   - Bind a Google Drive folder (supports My Drive and Shared Drives), scaffold `<repo_dir>/<default_branch>/`, `.trash/`, and unified `<root>/README.md`. Switching an existing workspace requires `--rebind`.
-- `yscb gdrive-workspace clean [--days 30] [--delete]`
-  - Remove aged local/remote quarantine batches and expired resumable upload sessions (`> 7` days).
+- `yscb gdrive-workspace clean [--days 30] [--dry-run]`
+  - Remove (or preview with `--dry-run`) aged local/remote quarantine batches and expired resumable upload sessions (`> 7` days).
 
 ## Configuration (`GdriveWorkspaceConfig`)
 

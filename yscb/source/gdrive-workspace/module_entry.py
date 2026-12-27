@@ -210,7 +210,7 @@ class GdriveWorkspaceModule(Module):
 
     @task(
         cli="sync",
-        name="gdrive-workspace.sync",
+        name="gdrive-workspace.sync_cli",
         summary="Three-way hash reconciliation between local workspace and Google Drive",
         security=SecurityTier.CONDITIONAL,
         dispatch_mode=DispatchMode.HYBRID,
@@ -234,6 +234,19 @@ class GdriveWorkspaceModule(Module):
             yes=req.confirm_large,
         )
         return self._run_sync_internal(sync_req, ctx)
+
+    @task(
+        cli=None,
+        name="gdrive-workspace.sync",
+        summary="Programmatic SDK entrypoint for three-way hash reconciliation (SyncInput -> SyncOutput)",
+        security=SecurityTier.CONDITIONAL,
+        dispatch_mode=DispatchMode.HYBRID,
+        lock="gdws:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def sync_sdk(self, req: SyncInput, ctx: TaskContext) -> SyncOutput:
+        """Typed SDK entrypoint aligned with GDWS_SYNC_REF."""
+        return self._run_sync_internal(req, ctx)
 
     def _run_sync_internal(self, sync_req: SyncInput, ctx: TaskContext) -> SyncOutput:
         cfg = ctx.load_config(GdriveWorkspaceConfig)
@@ -398,7 +411,7 @@ class GdriveWorkspaceModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def clean(self, req: CleanInput, ctx: TaskContext) -> CleanOutput:
-        """Remove quarantine entries older than req.days and upload_sessions older than 7 days."""
+        """Remove (or preview when req.dry_run=True) quarantine entries older than req.days and expired upload sessions."""
         with prof_scope(ctx, "Gdws/Clean"):
             cfg = ctx.load_config(GdriveWorkspaceConfig)
             root_id = cfg.root_folder_id.strip()
@@ -408,10 +421,10 @@ class GdriveWorkspaceModule(Module):
             try:
                 wm = read_watermarks_snapshot(db)
                 wm_init = enforce_rebind_fence(cfg.root_folder_id, wm) if root_id else False
-                local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days)
+                local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days, dry_run=req.dry_run)
                 now_sec = time.time()
                 cutoff_ms = int((now_sec - UPLOAD_SESSION_EXPIRY_DAYS * 86400.0) * 1000)
-                expired_sessions = clean_expired_upload_sessions(db, cutoff_ms=cutoff_ms)
+                expired_sessions = clean_expired_upload_sessions(db, cutoff_ms=cutoff_ms, dry_run=req.dry_run)
                 if root_id:
                     drive = self._make_drive(wm.drive_id)
                     if not wm_init:
@@ -432,7 +445,8 @@ class GdriveWorkspaceModule(Module):
                                 cutoff_stamp=cutoff_stamp,
                             ):
                                 if batch.can_trash:
-                                    drive.trash_file(ctx, batch.file_id)
+                                    if not req.dry_run:
+                                        drive.trash_file(ctx, batch.file_id)
                                     remote_removed += 1
             finally:
                 if owned_db:
@@ -442,6 +456,7 @@ class GdriveWorkspaceModule(Module):
                 remote_removed_count=remote_removed,
                 expired_sessions_removed=expired_sessions,
                 reclaimed_bytes=reclaimed,
+                dry_run=req.dry_run,
             )
 
     @task(
