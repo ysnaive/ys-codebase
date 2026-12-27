@@ -221,21 +221,23 @@ def inspect_pylance_stub_status(
     """Lightweight read-only status inspection returning (bridged_modules, warnings) without file diff or env check."""
     if not enabled:
         return ((), ())
-    active_roots = _discover_active_module_roots(ctx)
-    bridged_mods: list[str] = []
-    for mod_id, mod_uri in active_roots.items():
-        if ctx.vfs.exists(SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk.py")) or ctx.vfs.exists(
-            SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py")
-        ):
-            bridged_mods.append(mod_id)
+    with ctx.profiler.scope_relative("Vscode/StubBridgeStatus/DiscoverRoots"):
+        active_roots = _discover_active_module_roots(ctx)
+        bridged_mods: list[str] = []
+        for mod_id, mod_uri in active_roots.items():
+            if ctx.vfs.exists(SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk.py")) or ctx.vfs.exists(
+                SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py")
+            ):
+                bridged_mods.append(mod_id)
     yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
     desired_stub_path = to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
-    _conflict, warnings = _check_stub_path_conflicts(
-        ctx,
-        desired_stub_path=desired_stub_path,
-        existing_settings=existing_settings,
-        prev_managed_stub_path=prev_managed_stub_path,
-    )
+    with ctx.profiler.scope_relative("Vscode/StubBridgeStatus/ConflictCheck"):
+        _conflict, warnings = _check_stub_path_conflicts(
+            ctx,
+            desired_stub_path=desired_stub_path,
+            existing_settings=existing_settings,
+            prev_managed_stub_path=prev_managed_stub_path,
+        )
     return (tuple(bridged_mods), tuple(warnings))
 
 
@@ -265,67 +267,72 @@ def sync_pylance_stub_bridge(
         )
 
     changed = False
-    yscb_pkg_init = SemanticUri("cache", "@/typings/yscb/__init__.py")
-    if _zero_touch_empty_file(ctx.vfs, yscb_pkg_init, dry_run=dry_run):
-        changed = True
+    with ctx.profiler.scope_relative("Vscode/StubBridge/DiscoverRoots"):
+        active_roots = _discover_active_module_roots(ctx)
 
-    active_roots = _discover_active_module_roots(ctx)
-    bridged_mods: list[str] = []
-    active_pkgs: set[str] = set()
-    for mod_id, mod_uri in active_roots.items():
-        pkg_name = mod_id.replace("-", "_")
-        bridged, mod_changed = _sync_single_module_sdk(ctx, mod_uri, pkg_name, dry_run=dry_run)
-        if mod_changed:
+    with ctx.profiler.scope_relative("Vscode/StubBridge/MirrorSdks"):
+        yscb_pkg_init = SemanticUri("cache", "@/typings/yscb/__init__.py")
+        if _zero_touch_empty_file(ctx.vfs, yscb_pkg_init, dry_run=dry_run):
             changed = True
-        if bridged:
-            bridged_mods.append(mod_id)
-            active_pkgs.add(pkg_name)
 
-    typings_yscb_dir = SemanticUri("cache", "@/typings/yscb")
-    if ctx.vfs.exists(typings_yscb_dir):
-        try:
-            existing_entries = tuple(ctx.vfs.iter_entries(typings_yscb_dir, recursive=False))
-        except (OSError, YscbError):
-            existing_entries = ()
-        for ent_uri in existing_entries:
-            name = ent_uri.rel_path.rsplit("/", 1)[-1]
-            if not name or name in active_pkgs:
-                continue
+        bridged_mods: list[str] = []
+        active_pkgs: set[str] = set()
+        for mod_id, mod_uri in active_roots.items():
+            pkg_name = mod_id.replace("-", "_")
+            bridged, mod_changed = _sync_single_module_sdk(ctx, mod_uri, pkg_name, dry_run=dry_run)
+            if mod_changed:
+                changed = True
+            if bridged:
+                bridged_mods.append(mod_id)
+                active_pkgs.add(pkg_name)
+
+        typings_yscb_dir = SemanticUri("cache", "@/typings/yscb")
+        if ctx.vfs.exists(typings_yscb_dir):
             try:
-                if ctx.vfs.stat(ent_uri).is_dir:
-                    changed = True
-                    if not dry_run:
-                        ctx.vfs.delete(ent_uri, recursive=True)
+                existing_entries = tuple(ctx.vfs.iter_entries(typings_yscb_dir, recursive=False))
             except (OSError, YscbError):
-                continue
+                existing_entries = ()
+            for ent_uri in existing_entries:
+                name = ent_uri.rel_path.rsplit("/", 1)[-1]
+                if not name or name in active_pkgs:
+                    continue
+                try:
+                    if ctx.vfs.stat(ent_uri).is_dir:
+                        changed = True
+                        if not dry_run:
+                            ctx.vfs.delete(ent_uri, recursive=True)
+                except (OSError, YscbError):
+                    continue
 
     yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
     desired_stub_path = to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
-    stub_conflict, warnings = _check_stub_path_conflicts(
-        ctx,
-        desired_stub_path=desired_stub_path,
-        existing_settings=existing_settings,
-        prev_managed_stub_path=prev_managed_stub_path,
-    )
+    with ctx.profiler.scope_relative("Vscode/StubBridge/ConflictCheck"):
+        stub_conflict, warnings = _check_stub_path_conflicts(
+            ctx,
+            desired_stub_path=desired_stub_path,
+            existing_settings=existing_settings,
+            prev_managed_stub_path=prev_managed_stub_path,
+        )
 
-    extra_paths: list[str] = [desired_stub_path]
-    for mod_id, mod_uri in active_roots.items():
-        try:
-            phys = ctx.vfs.try_get_physical_path(mod_uri)
-        except (YscbError, ValueError):
-            phys = None
-        if phys is not None:
-            rel = rel_posix_path(project_abs, str(phys))
-            if rel is not None:
-                extra_paths.append(to_dot_rel_posix(rel))
-    extra_paths.extend(_collect_tier1_site_packages(ctx, project_abs))
+    with ctx.profiler.scope_relative("Vscode/StubBridge/ExtraPaths"):
+        extra_paths: list[str] = [desired_stub_path]
+        for mod_id, mod_uri in active_roots.items():
+            try:
+                phys = ctx.vfs.try_get_physical_path(mod_uri)
+            except (YscbError, ValueError):
+                phys = None
+            if phys is not None:
+                rel = rel_posix_path(project_abs, str(phys))
+                if rel is not None:
+                    extra_paths.append(to_dot_rel_posix(rel))
+        extra_paths.extend(_collect_tier1_site_packages(ctx, project_abs))
 
-    dedup_extra: list[str] = []
-    seen_extra: set[str] = set()
-    for p in extra_paths:
-        if p not in seen_extra:
-            seen_extra.add(p)
-            dedup_extra.append(p)
+        dedup_extra: list[str] = []
+        seen_extra: set[str] = set()
+        for p in extra_paths:
+            if p not in seen_extra:
+                seen_extra.add(p)
+                dedup_extra.append(p)
 
     return StubBridgePlan(
         bridged_modules=tuple(bridged_mods),

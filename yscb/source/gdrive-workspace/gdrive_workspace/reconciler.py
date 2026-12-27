@@ -1896,7 +1896,11 @@ def compute_status_with_details(
     case_sensitive_fs: Optional[bool] = None,
 ) -> tuple[StatusOutput, tuple[str, ...]]:
     """100% read-only MVCC status computation returning (StatusOutput, sorted pending_push_paths)."""
-    wm = initial_wm if initial_wm is not None else read_watermarks_snapshot(db)
+    if initial_wm is not None:
+        wm = initial_wm
+    else:
+        with prof_scope(ctx, "Gdws/Status/WatermarksRead"):
+            wm = read_watermarks_snapshot(db)
     wm_init = enforce_rebind_fence(cfg.root_folder_id, wm)
     with prof_scope(ctx, "Gdws/GitProbe/Head"):
         branch_state = probe_git_branch(ctx, cfg)
@@ -2006,40 +2010,41 @@ def compute_status_with_details(
                         ConflictItem(bk, p, "CONTENT_CONFLICT", l_sha, r_sha, f'Resolve with "yscb gdrive-workspace sync \\"{p}\\" --prefer local|remote".')
                     )
     else:
-        def _is_offline_dirty(bk: str, rel_p: str, l_sha: Optional[str]) -> bool:
-            b_row = baselines.get((bk, rel_p))
-            eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
-            return l_sha != eff_b or (b_row is not None and b_row.pending_pushed_sha is not None)
+        with prof_scope(ctx, "Gdws/Status/OfflineCompare"):
+            def _is_offline_dirty(bk: str, rel_p: str, l_sha: Optional[str]) -> bool:
+                b_row = baselines.get((bk, rel_p))
+                eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
+                return l_sha != eff_b or (b_row is not None and b_row.pending_pushed_sha is not None)
 
-        if branch_state.has_git and branch_state.active_branch != base_branch:
-            ambiguous_paths: list[str] = []
-            for p in all_local_paths:
-                l_sha = local_files[p].sha256 if p in local_files else None
-                dirty_base = _is_offline_dirty(base_branch, p, l_sha)
-                dirty_active = _is_offline_dirty(branch_state.active_branch, p, l_sha)
-                if dirty_base == dirty_active:
-                    if dirty_base:
-                        pending_push += 1
-                        pending_push_paths.append(p)
-                else:
-                    ambiguous_paths.append(p)
-            if ambiguous_paths:
-                with prof_scope(ctx, "Gdws/GitProbe/BranchKeys"):
-                    path_to_branch, _ = resolve_branch_keys(
-                        ctx, branch_state, ambiguous_paths, default_branch=base_branch
-                    )
-                for p in ambiguous_paths:
-                    bk = path_to_branch.get(p, base_branch)
+            if branch_state.has_git and branch_state.active_branch != base_branch:
+                ambiguous_paths: list[str] = []
+                for p in all_local_paths:
                     l_sha = local_files[p].sha256 if p in local_files else None
-                    if _is_offline_dirty(bk, p, l_sha):
+                    dirty_base = _is_offline_dirty(base_branch, p, l_sha)
+                    dirty_active = _is_offline_dirty(branch_state.active_branch, p, l_sha)
+                    if dirty_base == dirty_active:
+                        if dirty_base:
+                            pending_push += 1
+                            pending_push_paths.append(p)
+                    else:
+                        ambiguous_paths.append(p)
+                if ambiguous_paths:
+                    with prof_scope(ctx, "Gdws/GitProbe/BranchKeys"):
+                        path_to_branch, _ = resolve_branch_keys(
+                            ctx, branch_state, ambiguous_paths, default_branch=base_branch
+                        )
+                    for p in ambiguous_paths:
+                        bk = path_to_branch.get(p, base_branch)
+                        l_sha = local_files[p].sha256 if p in local_files else None
+                        if _is_offline_dirty(bk, p, l_sha):
+                            pending_push += 1
+                            pending_push_paths.append(p)
+            else:
+                for p in all_local_paths:
+                    l_sha = local_files[p].sha256 if p in local_files else None
+                    if _is_offline_dirty(base_branch, p, l_sha):
                         pending_push += 1
                         pending_push_paths.append(p)
-        else:
-            for p in all_local_paths:
-                l_sha = local_files[p].sha256 if p in local_files else None
-                if _is_offline_dirty(base_branch, p, l_sha):
-                    pending_push += 1
-                    pending_push_paths.append(p)
 
     out = StatusOutput(
         root_folder_id=cfg.root_folder_id.strip(),

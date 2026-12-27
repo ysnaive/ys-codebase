@@ -200,18 +200,22 @@ def _collect_readonly_status(
     watch_paused_reason: str = "",
 ) -> tuple[StatusOutput, tuple[str, ...], tuple[tuple[str, int, int], ...], int, int]:
     """Compute strictly read-only offline status without creating state.db when absent."""
-    opted_count, space_groups, large_cnt, large_bytes = _collect_synced_space_groups(ctx, cfg)
+    with prof_scope(ctx, "Gdws/VscodeView/SpaceGroups"):
+        opted_count, space_groups, large_cnt, large_bytes = _collect_synced_space_groups(ctx, cfg)
     db_uri = SemanticUri.parse(STATE_DB_URI)
     if ctx.vfs.exists(db_uri):
-        db = open_state_db(ctx.vfs)
+        with prof_scope(ctx, "Gdws/VscodeView/OpenStateDb"):
+            db = open_state_db(ctx.vfs)
         try:
-            st_out, pending_paths = compute_status_with_details(ctx, db, cfg, StatusInput(remote=False))
+            with prof_scope(ctx, "Gdws/VscodeView/ReadonlyStatus"):
+                st_out, pending_paths = compute_status_with_details(ctx, db, cfg, StatusInput(remote=False))
             return (st_out, pending_paths, space_groups, large_cnt, large_bytes)
         finally:
             db.close()
 
-    branch_state = probe_git_branch(ctx, cfg)
-    q_stats = inspect_local_quarantine(ctx)
+    with prof_scope(ctx, "Gdws/VscodeView/FallbackProbe"):
+        branch_state = probe_git_branch(ctx, cfg)
+        q_stats = inspect_local_quarantine(ctx)
     fallback = StatusOutput(
         root_folder_id=cfg.root_folder_id.strip(),
         drive_id="",
@@ -245,7 +249,8 @@ def build_workspace_view_response(
         st, pending_paths, space_groups, large_cnt, large_bytes = _collect_readonly_status(
             ctx, cfg, watch_paused_reason=watch_paused_reason
         )
-        conflicts = load_last_sync_conflicts(ctx, st.root_folder_id)
+        with prof_scope(ctx, "Gdws/VscodeView/LoadConflicts"):
+            conflicts = load_last_sync_conflicts(ctx, st.root_folder_id)
         paused_reason = watch_paused_reason or st.watch_paused_reason
 
         # 1. Dashboard Hero + 2x2 KPI metrics card (Large Files strictly stats-only, zero Warning nodes)
@@ -360,51 +365,55 @@ def build_status_bar_response(
     watch_paused_reason: str = "",
 ) -> StatusBarBadgeResponse:
     """Build conditional status bar alert badge (hidden when healthy; zero network, zero DB creation)."""
-    cfg = ctx.load_config(GdriveWorkspaceConfig)
-    conflicts = load_last_sync_conflicts(ctx, cfg.root_folder_id.strip())
-    if conflicts:
-        return StatusBarBadgeResponse(
-            visible=True,
-            text=f"$(cloud-offline) Drive: {len(conflicts)} conflict(s)",
-            tooltip="\n".join(
-                [
-                    f"Google Drive Workspace has {len(conflicts)} unresolved sync conflict(s):",
-                    *(f"- [{c.kind}] {c.rel_path}" for c in conflicts[:5]),
-                ]
-            ),
-            severity="error",
-        )
-    if watch_paused_reason:
-        return StatusBarBadgeResponse(
-            visible=True,
-            text="$(warning) Drive: Watch Paused",
-            tooltip=f"Google Drive background watch is paused: {watch_paused_reason}",
-            severity="warning",
-        )
-    return StatusBarBadgeResponse(visible=False, text="", tooltip="", severity="normal")
+    with prof_scope(ctx, "Gdws/VscodeStatusBar"):
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        with prof_scope(ctx, "Gdws/VscodeStatusBar/LoadConflicts"):
+            conflicts = load_last_sync_conflicts(ctx, cfg.root_folder_id.strip())
+        if conflicts:
+            return StatusBarBadgeResponse(
+                visible=True,
+                text=f"$(cloud-offline) Drive: {len(conflicts)} conflict(s)",
+                tooltip="\n".join(
+                    [
+                        f"Google Drive Workspace has {len(conflicts)} unresolved sync conflict(s):",
+                        *(f"- [{c.kind}] {c.rel_path}" for c in conflicts[:5]),
+                    ]
+                ),
+                severity="error",
+            )
+        if watch_paused_reason:
+            return StatusBarBadgeResponse(
+                visible=True,
+                text="$(warning) Drive: Watch Paused",
+                tooltip=f"Google Drive background watch is paused: {watch_paused_reason}",
+                severity="warning",
+            )
+        return StatusBarBadgeResponse(visible=False, text="", tooltip="", severity="normal")
 
 
 def build_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsResponse:
     """Project unresolved Google Drive sync conflicts as Problems errors (strictly zero Large File warnings)."""
-    cfg = ctx.load_config(GdriveWorkspaceConfig)
-    conflicts = load_last_sync_conflicts(ctx, cfg.root_folder_id.strip())
-    items: list[WorkspaceDiagnosticItem] = []
-    for c in conflicts:
-        f_uri = _safe_resolve_file_uri(ctx, c.rel_path)
-        if f_uri is None:
-            continue
-        msg = f"[{c.kind}] {c.remediation}" if c.remediation else f"[{c.kind}] Sync conflict on {c.rel_path}"
-        items.append(
-            WorkspaceDiagnosticItem(
-                file_uri=f_uri,
-                message=msg,
-                line=1,
-                column=1,
-                severity="error",
-                code=f"gdrive:{c.kind}",
+    with prof_scope(ctx, "Gdws/VscodeDiagnostics"):
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        with prof_scope(ctx, "Gdws/VscodeDiagnostics/LoadConflicts"):
+            conflicts = load_last_sync_conflicts(ctx, cfg.root_folder_id.strip())
+        items: list[WorkspaceDiagnosticItem] = []
+        for c in conflicts:
+            f_uri = _safe_resolve_file_uri(ctx, c.rel_path)
+            if f_uri is None:
+                continue
+            msg = f"[{c.kind}] {c.remediation}" if c.remediation else f"[{c.kind}] Sync conflict on {c.rel_path}"
+            items.append(
+                WorkspaceDiagnosticItem(
+                    file_uri=f_uri,
+                    message=msg,
+                    line=1,
+                    column=1,
+                    severity="error",
+                    code=f"gdrive:{c.kind}",
+                )
             )
-        )
-    return WorkspaceDiagnosticsResponse(items=tuple(items))
+        return WorkspaceDiagnosticsResponse(items=tuple(items))
 
 
 def _encode_wire_value(val: object) -> object:
@@ -502,27 +511,28 @@ def refresh_vscode_snapshots(ctx: TaskContext, *, watch_paused_reason: str = "")
     with prof_scope(ctx, "Gdws/VscodeRefreshSnapshots"):
         try:
             view_resp = build_workspace_view_response(ctx, watch_paused_reason=watch_paused_reason)
-            _write_json_if_changed(
-                ctx,
-                VSCODE_VIEW_SNAPSHOT_URI,
-                {
-                    "protocol_version": view_resp.protocol_version,
-                    "nodes": [_encode_node(n) for n in view_resp.nodes],
-                    "empty_message": view_resp.empty_message,
-                    "header_card": _encode_header_card(view_resp.header_card),
-                },
-            )
             sb_resp = build_status_bar_response(ctx, watch_paused_reason=watch_paused_reason)
-            _write_json_if_changed(
-                ctx,
-                VSCODE_STATUS_BAR_SNAPSHOT_URI,
-                {
-                    "visible": sb_resp.visible,
-                    "text": sb_resp.text,
-                    "tooltip": sb_resp.tooltip,
-                    "severity": sb_resp.severity,
-                    "command": _encode_command(sb_resp.command),
-                },
-            )
+            with prof_scope(ctx, "Gdws/VscodeRefreshSnapshots/WriteSnapshots"):
+                _write_json_if_changed(
+                    ctx,
+                    VSCODE_VIEW_SNAPSHOT_URI,
+                    {
+                        "protocol_version": view_resp.protocol_version,
+                        "nodes": [_encode_node(n) for n in view_resp.nodes],
+                        "empty_message": view_resp.empty_message,
+                        "header_card": _encode_header_card(view_resp.header_card),
+                    },
+                )
+                _write_json_if_changed(
+                    ctx,
+                    VSCODE_STATUS_BAR_SNAPSHOT_URI,
+                    {
+                        "visible": sb_resp.visible,
+                        "text": sb_resp.text,
+                        "tooltip": sb_resp.tooltip,
+                        "severity": sb_resp.severity,
+                        "command": _encode_command(sb_resp.command),
+                    },
+                )
         except (OSError, UnicodeDecodeError, YscbError) as exc:
             ctx.logger.warning("Failed to refresh gdrive-workspace VS Code snapshots: %s", exc)

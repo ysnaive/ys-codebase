@@ -470,43 +470,47 @@ def synthesize_local_extension(
             warnings=(),
         )
 
-    svg_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-activity.svg"))
-    icon_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-icon.png"))
-    bundle_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/dist/extension.js"))
-    package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx, agg=agg)
-    pkg_bytes = encode_deterministic_json(package_doc)
-    bundle_sha = sha256_hex(bundle_bytes)
-    pkg_sha = sha256_hex(pkg_bytes)
+    with ctx.profiler.scope_relative("Vscode/ExtSynthesizer/ReadModuleAssets"):
+        svg_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-activity.svg"))
+        icon_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/resources/yscb-icon.png"))
+        bundle_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/dist/extension.js"))
+        bundle_sha = sha256_hex(bundle_bytes)
 
-    yscb_entry_rel = "yscb.py" if norm_host_posix(host_rel) == "." else f"{norm_host_posix(host_rel).rstrip('/')}/yscb.py"
-    ws_manifest_doc: dict[str, object] = {
-        "protocol_version": VIEW_PROTOCOL_VERSION,
-        "host_dir_rel": norm_host_posix(host_rel),
-        "yscb_root_rel": norm_host_posix(yscb_rel),
-        "yscb_entry_rel": yscb_entry_rel,
-        "python_executable_hint": sys.executable,
-        "agent_env_prefixes": _read_core_agent_env_prefixes(ctx),
-        "status_poll_ms": cfg.status_poll_ms,
-        "hidden_modules": list(cfg.hidden_modules),
-        "uri_mounts": _collect_uri_mounts(ctx, project_abs),
-        "contributes": runtime_catalog,
-        "extension_bundle_sha256": bundle_sha,
-        "package_json_sha256": pkg_sha,
-    }
-    ws_bytes = encode_deterministic_json(ws_manifest_doc)
+    with ctx.profiler.scope_relative("Vscode/ExtSynthesizer/BuildManifests"):
+        package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx, agg=agg)
+        pkg_bytes = encode_deterministic_json(package_doc)
+        pkg_sha = sha256_hex(pkg_bytes)
+
+        yscb_entry_rel = "yscb.py" if norm_host_posix(host_rel) == "." else f"{norm_host_posix(host_rel).rstrip('/')}/yscb.py"
+        ws_manifest_doc: dict[str, object] = {
+            "protocol_version": VIEW_PROTOCOL_VERSION,
+            "host_dir_rel": norm_host_posix(host_rel),
+            "yscb_root_rel": norm_host_posix(yscb_rel),
+            "yscb_entry_rel": yscb_entry_rel,
+            "python_executable_hint": sys.executable,
+            "agent_env_prefixes": _read_core_agent_env_prefixes(ctx),
+            "status_poll_ms": cfg.status_poll_ms,
+            "hidden_modules": list(cfg.hidden_modules),
+            "uri_mounts": _collect_uri_mounts(ctx, project_abs),
+            "contributes": runtime_catalog,
+            "extension_bundle_sha256": bundle_sha,
+            "package_json_sha256": pkg_sha,
+        }
+        ws_bytes = encode_deterministic_json(ws_manifest_doc)
 
     # Strict atomic write order: (1) icons -> (2) dist/extension.js -> (3) yscb-workspace.json -> (4) package.json
-    changed = False
-    ordered_writes: tuple[tuple[str, bytes], ...] = (
-        (f"{EXT_ROOT_REL}/resources/yscb-activity.svg", svg_bytes),
-        (f"{EXT_ROOT_REL}/resources/yscb-icon.png", icon_bytes),
-        (f"{EXT_ROOT_REL}/dist/extension.js", bundle_bytes),
-        (f"{EXT_ROOT_REL}/yscb-workspace.json", ws_bytes),
-        (f"{EXT_ROOT_REL}/package.json", pkg_bytes),
-    )
-    for rel_dst, payload in ordered_writes:
-        if zero_touch_write_bytes(ctx.vfs, SemanticUri("project", rel_dst), payload, dry_run=dry_run):
-            changed = True
+    with ctx.profiler.scope_relative("Vscode/ExtSynthesizer/WriteExtensionFiles"):
+        changed = False
+        ordered_writes: tuple[tuple[str, bytes], ...] = (
+            (f"{EXT_ROOT_REL}/resources/yscb-activity.svg", svg_bytes),
+            (f"{EXT_ROOT_REL}/resources/yscb-icon.png", icon_bytes),
+            (f"{EXT_ROOT_REL}/dist/extension.js", bundle_bytes),
+            (f"{EXT_ROOT_REL}/yscb-workspace.json", ws_bytes),
+            (f"{EXT_ROOT_REL}/package.json", pkg_bytes),
+        )
+        for rel_dst, payload in ordered_writes:
+            if zero_touch_write_bytes(ctx.vfs, SemanticUri("project", rel_dst), payload, dry_run=dry_run):
+                changed = True
 
     return ExtensionSynthesisResult(
         extension_synced=True,

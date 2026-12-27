@@ -326,25 +326,28 @@ class GdriveWorkspaceModule(Module):
         return self._run_sync_internal(req, ctx)
 
     def _run_sync_internal(self, sync_req: SyncInput, ctx: TaskContext) -> SyncOutput:
-        cfg = ctx.load_config(GdriveWorkspaceConfig)
-        owned_db = self._db is None
-        db = self._get_db(ctx)
-        try:
-            wm = read_watermarks_snapshot(db)
-            drive = self._make_drive(wm.drive_id)
-            out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req, initial_wm=wm)
-            if self._ancestry is not None and managed_folders:
-                self._ancestry.seed_managed_folders(managed_folders)
-            self._clear_watch_auth_pause()
-            if not sync_req.dry_run:
-                persist_last_sync_conflicts(
-                    ctx, cfg.root_folder_id.strip(), out.conflicts, target_paths=sync_req.paths
-                )
-                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
-            return out
-        finally:
-            if owned_db:
-                db.close()
+        with prof_scope(ctx, "Gdws/Sync"):
+            cfg = ctx.load_config(GdriveWorkspaceConfig)
+            owned_db = self._db is None
+            db = self._get_db(ctx)
+            try:
+                with prof_scope(ctx, "Gdws/Sync/WatermarksRead"):
+                    wm = read_watermarks_snapshot(db)
+                drive = self._make_drive(wm.drive_id)
+                out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req, initial_wm=wm)
+                if self._ancestry is not None and managed_folders:
+                    self._ancestry.seed_managed_folders(managed_folders)
+                self._clear_watch_auth_pause()
+                if not sync_req.dry_run:
+                    with prof_scope(ctx, "Gdws/PersistConflicts"):
+                        persist_last_sync_conflicts(
+                            ctx, cfg.root_folder_id.strip(), out.conflicts, target_paths=sync_req.paths
+                        )
+                    refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
+                return out
+            finally:
+                if owned_db:
+                    db.close()
 
     @task(
         cli="status",
@@ -355,19 +358,21 @@ class GdriveWorkspaceModule(Module):
     )
     def status(self, req: StatusInput, ctx: TaskContext) -> StatusOutput:
         """Read-only MVCC status snapshot (zero DB writes, zero network unless --remote)."""
-        cfg = ctx.load_config(GdriveWorkspaceConfig)
-        owned_db = self._db is None
-        db = self._get_db(ctx)
-        try:
-            wm = read_watermarks_snapshot(db)
-            drive = self._make_drive(wm.drive_id) if req.remote else None
-            st_out = compute_status(ctx, db, cfg, req, drive=drive, initial_wm=wm)
-            if self._watch_paused_reason:
-                st_out = replace(st_out, watch_paused_reason=self._watch_paused_reason)
-            return st_out
-        finally:
-            if owned_db:
-                db.close()
+        with prof_scope(ctx, "Gdws/StatusRoot"):
+            cfg = ctx.load_config(GdriveWorkspaceConfig)
+            owned_db = self._db is None
+            db = self._get_db(ctx)
+            try:
+                with prof_scope(ctx, "Gdws/Status/WatermarksRead"):
+                    wm = read_watermarks_snapshot(db)
+                drive = self._make_drive(wm.drive_id) if req.remote else None
+                st_out = compute_status(ctx, db, cfg, req, drive=drive, initial_wm=wm)
+                if self._watch_paused_reason:
+                    st_out = replace(st_out, watch_paused_reason=self._watch_paused_reason)
+                return st_out
+            finally:
+                if owned_db:
+                    db.close()
 
     @task(
         cli="watch",
@@ -593,24 +598,25 @@ class GdriveWorkspaceModule(Module):
     @on_event(SPACE_UPDATED_EVENT, mapper=_map_sync_space_updated, background_only=True)
     def on_local_space_updated(self, ctx: TaskContext) -> None:
         """Background sync triggered on local non-echo workspace edits when watch_enabled=True."""
-        cfg = ctx.load_config(GdriveWorkspaceConfig)
-        if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_paused:
-            return
-        if ctx.has_foreground_waiters():
-            return
-        try:
-            out = self._run_sync_internal(SyncInput(), ctx)
-            for w in out.large_git_file_warnings:
-                key = (w.rel_path, w.size_bytes)
-                if key not in self._seen_large_warnings:
-                    self._seen_large_warnings.add(key)
-                    ctx.logger.warning(f"[gdrive-workspace] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
-        except YscbError as exc:
-            if exc.detail.code == ErrorCode.ACCESS_DENIED:
-                self._pause_watch_on_auth(ctx, "GCP OAuth ACCESS_DENIED; run 'python yscb.py gcp auth login'")
-                ctx.logger.warning("gdrive-workspace background watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
-            else:
-                ctx.logger.warning(f"[gdrive-workspace] Background space-sync error ({exc.detail.code.value}): {exc.detail.message}")
+        with prof_scope(ctx, "Gdws/Watcher/LocalEvent"):
+            cfg = ctx.load_config(GdriveWorkspaceConfig)
+            if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_paused:
+                return
+            if ctx.has_foreground_waiters():
+                return
+            try:
+                out = self._run_sync_internal(SyncInput(), ctx)
+                for w in out.large_git_file_warnings:
+                    key = (w.rel_path, w.size_bytes)
+                    if key not in self._seen_large_warnings:
+                        self._seen_large_warnings.add(key)
+                        ctx.logger.warning(f"[gdrive-workspace] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
+            except YscbError as exc:
+                if exc.detail.code == ErrorCode.ACCESS_DENIED:
+                    self._pause_watch_on_auth(ctx, "GCP OAuth ACCESS_DENIED; run 'python yscb.py gcp auth login'")
+                    ctx.logger.warning("gdrive-workspace background watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
+                else:
+                    ctx.logger.warning(f"[gdrive-workspace] Background space-sync error ({exc.detail.code.value}): {exc.detail.message}")
 
     @task(
         cli=None,
@@ -746,28 +752,32 @@ class GdriveWorkspaceModule(Module):
         owned_db = self._db is None
         db = self._get_db(ctx)
         try:
-            wm = read_watermarks_snapshot(db)
-            watch_root_id = wm.repo_folder_id or cfg.root_folder_id.strip()
-            if self._ancestry is None or self._ancestry.root_folder_id != watch_root_id:
-                self._ancestry = AncestryNoiseFilter(watch_root_id)
-                if wm.repo_folder_id and wm.base_folder_id and watch_root_id == wm.repo_folder_id:
-                    cached_folders = load_cached_remote_folders(
-                        ctx,
-                        root_folder_id=cfg.root_folder_id.strip(),
-                        repo_folder_id=wm.repo_folder_id,
-                        base_folder_id=wm.base_folder_id,
-                    )
-                    self._ancestry.seed_managed_folders([wm.base_folder_id, *cached_folders.values()])
-            drive = self._make_drive(wm.drive_id)
-            tracked_ids = load_tracked_remote_file_ids(db)
-            poll = poll_drive_changes(
-                ctx,
-                drive,
-                page_token=wm.changes_page_token,
-                ancestry=self._ancestry,
-                root_folder_id=cfg.root_folder_id.strip(),
-                tracked_file_ids=tracked_ids,
-            )
+            with prof_scope(ctx, "Gdws/Watcher/Periodic"):
+                with prof_scope(ctx, "Gdws/Watcher/Periodic/WatermarksRead"):
+                    wm = read_watermarks_snapshot(db)
+                watch_root_id = wm.repo_folder_id or cfg.root_folder_id.strip()
+                if self._ancestry is None or self._ancestry.root_folder_id != watch_root_id:
+                    self._ancestry = AncestryNoiseFilter(watch_root_id)
+                    if wm.repo_folder_id and wm.base_folder_id and watch_root_id == wm.repo_folder_id:
+                        with prof_scope(ctx, "Gdws/Watcher/Periodic/SeedFolders"):
+                            cached_folders = load_cached_remote_folders(
+                                ctx,
+                                root_folder_id=cfg.root_folder_id.strip(),
+                                repo_folder_id=wm.repo_folder_id,
+                                base_folder_id=wm.base_folder_id,
+                            )
+                            self._ancestry.seed_managed_folders([wm.base_folder_id, *cached_folders.values()])
+                drive = self._make_drive(wm.drive_id)
+                with prof_scope(ctx, "Gdws/Watcher/Periodic/TrackedIdsLoad"):
+                    tracked_ids = load_tracked_remote_file_ids(db)
+                poll = poll_drive_changes(
+                    ctx,
+                    drive,
+                    page_token=wm.changes_page_token,
+                    ancestry=self._ancestry,
+                    root_folder_id=cfg.root_folder_id.strip(),
+                    tracked_file_ids=tracked_ids,
+                )
             if poll.needs_sync:
                 self._run_sync_internal(SyncInput(), ctx)
             elif poll.new_page_token and poll.new_page_token != wm.changes_page_token:

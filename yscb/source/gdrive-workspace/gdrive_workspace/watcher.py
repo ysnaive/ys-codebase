@@ -134,54 +134,55 @@ def poll_drive_changes(
                 )
             raise
 
-        cache_invalidated = False
-        for ch in changes:
-            removed = bool(ch.get("removed", False))
-            f_obj = ch.get("file")
-            mime = str(f_obj.get("mimeType") or "") if isinstance(f_obj, Mapping) else ""
-            if removed or mime == DRIVE_FOLDER_MIME:
-                ancestry.invalidate_all()
-                cache_invalidated = True
-                break
+        with prof_scope(ctx, "Gdws/Watcher/ClassifyChanges"):
+            cache_invalidated = False
+            for ch in changes:
+                removed = bool(ch.get("removed", False))
+                f_obj = ch.get("file")
+                mime = str(f_obj.get("mimeType") or "") if isinstance(f_obj, Mapping) else ""
+                if removed or mime == DRIVE_FOLDER_MIME:
+                    ancestry.invalidate_all()
+                    cache_invalidated = True
+                    break
 
-        matched: list[str] = []
-        needs_rescan = False
-        for ch in changes:
-            fid = str(ch.get("fileId") or "")
-            removed = bool(ch.get("removed", False))
-            f_obj = ch.get("file")
-            if removed or not isinstance(f_obj, Mapping):
-                needs_rescan = True
-                if fid:
-                    matched.append(fid)
-                continue
-            mime = str(f_obj.get("mimeType") or "")
-            name = str(f_obj.get("name") or "")
-            parents = f_obj.get("parents")
-            parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
-            is_tracked_moved_out = bool(fid and fid in tracked_file_ids)
-            is_known_managed_folder = bool(
-                fid and (fid in ancestry.known_managed_folders or fid == ancestry.root_folder_id)
-            )
-            is_root_state_update = bool(
-                root_folder_id and name == REMOTE_STATE_FILENAME and root_folder_id in parent_ids
-            )
-            in_scope = (
-                is_tracked_moved_out
-                or is_known_managed_folder
-                or is_root_state_update
-                or any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
-            )
-            if in_scope:
-                if fid:
-                    matched.append(fid)
-                if (
-                    mime == DRIVE_FOLDER_MIME
-                    or bool(f_obj.get("trashed", False))
-                    or is_tracked_moved_out
-                    or is_known_managed_folder
-                ):
+            matched: list[str] = []
+            needs_rescan = False
+            for ch in changes:
+                fid = str(ch.get("fileId") or "")
+                removed = bool(ch.get("removed", False))
+                f_obj = ch.get("file")
+                if removed or not isinstance(f_obj, Mapping):
                     needs_rescan = True
+                    if fid:
+                        matched.append(fid)
+                    continue
+                mime = str(f_obj.get("mimeType") or "")
+                name = str(f_obj.get("name") or "")
+                parents = f_obj.get("parents")
+                parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
+                is_tracked_moved_out = bool(fid and fid in tracked_file_ids)
+                is_known_managed_folder = bool(
+                    fid and (fid in ancestry.known_managed_folders or fid == ancestry.root_folder_id)
+                )
+                is_root_state_update = bool(
+                    root_folder_id and name == REMOTE_STATE_FILENAME and root_folder_id in parent_ids
+                )
+                in_scope = (
+                    is_tracked_moved_out
+                    or is_known_managed_folder
+                    or is_root_state_update
+                    or any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
+                )
+                if in_scope:
+                    if fid:
+                        matched.append(fid)
+                    if (
+                        mime == DRIVE_FOLDER_MIME
+                        or bool(f_obj.get("trashed", False))
+                        or is_tracked_moved_out
+                        or is_known_managed_folder
+                    ):
+                        needs_rescan = True
 
         return PollChangesResult(
             needs_sync=bool(matched) or needs_rescan,
