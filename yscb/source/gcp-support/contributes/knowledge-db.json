@@ -1,0 +1,16 @@
+{
+  "lexicon": {
+    "GcpTransport": {
+      "definition": "定義於 yscb.gcp_support.sdk 之純標準庫無狀態 Google API 傳輸器，運行於呼叫端 TaskContext 與 ScopedVfs 權限內，負責 JSON REST、Multipart/Resumable 256 KiB 分塊串流上下傳與 AIP-151 LRO 輪詢，零跨模組 VFS 越界且自動與 GCP_ENSURE_TOKEN_REF 協同取票。",
+      "synonyms": ["GCP 無狀態串流傳輸器"],
+      "aliases": ["yscb.gcp_support.sdk.GcpTransport"],
+      "related": ["IncrementalScopes", "ScopedVfs"]
+    },
+    "IncrementalScopes": {
+      "definition": "gcp-support 2.0 透過 Contributes 2.0 擴充點 oauth_scopes（MergeStrategy.UNIQUE）自動聚合所有已安裝下游模組所需 Google OAuth 2.0 Scope，並於登入授權時強制取既有 granted_scopes 與全倉聚合清單之聯集，避免新增模組或重登時縮減既有授權。",
+      "synonyms": ["增量 OAuth Scope 聚合"],
+      "aliases": ["oauth_scopes"],
+      "related": ["GcpTransport", "Contributes"]
+    }
+  }
+}

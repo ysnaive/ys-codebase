@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         WorkspaceKernel,
         WorkspaceKernelFactory,
     )
+    from core.surface.sdk.declarative import ConfigSetInput
     from core.surface.bootstrap.provider_adapter import (
         DEFAULT_PROVIDER_URL,
         DEFAULT_SELF_UPDATE_URL,
@@ -46,7 +47,6 @@ if TYPE_CHECKING:
         ConfigGetInput,
         ConfigInspectInput,
         ConfigModuleOptInput,
-        ConfigSetInput,
         ConfigUnsetInput,
         ContributesCheckInput,
         ContributesInspectInput,
@@ -116,7 +116,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "ConfigGetInput": "core.surface.bootstrap.system_contracts",
         "ConfigInspectInput": "core.surface.bootstrap.system_contracts",
         "ConfigModuleOptInput": "core.surface.bootstrap.system_contracts",
-        "ConfigSetInput": "core.surface.bootstrap.system_contracts",
+        "ConfigSetInput": "core.surface.sdk.declarative",
         "ConfigUnsetInput": "core.surface.bootstrap.system_contracts",
         "ContributesCheckInput": "core.surface.bootstrap.system_contracts",
         "ContributesInspectInput": "core.surface.bootstrap.system_contracts",

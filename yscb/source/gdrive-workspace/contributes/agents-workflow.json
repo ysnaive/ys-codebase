@@ -1,0 +1,21 @@
+{
+  "skills": {
+    "gdrive-workspace": {
+      "source": "module://gdrive-workspace/assets/skills/gdrive-workspace",
+      "kind": "manual",
+      "trigger": "passive"
+    }
+  },
+  "inserts": [
+    {
+      "token": "HOW_TO_YSCB_MODULES",
+      "mode": "below",
+      "uri": "module://gdrive-workspace/assets/usage_guide.md"
+    },
+    {
+      "token": "HOW_TO_CONFIG_MODULES",
+      "mode": "below",
+      "uri": "module://gdrive-workspace/assets/config_guide.md"
+    }
+  ]
+}

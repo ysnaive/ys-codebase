@@ -1,0 +1,8 @@
+{
+  "root_folder_id": "",
+  "branch_mode": "auto",
+  "exclude": [],
+  "include": [],
+  "watch_enabled": false,
+  "git_large_file_warn_mb": 50
+}

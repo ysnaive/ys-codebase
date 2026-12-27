@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import stat
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Callable, Final, Iterator, Optional
 import uuid
 
@@ -382,6 +382,39 @@ def _existing_posix_file_mode(dst_str: str) -> Optional[int]:
     return None
 
 
+def _write_stream_and_fsync_temp(
+    tmp_path: str,
+    chunks: Iterable[bytes],
+    file_mode: Optional[int],
+) -> int:
+    """接收暫存路徑、bytes 區塊迭代器與目標權限，串流寫入、於 POSIX 套用權限並 fsync，回傳總寫入位元組數。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if IS_WINDOWS else os.O_NOFOLLOW)
+    mode = file_mode if (file_mode is not None and not IS_WINDOWS) else 0o666
+    fd = os.open(tmp_path, flags, mode)
+    try:
+        f = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    total_bytes = 0
+    with f:
+        for chunk in chunks:
+            if not isinstance(chunk, bytes):
+                raise ValueError(f"atomic_write_stream requires bytes chunks, got {type(chunk).__name__}")
+            if chunk:
+                f.write(chunk)
+                total_bytes += len(chunk)
+        f.flush()
+        if file_mode is not None and not IS_WINDOWS:
+            os.fchmod(f.fileno(), file_mode)
+        try:
+            os.fsync(f.fileno())
+        except OSError as exc:
+            if exc.errno not in _FSYNC_IGNORABLE_ERRNOS:
+                raise
+    return total_bytes
+
+
 def _write_and_fsync_temp(tmp_path: str, data: bytes, file_mode: Optional[int]) -> None:
     """接收同目錄暫存檔路徑 tmp_path、位元組資料與目標權限模式，以 O_WRONLY|O_CREAT|O_EXCL 寫入全部位元組、於 POSIX 套用權限並執行 os.fsync 後關閉；失敗拋 OSError。"""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if IS_WINDOWS else os.O_NOFOLLOW)
@@ -434,6 +467,45 @@ def _resolve_effective_posix_mode(
     if base_mode is None:
         return None
     return base_mode & ~0o111
+
+
+def atomic_write_stream(
+    dest: HostPath,
+    chunks: Iterable[bytes],
+    *,
+    before_replace: Optional[BeforeReplaceHook] = None,
+    file_mode: Optional[int] = None,
+    executable: Optional[bool] = None,
+) -> int:
+    """接收目標 HostPath、bytes 區塊迭代器與可選鉤子／權限／可執行旗標，串流寫入同目錄暫存檔並 fsync 後原子替換，失敗或中途中斷時於 finally 清理殘留暫存檔；回傳實際寫入總位元組數。"""
+    _validate_file_mode(file_mode)
+    if executable is not None:
+        require_pure_bool(executable, "executable")
+    dst_str = str(dest)
+    assert_no_symlink_raw_path(dst_str)
+    parent_dir = dest.path.parent
+    if not os.path.isdir(parent_dir):
+        os.makedirs(parent_dir, exist_ok=True)
+        assert_no_symlink_raw_path(dst_str)
+    base_mode = file_mode if file_mode is not None else _existing_posix_file_mode(dst_str)
+    eff_mode = _resolve_effective_posix_mode(base_mode, executable)
+    tmp_path = f"{dst_str}.tmp_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+    try:
+        total_bytes = _write_stream_and_fsync_temp(tmp_path, chunks, eff_mode)
+        if before_replace is not None:
+            st = os.stat(tmp_path, follow_symlinks=False)
+            before_replace(st.st_mtime_ns, st.st_size, st.st_ino)
+        if is_symlink_or_reparse(dst_str):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing filesystem operation across symlink path: {dst_str}")
+        _replace_with_nt_retry(tmp_path, dst_str)
+        _fsync_parent_dir_posix(parent_dir)
+        return total_bytes
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def atomic_write_bytes(

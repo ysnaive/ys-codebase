@@ -21,6 +21,7 @@ _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
         "compile",
         "ModuleId",
         "TaskId",
+        "TaskRef",
         "EventId",
         "EventMetadata",
         "min",

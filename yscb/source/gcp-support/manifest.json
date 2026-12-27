@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "id": "gcp-support",
+  "version": "0.1.0.0",
+  "description": "Google OAuth 2.0 User credential governance, incremental scope aggregation, and stateless streaming GCP transport",
+  "entry": "module_entry.py",
+  "dependencies": {
+    "core": ">=2.0.0.0"
+  },
+  "optional": {
+    "agents-workflow": {
+      "version": ">=2.0.0.0",
+      "hint": "Publish usage/config quick cards"
+    },
+    "knowledge-db": {
+      "version": ">=2.0.0.0",
+      "hint": "Contribute GcpTransport and IncrementalScopes lexicon entries"
+    }
+  },
+  "pip_dependencies": {},
+  "eager_warmup": false,
+  "onboarding": [
+    "yscb gcp-support status"
+  ]
+}

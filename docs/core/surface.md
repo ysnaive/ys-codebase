@@ -13,7 +13,7 @@ related_docs:
   - "./guide.md"
   - "./execution.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # Domain 6：對外門面、組裝根與純標準庫啟動器（`core.surface` & `yscb.py`）
@@ -24,7 +24,7 @@ last_updated: "2026-12-26"
 
 ## 1. 兩層零反射 SDK 編譯架構（`core.surface.sdk` & `sdk.advanced`）
 
-SDK 公開門面分為完全互斥之兩層（`core.surface.sdk` 57 符號與 `core.surface.sdk.advanced` 44 符號，完整匯出查表見 [reference.md](./reference.md)），前者經 PEP 562 `__getattr__` 按需延遲載入以維持零執行期 I/O。
+SDK 公開門面分為完全互斥之兩層（`core.surface.sdk` 60 符號與 `core.surface.sdk.advanced` 45 符號，完整匯出查表見 [reference.md](./reference.md)），前者經 PEP 562 `__getattr__` 按需延遲載入以維持零執行期 I/O。
 
 ### 宣告式 DSL 編譯與生命週期規則
 - **類別定義期零反射編譯**：`Module` 與協變泛型 `TaskGroup` 透過內部 Metaclass 於定義期收集裝飾器並編譯為強型別 `TaskMetadata` 與 `YscbModule`；模組入口若未定義 `create_module()`，載入器自動偵測唯一具象 `Module` 子類。

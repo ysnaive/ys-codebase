@@ -4242,6 +4242,9 @@ class TestVfsStorageSpace(LogicalTestFixture):
     def test_module_source_space_includes_source_core_while_gitignore_and_readonly_block(self) -> None:
         _verify_module_source_space_includes_source_core(self.temp_dir)
 
+    def test_write_stream_atomic_and_owner_only_isolation(self) -> None:
+        _verify_write_stream_atomic_and_owner_only(self.temp_dir)
+
 
 def _verify_readonly_policy_preserves_posix_exec_bits(base_root: Path) -> None:
     ro_dir = base_root / "ro_exec_bits"
@@ -4837,3 +4840,60 @@ def _verify_module_source_space_includes_source_core(base_root: Path) -> None:
         check(str(core_hp) in ms_files and str(other_hp) in ms_files, f"project/module_source must include source/core: {ms_files}")
         check(reg.match_path(SpaceId("project", "module_source"), core_hp).matched, "match_path() must accept source/core in project/module_source")
         check(not reg.match_path(SpaceId("project", "gitignore"), core_hp).matched, "gitignore space must still block source/core")
+
+
+def _verify_write_stream_atomic_and_owner_only(base_root: Path) -> None:
+    fx = _provision_vfs_hub(base_root / "write_stream_case")
+    mod_a = fx.hub.for_module(ModuleId("mod_a"))
+    mod_b = fx.hub.for_module(ModuleId("mod_b"))
+
+    # 1. Multi-chunk physical stream write + return byte count + VfsEchoGuard registration
+    n_bytes = mod_a.write_stream("storage.local://@/staging/blob.bin", (b"hello ", b"", b"world!"))
+    check(n_bytes == 12, f"Expected 12 bytes written, got {n_bytes}")
+    check(mod_a.read_bytes("storage.local://@/staging/blob.bin") == b"hello world!")
+    hp = mod_a.try_get_physical_path("storage.local://@/staging/blob.bin")
+    check(hp is not None and hp.path.exists())
+    st = os.lstat(str(hp))
+    check(fx.hub.echo_guard.is_suppressed(hp, st.st_mtime_ns, st.st_size, st.st_ino), "write_stream must record VfsEchoGuard")
+
+    # 2. Aborted generator leaves zero .tmp_ files and preserves existing file content
+    def _failing_chunks():
+        yield b"partial"
+        raise RuntimeError("simulated network drop")
+
+    raised_drop = False
+    try:
+        mod_a.write_stream("storage.local://@/staging/blob.bin", _failing_chunks())
+    except RuntimeError as exc:
+        raised_drop = "simulated network drop" in str(exc)
+    check(raised_drop, "Expected RuntimeError from failing stream")
+    check(mod_a.read_bytes("storage.local://@/staging/blob.bin") == b"hello world!", "Existing file must survive aborted stream")
+    leftovers = [p.name for p in hp.path.parent.iterdir() if ".tmp_" in p.name]
+    check(leftovers == [], f"Expected zero .tmp_ leftovers, got {leftovers}")
+
+    # 3. Invalid non-bytes chunk raises ValueError
+    raised_val = False
+    try:
+        mod_a.write_stream("storage.local://@/staging/bad.bin", ("not-bytes",))  # type: ignore[arg-type]
+    except ValueError:
+        raised_val = True
+    check(raised_val, "Non-bytes chunk must raise ValueError")
+
+    # 4. owner_only=True and config.local:// isolation + POSIX 0o600 verification
+    n_sec = mod_a.write_stream("config.local://@/creds.json", (b'{"ok":', b"true}"), owner_only=True)
+    check(n_sec == 11 and mod_a.read_bytes("config.local://@/creds.json") == b'{"ok":true}')
+    mod_a.write_bytes("storage.local://@/priv.key", b"secret-key", owner_only=True)
+    if not IS_WINDOWS:
+        priv_hp = mod_a.try_get_physical_path("storage.local://@/priv.key")
+        creds_hp = mod_a.try_get_physical_path("config.local://@/creds.json")
+        check(priv_hp is not None and (os.lstat(str(priv_hp)).st_mode & 0o777) == 0o600)
+        check(creds_hp is not None and (os.lstat(str(creds_hp)).st_mode & 0o777) == 0o600)
+    expect_yscb_code(lambda: mod_b.read_bytes("config.local://mod_a/creds.json"), ErrorCode.ACCESS_DENIED)
+
+    # 5. MemoryVfsProvider write_stream_atomic parity + read-only rejection
+    mem_rw = MemoryVfsProvider("mem.rw", base_capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE)
+    mem_ro = MemoryVfsProvider("mem.ro", base_capabilities=VfsCapabilities.READABLE)
+    m_uri = SemanticUri.parse("mem.rw://dir/item.bin")
+    check(mem_rw.write_stream_atomic(m_uri, (b"ab", b"cd")) == 4)
+    check(mem_rw.read_bytes(m_uri) == b"abcd")
+    expect_yscb_code(lambda: mem_ro.write_stream_atomic(SemanticUri.parse("mem.ro://x.bin"), (b"x",)), ErrorCode.READONLY_VIOLATION)

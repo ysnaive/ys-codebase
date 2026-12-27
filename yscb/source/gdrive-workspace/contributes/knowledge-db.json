@@ -1,0 +1,28 @@
+{
+  "lexicon": {
+    "本地端": {
+      "definition": "在 gdrive-workspace 2.0 協作模型中，具備版控（或本地檔案系統）與完整可運行 YS-Codebase 2.0 環境之協作者，負責透過 gdws sync 與雲端雙向對帳並維護 _workspace_state.json。",
+      "synonyms": ["Local"],
+      "aliases": ["Local Collaborator"],
+      "related": ["遠端", "SparseOverlay", "Quarantine"]
+    },
+    "遠端": {
+      "definition": "在 gdrive-workspace 2.0 協作模型中，直接透過 Google Drive 雲端介面操作檔案、不具備本地運行與版控環境之協作者（例如網頁版 Gemini Agent 或直接拖曳覆蓋美術圖檔之外部人員），僅讀寫既有 main/ 或 branches/<slug>/，永不讀寫 _workspace_state.json 或自建分支夾。",
+      "synonyms": ["Remote"],
+      "aliases": ["Remote Collaborator"],
+      "related": ["本地端", "SparseOverlay", "Quarantine"]
+    },
+    "SparseOverlay": {
+      "definition": "gdrive-workspace 2.0 採行之 100% 實體檔稀疏覆蓋分支模型：無差量不建 branches/<slug>/、有差量懶建立、合併回 main 零差量後自動蒸發，結合 _workspace_state.json 墓碑形成 (main - active_tombstones) ⊕ overlay 之有效遠端視圖。",
+      "synonyms": ["稀疏覆蓋分支"],
+      "aliases": ["EffectiveRemote"],
+      "related": ["本地端", "遠端", "Quarantine"]
+    },
+    "Quarantine": {
+      "definition": "gdrive-workspace 2.0 唯一對稱式安全回收網（本地 storage.local://gdrive-workspace/quarantine/、雲端 _quarantine/）：承接衝突敗方、非快轉刪除／覆寫與無 Git 歷史大檔快轉舊版，確保工作區零 .bak/.trash 污染並可依天數由 gdws clean 回收。",
+      "synonyms": ["對稱隔離安全網", "隔離區"],
+      "aliases": ["_quarantine"],
+      "related": ["本地端", "遠端", "SparseOverlay"]
+    }
+  }
+}

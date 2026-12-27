@@ -1,0 +1,5 @@
+{
+  "oauth_scopes": [
+    "https://www.googleapis.com/auth/drive"
+  ]
+}

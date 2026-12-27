@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import errno
@@ -48,11 +49,13 @@ from core.filesystem.vfs.provider import (
     vfs_kernel_mkdir,
     vfs_kernel_move,
     vfs_kernel_write_bytes_atomic,
+    vfs_kernel_write_stream_atomic,
     vfs_prepare_move_collision,
     vfs_read_bytes_posix_fast_path,
     vfs_read_bytes_resolved_physical,
     vfs_replace_entry_with_retry,
     vfs_scoped_write_physical_bytes_atomic,
+    vfs_scoped_write_physical_stream_atomic,
     vfs_stat_posix_fast_path,
     vfs_stat_resolved_physical,
 )
@@ -1233,12 +1236,14 @@ class ScopedVfs:
         force_tunnel: bool,
         owner_tunnel: bool = False,
         executable: Optional[bool] = None,
+        owner_only: bool = False,
     ) -> None:
-        """接收非根 URI、`bytes`、穿透旗標與可選 `executable` → 驗權後按需進 `authorized_write_tunnel` 解鎖、原子替換並記 `VfsEchoGuard` → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
+        """接收非根 URI、`bytes`、穿透旗標與可選 `executable`/`owner_only` → 驗權後按需進 `authorized_write_tunnel` 解鎖、原子替換並記 `VfsEchoGuard` → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
         if not isinstance(data, bytes):
             raise ValueError(f"write_bytes requires plain bytes, got {type(data).__name__}")
         if executable is not None:
             require_pure_bool(executable, "executable")
+        require_pure_bool(owner_only, "owner_only")
         cfg = self._cfg()
         bound = self.bind_uri(uri)
         route, needs_tunnel = self._prepare_mutation(
@@ -1263,14 +1268,18 @@ class ScopedVfs:
                     data,
                     before_replace=_on_before_replace,
                     executable=executable,
+                    owner_only=owner_only,
                 )
-            elif executable is not None and isinstance(route.terminal_provider, PhysicalDirectoryProvider):
+            elif (executable is not None or owner_only) and isinstance(
+                route.terminal_provider, PhysicalDirectoryProvider
+            ):
                 vfs_scoped_write_physical_bytes_atomic(
                     route.terminal_provider,
                     route.terminal_uri,
                     data,
                     before_replace=_on_before_replace,
                     executable=executable,
+                    owner_only=owner_only,
                 )
             else:
                 provider.write_bytes_atomic(bound, data, before_replace=_on_before_replace)
@@ -1291,15 +1300,96 @@ class ScopedVfs:
         else:
             _perform_write()
 
+    def _write_stream_impl(
+        self,
+        uri: SemanticUri | str,
+        chunks: Iterable[bytes],
+        *,
+        force_tunnel: bool,
+        owner_tunnel: bool = False,
+        executable: Optional[bool] = None,
+        owner_only: bool = False,
+    ) -> int:
+        """接收非根 URI、`chunks: Iterable[bytes]` 與可選 `executable`/`owner_only` → 驗權後串流寫入暫存檔並原子替換、記 `VfsEchoGuard` → 回傳總寫入位元組數。"""
+        if executable is not None:
+            require_pure_bool(executable, "executable")
+        require_pure_bool(owner_only, "owner_only")
+        cfg = self._cfg()
+        bound = self.bind_uri(uri)
+        route, needs_tunnel = self._prepare_mutation(
+            bound,
+            force_tunnel=force_tunnel,
+            owner_tunnel=owner_tunnel,
+        )
+        if not bound.rel_path:
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Operation requires a non-root file URI: '{bound}'.")
+        provider = route.provider
+        backing_hp = route.unmasked_host_path
+
+        def _on_before_replace(mtime_ns: int, size: int, ino: int) -> None:
+            if backing_hp is not None:
+                cfg.echo_guard.record_write(backing_hp, mtime_ns, size, ino)
+
+        def _perform_stream() -> int:
+            if cfg.is_kernel:
+                return vfs_kernel_write_stream_atomic(
+                    route.terminal_provider,
+                    route.terminal_uri,
+                    chunks,
+                    before_replace=_on_before_replace,
+                    executable=executable,
+                    owner_only=owner_only,
+                )
+            if (executable is not None or owner_only) and isinstance(
+                route.terminal_provider, PhysicalDirectoryProvider
+            ):
+                return vfs_scoped_write_physical_stream_atomic(
+                    route.terminal_provider,
+                    route.terminal_uri,
+                    chunks,
+                    before_replace=_on_before_replace,
+                    executable=executable,
+                    owner_only=owner_only,
+                )
+            return provider.write_stream_atomic(bound, chunks, before_replace=_on_before_replace)
+
+        if needs_tunnel and backing_hp is not None:
+            with cfg.readonly_policy.authorized_write_tunnel(backing_hp):
+                written = _perform_stream()
+            try:
+                post_st = os.lstat(str(backing_hp))
+                cfg.echo_guard.record_write(
+                    backing_hp,
+                    int(post_st.st_mtime_ns),
+                    int(post_st.st_size),
+                    int(post_st.st_ino),
+                )
+            except OSError:
+                pass
+            return written
+        return _perform_stream()
+
     def write_bytes(
         self,
         uri: SemanticUri | str,
         data: bytes,
         *,
         executable: Optional[bool] = None,
+        owner_only: bool = False,
     ) -> None:
-        """接收非根 URI、`data: bytes` 與可選 `executable` → 委派 `_write_bytes_impl(force_tunnel=False)` 原子寫入並記回音指紋 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
-        self._write_bytes_impl(uri, data, force_tunnel=False, executable=executable)
+        """接收非根 URI、`data: bytes` 與可選 `executable`/`owner_only` → 委派 `_write_bytes_impl(force_tunnel=False)` 原子寫入並記回音指紋 → 回傳 `None`，違規拋 `ValueError`/`YscbError`。"""
+        self._write_bytes_impl(uri, data, force_tunnel=False, executable=executable, owner_only=owner_only)
+
+    def write_stream(
+        self,
+        uri: SemanticUri | str,
+        chunks: Iterable[bytes],
+        *,
+        executable: Optional[bool] = None,
+        owner_only: bool = False,
+    ) -> int:
+        """接收非根 URI、`chunks: Iterable[bytes]` 與可選 `executable`/`owner_only` → 串流寫入同目錄暫存檔並原子替換（中斷零殘留），自動登記 `VfsEchoGuard` → 回傳實際寫入總位元組數。"""
+        return self._write_stream_impl(uri, chunks, force_tunnel=False, executable=executable, owner_only=owner_only)
 
     def write_text(
         self,

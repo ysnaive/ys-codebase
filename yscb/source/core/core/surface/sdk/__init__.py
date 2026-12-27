@@ -1,4 +1,4 @@
-"""職責:主SDK 57符號門面
+"""職責:主SDK 60符號門面
 信任:foundation/declarative守門
 並發:受控PEP 562按需匯入，唯讀零I/O
 """
@@ -53,7 +53,10 @@ if TYPE_CHECKING:
     )
     from core.metadata.contributes import ContribField, ExtensionPointSpec, MergeStrategy
     from core.surface.sdk.declarative import (
+        CORE_CONFIG_SET_REF,
         Arg,
+        ConfigSetInput,
+        ConfigSetOutput,
         MigrationRequest,
         Module,
         ModuleEnv,
@@ -71,10 +74,13 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "Arg": "core.surface.sdk.declarative",
         "BlobVault": "core.filesystem.storage",
         "CONFIG_CHANGED_EVENT": "core.execution.runtime",
+        "CORE_CONFIG_SET_REF": "core.surface.sdk.declarative",
         "CancellationToken": "core.foundation",
         "CompiledDag": "core.foundation",
         "ConcurrencyMode": "core.execution.runtime",
         "ConfigChangedEventPayload": "core.execution.runtime",
+        "ConfigSetInput": "core.surface.sdk.declarative",
+        "ConfigSetOutput": "core.surface.sdk.declarative",
         "ContribField": "core.metadata.contributes",
         "DagCycleError": "core.foundation",
         "DagNodeSpec": "core.foundation",
@@ -148,10 +154,13 @@ __all__: tuple[str, ...] = (
     "Arg",
     "BlobVault",
     "CONFIG_CHANGED_EVENT",
+    "CORE_CONFIG_SET_REF",
     "CancellationToken",
     "CompiledDag",
     "ConcurrencyMode",
     "ConfigChangedEventPayload",
+    "ConfigSetInput",
+    "ConfigSetOutput",
     "ContribField",
     "DagCycleError",
     "DagNodeSpec",

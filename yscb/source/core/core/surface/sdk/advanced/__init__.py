@@ -1,4 +1,4 @@
-"""職責:進階SDK 44符號門面
+"""職責:進階SDK 45符號門面
 信任:特權入口驗沙盒權限
 並發:唯讀零I/O
 """
@@ -22,6 +22,7 @@ from core.filesystem.vfs import VfsCapabilities, VfsStat
 from core.foundation import (
     ErrorDetail,
     EventId,
+    JsonObject,
     JsonValue,
     LocaleCatalog,
     LogLevel,
@@ -58,6 +59,7 @@ __all__: tuple[str, ...] = (
     "ExecutionPriority",
     "HashPolicy",
     "InMemoryModule",
+    "JsonObject",
     "JsonValue",
     "LocaleCatalog",
     "LogLevel",

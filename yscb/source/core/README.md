@@ -107,13 +107,13 @@ Every task declares a `SecurityTier` enforced against the detected `CallerMode` 
 
 Core exposes two strictly disjoint public SDK facades with zero reflection overhead:
 
-- **`core.surface.sdk`** (57 symbols — primary module authoring surface):
+- **`core.surface.sdk`** (60 symbols — primary module authoring surface):
   - Declarative module & task DSL: `Module`, `TaskGroup`, `ModuleEnv`, `@task`, `@on_event`, `@periodic`, `@on_migrate`, `Arg`, `Option`, `define_event`, `MigrationRequest`.
-  - Execution & runtime primitives: `TaskContext`, `TaskOutcome`, `TaskRef`, `SpaceClient`, `SecurityTier`, `DispatchMode`, `ConcurrencyMode`, `ProcessResult`, `CancellationToken`, `ProgressEvent`, `HumanRenderable`, `ExitCodeProvider`, `Empty`.
-  - Storage, VFS, spaces, contributes & errors: `ScopedVfs`, `ModuleDatabase`, `BlobVault`, `SchemaMigration`, `SpaceSpec`, `SpaceDiffBatch`, `SpaceFileEntry`, `SpaceStatusSnapshot`, `ExtensionPointSpec`, `ContribField`, `MergeStrategy`, `HostPath`, `SemanticUri`, `SpaceId`, `SpacePath`, `compile_dag`, `secret_field`, `YscbError`, `ErrorCode`.
+  - Execution & runtime primitives: `TaskContext` (including controlled TTY I/O `tty_write`/`tty_read_line`/`tty_read_secret`), `TaskOutcome`, `TaskRef`, `CORE_CONFIG_SET_REF`, `ConfigSetInput`, `ConfigSetOutput`, `SpaceClient`, `SecurityTier`, `DispatchMode`, `ConcurrencyMode`, `ProcessResult`, `CancellationToken`, `ProgressEvent`, `HumanRenderable`, `ExitCodeProvider`, `Empty`.
+  - Storage, VFS, spaces, contributes & errors: `ScopedVfs` (including atomic `write_stream` and `owner_only` `0o600` file mode), `ModuleDatabase`, `BlobVault`, `SchemaMigration`, `SpaceSpec`, `SpaceDiffBatch`, `SpaceFileEntry`, `SpaceStatusSnapshot`, `ExtensionPointSpec`, `ContribField`, `MergeStrategy`, `HostPath`, `SemanticUri`, `SpaceId`, `SpacePath`, `compile_dag`, `secret_field`, `YscbError`, `ErrorCode`.
   - Standard system events: `CONFIG_CHANGED_EVENT`, `MODULE_INSTALLED_EVENT`, `MODULE_REMOVING_EVENT`, `SPACE_REGISTRY_CHANGED_EVENT`, `SPACE_UPDATED_EVENT`, `WORKSPACE_RELOADED_EVENT`.
-- **`core.surface.sdk.advanced`** (44 symbols — host integration, embedding & diagnostics):
-  - Embedded/remote client & testing: `YscbClient` (`YscbClient.local` / `YscbClient.connect`), `InMemoryModule`, `ClientRoutingPolicy`, `ExecutionPriority`, `TaskMetadata`, `YscbModule`, `format_output`.
+- **`core.surface.sdk.advanced`** (45 symbols — host integration, embedding & diagnostics):
+  - Embedded/remote client & testing: `YscbClient` (`YscbClient.local` / `YscbClient.connect`), `InMemoryModule`, `ClientRoutingPolicy`, `ExecutionPriority`, `TaskMetadata`, `YscbModule`, `format_output`, `JsonObject`, `JsonValue`.
   - Profiling, logging & metadata inspection: `Profiler`, `ProfilerSession`, `NullProfiler`, `render_profiler_tree`, `StructuredLogger`, `LogLevel`, `LocaleCatalog`, `AggregatedContributes`, `ProvenanceGraph`, `SemVer4`, `VersionConstraint`, `VfsStat`, `VfsCapabilities`, `SnapshotReader`, `WriteTransaction`, `ConsumerCursor`, `HashPolicy`.
 
 ### Minimal Module Example

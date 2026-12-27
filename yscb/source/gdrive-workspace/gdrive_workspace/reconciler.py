@@ -1,0 +1,1204 @@
+"""L3 5-rule hash reconciler, Model B+ routing, mass-push brake, duplicate merge, and auto-evaporation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+from pathlib import PurePosixPath
+import time
+from typing import Literal, Optional
+
+from core.surface.sdk import (
+    ErrorCode,
+    ModuleDatabase,
+    SpaceFileEntry,
+    TaskContext,
+    YscbError,
+)
+from yscb.gcp_support.sdk import GcpResumableSessionExpiredError
+
+from sdk import ConflictItem, StatusOutput, SyncInput, SyncOutput
+
+from .classifier import (
+    classify_eligibility,
+    detect_case_collisions,
+    encode_branch_slug,
+    is_illegal_windows_rel_path,
+    normalize_rel_path,
+)
+from .config import (
+    GOOGLE_APPS_MIME_PREFIX,
+    MASS_PUSH_WARN_BYTES,
+    MASS_PUSH_WARN_FILES,
+    PENDING_DELETED_SENTINEL,
+    REMOTE_BRANCHES_DIR,
+    REMOTE_MAIN_DIR,
+    RESUMABLE_THRESHOLD_BYTES,
+    SYNC_SPACE_ID,
+    GdriveWorkspaceConfig,
+)
+from .drive_client import DriveClient, DriveEntry
+from .git_probe import (
+    GitBranchState,
+    detect_large_git_file_warnings,
+    probe_git_branch,
+    resolve_branch_keys,
+)
+from .quarantine import (
+    backup_local_file_to_quarantine,
+    inspect_local_quarantine,
+    make_batch_stamp,
+    quarantine_local_file,
+    quarantine_or_delete_remote_entry,
+)
+from .remote_state import (
+    RemoteWorkspaceState,
+    SeqEntry,
+    StateMutation,
+    commit_state_mutations_with_verify,
+    load_canonical_remote_state,
+)
+from .state_store import (
+    BaselineRow,
+    UploadSessionRow,
+    clear_pending_after_verify,
+    delete_baseline,
+    delete_upload_session,
+    enforce_rebind_fence,
+    initialize_watermarks,
+    load_baselines_snapshot,
+    load_hash_cache_snapshot,
+    load_pending_baselines,
+    load_upload_session,
+    read_watermarks_snapshot,
+    save_upload_session,
+    update_sync_watermarks,
+    upsert_baseline,
+    upsert_hash_cache_entries,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LocalFileInfo:
+    """Resolved local file hash and size."""
+
+    rel_path: str
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(slots=True)
+class RemoteTreeSnapshot:
+    """Scanned remote files under main/ and branches/<slug>/ with duplicate & native doc diagnostics."""
+
+    main_folder_id: Optional[str]
+    branches_folder_id: Optional[str]
+    active_overlay_folder_id: Optional[str]
+    live_branch_slugs: frozenset[str]
+    main_files: dict[str, DriveEntry]
+    overlay_files: dict[str, DriveEntry]
+    managed_folder_ids: list[str]
+    duplicate_conflicts: list[ConflictItem]
+    skipped_native_docs: list[str]
+    skipped_security_excluded: list[str]
+
+
+def _sha256_vfs_file(ctx: TaskContext, uri: str) -> str:
+    hasher = hashlib.sha256()
+    with ctx.vfs.open_read(uri) as fh:
+        while True:
+            blk = fh.read(256 * 1024)
+            if not blk:
+                break
+            hasher.update(blk)
+    return hasher.hexdigest()
+
+
+def probe_case_sensitive_fs(ctx: TaskContext) -> bool:
+    """Runtime probe whether project:// filesystem is case-sensitive (read-only on Windows/macOS fallback)."""
+    # Probe via storage.local://@/ which resides on the same workspace filesystem without touching project://
+    probe_a = "storage.local://@/staging/.gdws_case_ProbeA"
+    probe_b = "storage.local://@/staging/.gdws_case_probea"
+    try:
+        ctx.vfs.write_bytes(probe_a, b"1")
+        return not ctx.vfs.exists(probe_b)
+    finally:
+        if ctx.vfs.exists(probe_a):
+            ctx.vfs.delete(probe_a)
+
+
+def scan_local_workspace(
+    ctx: TaskContext,
+    db: ModuleDatabase,
+    cfg: GdriveWorkspaceConfig,
+    *,
+    allow_cache_write: bool,
+) -> tuple[dict[str, LocalFileInfo], dict[str, int], list[str]]:
+    """Scan local project:// files via SpaceClient (or VFS fallback) with 2-stage SHA-256 hash cache."""
+    raw_entries: list[tuple[str, int, int, str]] = []
+    try:
+        space_entries: tuple[SpaceFileEntry, ...] = ctx.spaces.list_files(SYNC_SPACE_ID)
+        for se in space_entries:
+            norm = normalize_rel_path(str(se.rel_path))
+            if norm:
+                raw_entries.append((norm, int(se.size_bytes), int(se.mtime_ns), str(se.content_hash)))
+    except YscbError:
+        for uri in ctx.vfs.iter_entries("project://", recursive=True):
+            st = ctx.vfs.stat(uri)
+            if st.exists and not st.is_dir:
+                norm = normalize_rel_path(uri.rel_path)
+                if norm:
+                    raw_entries.append((norm, int(st.size_bytes), int(st.mtime_ns or 0), ""))
+
+    hash_cache = load_hash_cache_snapshot(db)
+    local_files: dict[str, LocalFileInfo] = {}
+    local_sizes: dict[str, int] = {}
+    soft_excluded_paths: list[str] = []
+    cache_updates: list[tuple[str, int, int, str, str]] = []
+
+    for norm, size_b, mtime_ns, blake in raw_entries:
+        cls = classify_eligibility(norm, cfg)
+        if cls == "hard_security":
+            continue
+        if cls == "soft_excluded":
+            soft_excluded_paths.append(norm)
+            continue
+        local_sizes[norm] = size_b
+        cached = hash_cache.get(norm)
+        if cached is not None and cached[0] == size_b and cached[1] == mtime_ns and cached[2] == blake and blake != "":
+            sha = cached[3]
+        elif cached is not None and cached[0] == size_b and cached[1] == mtime_ns and blake == "":
+            sha = cached[3]
+        else:
+            sha = _sha256_vfs_file(ctx, f"project://{norm}")
+            cache_updates.append((norm, size_b, mtime_ns, blake, sha))
+        local_files[norm] = LocalFileInfo(rel_path=norm, sha256=sha, size_bytes=size_b)
+
+    if allow_cache_write and cache_updates:
+        upsert_hash_cache_entries(db, cache_updates)
+    return local_files, local_sizes, soft_excluded_paths
+
+
+def _scan_remote_subtree(
+    ctx: TaskContext,
+    drive: DriveClient,
+    cfg: GdriveWorkspaceConfig,
+    *,
+    root_folder_id: str,
+    subtree_folder_id: str,
+    branch_label: str,
+    allow_dedupe_write: bool,
+    batch_stamp: str,
+    managed_folder_ids: list[str],
+    duplicate_conflicts: list[ConflictItem],
+    skipped_native_docs: list[str],
+    skipped_security_excluded: list[str],
+) -> dict[str, DriveEntry]:
+    """Recursively scan a Drive folder tree with duplicate folder/file convergence and symmetric eligibility mask."""
+    result: dict[str, DriveEntry] = {}
+    stack: list[tuple[str, str]] = [(subtree_folder_id, "")]
+    while stack:
+        folder_id, prefix = stack.pop()
+        managed_folder_ids.append(folder_id)
+        children = drive.list_children(ctx, folder_id)
+        by_name: dict[str, list[DriveEntry]] = {}
+        for ch in children:
+            by_name.setdefault(ch.name, []).append(ch)
+
+        for name, items in sorted(by_name.items()):
+            rel_path = f"{prefix}/{name}" if prefix else name
+            folders = [it for it in items if it.is_folder]
+            files = [it for it in items if not it.is_folder]
+
+            if folders:
+                canonical_dir = folders[0]
+                if len(folders) > 1 and allow_dedupe_write:
+                    # Merge duplicate folders deterministically into oldest canonical folder
+                    for dup_dir in folders[1:]:
+                        dup_children = drive.list_children(ctx, dup_dir.file_id)
+                        canon_children = {c.name: c for c in drive.list_children(ctx, canonical_dir.file_id)}
+                        had_conflict = False
+                        for dc in dup_children:
+                            cc = canon_children.get(dc.name)
+                            if cc is None:
+                                drive.move_entry(ctx, dc.file_id, old_parents=dc.parents, new_parent_id=canonical_dir.file_id)
+                            elif (not dc.is_folder) and (not cc.is_folder) and dc.sha256 == cc.sha256:
+                                quarantine_or_delete_remote_entry(
+                                    ctx, drive, root_folder_id=root_folder_id, entry=dc,
+                                    rel_path=f"{rel_path}/{dc.name}", batch_stamp=batch_stamp, delete=False,
+                                )
+                            else:
+                                had_conflict = True
+                                duplicate_conflicts.append(
+                                    ConflictItem(
+                                        branch_key=branch_label,
+                                        rel_path=f"{rel_path}/{dc.name}",
+                                        kind="REMOTE_DUPLICATE",
+                                        local_sha256=None,
+                                        remote_sha256=dc.sha256,
+                                        remediation="Resolve conflicting duplicate entries in Google Drive manually.",
+                                    )
+                                )
+                        if not had_conflict:
+                            quarantine_or_delete_remote_entry(
+                                ctx, drive, root_folder_id=root_folder_id, entry=dup_dir,
+                                rel_path=rel_path, batch_stamp=batch_stamp, delete=False,
+                            )
+                stack.append((canonical_dir.file_id, rel_path))
+
+            if not files:
+                continue
+
+            # Filter Google native Docs (non-folder application/vnd.google-apps.*)
+            non_native = [f for f in files if not f.mime_type.startswith(GOOGLE_APPS_MIME_PREFIX)]
+            if len(non_native) < len(files):
+                skipped_native_docs.append(rel_path)
+            if not non_native:
+                continue
+
+            cls = classify_eligibility(rel_path, cfg)
+            if cls == "hard_security":
+                skipped_security_excluded.append(rel_path)
+                continue
+            if cls == "soft_excluded":
+                continue
+
+            if len(non_native) == 1:
+                result[rel_path] = non_native[0]
+            else:
+                shas = {f.sha256 for f in non_native}
+                if len(shas) == 1 and None not in shas:
+                    result[rel_path] = non_native[0]
+                    if allow_dedupe_write:
+                        for dup_file in non_native[1:]:
+                            quarantine_or_delete_remote_entry(
+                                ctx, drive, root_folder_id=root_folder_id, entry=dup_file,
+                                rel_path=rel_path, batch_stamp=batch_stamp, delete=False,
+                            )
+                else:
+                    duplicate_conflicts.append(
+                        ConflictItem(
+                            branch_key=branch_label,
+                            rel_path=rel_path,
+                            kind="REMOTE_DUPLICATE",
+                            local_sha256=None,
+                            remote_sha256=non_native[0].sha256,
+                            remediation=f"Multiple Drive files named '{rel_path}' have different hashes; remove duplicates in Drive.",
+                        )
+                    )
+    return result
+
+
+def scan_remote_tree(
+    ctx: TaskContext,
+    drive: DriveClient,
+    cfg: GdriveWorkspaceConfig,
+    *,
+    root_folder_id: str,
+    active_branch: str,
+    allow_dedupe_write: bool,
+    batch_stamp: str,
+) -> RemoteTreeSnapshot:
+    """Scan main/ and active branches/<slug>/ (if present) on Google Drive."""
+    top = drive.list_children(ctx, root_folder_id)
+    main_dir = next((e for e in top if e.is_folder and e.name == REMOTE_MAIN_DIR), None)
+    branches_dir = next((e for e in top if e.is_folder and e.name == REMOTE_BRANCHES_DIR), None)
+
+    managed: list[str] = [root_folder_id]
+    dup_conflicts: list[ConflictItem] = []
+    skipped_native: list[str] = []
+    skipped_sec: list[str] = []
+
+    main_files: dict[str, DriveEntry] = {}
+    if main_dir is not None:
+        main_files = _scan_remote_subtree(
+            ctx, drive, cfg,
+            root_folder_id=root_folder_id, subtree_folder_id=main_dir.file_id,
+            branch_label="main", allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
+            managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
+            skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+        )
+
+    live_slugs: set[str] = set()
+    overlay_dir: Optional[DriveEntry] = None
+    overlay_files: dict[str, DriveEntry] = {}
+    active_slug = encode_branch_slug(active_branch) if active_branch != "main" else ""
+    if branches_dir is not None:
+        managed.append(branches_dir.file_id)
+        for child in drive.list_children(ctx, branches_dir.file_id):
+            if child.is_folder:
+                live_slugs.add(child.name)
+                if active_slug and child.name == active_slug and overlay_dir is None:
+                    overlay_dir = child
+        if overlay_dir is not None:
+            overlay_files = _scan_remote_subtree(
+                ctx, drive, cfg,
+                root_folder_id=root_folder_id, subtree_folder_id=overlay_dir.file_id,
+                branch_label=active_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
+                managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
+                skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+            )
+
+    return RemoteTreeSnapshot(
+        main_folder_id=main_dir.file_id if main_dir is not None else None,
+        branches_folder_id=branches_dir.file_id if branches_dir is not None else None,
+        active_overlay_folder_id=overlay_dir.file_id if overlay_dir is not None else None,
+        live_branch_slugs=frozenset(live_slugs),
+        main_files=main_files,
+        overlay_files=overlay_files,
+        managed_folder_ids=managed,
+        duplicate_conflicts=dup_conflicts,
+        skipped_native_docs=sorted(set(skipped_native)),
+        skipped_security_excluded=sorted(set(skipped_sec)),
+    )
+
+
+def resolve_effective_remote_entry(
+    branch_key: str,
+    rel_path: str,
+    *,
+    tree: RemoteTreeSnapshot,
+    remote_state: RemoteWorkspaceState,
+    local_pending_delete_row: Optional[BaselineRow],
+) -> tuple[Optional[DriveEntry], bool, bool]:
+    """Evaluate EffectiveRemote(branch_key) = (main - active_tombstones[branch_key]) ⊕ branches/<slug>.
+
+    Returns (entry_or_none, is_overlay, is_tombstone_conflict_with_updated_main).
+    """
+    if branch_key == "main":
+        return tree.main_files.get(rel_path), False, False
+
+    # Entity overlay ALWAYS wins over any stale tombstone
+    ov = tree.overlay_files.get(rel_path)
+    if ov is not None:
+        return ov, True, False
+
+    main_entry = tree.main_files.get(rel_path)
+    if main_entry is None:
+        return None, False, False
+
+    deleted_main_sha: Optional[str] = None
+    tomb = remote_state.get_tombstone(branch_key, rel_path)
+    if tomb is not None and tomb.s is not None:
+        deleted_main_sha = tomb.s
+    elif (
+        local_pending_delete_row is not None
+        and local_pending_delete_row.is_pending_delete
+        and not local_pending_delete_row.remote_is_overlay
+    ):
+        deleted_main_sha = local_pending_delete_row.baseline_sha256
+
+    if deleted_main_sha is None:
+        return main_entry, False, False
+    if main_entry.sha256 == deleted_main_sha:
+        return None, False, False
+    # main/ was modified after branch tombstoned it -> Rule 5 real conflict
+    return main_entry, False, True
+
+
+def _flush_pending_baselines_step0(
+    ctx: TaskContext,
+    db: ModuleDatabase,
+    drive: DriveClient,
+    *,
+    root_folder_id: str,
+    active_branch: str,
+    tree: RemoteTreeSnapshot,
+    remote_state: RemoteWorkspaceState,
+) -> RemoteWorkspaceState:
+    """Step 0: flush crash-leftover pending_pushed_sha markers before main reconcile (both/push non-dry-run only)."""
+    pending = load_pending_baselines(db)
+    if not pending:
+        return remote_state
+    mutations: list[StateMutation] = []
+    clear_stale: list[tuple[str, str, int, bool]] = []
+    to_commit: list[tuple[str, str, bool]] = []
+
+    for row in pending:
+        r_entry, _, _ = resolve_effective_remote_entry(
+            row.branch, row.rel_path, tree=tree, remote_state=remote_state, local_pending_delete_row=None
+        )
+        r_sha = r_entry.sha256 if r_entry is not None else None
+        m_entry = remote_state.get_pushed(row.branch, row.rel_path)
+        if m_entry is not None and m_entry.q > row.seen_seq and r_sha != row.pending_pushed_sha:
+            # Another writer already superseded this file -> drop stale pending marker so main loop decides conflict
+            clear_stale.append((row.branch, row.rel_path, row.seen_seq, False))
+            continue
+        if row.is_pending_delete:
+            mutations.append(StateMutation(kind="pushed", branch=row.branch, rel_path=row.rel_path, sha256=None))
+            if row.branch != "main" and not row.remote_is_overlay:
+                mutations.append(
+                    StateMutation(kind="tombstone", branch=row.branch, rel_path=row.rel_path, sha256=row.baseline_sha256)
+                )
+            to_commit.append((row.branch, row.rel_path, True))
+        else:
+            mutations.append(
+                StateMutation(kind="pushed", branch=row.branch, rel_path=row.rel_path, sha256=row.pending_pushed_sha)
+            )
+            to_commit.append((row.branch, row.rel_path, False))
+
+    if clear_stale:
+        clear_pending_after_verify(db, clear_stale)
+    if not mutations:
+        return remote_state
+
+    new_state, assigned = commit_state_mutations_with_verify(
+        ctx,
+        drive,
+        root_folder_id=root_folder_id,
+        mutations=mutations,
+        active_branch=active_branch,
+    )
+    committed = [
+        (b, p, assigned[("pushed", b, p)], was_del)
+        for b, p, was_del in to_commit
+        if ("pushed", b, p) in assigned
+    ]
+    clear_pending_after_verify(db, committed)
+    return new_state
+
+
+def _ensure_remote_parent_chain(
+    ctx: TaskContext,
+    drive: DriveClient,
+    *,
+    root_folder_id: str,
+    branch_key: str,
+    rel_path: str,
+    tree: RemoteTreeSnapshot,
+    folder_cache: dict[tuple[str, str], str],
+) -> str:
+    """Lazily create main/ or branches/<slug>/ and intermediate parent folders for rel_path."""
+    if branch_key == "main":
+        base_id = tree.main_folder_id
+        if not base_id:
+            base_id = drive.ensure_folder(ctx, root_folder_id, REMOTE_MAIN_DIR)
+            tree.main_folder_id = base_id
+    else:
+        base_id = tree.active_overlay_folder_id
+        if not base_id:
+            br_root = tree.branches_folder_id or drive.ensure_folder(ctx, root_folder_id, REMOTE_BRANCHES_DIR)
+            tree.branches_folder_id = br_root
+            slug = encode_branch_slug(branch_key)
+            base_id = drive.ensure_folder(ctx, br_root, slug)
+            tree.active_overlay_folder_id = base_id
+
+    parent_rel = PurePosixPath(rel_path).parent
+    cur_id = base_id
+    if str(parent_rel) not in ("", "."):
+        acc = ""
+        for seg in parent_rel.parts:
+            acc = f"{acc}/{seg}" if acc else seg
+            cache_key = (branch_key, acc)
+            cached = folder_cache.get(cache_key)
+            if cached:
+                cur_id = cached
+            else:
+                cur_id = drive.ensure_folder(ctx, cur_id, seg)
+                folder_cache[cache_key] = cur_id
+    return cur_id
+
+
+def _upload_with_resumable_session(
+    ctx: TaskContext,
+    db: ModuleDatabase,
+    drive: DriveClient,
+    *,
+    branch_key: str,
+    rel_path: str,
+    local_info: LocalFileInfo,
+    parent_id: str,
+    existing_entry: Optional[DriveEntry],
+    expected_remote_sha: Optional[str],
+) -> DriveEntry:
+    """Upload file with resumable session validation (local hash drift + remote drift + 404/410 recovery)."""
+    name = PurePosixPath(rel_path).name
+    src_uri = f"project://{rel_path}"
+    existing_id = existing_entry.file_id if existing_entry is not None else None
+    resume_uri: Optional[str] = None
+
+    if local_info.size_bytes > RESUMABLE_THRESHOLD_BYTES:
+        sess = load_upload_session(db, branch_key, rel_path)
+        if sess is not None:
+            valid = sess.local_sha256 == local_info.sha256
+            if valid and sess.remote_file_id:
+                try:
+                    cur_r = drive.get_file(ctx, sess.remote_file_id)
+                    valid = (not cur_r.trashed) and (cur_r.sha256 == sess.expected_remote_sha256)
+                except YscbError:
+                    valid = False
+            elif valid and sess.remote_file_id is None:
+                # New file: confirm no peer created a file with same name under parent_id
+                found = drive.list_children(ctx, parent_id, name=name)
+                valid = len(found) == 0
+            if valid:
+                resume_uri = sess.session_uri
+            else:
+                delete_upload_session(db, branch_key, rel_path)
+
+    def _record_session(uri: str) -> None:
+        save_upload_session(
+            db,
+            UploadSessionRow(
+                branch=branch_key,
+                rel_path=rel_path,
+                local_sha256=local_info.sha256,
+                expected_remote_sha256=expected_remote_sha,
+                remote_file_id=existing_id,
+                session_uri=uri,
+                created_at_ms=int(time.time() * 1000),
+            ),
+        )
+
+    try:
+        uploaded = drive.upload_file(
+            ctx,
+            src_uri=src_uri,
+            parent_id=parent_id,
+            name=name,
+            existing_file_id=existing_id,
+            resume_session_uri=resume_uri,
+            on_session_created=_record_session if local_info.size_bytes > RESUMABLE_THRESHOLD_BYTES else None,
+        )
+    except GcpResumableSessionExpiredError:
+        delete_upload_session(db, branch_key, rel_path)
+        uploaded = drive.upload_file(
+            ctx,
+            src_uri=src_uri,
+            parent_id=parent_id,
+            name=name,
+            existing_file_id=existing_id,
+            resume_session_uri=None,
+            on_session_created=_record_session if local_info.size_bytes > RESUMABLE_THRESHOLD_BYTES else None,
+        )
+    delete_upload_session(db, branch_key, rel_path)
+    return uploaded
+
+
+def _check_mass_push_brake(
+    push_candidates: list[tuple[str, LocalFileInfo]],
+    *,
+    yes: bool,
+    dry_run: bool,
+) -> None:
+    """Deterministic non-TTY mass-push brake (>500 files or >500 MiB) listing top 5 folders."""
+    if yes or dry_run:
+        return
+    total_files = len(push_candidates)
+    total_bytes = sum(info.size_bytes for _, info in push_candidates)
+    if total_files <= MASS_PUSH_WARN_FILES and total_bytes <= MASS_PUSH_WARN_BYTES:
+        return
+    by_dir: dict[str, list[int]] = {}
+    for _bk, info in push_candidates:
+        top = info.rel_path.split("/", 1)[0] if "/" in info.rel_path else "(root)"
+        stat_pair = by_dir.setdefault(top, [0, 0])
+        stat_pair[0] += 1
+        stat_pair[1] += info.size_bytes
+    top5 = sorted(by_dir.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))[:5]
+    summary = ", ".join(f"{d} ({cnt} files, {sz / (1024 * 1024):.1f} MiB)" for d, (cnt, sz) in top5)
+    raise YscbError(
+        ErrorCode.SECURITY_GATED,
+        f"Mass upload brake triggered: {total_files} file(s), {total_bytes / (1024 * 1024):.1f} MiB planned. "
+        f"Top folders: {summary}. Review with 'yscb gdws sync --dry-run' or re-run with '--confirm-large'.",
+    )
+
+
+def _classify_three_way(
+    *,
+    l_sha: Optional[str],
+    r_sha: Optional[str],
+    eff_b_sha: Optional[str],
+    seen_seq: int,
+    m_entry: Optional[SeqEntry],
+    tombstone_conflict: bool,
+) -> Literal["equal", "fast_forward", "local_only", "remote_only", "conflict"]:
+    """Evaluate 5-tier pure-hash reconciliation rule table."""
+    if tombstone_conflict:
+        return "conflict"
+    if l_sha == r_sha:
+        return "equal"
+    if m_entry is not None and seen_seq < m_entry.q and l_sha == m_entry.s and r_sha != l_sha:
+        return "fast_forward"
+    if eff_b_sha == r_sha and l_sha != eff_b_sha:
+        return "local_only"
+    if eff_b_sha == l_sha and r_sha != eff_b_sha:
+        return "remote_only"
+    return "conflict"
+
+
+def _matches_path_filter(rel_path: str, filters: tuple[str, ...]) -> bool:
+    if not filters:
+        return True
+    for raw in filters:
+        f = normalize_rel_path(raw)
+        if not f:
+            continue
+        if rel_path == f or rel_path.startswith(f + "/"):
+            return True
+    return False
+
+
+def _download_with_protection(
+    ctx: TaskContext,
+    drive: DriveClient,
+    *,
+    entry: DriveEntry,
+    rel_path: str,
+) -> tuple[bool, Optional[str]]:
+    """Download remote file to project://<rel_path>; returns (ok, actual_sha256). Protected files return (False, None)."""
+    dst_uri = f"project://{rel_path}"
+    if rel_path == ".gitignore":
+        return False, None
+    try:
+        sha = drive.download_file_to_vfs(ctx, entry.file_id, dst_uri, expected_sha256=entry.sha256)
+        return True, sha
+    except YscbError as exc:
+        if exc.detail.code in (ErrorCode.READONLY_VIOLATION, ErrorCode.ACCESS_DENIED):
+            return False, None
+        raise
+
+
+def run_reconcile(
+    ctx: TaskContext,
+    db: ModuleDatabase,
+    drive: DriveClient,
+    cfg: GdriveWorkspaceConfig,
+    req: SyncInput,
+    *,
+    is_windows: bool = False,
+    case_sensitive_fs: Optional[bool] = None,
+) -> tuple[SyncOutput, list[str]]:
+    """Execute full or partial, bidirectional or unidirectional 5-rule reconciliation."""
+    if req.direction == "pull" and req.prefer == "local":
+        raise YscbError(ErrorCode.CONFIG_INVALID, "--pull cannot be combined with --prefer local.")
+    if req.direction == "push" and req.prefer == "remote":
+        raise YscbError(ErrorCode.CONFIG_INVALID, "--push cannot be combined with --prefer remote.")
+
+    wm = read_watermarks_snapshot(db)
+    wm_init = enforce_rebind_fence(cfg.root_folder_id, wm)
+    root_id = cfg.root_folder_id.strip()
+
+    if not wm_init:
+        root_meta = drive.get_file(ctx, root_id)
+        drive.set_drive_id(root_meta.drive_id)
+        if not req.dry_run:
+            initialize_watermarks(db, root_folder_id=root_id, drive_id=root_meta.drive_id)
+    elif wm.drive_id:
+        drive.set_drive_id(wm.drive_id)
+
+    branch_state: GitBranchState = probe_git_branch(ctx, cfg)
+    if branch_state.detached_head and req.direction != "pull":
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            "Git repository is in Detached HEAD state; only read-only 'yscb gdws sync --pull' is allowed. "
+            "Switch to a named branch with 'git switch <branch>' first.",
+        )
+
+    is_full_both = (not req.paths) and (req.direction == "both") and (not req.dry_run)
+    can_write_remote = (req.direction in ("both", "push")) and (not req.dry_run)
+    can_write_local = (req.direction in ("both", "pull")) and (not req.dry_run)
+    batch_stamp = make_batch_stamp("sync")
+
+    pre_scan_token = drive.get_start_page_token(ctx) if is_full_both else ""
+    tree = scan_remote_tree(
+        ctx, drive, cfg,
+        root_folder_id=root_id, active_branch=branch_state.active_branch,
+        allow_dedupe_write=can_write_remote, batch_stamp=batch_stamp,
+    )
+    _, remote_state = load_canonical_remote_state(
+        ctx, drive, root_id, consolidate_duplicates=can_write_remote
+    )
+
+    if can_write_remote:
+        remote_state = _flush_pending_baselines_step0(
+            ctx, db, drive,
+            root_folder_id=root_id, active_branch=branch_state.active_branch,
+            tree=tree, remote_state=remote_state,
+        )
+
+    local_files, local_sizes, soft_excluded_local = scan_local_workspace(
+        ctx, db, cfg, allow_cache_write=(not req.dry_run)
+    )
+    large_warnings = detect_large_git_file_warnings(
+        ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
+    )
+    all_baselines = load_baselines_snapshot(db)
+
+    # Soft-excluded paths: drop stale local baseline rows without deleting remote files or writing tombstones
+    if not req.dry_run and soft_excluded_local:
+        for norm_ex in soft_excluded_local:
+            for bk in ("main", branch_state.active_branch):
+                row_ex = all_baselines.get((bk, norm_ex))
+                if row_ex is not None and not row_ex.is_pending_delete:
+                    delete_baseline(db, bk, norm_ex)
+                    all_baselines.pop((bk, norm_ex), None)
+
+    all_paths: set[str] = set(local_files.keys()) | set(tree.main_files.keys()) | set(tree.overlay_files.keys())
+    for (bk, rp) in all_baselines:
+        if bk in ("main", branch_state.active_branch) and classify_eligibility(rp, cfg) == "eligible":
+            all_paths.add(rp)
+
+    path_to_branch, gitignored_set = resolve_branch_keys(ctx, branch_state, sorted(all_paths))
+    filtered_paths = sorted(p for p in all_paths if _matches_path_filter(p, req.paths))
+
+    # Pre-check: case collisions, route shadows, duplicate conflicts
+    conflicts: list[ConflictItem] = list(tree.duplicate_conflicts)
+    blocked_paths: set[str] = {c.rel_path for c in conflicts}
+    fs_case_sensitive = case_sensitive_fs if case_sensitive_fs is not None else probe_case_sensitive_fs(ctx)
+    paths_by_bk: dict[str, list[str]] = {}
+    for p in filtered_paths:
+        bk = path_to_branch.get(p, "main")
+        paths_by_bk.setdefault(bk, []).append(p)
+    for bk, bk_paths in paths_by_bk.items():
+        for _k, colliding in detect_case_collisions(bk, bk_paths, case_sensitive_fs=fs_case_sensitive).items():
+            for cp in colliding:
+                blocked_paths.add(cp)
+                conflicts.append(
+                    ConflictItem(
+                        branch_key=bk,
+                        rel_path=cp,
+                        kind="CASE_COLLISION",
+                        local_sha256=local_files[cp].sha256 if cp in local_files else None,
+                        remote_sha256=None,
+                        remediation=f"Case collision on case-insensitive disk among {list(colliding)}; rename in Drive or locally.",
+                    )
+                )
+
+    if branch_state.active_branch != "main":
+        for p in filtered_paths:
+            if path_to_branch.get(p) == "main" and p in tree.overlay_files:
+                blocked_paths.add(p)
+                conflicts.append(
+                    ConflictItem(
+                        branch_key=branch_state.active_branch,
+                        rel_path=p,
+                        kind="ROUTE_SHADOW",
+                        local_sha256=local_files[p].sha256 if p in local_files else None,
+                        remote_sha256=tree.overlay_files[p].sha256,
+                        remediation=f"'{p}' is routed to main/ locally via .gitignore but exists in branch overlay; align .gitignore.",
+                    )
+                )
+
+    # Plan pass: compute decisions + mass push brake BEFORE mutating anything
+    planned: list[tuple[str, str, str, Optional[LocalFileInfo], Optional[DriveEntry], bool, Optional[BaselineRow], Optional[SeqEntry]]] = []
+    push_candidates: list[tuple[str, LocalFileInfo]] = []
+    for p in filtered_paths:
+        if p in blocked_paths:
+            continue
+        bk = path_to_branch.get(p, "main")
+        # Route migration: drop stale baseline in alternate branch key
+        alt_bk = branch_state.active_branch if bk == "main" else "main"
+        if not req.dry_run and alt_bk != bk and (alt_bk, p) in all_baselines:
+            alt_row = all_baselines[(alt_bk, p)]
+            if not alt_row.is_pending_delete:
+                delete_baseline(db, alt_bk, p)
+                all_baselines.pop((alt_bk, p), None)
+
+        b_row = all_baselines.get((bk, p))
+        eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
+        seen_seq = b_row.seen_seq if b_row is not None else 0
+        r_entry, r_is_ov, tomb_conflict = resolve_effective_remote_entry(
+            bk, p, tree=tree, remote_state=remote_state, local_pending_delete_row=b_row
+        )
+        l_info = local_files.get(p)
+        l_sha = l_info.sha256 if l_info is not None else None
+        r_sha = r_entry.sha256 if r_entry is not None else None
+        m_entry = remote_state.get_pushed(bk, p)
+        rule = _classify_three_way(
+            l_sha=l_sha, r_sha=r_sha, eff_b_sha=eff_b,
+            seen_seq=seen_seq, m_entry=m_entry, tombstone_conflict=tomb_conflict,
+        )
+        planned.append((p, bk, rule, l_info, r_entry, r_is_ov, b_row, m_entry))
+        if l_info is not None:
+            will_push = (rule == "local_only" and req.direction in ("both", "push")) or (
+                rule == "conflict" and req.prefer == "local" and req.direction in ("both", "push")
+            )
+            if will_push:
+                push_candidates.append((bk, l_info))
+
+    _check_mass_push_brake(push_candidates, yes=req.yes, dry_run=req.dry_run)
+
+    pushed_count = 0
+    pulled_count = 0
+    quarantined_count = 0
+    deleted_count = 0
+    evaporated_count = 0
+    skipped_direction_count = 0
+    skipped_illegal: list[str] = []
+    skipped_protected: list[str] = []
+    state_mutations: list[StateMutation] = []
+    pending_to_commit: list[tuple[str, str, bool]] = []
+    folder_cache: dict[tuple[str, str], str] = {}
+
+    for p, bk, rule, l_info, r_entry, r_is_ov, b_row, m_entry in planned:
+        l_sha = l_info.sha256 if l_info is not None else None
+        r_sha = r_entry.sha256 if r_entry is not None else None
+        m_q = m_entry.q if m_entry is not None else 0
+        seen_seq = b_row.seen_seq if b_row is not None else 0
+
+        if rule == "equal":
+            if l_sha is None:
+                if (not req.dry_run) and b_row is not None and not b_row.is_pending_delete and b_row.pending_pushed_sha is None:
+                    delete_baseline(db, bk, p)
+            else:
+                if not req.dry_run:
+                    need_pend = l_sha if (can_write_remote and m_entry is None) else None
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=l_sha,
+                            seen_seq=max(seen_seq, m_q),
+                            remote_file_id=r_entry.file_id if r_entry is not None else None,
+                            remote_is_overlay=r_is_ov,
+                            pending_pushed_sha=need_pend,
+                        ),
+                    )
+                    if need_pend is not None:
+                        state_mutations.append(StateMutation("pushed", bk, p, l_sha))
+                        pending_to_commit.append((bk, p, False))
+                # Auto-evaporate redundant branch overlay identical to main/
+                if can_write_remote and bk != "main" and r_is_ov and r_entry is not None:
+                    main_ent = tree.main_files.get(p)
+                    if main_ent is not None and main_ent.sha256 == r_sha:
+                        drive.trash_file(ctx, r_entry.file_id)
+                        tree.overlay_files.pop(p, None)
+                        evaporated_count += 1
+            continue
+
+        if rule in ("fast_forward", "remote_only"):
+            if req.direction == "push":
+                skipped_direction_count += 1
+                continue
+            if r_entry is not None:
+                if is_windows and is_illegal_windows_rel_path(p):
+                    skipped_illegal.append(p)
+                    continue
+                if can_write_local:
+                    if rule == "fast_forward" and l_info is not None and (p in gitignored_set) and not req.delete:
+                        backup_local_file_to_quarantine(ctx, p, batch_stamp=batch_stamp)
+                        quarantined_count += 1
+                    ok_dl, dl_sha = _download_with_protection(ctx, drive, entry=r_entry, rel_path=p)
+                    if not ok_dl:
+                        skipped_protected.append(p)
+                        continue
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=dl_sha or r_sha or "",
+                            seen_seq=max(seen_seq, m_q),
+                            remote_file_id=r_entry.file_id,
+                            remote_is_overlay=r_is_ov,
+                            pending_pushed_sha=None,
+                        ),
+                    )
+                pulled_count += 1
+            else:
+                if can_write_local:
+                    moved = quarantine_local_file(ctx, p, batch_stamp=batch_stamp, delete=req.delete)
+                    if moved:
+                        if req.delete:
+                            deleted_count += 1
+                        else:
+                            quarantined_count += 1
+                    # Never delete a pending-delete row during --pull
+                    if b_row is not None and not b_row.is_pending_delete:
+                        delete_baseline(db, bk, p)
+                else:
+                    if req.delete:
+                        deleted_count += 1
+                    else:
+                        quarantined_count += 1
+            continue
+
+        if rule == "local_only":
+            if req.direction == "pull":
+                skipped_direction_count += 1
+                continue
+            if l_info is not None:
+                if can_write_remote:
+                    target_existing = r_entry if (bk == "main" or r_is_ov) else None
+                    parent_id = _ensure_remote_parent_chain(
+                        ctx, drive, root_folder_id=root_id, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
+                    )
+                    uploaded = _upload_with_resumable_session(
+                        ctx, db, drive,
+                        branch_key=bk, rel_path=p, local_info=l_info,
+                        parent_id=parent_id, existing_entry=target_existing,
+                        expected_remote_sha=target_existing.sha256 if target_existing is not None else None,
+                    )
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=l_info.sha256,
+                            seen_seq=seen_seq,
+                            remote_file_id=uploaded.file_id,
+                            remote_is_overlay=(bk != "main"),
+                            pending_pushed_sha=l_info.sha256,
+                        ),
+                    )
+                    state_mutations.append(StateMutation("pushed", bk, p, l_info.sha256))
+                    if bk != "main":
+                        tomb_prev = remote_state.get_tombstone(bk, p)
+                        if tomb_prev is not None and tomb_prev.s is not None:
+                            state_mutations.append(StateMutation("tombstone", bk, p, None))
+                    pending_to_commit.append((bk, p, False))
+                pushed_count += 1
+            else:
+                if can_write_remote:
+                    orig_b = b_row.baseline_sha256 if b_row is not None else (r_sha or "")
+                    if r_entry is not None and (bk == "main" or r_is_ov):
+                        was_del, _ = quarantine_or_delete_remote_entry(
+                            ctx, drive, root_folder_id=root_id, entry=r_entry,
+                            rel_path=p, batch_stamp=batch_stamp, delete=req.delete,
+                        )
+                        if was_del:
+                            deleted_count += 1
+                        else:
+                            quarantined_count += 1
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=orig_b,
+                            seen_seq=seen_seq,
+                            remote_file_id=r_entry.file_id if r_entry is not None else None,
+                            remote_is_overlay=r_is_ov,
+                            pending_pushed_sha=PENDING_DELETED_SENTINEL,
+                        ),
+                    )
+                    state_mutations.append(StateMutation("pushed", bk, p, None))
+                    if bk != "main" and not r_is_ov:
+                        state_mutations.append(StateMutation("tombstone", bk, p, orig_b))
+                    pending_to_commit.append((bk, p, True))
+                else:
+                    if req.delete:
+                        deleted_count += 1
+                    else:
+                        quarantined_count += 1
+            continue
+
+        # Rule 5: real conflict
+        if req.prefer is None:
+            conflicts.append(
+                ConflictItem(
+                    branch_key=bk,
+                    rel_path=p,
+                    kind="CONTENT_CONFLICT",
+                    local_sha256=l_sha,
+                    remote_sha256=r_sha,
+                    remediation=f'Run "yscb gdws sync \\"{p}\\" --prefer local" or "--prefer remote".',
+                )
+            )
+            continue
+
+        if req.prefer == "local":
+            if can_write_remote:
+                if r_entry is not None and (bk == "main" or r_is_ov):
+                    was_del, _ = quarantine_or_delete_remote_entry(
+                        ctx, drive, root_folder_id=root_id, entry=r_entry,
+                        rel_path=p, batch_stamp=batch_stamp, delete=req.delete,
+                    )
+                    if was_del:
+                        deleted_count += 1
+                    else:
+                        quarantined_count += 1
+                if l_info is not None:
+                    parent_id = _ensure_remote_parent_chain(
+                        ctx, drive, root_folder_id=root_id, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
+                    )
+                    uploaded = _upload_with_resumable_session(
+                        ctx, db, drive,
+                        branch_key=bk, rel_path=p, local_info=l_info,
+                        parent_id=parent_id, existing_entry=None, expected_remote_sha=None,
+                    )
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=l_info.sha256,
+                            seen_seq=seen_seq, remote_file_id=uploaded.file_id,
+                            remote_is_overlay=(bk != "main"), pending_pushed_sha=l_info.sha256,
+                        ),
+                    )
+                    state_mutations.append(StateMutation("pushed", bk, p, l_info.sha256))
+                    if bk != "main":
+                        state_mutations.append(StateMutation("tombstone", bk, p, None))
+                    pending_to_commit.append((bk, p, False))
+                    pushed_count += 1
+                else:
+                    orig_b = r_sha or (b_row.baseline_sha256 if b_row is not None else "")
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=orig_b,
+                            seen_seq=seen_seq, remote_file_id=None,
+                            remote_is_overlay=False, pending_pushed_sha=PENDING_DELETED_SENTINEL,
+                        ),
+                    )
+                    state_mutations.append(StateMutation("pushed", bk, p, None))
+                    if bk != "main":
+                        state_mutations.append(StateMutation("tombstone", bk, p, orig_b))
+                    pending_to_commit.append((bk, p, True))
+        elif req.prefer == "remote":
+            if can_write_local:
+                if l_info is not None:
+                    moved = quarantine_local_file(ctx, p, batch_stamp=batch_stamp, delete=req.delete)
+                    if moved:
+                        if req.delete:
+                            deleted_count += 1
+                        else:
+                            quarantined_count += 1
+                if r_entry is not None:
+                    ok_dl, dl_sha = _download_with_protection(ctx, drive, entry=r_entry, rel_path=p)
+                    if not ok_dl:
+                        skipped_protected.append(p)
+                        continue
+                    upsert_baseline(
+                        db,
+                        BaselineRow(
+                            branch=bk, rel_path=p, baseline_sha256=dl_sha or r_sha or "",
+                            seen_seq=max(seen_seq, m_q), remote_file_id=r_entry.file_id,
+                            remote_is_overlay=r_is_ov, pending_pushed_sha=None,
+                        ),
+                    )
+                    pulled_count += 1
+                elif b_row is not None and not b_row.is_pending_delete:
+                    delete_baseline(db, bk, p)
+
+    # Commit _workspace_state.json mutations with post-write verify & authoritative local WAL clear
+    can_advance_cursor = is_full_both and not conflicts
+    if can_write_remote and (state_mutations or can_advance_cursor):
+        _, assigned = commit_state_mutations_with_verify(
+            ctx,
+            drive,
+            root_folder_id=root_id,
+            mutations=state_mutations,
+            active_branch=branch_state.active_branch,
+            prune_live_slugs=tree.live_branch_slugs if can_advance_cursor else None,
+        )
+        committed = [
+            (b, p, assigned[("pushed", b, p)], was_del)
+            for b, p, was_del in pending_to_commit
+            if ("pushed", b, p) in assigned
+        ]
+        clear_pending_after_verify(db, committed)
+        # Evaporate empty active branch overlay folder on full clean sync
+        if can_advance_cursor and branch_state.active_branch != "main" and tree.active_overlay_folder_id and not tree.overlay_files:
+            drive.trash_file(ctx, tree.active_overlay_folder_id)
+            evaporated_count += 1
+
+    if can_advance_cursor:
+        update_sync_watermarks(
+            db,
+            changes_page_token=pre_scan_token,
+            last_full_sync_ms=int(time.time() * 1000),
+            last_active_branch=branch_state.active_branch,
+        )
+
+    return (
+        SyncOutput(
+            active_branch=branch_state.active_branch,
+            direction=req.direction,
+            dry_run=req.dry_run,
+            pushed_count=pushed_count,
+            pulled_count=pulled_count,
+            quarantined_count=quarantined_count,
+            deleted_count=deleted_count,
+            evaporated_count=evaporated_count,
+            skipped_direction_count=skipped_direction_count,
+            skipped_security_excluded=tuple(tree.skipped_security_excluded),
+            skipped_illegal_path=tuple(sorted(set(skipped_illegal))),
+            skipped_protected=tuple(sorted(set(skipped_protected))),
+            skipped_native_docs=tuple(tree.skipped_native_docs),
+            conflicts=tuple(conflicts),
+            large_git_file_warnings=large_warnings,
+        ),
+        tree.managed_folder_ids,
+    )
+
+
+def compute_status(
+    ctx: TaskContext,
+    db: ModuleDatabase,
+    cfg: GdriveWorkspaceConfig,
+    req: StatusInput,
+    *,
+    drive: Optional[DriveClient] = None,
+) -> StatusOutput:
+    """100% read-only MVCC status computation (zero DB writes; zero network when req.remote=False)."""
+    wm = read_watermarks_snapshot(db)
+    wm_init = enforce_rebind_fence(cfg.root_folder_id, wm)
+    branch_state = probe_git_branch(ctx, cfg)
+    local_files, local_sizes, _ = scan_local_workspace(ctx, db, cfg, allow_cache_write=False)
+    large_warnings = detect_large_git_file_warnings(
+        ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
+    )
+    baselines = load_baselines_snapshot(db)
+    q_stats = inspect_local_quarantine(ctx)
+
+    all_local_paths = sorted(set(local_files.keys()) | {rp for bk, rp in baselines if bk in ("main", branch_state.active_branch)})
+    path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths)
+
+    pending_push = 0
+    pending_pull = 0
+    conflicts: list[ConflictItem] = []
+    skipped_sec: tuple[str, ...] = ()
+
+    if req.remote and drive is not None:
+        tree = scan_remote_tree(
+            ctx, drive, cfg,
+            root_folder_id=cfg.root_folder_id.strip(), active_branch=branch_state.active_branch,
+            allow_dedupe_write=False, batch_stamp="status",
+        )
+        _, remote_state = load_canonical_remote_state(
+            ctx, drive, cfg.root_folder_id.strip(), consolidate_duplicates=False
+        )
+        skipped_sec = tuple(tree.skipped_security_excluded)
+        conflicts.extend(tree.duplicate_conflicts)
+        union_paths = sorted(set(all_local_paths) | set(tree.main_files.keys()) | set(tree.overlay_files.keys()))
+        path_to_branch, _ = resolve_branch_keys(ctx, branch_state, union_paths)
+        for p in union_paths:
+            bk = path_to_branch.get(p, "main")
+            b_row = baselines.get((bk, p))
+            eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
+            seen_seq = b_row.seen_seq if b_row is not None else 0
+            r_entry, _, tomb_conflict = resolve_effective_remote_entry(
+                bk, p, tree=tree, remote_state=remote_state, local_pending_delete_row=b_row
+            )
+            l_sha = local_files[p].sha256 if p in local_files else None
+            r_sha = r_entry.sha256 if r_entry is not None else None
+            rule = _classify_three_way(
+                l_sha=l_sha, r_sha=r_sha, eff_b_sha=eff_b,
+                seen_seq=seen_seq, m_entry=remote_state.get_pushed(bk, p), tombstone_conflict=tomb_conflict,
+            )
+            if rule == "local_only":
+                pending_push += 1
+            elif rule in ("fast_forward", "remote_only"):
+                pending_pull += 1
+            elif rule == "conflict":
+                conflicts.append(
+                    ConflictItem(bk, p, "CONTENT_CONFLICT", l_sha, r_sha, f'Resolve with "yscb gdws sync \\"{p}\\" --prefer local|remote".')
+                )
+    else:
+        for p in all_local_paths:
+            bk = path_to_branch.get(p, "main")
+            b_row = baselines.get((bk, p))
+            eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
+            l_sha = local_files[p].sha256 if p in local_files else None
+            if l_sha != eff_b or (b_row is not None and b_row.pending_pushed_sha is not None):
+                pending_push += 1
+
+    return StatusOutput(
+        root_folder_id=cfg.root_folder_id.strip(),
+        drive_id=wm.drive_id,
+        watermark_initialized=wm_init,
+        active_branch=branch_state.active_branch,
+        detached_head=branch_state.detached_head,
+        watch_enabled=cfg.watch_enabled,
+        last_full_sync_ms=wm.last_full_sync_ms,
+        local_quarantine_files=q_stats.file_count,
+        local_quarantine_bytes=q_stats.total_bytes,
+        pending_push_count=pending_push,
+        pending_pull_count=pending_pull,
+        skipped_security_excluded=skipped_sec,
+        conflicts=tuple(conflicts),
+        large_git_file_warnings=large_warnings,
+    )

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -357,6 +358,17 @@ class _VfsUndefinedProvider:
         _ = (data, before_replace)
         self._raise_undefined(uri)
 
+    def write_stream_atomic(
+        self,
+        uri: SemanticUri,
+        chunks: Iterable[bytes],
+        *,
+        before_replace: Optional[BeforeReplaceHook] = None,
+    ) -> int:
+        """URI/chunks/hook -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
+        _ = (chunks, before_replace)
+        self._raise_undefined(uri)
+
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
         """URI/recursive -> 委派 _raise_undefined -> 拋 URI_UNDEFINED。"""
         _ = recursive
@@ -495,6 +507,22 @@ class _VfsSubpathAliasProvider:
         self._target_provider.write_bytes_atomic(
             self._map_uri(uri, allow_root=False),
             data,
+            before_replace=before_replace,
+        )
+
+    def write_stream_atomic(
+        self,
+        uri: SemanticUri,
+        chunks: Iterable[bytes],
+        *,
+        before_replace: Optional[BeforeReplaceHook] = None,
+    ) -> int:
+        """非根 URI/chunks/hook -> 驗 WRITABLE 後映射串流原子寫入 -> 回傳寫入位元組數，唯讀拋 READONLY_VIOLATION。"""
+        if VfsCapabilities.WRITABLE not in self._effective_capabilities:
+            raise YscbError(ErrorCode.READONLY_VIOLATION, f"Alias scheme '{self._scheme}://' is read-only.")
+        return self._target_provider.write_stream_atomic(
+            self._map_uri(uri, allow_root=False),
+            chunks,
             before_replace=before_replace,
         )
 

@@ -53,6 +53,7 @@ from core.foundation import (
 )
 import core.packaging.env as _env
 from core.surface.sdk import (
+    ConfigSetInput,
     TaskGroup,
     task,
 )
@@ -65,7 +66,6 @@ from core.surface.bootstrap.system_contracts import (
     ConfigModuleOptInput,
     ConfigGetInput,
     ConfigInspectInput,
-    ConfigSetInput,
     ConfigUnsetInput,
     ContributesCheckInput,
     ContributesInspectInput,

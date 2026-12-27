@@ -979,6 +979,30 @@ class TaskContext(ABC):
         """入progress->推播進度事件->無回傳"""
         ...
 
+    def tty_write(self, text: str) -> None:
+        """向受控互動終端輸出提示字串並立即 flush；非 interactive_tty 任務呼叫必拋 ErrorCode.TTY_REQUIRED。"""
+        _ = require_pure_str(text, "text")
+        raise YscbError(
+            ErrorCode.TTY_REQUIRED,
+            "Interactive TTY I/O is only available for tasks declared with interactive_tty=True.",
+        )
+
+    def tty_read_line(self, prompt: str = "") -> str:
+        """於受控互動終端印出可選 prompt 並讀取單行字串（去除尾端換行，EOF 回空字串）；非 interactive_tty 任務必拋 ErrorCode.TTY_REQUIRED。"""
+        _ = require_pure_str(prompt, "prompt")
+        raise YscbError(
+            ErrorCode.TTY_REQUIRED,
+            "Interactive TTY I/O is only available for tasks declared with interactive_tty=True.",
+        )
+
+    def tty_read_secret(self, prompt: str = "") -> str:
+        """於受控互動終端不回顯讀取單行機密字串；非 interactive_tty 任務必拋 ErrorCode.TTY_REQUIRED。"""
+        _ = require_pure_str(prompt, "prompt")
+        raise YscbError(
+            ErrorCode.TTY_REQUIRED,
+            "Interactive TTY I/O is only available for tasks declared with interactive_tty=True.",
+        )
+
 
 class BoundTask(ABC):
     """消泛型變異供容器調度之抽象基類"""

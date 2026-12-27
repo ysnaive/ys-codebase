@@ -28,6 +28,7 @@ __pycache__/
 /.agents/skills/dev-mod-kdb/
 /.agents/skills/dev-mod-vscode-support/
 /.agents/skills/discuss/
+/.agents/skills/gdrive-workspace/
 /.agents/skills/how-to-config-yscb/
 /.agents/skills/how-to-yscb/
 /.agents/skills/manual-ast/

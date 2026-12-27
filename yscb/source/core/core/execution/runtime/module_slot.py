@@ -72,7 +72,17 @@ from core.filesystem.fs import (
 )
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, is_fatal_error_code, safe_exception_summary
-from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger, clamp_wait_sec, guard_standard_streams
+from core.foundation.observability import (
+    CancellationToken,
+    LocaleCatalog,
+    ProgressEvent,
+    StructuredLogger,
+    clamp_wait_sec,
+    guard_standard_streams,
+    tty_read_stdin_line,
+    tty_read_stdin_secret,
+    tty_write_stdout,
+)
 from core.foundation.profiler import Profiler
 from core.metadata.contributes import AggregatedContributes
 from core.foundation.primitives import (
@@ -1425,6 +1435,32 @@ class _StepTaskContext(TaskContext):
         enriched["task_id"] = tid_str
         enriched["task_path"] = path_list
         invoke_observer_safely(lambda: self._spec.callbacks.on_progress(enriched))
+
+    def _require_interactive_tty_declared(self) -> None:
+        """驗當前步驟宣告 interactive_tty=True，否則 Fail-Closed 拋 TTY_REQUIRED。"""
+        if not self._spec.interactive_tty:
+            raise YscbError(
+                ErrorCode.TTY_REQUIRED,
+                f"Task '{self._spec.task_id}' is not declared interactive_tty=True; TTY I/O is forbidden.",
+            )
+
+    def tty_write(self, text: str) -> None:
+        """於 interactive_tty=True 步驟向終端輸出文字並 flush。"""
+        clean = require_pure_str(text, "text")
+        self._require_interactive_tty_declared()
+        tty_write_stdout(clean)
+
+    def tty_read_line(self, prompt: str = "") -> str:
+        """於 interactive_tty=True 步驟輸出可選 prompt 並讀取一行終端輸入（去尾端換行，EOF 回空字串）。"""
+        clean_prompt = require_pure_str(prompt, "prompt")
+        self._require_interactive_tty_declared()
+        return tty_read_stdin_line(clean_prompt)
+
+    def tty_read_secret(self, prompt: str = "") -> str:
+        """於 interactive_tty=True 步驟不回顯讀取機密字串（真實 TTY 走 getpass，測試管線回退 readline）。"""
+        clean_prompt = require_pure_str(prompt, "prompt")
+        self._require_interactive_tty_declared()
+        return tty_read_stdin_secret(clean_prompt)
 
 
 class _SlotPhase(Enum):

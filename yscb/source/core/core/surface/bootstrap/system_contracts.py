@@ -701,15 +701,6 @@ class ConfigInspectInput:
 
 
 @dataclass(frozen=True, slots=True)
-class ConfigSetInput:
-    """config set 唯讀DTO"""
-    module: Annotated[str, Arg(name="module", summary="Target module ID")]
-    key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
-    value: Annotated[str, Arg(name="value", summary="JSON value or string literal")]
-    local: Annotated[bool, Option(summary="Write to machine-local config.local/ layer")] = False
-
-
-@dataclass(frozen=True, slots=True)
 class ConfigUnsetInput:
     """config unset 唯讀DTO"""
     module: Annotated[str, Arg(name="module", summary="Target module ID")]

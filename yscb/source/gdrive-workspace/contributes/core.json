@@ -1,0 +1,11 @@
+{
+  "spaces": {
+    "sync": {
+      "description": "Project workspace files eligible for gdrive-workspace Model B+ synchronization (intentionally does NOT compose !gitignore so gitignored large binary assets remain visible).",
+      "entries": ["project://"],
+      "include": ["*"],
+      "exclude": [".git", ".yscb", "node_modules", ".venv", "__pycache__"],
+      "watch": true
+    }
+  }
+}

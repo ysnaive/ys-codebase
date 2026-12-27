@@ -4,6 +4,7 @@
       "core": {
         "FORBIDDEN_DAEMON_KILLER": [
           "core/execution/runtime/worker_entry.py",
+          "core/foundation/observability.py",
           "core/foundation/proc.py",
           "core/surface/cli/approval.py",
           "core/surface/cli/caller_mode.py",

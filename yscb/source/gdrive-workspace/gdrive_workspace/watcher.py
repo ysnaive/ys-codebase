@@ -1,0 +1,156 @@
+"""L3 incremental Drive changes.list poller with dynamic-invalidation ancestry_cache noise filter."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping
+
+from core.surface.sdk import ErrorCode, TaskContext, YscbError
+
+from .config import ANCESTRY_CACHE_MAX_ENTRIES, DRIVE_FOLDER_MIME
+from .drive_client import DriveClient
+
+
+@dataclass(frozen=True, slots=True)
+class PollChangesResult:
+    """Outcome of one incremental changes.list poll cycle."""
+
+    needs_sync: bool
+    needs_full_rescan: bool
+    new_page_token: str
+    cache_invalidated: bool
+    matched_file_ids: tuple[str, ...]
+
+
+class AncestryNoiseFilter:
+    """My Drive account-wide change noise filter with folder/removal cache invalidation guard."""
+
+    def __init__(self, root_folder_id: str, *, max_entries: int = ANCESTRY_CACHE_MAX_ENTRIES) -> None:
+        self._root_folder_id = root_folder_id
+        self._max_entries = max_entries
+        self._cache: dict[str, bool] = {root_folder_id: True}
+
+    @property
+    def cache_size(self) -> int:
+        return len(self._cache)
+
+    def seed_managed_folders(self, folder_ids: list[str]) -> None:
+        """Pre-populate known managed folder IDs from a full tree scan."""
+        self._cache[self._root_folder_id] = True
+        for fid in folder_ids:
+            if len(self._cache) >= self._max_entries:
+                break
+            if fid:
+                self._cache[fid] = True
+
+    def invalidate_all(self) -> None:
+        """Clear entire cache except root_folder_id on any folder move/create/delete event."""
+        self._cache.clear()
+        self._cache[self._root_folder_id] = True
+
+    def is_under_root(self, ctx: TaskContext, drive: DriveClient, folder_id: str) -> bool:
+        """Walk parent chain upward to root_folder_id with bounded memoization."""
+        if not folder_id:
+            return False
+        if folder_id in self._cache:
+            return self._cache[folder_id]
+
+        visited: list[str] = []
+        cur = folder_id
+        result = False
+        for _depth in range(64):
+            if cur in self._cache:
+                result = self._cache[cur]
+                break
+            visited.append(cur)
+            try:
+                meta = drive.get_file(ctx, cur, fields="id,parents,trashed,mimeType,name")
+            except YscbError:
+                result = False
+                break
+            if not meta.parents:
+                result = False
+                break
+            nxt = meta.parents[0]
+            if nxt in visited:
+                result = False
+                break
+            cur = nxt
+
+        if len(self._cache) + len(visited) > self._max_entries:
+            self.invalidate_all()
+        for node_id in visited:
+            self._cache[node_id] = result
+        return result
+
+
+def poll_drive_changes(
+    ctx: TaskContext,
+    drive: DriveClient,
+    *,
+    page_token: str,
+    ancestry: AncestryNoiseFilter,
+) -> PollChangesResult:
+    """Poll Drive changes.list and classify whether managed workspace requires sync or full rescan."""
+    if not page_token:
+        fresh_token = drive.get_start_page_token(ctx)
+        return PollChangesResult(
+            needs_sync=True,
+            needs_full_rescan=True,
+            new_page_token=fresh_token,
+            cache_invalidated=False,
+            matched_file_ids=(),
+        )
+
+    try:
+        changes, new_token = drive.list_changes(ctx, page_token)
+    except YscbError as exc:
+        if "410" in exc.detail.message or exc.detail.code == ErrorCode.TRANSPORT_LOST:
+            ancestry.invalidate_all()
+            return PollChangesResult(
+                needs_sync=True,
+                needs_full_rescan=True,
+                new_page_token="",
+                cache_invalidated=True,
+                matched_file_ids=(),
+            )
+        raise
+
+    cache_invalidated = False
+    for ch in changes:
+        removed = bool(ch.get("removed", False))
+        f_obj = ch.get("file")
+        mime = str(f_obj.get("mimeType") or "") if isinstance(f_obj, Mapping) else ""
+        if removed or mime == DRIVE_FOLDER_MIME:
+            ancestry.invalidate_all()
+            cache_invalidated = True
+            break
+
+    matched: list[str] = []
+    needs_rescan = False
+    for ch in changes:
+        fid = str(ch.get("fileId") or "")
+        removed = bool(ch.get("removed", False))
+        f_obj = ch.get("file")
+        if removed or not isinstance(f_obj, Mapping):
+            needs_rescan = True
+            if fid:
+                matched.append(fid)
+            continue
+        mime = str(f_obj.get("mimeType") or "")
+        parents = f_obj.get("parents")
+        parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
+        in_scope = any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
+        if in_scope:
+            if fid:
+                matched.append(fid)
+            if mime == DRIVE_FOLDER_MIME or bool(f_obj.get("trashed", False)):
+                needs_rescan = True
+
+    return PollChangesResult(
+        needs_sync=bool(matched) or needs_rescan,
+        needs_full_rescan=needs_rescan,
+        new_page_token=new_token,
+        cache_invalidated=cache_invalidated,
+        matched_file_ids=tuple(matched),
+    )

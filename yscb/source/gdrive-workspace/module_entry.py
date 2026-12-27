@@ -1,0 +1,405 @@
+"""L4 declarative module entrypoint for gdrive-workspace 2.0 (5 CLI commands, event & periodic watchers)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+from typing import Annotated, Optional, Sequence
+
+from core.surface.sdk import (
+    CORE_CONFIG_SET_REF,
+    SPACE_UPDATED_EVENT,
+    Arg,
+    ConcurrencyMode,
+    ConfigSetInput,
+    DispatchMode,
+    Empty,
+    ErrorCode,
+    HumanRenderable,
+    Module,
+    ModuleDatabase,
+    ModuleEnv,
+    Option,
+    SecurityTier,
+    SpaceUpdatedEventPayload,
+    TaskContext,
+    YscbError,
+    on_event,
+    periodic,
+    task,
+)
+from yscb.gcp_support.sdk import GcpTransport
+
+from gdrive_workspace.classifier import extract_folder_id
+from gdrive_workspace.config import (
+    DRIVE_FOLDER_MIME,
+    REMOTE_MAIN_DIR,
+    REMOTE_QUARANTINE_DIR,
+    STATE_DB_URI,
+    SYNC_SPACE_ID,
+    UPLOAD_SESSION_EXPIRY_DAYS,
+    WATCH_INTERVAL_SEC,
+    GdriveWorkspaceConfig,
+)
+from gdrive_workspace.drive_client import DriveClient
+from gdrive_workspace.quarantine import clean_local_quarantine
+from gdrive_workspace.reconciler import compute_status, run_reconcile
+from gdrive_workspace.state_store import (
+    STATE_DB_MIGRATIONS,
+    clean_expired_upload_sessions,
+    initialize_watermarks,
+    open_state_db,
+    read_watermarks_snapshot,
+    rebind_watermarks,
+    update_sync_watermarks,
+)
+from gdrive_workspace.watcher import AncestryNoiseFilter, poll_drive_changes
+from sdk import (
+    CleanInput,
+    CleanOutput,
+    StatusInput,
+    StatusOutput,
+    SyncInput,
+    SyncOutput,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SyncCliInput:
+    """CLI input for 'yscb gdws sync'."""
+
+    paths: Annotated[tuple[str, ...], Arg(summary="Optional relative paths to sync")] = ()
+    pull: Annotated[bool, Option(summary="Read-only remote pull (never modifies Google Drive)")] = False
+    push: Annotated[bool, Option(summary="Read-only local push (never modifies local workspace)")] = False
+    prefer: Annotated[Optional[str], Option(summary="Conflict winner: 'local' or 'remote'")] = None
+    delete: Annotated[bool, Option(summary="Directly delete instead of moving to quarantine")] = False
+    dry_run: Annotated[bool, Option(summary="Preview sync plan without mutating local or remote state")] = False
+    confirm_large: Annotated[bool, Option(summary="Confirm large upload (>500 files or >500 MiB)")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class WatchCliInput:
+    """CLI input for 'yscb gdws watch [on|off]'."""
+
+    mode: Annotated[Optional[str], Arg(summary="Optional mode: 'on' or 'off'")] = None
+
+
+@dataclass(frozen=True, slots=True)
+class WatchOutput(HumanRenderable):
+    """Structured output for 'yscb gdws watch'."""
+
+    watch_enabled: bool
+    last_full_sync_ms: int
+    changes_page_token_set: bool
+
+    def render_text(self) -> str:
+        return (
+            f"[gdws watch] enabled={self.watch_enabled} "
+            f"last_full_sync_ms={self.last_full_sync_ms} cursor_ready={self.changes_page_token_set}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InitCliInput:
+    """CLI input for 'yscb gdws init <folder_id_or_url>'."""
+
+    folder: Annotated[str, Arg(summary="Google Drive root folder ID or URL")]
+    local: Annotated[bool, Option(summary="Write root_folder_id to machine-local config.local.json")] = False
+    rebind: Annotated[bool, Option(summary="Safely reset baselines/sessions when switching to a different Drive folder")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class InitOutput(HumanRenderable):
+    """Structured output for 'yscb gdws init'."""
+
+    root_folder_id: str
+    drive_id: str
+    main_folder_id: str
+    rebound: bool
+
+    def render_text(self) -> str:
+        tag = " (REBOUND)" if self.rebound else ""
+        return (
+            f"[gdws init{tag}] Bound root_folder_id={self.root_folder_id} "
+            f"drive_id={self.drive_id or '(my-drive)'} main_folder_id={self.main_folder_id}"
+        )
+
+
+def _map_sync_space_updated(payloads: Sequence[SpaceUpdatedEventPayload]) -> Optional[Empty]:
+    """Only wake background sync when gdrive-workspace/sync space changed."""
+    if any(str(p.space_id) == SYNC_SPACE_ID for p in payloads):
+        return Empty()
+    return None
+
+
+def _unwrap_core_config_set(ctx: TaskContext, *, key: str, value: str, local: bool) -> None:
+    out = ctx.call(
+        CORE_CONFIG_SET_REF,
+        ConfigSetInput(module="gdrive-workspace", key=key, value=value, local=local),
+    )
+    if not out.ok:
+        if out.error is not None:
+            out.error.raise_as_exception()
+        raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Failed to update gdrive-workspace.{key}.")
+
+
+class GdriveWorkspaceModule(Module):
+    """Declarative Core 2.0 module for gdrive-workspace 2.0."""
+
+    id = "gdrive-workspace"
+    aliases = ("gdws",)
+    description = "Low-friction Google Drive collaborative workspace with Model B+ large-file routing, monotonic fast-forward reconciliation, and symmetric quarantine"
+    config_type = GdriveWorkspaceConfig
+
+    def __init__(self, *, transport: Optional[GcpTransport] = None) -> None:
+        self._transport = transport if transport is not None else GcpTransport()
+        self._db: Optional[ModuleDatabase] = None
+        self._ancestry: Optional[AncestryNoiseFilter] = None
+        self._seen_large_warnings: set[tuple[str, int]] = set()
+        self._watch_auth_paused = False
+
+    def on_init(self, env: ModuleEnv) -> None:
+        self._db = env.open_database("state.db", migrations=STATE_DB_MIGRATIONS)
+
+    def _get_db(self, ctx: TaskContext) -> ModuleDatabase:
+        if self._db is not None:
+            return self._db
+        return open_state_db(ctx.vfs, STATE_DB_URI)
+
+    def _make_drive(self, drive_id: str = "") -> DriveClient:
+        return DriveClient(self._transport, drive_id=drive_id)
+
+    @task(
+        cli="sync",
+        name="gdrive-workspace.sync",
+        summary="Three-way hash reconciliation between local workspace and Google Drive",
+        security=SecurityTier.CONDITIONAL,
+        dispatch_mode=DispatchMode.HYBRID,
+        lock="gdws:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def sync_cli(self, req: SyncCliInput, ctx: TaskContext) -> SyncOutput:
+        """CLI entrypoint for 'yscb gdws sync'."""
+        if req.pull and req.push:
+            raise YscbError(ErrorCode.CONFIG_INVALID, "Cannot specify both --pull and --push.")
+        direction = "pull" if req.pull else ("push" if req.push else "both")
+        prefer: Optional[str] = req.prefer.strip().lower() if isinstance(req.prefer, str) and req.prefer.strip() else None
+        if prefer is not None and prefer not in ("local", "remote"):
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid --prefer value: {req.prefer!r} (expected 'local' or 'remote').")
+        sync_req = SyncInput(
+            paths=req.paths,
+            direction=direction,
+            prefer="local" if prefer == "local" else ("remote" if prefer == "remote" else None),
+            delete=req.delete,
+            dry_run=req.dry_run,
+            yes=req.confirm_large,
+        )
+        return self._run_sync_internal(sync_req, ctx)
+
+    def _run_sync_internal(self, sync_req: SyncInput, ctx: TaskContext) -> SyncOutput:
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        owned_db = self._db is None
+        db = self._get_db(ctx)
+        try:
+            wm = read_watermarks_snapshot(db)
+            drive = self._make_drive(wm.drive_id)
+            out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req)
+            if self._ancestry is not None and managed_folders:
+                self._ancestry.seed_managed_folders(managed_folders)
+            self._watch_auth_paused = False
+            return out
+        finally:
+            if owned_db:
+                db.close()
+
+    @task(
+        cli="status",
+        name="gdrive-workspace.status",
+        summary="Lock-free read-only workspace sync status (offline by default; pass --remote for live preview)",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def status(self, req: StatusInput, ctx: TaskContext) -> StatusOutput:
+        """Read-only MVCC status snapshot (zero DB writes, zero network unless --remote)."""
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        owned_db = self._db is None
+        db = self._get_db(ctx)
+        try:
+            wm = read_watermarks_snapshot(db)
+            drive = self._make_drive(wm.drive_id) if req.remote else None
+            return compute_status(ctx, db, cfg, req, drive=drive)
+        finally:
+            if owned_db:
+                db.close()
+
+    @task(
+        cli="watch",
+        name="gdrive-workspace.watch",
+        summary="Inspect or toggle local background automatic sync (on|off)",
+        security=SecurityTier.CONDITIONAL,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def watch(self, req: WatchCliInput, ctx: TaskContext) -> WatchOutput:
+        """Toggle watch_enabled in config.local.json via CORE_CONFIG_SET_REF or display status."""
+        if req.mode is not None:
+            m = req.mode.strip().lower()
+            if m not in ("on", "off"):
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid watch mode {req.mode!r}; use 'on' or 'off'.")
+            _unwrap_core_config_set(ctx, key="watch_enabled", value="true" if m == "on" else "false", local=True)
+            enabled = m == "on"
+        else:
+            enabled = ctx.load_config(GdriveWorkspaceConfig).watch_enabled
+        owned_db = self._db is None
+        db = self._get_db(ctx)
+        try:
+            wm = read_watermarks_snapshot(db)
+            return WatchOutput(
+                watch_enabled=enabled,
+                last_full_sync_ms=wm.last_full_sync_ms,
+                changes_page_token_set=bool(wm.changes_page_token),
+            )
+        finally:
+            if owned_db:
+                db.close()
+
+    @task(
+        cli="init",
+        name="gdrive-workspace.init",
+        summary="Bind a Google Drive root folder ID/URL (pass --rebind to switch folders safely)",
+        security=SecurityTier.CONDITIONAL,
+        dispatch_mode=DispatchMode.HYBRID,
+        lock="gdws:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def init(self, req: InitCliInput, ctx: TaskContext) -> InitOutput:
+        """Verify Drive root folder access, ensure main/, persist root_folder_id, and enforce rebind fence."""
+        folder_id = extract_folder_id(req.folder)
+        if not folder_id:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid Google Drive folder ID or URL: {req.folder!r}")
+        drive = self._make_drive()
+        meta = drive.get_file(ctx, folder_id)
+        if meta.trashed or meta.mime_type != DRIVE_FOLDER_MIME:
+            raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Drive target '{folder_id}' is trashed or not a folder.")
+        drive.set_drive_id(meta.drive_id)
+        main_id = drive.ensure_folder(ctx, folder_id, REMOTE_MAIN_DIR)
+
+        owned_db = self._db is None
+        db = self._get_db(ctx)
+        rebound = False
+        try:
+            wm = read_watermarks_snapshot(db)
+            if wm.root_folder_id and wm.root_folder_id != folder_id:
+                if not req.rebind:
+                    raise YscbError(
+                        ErrorCode.BUSINESS_FAILURE,
+                        f"Workspace is already bound to '{wm.root_folder_id}'. "
+                        f"Pass '--rebind' to safely reset baselines and switch to '{folder_id}'.",
+                    )
+                rebind_watermarks(db, new_root_folder_id=folder_id, new_drive_id=meta.drive_id)
+                rebound = True
+            elif not wm.root_folder_id:
+                if wm.baseline_count > 0:
+                    if not req.rebind:
+                        raise YscbError(
+                            ErrorCode.BUSINESS_FAILURE,
+                            "Existing baselines found with empty watermark; pass '--rebind' to reset safely.",
+                        )
+                    rebind_watermarks(db, new_root_folder_id=folder_id, new_drive_id=meta.drive_id)
+                    rebound = True
+                else:
+                    initialize_watermarks(db, root_folder_id=folder_id, drive_id=meta.drive_id)
+        finally:
+            if owned_db:
+                db.close()
+
+        _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
+        return InitOutput(root_folder_id=folder_id, drive_id=meta.drive_id, main_folder_id=main_id, rebound=rebound)
+
+    @task(
+        cli="clean",
+        name="gdrive-workspace.clean",
+        summary="Clean aged local/remote quarantine batches and expired resumable upload sessions",
+        security=SecurityTier.CONDITIONAL,
+        dispatch_mode=DispatchMode.HYBRID,
+        lock="gdws:sync",
+        concurrency=ConcurrencyMode.SERIALIZE,
+    )
+    def clean(self, req: CleanInput, ctx: TaskContext) -> CleanOutput:
+        """Remove quarantine entries older than req.days and upload_sessions older than 7 days."""
+        local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days)
+        remote_removed = 0
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        owned_db = self._db is None
+        db = self._get_db(ctx)
+        try:
+            cutoff_ms = int((time.time() - UPLOAD_SESSION_EXPIRY_DAYS * 86400.0) * 1000)
+            expired_sessions = clean_expired_upload_sessions(db, cutoff_ms=cutoff_ms)
+            wm = read_watermarks_snapshot(db)
+            if cfg.root_folder_id.strip():
+                drive = self._make_drive(wm.drive_id)
+                q_dirs = drive.list_children(ctx, cfg.root_folder_id.strip(), name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME)
+                if q_dirs:
+                    cutoff_stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time() - max(0, req.days) * 86400.0))
+                    for batch in drive.list_children(ctx, q_dirs[0].file_id):
+                        if req.days <= 0 or batch.name[:15] <= cutoff_stamp:
+                            if batch.can_trash:
+                                drive.trash_file(ctx, batch.file_id)
+                                remote_removed += 1
+        finally:
+            if owned_db:
+                db.close()
+        return CleanOutput(
+            local_removed_count=local_removed,
+            remote_removed_count=remote_removed,
+            expired_sessions_removed=expired_sessions,
+            reclaimed_bytes=reclaimed,
+        )
+
+    @on_event(SPACE_UPDATED_EVENT, mapper=_map_sync_space_updated, background_only=True)
+    def on_local_space_updated(self, ctx: TaskContext) -> None:
+        """Background sync triggered on local non-echo workspace edits when watch_enabled=True."""
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_paused:
+            return
+        if ctx.has_foreground_waiters():
+            return
+        try:
+            out = self._run_sync_internal(SyncInput(), ctx)
+            for w in out.large_git_file_warnings:
+                key = (w.rel_path, w.size_bytes)
+                if key not in self._seen_large_warnings:
+                    self._seen_large_warnings.add(key)
+                    ctx.logger.warning(f"[gdws] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
+        except YscbError as exc:
+            if exc.detail.code == ErrorCode.ACCESS_DENIED:
+                self._watch_auth_paused = True
+                ctx.logger.warning("gdrive-workspace background watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
+
+    @periodic(interval_sec=WATCH_INTERVAL_SEC, enabled_config_key="watch_enabled")
+    def poll_remote_periodic(self, ctx: TaskContext) -> None:
+        """Periodic Drive changes.list polling with dynamic ancestry_cache invalidation."""
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_paused:
+            return
+        if ctx.has_foreground_waiters():
+            return
+        owned_db = self._db is None
+        db = self._get_db(ctx)
+        try:
+            wm = read_watermarks_snapshot(db)
+            root_id = cfg.root_folder_id.strip()
+            if self._ancestry is None or self._ancestry._root_folder_id != root_id:
+                self._ancestry = AncestryNoiseFilter(root_id)
+            drive = self._make_drive(wm.drive_id)
+            poll = poll_drive_changes(ctx, drive, page_token=wm.changes_page_token, ancestry=self._ancestry)
+            if poll.needs_sync:
+                self._run_sync_internal(SyncInput(), ctx)
+            elif poll.new_page_token and poll.new_page_token != wm.changes_page_token:
+                update_sync_watermarks(db, changes_page_token=poll.new_page_token)
+        except YscbError as exc:
+            if exc.detail.code == ErrorCode.ACCESS_DENIED:
+                self._watch_auth_paused = True
+                ctx.logger.warning("gdrive-workspace periodic watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
+        finally:
+            if owned_db:
+                db.close()

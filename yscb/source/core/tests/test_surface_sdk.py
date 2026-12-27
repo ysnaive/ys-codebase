@@ -632,10 +632,13 @@ def _verify_facade_and_zero_leak() -> None:
             "Arg",
             "BlobVault",
             "CONFIG_CHANGED_EVENT",
+            "CORE_CONFIG_SET_REF",
             "CancellationToken",
             "CompiledDag",
             "ConcurrencyMode",
             "ConfigChangedEventPayload",
+            "ConfigSetInput",
+            "ConfigSetOutput",
             "ContribField",
             "DagCycleError",
             "DagNodeSpec",
@@ -699,6 +702,7 @@ def _verify_facade_and_zero_leak() -> None:
             "ExecutionPriority",
             "HashPolicy",
             "InMemoryModule",
+            "JsonObject",
             "JsonValue",
             "LocaleCatalog",
             "LogLevel",
@@ -736,9 +740,9 @@ def _verify_facade_and_zero_leak() -> None:
             "render_profiler_tree",
         }
     )
-    check(len(sdk.__all__) == 57 and len(set(sdk.__all__)) == 57)
+    check(len(sdk.__all__) == 60 and len(set(sdk.__all__)) == 60)
     check(frozenset(sdk.__all__) == expected_primary)
-    check(len(sdk_adv.__all__) == 44 and len(set(sdk_adv.__all__)) == 44)
+    check(len(sdk_adv.__all__) == 45 and len(set(sdk_adv.__all__)) == 45)
     check(frozenset(sdk_adv.__all__) == expected_advanced)
     check(expected_primary.isdisjoint(expected_advanced))
     check(secret_field is not None)
@@ -4041,5 +4045,79 @@ class TestSurfaceSdk(LogicalTestFixture):
                 and "project_layer" not in odata,
                 f"Cross-module config.inspect leaked layers: {odata}",
             )
+        finally:
+            kern.close()
+
+    def test_core_config_set_ref_and_controlled_tty_io(self) -> None:
+        from dataclasses import dataclass as _dc
+        import io as _io
+        from unittest.mock import patch as _patch
+        from core.surface.sdk import (
+            CORE_CONFIG_SET_REF as _SET_REF,
+            ConfigSetInput as _SetIn,
+            ConfigSetOutput as _SetOut,
+            DispatchMode as _DM,
+        )
+        from core.surface.sdk.advanced import JsonObject as _JsonObj
+
+        check(_JsonObj is not None)
+
+        @_dc(frozen=True, slots=True)
+        class _SelfCfg:
+            flag: bool = False
+            label: str = "init"
+
+        class _TtyAndCfgMod(Module):
+            id = "ttycfg"
+            config_type = _SelfCfg
+
+            @task(name="set_self")
+            def set_self(self, ctx: TaskContext) -> _SetOut:
+                res = ctx.call(
+                    _SET_REF,
+                    _SetIn(module="ttycfg", key="flag", value="true", local=True),
+                )
+                if not res.ok:
+                    if res.error is not None:
+                        res.error.raise_as_exception()
+                    raise YscbError(ErrorCode.BUSINESS_FAILURE, "Unexpected empty error")
+                if not isinstance(res.value, _SetOut):
+                    raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Expected ConfigSetOutput, got {type(res.value)}")
+                return res.value
+
+            @task(name="non_tty_denied")
+            def non_tty_denied(self, ctx: TaskContext) -> str:
+                ctx.tty_write("should-fail")
+                return "unreachable"
+
+            @task(cli="tty-ok", name="tty_ok", dispatch_mode=_DM.COLD_ONLY, interactive_tty=True)
+            def tty_ok(self, ctx: TaskContext) -> str:
+                ctx.tty_write("hello:")
+                line = ctx.tty_read_line("L>")
+                sec = ctx.tty_read_secret("S>")
+                return f"{line}|{sec}"
+
+        ws = self.temp_dir / "ws_tty_cfg"
+        yscb_root = ws / ".yscb"
+        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
+        (ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
+        (yscb_root / "config" / "core" / "config.project.json").write_text(json.dumps({"project_root": "."}), encoding="utf-8")
+
+        kern = WorkspaceKernelFactory.create(HostPath(ws), HostPath(yscb_root), force_cold=True, extra_modules=(_TtyAndCfgMod(),))
+        try:
+            # 1. CORE_CONFIG_SET_REF roundtrip + typed decode
+            out_cfg = kern.dispatcher.invoke(InvokeRequest(TaskId("ttycfg.set_self"), {}, HostPath(yscb_root), HostPath(ws)))
+            check(out_cfg.ok and isinstance(out_cfg.value, dict), f"CORE_CONFIG_SET_REF call failed: {out_cfg}")
+            check(out_cfg.value.get("data", {}).get("value") is True, f"Unexpected config set payload: {out_cfg.value}")
+            # 2. Non-interactive task calling tty_* must fail-closed with TTY_REQUIRED
+            out_deny = kern.dispatcher.invoke(InvokeRequest(TaskId("ttycfg.non_tty_denied"), {}, HostPath(yscb_root), HostPath(ws)))
+            check(not out_deny.ok and out_deny.error is not None and out_deny.error.code == ErrorCode.TTY_REQUIRED, f"Expected TTY_REQUIRED, got: {out_deny}")
+            # 3. interactive_tty=True task can read/write through ctx.tty_*
+            fake_in = _io.StringIO("line-val\nsecret-val\n")
+            fake_out = _io.StringIO()
+            with _patch("sys.stdin", fake_in), _patch("sys.stdout", fake_out):
+                out_tty = kern.dispatcher.invoke(InvokeRequest(TaskId("ttycfg.tty_ok"), {}, HostPath(yscb_root), HostPath(ws)))
+            check(out_tty.ok and out_tty.value == "line-val|secret-val", f"Unexpected tty_ok result: {out_tty}")
+            check(fake_out.getvalue() == "hello:L>S>", f"Unexpected tty stdout: {fake_out.getvalue()!r}")
         finally:
             kern.close()

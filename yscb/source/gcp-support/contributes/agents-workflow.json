@@ -1,0 +1,14 @@
+{
+  "inserts": [
+    {
+      "token": "HOW_TO_YSCB_MODULES",
+      "mode": "below",
+      "uri": "module://gcp-support/assets/usage_guide.md"
+    },
+    {
+      "token": "HOW_TO_CONFIG_MODULES",
+      "mode": "below",
+      "uri": "module://gcp-support/assets/config_guide.md"
+    }
+  ]
+}

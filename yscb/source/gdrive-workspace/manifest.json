@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "id": "gdrive-workspace",
+  "version": "0.1.0.0",
+  "description": "Low-friction Google Drive collaborative workspace with Model B+ large-file routing, monotonic fast-forward reconciliation, and symmetric quarantine",
+  "entry": "module_entry.py",
+  "dependencies": {
+    "core": ">=2.0.0.0",
+    "gcp-support": ">=0.1.0.0"
+  },
+  "optional": {
+    "agents-workflow": {
+      "version": ">=2.0.0.0",
+      "hint": "Publish gdrive-workspace skill and quick cards"
+    },
+    "knowledge-db": {
+      "version": ">=2.0.0.0",
+      "hint": "Contribute Local/Remote/SparseOverlay/Quarantine lexicon entries"
+    }
+  },
+  "pip_dependencies": {},
+  "eager_warmup": false,
+  "onboarding": [
+    "yscb gdrive-workspace status"
+  ]
+}

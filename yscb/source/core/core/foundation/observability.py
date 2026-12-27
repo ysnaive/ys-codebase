@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 import errno
+import getpass
 import io
 import json
 import math
@@ -519,6 +520,44 @@ def guard_standard_streams(*, allow_interactive_tty: bool = False) -> Iterator[i
     finally:
         if proxy is not None:
             _ThreadLocalStdoutProxy.leave_guard()
+
+
+def tty_write_stdout(text: str) -> None:
+    """向標準輸出寫入互動提示文字並立即 flush（呼叫端須先通過 interactive_tty=True 守門）。"""
+    clean = require_pure_str(text, "text")
+    sys.stdout.write(clean)
+    sys.stdout.flush()
+
+
+def tty_read_stdin_line(prompt: str = "") -> str:
+    """輸出可選 prompt 並自標準輸入讀取單行字串（去除尾端換行，EOF 回空字串）。"""
+    clean_prompt = require_pure_str(prompt, "prompt")
+    if clean_prompt:
+        sys.stdout.write(clean_prompt)
+        sys.stdout.flush()
+    raw = sys.stdin.readline()
+    if not raw:
+        return ""
+    return raw.rstrip("\r\n")
+
+
+def tty_read_stdin_secret(prompt: str = "") -> str:
+    """不回顯讀取單行機密字串（真實 TTY 走 getpass.getpass，非 TTY 測試管線安全回退 readline）。"""
+    clean_prompt = require_pure_str(prompt, "prompt")
+    is_tty = False
+    try:
+        is_tty = bool(sys.stdin.isatty())
+    except Exception:
+        is_tty = False
+    if is_tty:
+        return getpass.getpass(clean_prompt)
+    if clean_prompt:
+        sys.stdout.write(clean_prompt)
+        sys.stdout.flush()
+    raw = sys.stdin.readline()
+    if not raw:
+        return ""
+    return raw.rstrip("\r\n")
 
 
 # 結構化日誌載體與防 Symlink 逃逸、防句柄繼承之跨進程原子日誌輪替器 LogRotator

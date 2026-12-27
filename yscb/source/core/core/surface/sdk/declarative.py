@@ -8,7 +8,7 @@ from __future__ import annotations
 from abc import ABC, ABCMeta
 import collections.abc as cabc
 import dataclasses
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import inspect
 import threading
@@ -18,6 +18,7 @@ from typing import (
     Annotated,
     Callable,
     ClassVar,
+    Final,
     Generic,
     Literal,
     Mapping,
@@ -49,6 +50,7 @@ from core.execution.runtime import (
     TaskContext,
     TaskExposure,
     TaskMetadata,
+    TaskRef,
     YscbModule,
     resolve_active_module_services,
 )
@@ -1560,3 +1562,33 @@ class InMemoryModule:
         ymod = _SdkYscbModule(self._module_id, tuple(self._tasks))
         register_compiled_module_surface_meta(ymod, aliases=(), description="")
         return ymod
+
+
+def _empty_json_object() -> JsonObject:
+    return MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigSetInput:
+    """config set 唯讀請求 DTO（供 CLI 與模組透過 CORE_CONFIG_SET_REF 寫入自身組態）。"""
+
+    module: Annotated[str, Arg(name="module", summary="Target module ID")]
+    key: Annotated[str, Arg(name="key", summary="Dotted configuration key")]
+    value: Annotated[str, Arg(name="value", summary="JSON value or string literal")]
+    local: Annotated[bool, Option(summary="Write to machine-local config.local/ layer")] = False
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigSetOutput:
+    """config set 結構化回傳 DTO（對應 SystemResultView 序列化載體）。"""
+
+    summary: str
+    data: JsonObject = field(default_factory=_empty_json_object)
+    code: int = 0
+
+
+CORE_CONFIG_SET_REF: Final[TaskRef[ConfigSetInput, ConfigSetOutput]] = TaskRef(
+    "core.config.set",
+    ConfigSetInput,
+    ConfigSetOutput,
+)

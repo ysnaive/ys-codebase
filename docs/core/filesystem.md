@@ -14,7 +14,7 @@ related_docs:
   - "./foundation.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `core.filesystem`：底層檔案原語、能力 VFS、WAL 儲存與邏輯檔案空間
@@ -54,7 +54,7 @@ flowchart TD
 
 | 元件／原語群 | 核心契約與安全不變量 |
 | :--- | :--- |
-| **原子寫入與無連結圍欄**（`atomic.py`） | `atomic_write_bytes` / `atomic_write_json` 採同目錄 `.tmp_*` 暫存 + `fsync` + `os.replace`（避免跨裝置 `EXDEV`），並透傳 `before_replace(mtime_ns, size, ino)` 供回音抑制登記；`resolve_contained_subpath`、`is_contained_nonsymlink_path`、`read_nofollow_regular_bytes`、`hash_nofollow_regular_sha256` 與 `walk_nonsymlink_dir_tree` 全鏈路封鎖符號連結、Windows 重解析點（含 Junction）、NTFS `:` 資料流與保留裝置名，並透過 `IGNORED_FS_PREFIXES`（`(".tmp_", ".staging_", "__pycache__")`）濾除暫存中介項。 |
+| **原子寫入與無連結圍欄**（`atomic.py`） | `atomic_write_bytes` / `atomic_write_stream` / `atomic_write_json` 採同目錄 `.tmp_*` 暫存 + `fsync` + `os.replace`（避免跨裝置 `EXDEV`；串流中斷於 `finally` 確保零殘留），並透傳 `before_replace(mtime_ns, size, ino)` 供回音抑制登記與 `owner_only` / `config.local://` `0o600` 原子建檔權限；`resolve_contained_subpath`、`is_contained_nonsymlink_path`、`read_nofollow_regular_bytes`、`hash_nofollow_regular_sha256` 與 `walk_nonsymlink_dir_tree` 全鏈路封鎖符號連結、Windows 重解析點（含 Junction）、NTFS `:` 資料流與保留裝置名，並透過 `IGNORED_FS_PREFIXES`（`(".tmp_", ".staging_", "__pycache__")`）濾除暫存中介項。 |
 | **跨進程升降級檔案鎖**（`lock.py`） | `FileLock` 支援共享（`shared=True`）與排他（`shared=False`）鎖，並追蹤 `is_acquired` / `is_shared`。開啟前後雙驗無符號連結並以 `O_NOFOLLOW` + `fstat S_ISREG` 防止導向特殊檔案；`upgrade_to_exclusive` 依序取得 `.upg` 非阻塞預留閘與 `.xchg` 轉換閘，即時攔截雙共享持有者同時升級死鎖並保護既持鎖不被破壞。 |
 | **輪詢目錄監聽器**（`watcher.py`） | `PollingDirectoryWatcher` 以純標準庫遞迴快照比對、去抖動合併（具防飢餓最大延遲上限）、`EchoSuppressionHook` 自寫回音抑制與 `resync_paths` 即時同步運作。監聽器不內建業務目錄忽略假設，所有剪枝責任皆由呼叫端透過 `ignored_dir_names` 與 `dir_pruner` 顯式注入。 |
 

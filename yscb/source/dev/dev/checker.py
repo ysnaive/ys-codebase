@@ -1325,6 +1325,15 @@ def _store_stat_memo_entry(
     py_stat_memo[memo_key] = (entry_st.mtime_ns, entry_st.size_bytes, entry_st.ino, content_sig)
 
 
+def _thaw_json_value(value: object) -> object:
+    """Recursively convert read-only Mapping/tuple containers to JSON-serializable dict/list."""
+    if isinstance(value, Mapping):
+        return {str(k): _thaw_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_json_value(item) for item in value]
+    return value
+
+
 def _schema_content_sig(
     schema: Optional[Mapping[str, object]],
     target: str,
@@ -1335,7 +1344,7 @@ def _schema_content_sig(
     if schema is None:
         sig_cache[target] = ""
         return ""
-    raw = json.dumps(schema, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(_thaw_json_value(schema), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     sig = hashlib.blake2b(raw, digest_size=16).hexdigest()
     sig_cache[target] = sig
     return sig

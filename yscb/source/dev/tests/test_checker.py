@@ -1016,3 +1016,29 @@ class TestDevChecker(WorkspaceTestFixture):
             self.assertNotIn("core.surface.cli", l_msgs)
             self.assertNotIn("msvcrt", l_msgs)
             self.assertNotIn("pathlib", l_msgs)
+
+    def test_schema_content_sig_handles_frozen_mappingproxy(self) -> None:
+        from types import MappingProxyType
+        from dev.checker import _schema_content_sig
+
+        plain = {
+            "properties": {
+                "oauth_scopes": {"type": "array", "items": {"type": "string"}, "enum": ["a", "b"]},
+            }
+        }
+        frozen = MappingProxyType(
+            {
+                "properties": MappingProxyType(
+                    {
+                        "oauth_scopes": MappingProxyType(
+                            {"type": "array", "items": MappingProxyType({"type": "string"}), "enum": ("a", "b")}
+                        )
+                    }
+                )
+            }
+        )
+        sig_plain = _schema_content_sig(plain, "t_plain", {})
+        sig_frozen = _schema_content_sig(frozen, "t_frozen", {})
+        self.assertTrue(len(sig_plain) == 32)
+        self.assertEqual(sig_plain, sig_frozen)
+        self.assertEqual(_schema_content_sig(None, "t_none", {}), "")

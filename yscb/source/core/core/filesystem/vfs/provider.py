@@ -14,11 +14,13 @@ import re
 import stat
 import threading
 import time
+from collections.abc import Iterable
 from typing import BinaryIO, Final, Iterator, Optional, Protocol
 
 from core.filesystem.fs import (
     BeforeReplaceHook,
     atomic_write_bytes,
+    atomic_write_stream,
     ensure_private_dir,
     has_symlink_raw_path,
     is_atomic_staging_filename,
@@ -218,6 +220,16 @@ class VfsProvider(Protocol):
         """輸入非根 SemanticUri、bytes 與 before_replace -> 驗 WRITABLE、補父目錄並原子寫入 -> 回傳 None，唯讀拋 READONLY_VIOLATION，目錄拋 IsADirectoryError。"""
         ...
 
+    def write_stream_atomic(
+        self,
+        uri: SemanticUri,
+        chunks: Iterable[bytes],
+        *,
+        before_replace: Optional[BeforeReplaceHook] = None,
+    ) -> int:
+        """輸入非根 SemanticUri、bytes 區塊迭代器與 before_replace -> 驗 WRITABLE、串流寫入暫存檔並原子替換 -> 回傳總寫入位元組數。"""
+        ...
+
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
         """輸入非根 SemanticUri 與 bool recursive -> 驗 WRITABLE 並刪檔或目錄樹（拒 symlink）-> 回傳 bool，唯讀拋 READONLY_VIOLATION，非空拋 ENOTEMPTY。"""
         ...
@@ -355,10 +367,12 @@ def _physical_write_bytes_atomic(
     before_replace: Optional[BeforeReplaceHook] = None,
     expose_path: bool = True,
     executable: Optional[bool] = None,
+    owner_only: bool = False,
 ) -> None:
-    """輸入 scheme、root_dir、uri、data: bytes、before_replace、expose_path 與 executable -> 解析非根目標（config.local 強制 0o700 父鏈與 0o600 檔案權限／Win32 DACL）並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
+    """輸入 scheme、root_dir、uri、data: bytes、before_replace、expose_path、executable 與 owner_only -> 解析非根目標（config.local 或 owner_only 強制 0o600 檔案權限）並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
     if not isinstance(data, bytes):
         raise ValueError(f"write_bytes_atomic requires plain bytes, got {type(data).__name__}")
+    require_pure_bool(owner_only, "owner_only")
     target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
     raw_t = str(target)
     err_target = raw_t if expose_path else str(uri)
@@ -372,7 +386,42 @@ def _physical_write_bytes_atomic(
             target,
             data,
             before_replace=before_replace,
-            file_mode=0o600 if is_private_scheme else None,
+            file_mode=0o600 if (is_private_scheme or owner_only) else None,
+            executable=executable,
+        )
+    except YscbError as exc:
+        if exc.detail.code == ErrorCode.SECURITY_GATED:
+            raise YscbError(ErrorCode.ACCESS_DENIED, exc.detail.message, remediation=exc.detail.remediation) from exc
+        raise
+
+
+def _physical_write_stream_atomic(
+    scheme: str,
+    root_dir: HostPath,
+    uri: SemanticUri,
+    chunks: Iterable[bytes],
+    *,
+    before_replace: Optional[BeforeReplaceHook] = None,
+    expose_path: bool = True,
+    executable: Optional[bool] = None,
+    owner_only: bool = False,
+) -> int:
+    """輸入 scheme、root_dir、uri、chunks 與可選旗標 -> 解析非根目標並串流原子寫入（config.local 或 owner_only 套 0o600） -> 回傳總寫入位元組數。"""
+    require_pure_bool(owner_only, "owner_only")
+    target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
+    raw_t = str(target)
+    err_target = raw_t if expose_path else str(uri)
+    if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_target)
+    is_private_scheme = scheme == "config.local"
+    try:
+        if is_private_scheme:
+            _ensure_private_mount_ancestors(root_dir, HostPath(target.path.parent))
+        return atomic_write_stream(
+            target,
+            chunks,
+            before_replace=before_replace,
+            file_mode=0o600 if (is_private_scheme or owner_only) else None,
             executable=executable,
         )
     except YscbError as exc:
@@ -778,8 +827,9 @@ def vfs_kernel_write_bytes_atomic(
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
     executable: Optional[bool] = None,
+    owner_only: bool = False,
 ) -> None:
-    """輸入 prov: VfsProvider, uri, data: bytes, before_replace, executable -> 實體後端直呼 _physical_write_bytes_atomic 旁路唯讀 -> 回傳 None，虛擬唯讀拋 READONLY_VIOLATION。"""
+    """輸入 prov: VfsProvider, uri, data: bytes, before_replace, executable, owner_only -> 實體後端直呼 _physical_write_bytes_atomic 旁路唯讀 -> 回傳 None。"""
     if isinstance(prov, PhysicalDirectoryProvider):
         scheme, root_dir = _physical_provider_coords(prov)
         _physical_write_bytes_atomic(
@@ -789,6 +839,7 @@ def vfs_kernel_write_bytes_atomic(
             data,
             before_replace=before_replace,
             executable=executable,
+            owner_only=owner_only,
         )
         return
     prov.write_bytes_atomic(uri, data, before_replace=before_replace)
@@ -801,8 +852,9 @@ def vfs_scoped_write_physical_bytes_atomic(
     *,
     before_replace: Optional[BeforeReplaceHook] = None,
     executable: Optional[bool] = None,
+    owner_only: bool = False,
 ) -> None:
-    """輸入 PhysicalDirectoryProvider、uri、data 與可選 executable -> 驗 WRITABLE 後委派 _physical_write_bytes_atomic 並依能力遮罩路徑 -> 回傳 None。"""
+    """輸入 PhysicalDirectoryProvider、uri、data 與可選 executable / owner_only -> 驗 WRITABLE 後委派 _physical_write_bytes_atomic 並依能力遮罩路徑 -> 回傳 None。"""
     prov._require_writable()
     scheme, root_dir = _physical_provider_coords(prov)
     _physical_write_bytes_atomic(
@@ -813,6 +865,55 @@ def vfs_scoped_write_physical_bytes_atomic(
         before_replace=before_replace,
         expose_path=(VfsCapabilities.PHYSICAL_PATH in prov.base_capabilities),
         executable=executable,
+        owner_only=owner_only,
+    )
+
+
+def vfs_kernel_write_stream_atomic(
+    prov: VfsProvider,
+    uri: SemanticUri,
+    chunks: Iterable[bytes],
+    *,
+    before_replace: Optional[BeforeReplaceHook] = None,
+    executable: Optional[bool] = None,
+    owner_only: bool = False,
+) -> int:
+    """輸入 prov、uri、chunks 與可選旗標 -> 實體後端直呼 _physical_write_stream_atomic 旁路唯讀 -> 回傳總寫入位元組數。"""
+    if isinstance(prov, PhysicalDirectoryProvider):
+        scheme, root_dir = _physical_provider_coords(prov)
+        return _physical_write_stream_atomic(
+            scheme,
+            root_dir,
+            uri,
+            chunks,
+            before_replace=before_replace,
+            executable=executable,
+            owner_only=owner_only,
+        )
+    return prov.write_stream_atomic(uri, chunks, before_replace=before_replace)
+
+
+def vfs_scoped_write_physical_stream_atomic(
+    prov: PhysicalDirectoryProvider,
+    uri: SemanticUri,
+    chunks: Iterable[bytes],
+    *,
+    before_replace: Optional[BeforeReplaceHook] = None,
+    executable: Optional[bool] = None,
+    owner_only: bool = False,
+) -> int:
+    """輸入 PhysicalDirectoryProvider、uri、chunks 與可選 executable / owner_only -> 驗 WRITABLE 後委派 _physical_write_stream_atomic -> 回傳總寫入位元組數。"""
+    prov._require_writable()
+    scheme, root_dir = _physical_provider_coords(prov)
+    return _physical_write_stream_atomic(
+        scheme,
+        root_dir,
+        uri,
+        chunks,
+        before_replace=before_replace,
+        expose_path=(VfsCapabilities.PHYSICAL_PATH in prov.base_capabilities),
+        executable=executable,
+        owner_only=owner_only,
     )
 
 
@@ -1046,6 +1147,24 @@ class PhysicalDirectoryProvider:
             self._root_dir,
             uri,
             data,
+            before_replace=before_replace,
+            expose_path=(VfsCapabilities.PHYSICAL_PATH in self._base_capabilities),
+        )
+
+    def write_stream_atomic(
+        self,
+        uri: SemanticUri,
+        chunks: Iterable[bytes],
+        *,
+        before_replace: Optional[BeforeReplaceHook] = None,
+    ) -> int:
+        """輸入非根 uri、chunks 與 before_replace -> 驗 _require_writable 後委派 _physical_write_stream_atomic -> 回傳總寫入位元組數。"""
+        self._require_writable()
+        return _physical_write_stream_atomic(
+            self._scheme,
+            self._root_dir,
+            uri,
+            chunks,
             before_replace=before_replace,
             expose_path=(VfsCapabilities.PHYSICAL_PATH in self._base_capabilities),
         )
@@ -1325,6 +1444,26 @@ class MemoryVfsProvider:
             if before_replace is not None:
                 before_replace(now_ns, len(payload), new_ino)
             self._files[rel] = _VfsMemFileNode(data=payload, mtime_ns=now_ns, ino=new_ino)
+
+    def write_stream_atomic(
+        self,
+        uri: SemanticUri,
+        chunks: Iterable[bytes],
+        *,
+        before_replace: Optional[BeforeReplaceHook] = None,
+    ) -> int:
+        """輸入非根 uri、bytes 區塊迭代器與 before_replace -> 收集驗證後委派 write_bytes_atomic 原子寫入記憶體節點 -> 回傳總寫入位元組數。"""
+        if VfsCapabilities.WRITABLE not in self._base_capabilities:
+            raise YscbError(ErrorCode.READONLY_VIOLATION, f"Memory scheme '{self._scheme}://' is read-only.")
+        buf = bytearray()
+        for chunk in chunks:
+            if not isinstance(chunk, bytes):
+                raise ValueError(f"write_stream_atomic requires bytes chunks, got {type(chunk).__name__}")
+            if chunk:
+                buf.extend(chunk)
+        payload = bytes(buf)
+        self.write_bytes_atomic(uri, payload, before_replace=before_replace)
+        return len(payload)
 
     def delete(self, uri: SemanticUri, *, recursive: bool = False) -> bool:
         """輸入非根 uri 與 recursive: bool -> 驗 WRITABLE 後於 _lock 內刪檔或刪空／遞迴子樹 -> 回傳 bool，唯讀拋 READONLY_VIOLATION，非空拋 ENOTEMPTY。"""
