@@ -380,10 +380,7 @@ export function defaultPythonProbe(executable: string, launcherFlags: string[]):
   }
 }
 
-export interface TaskCliActionSpec {
-  cli_command_path?: readonly string[];
-  cli_positional_fields?: readonly string[];
-}
+export type TaskCliActionSpec = TaskCliSpec;
 
 export function buildCliArgvFromTask(
   taskId: string,

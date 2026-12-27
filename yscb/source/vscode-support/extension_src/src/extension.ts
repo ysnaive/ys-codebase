@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import * as vscode from "vscode";
 import {
   ContributedViewRuntimeSpec,
+  DaemonLogShortcuts,
   DaemonStatusSnapshot,
   JsonObject,
   LocalViewCommand,
@@ -40,6 +41,7 @@ import {
   findLatestLogUri,
   mergePerfTimings,
   PerfLogCache,
+  PerfTimingRow,
   readOfflineJsonFile,
   readOfflineSnapshotUri,
   statOfflineSnapshotKey,
@@ -251,14 +253,44 @@ export function activate(context: vscode.ExtensionContext): void {
   let lastPostedProfilingJson = "";
   const postDaemonPayload = (force = false): void => {
     if (!latestDaemonPayload) return;
-    const nextJson = JSON.stringify(latestDaemonPayload);
-    if (daemonWebviewView && daemonWebviewReady && (force || nextJson !== lastPostedDaemonJson)) {
-      lastPostedDaemonJson = nextJson;
-      void daemonWebviewView.webview.postMessage({ type: "daemonState", payload: latestDaemonPayload });
+    if (daemonWebviewView && daemonWebviewReady) {
+      const p = latestDaemonPayload;
+      const runtimeKey = JSON.stringify([
+        p.online,
+        p.pidPort,
+        p.uptimeValue,
+        p.badgeText,
+        p.badgeTone,
+        p.memorySub,
+        p.memoryValue,
+        p.healthSub,
+        p.healthTone,
+        p.healthValue,
+        p.tasksValue,
+        p.inFlightTask,
+        p.inFlightCount,
+        p.inFlightTooltip,
+      ]);
+      if (force || runtimeKey !== lastPostedDaemonJson) {
+        lastPostedDaemonJson = runtimeKey;
+        void daemonWebviewView.webview.postMessage({ type: "daemonState", payload: latestDaemonPayload });
+      }
     }
-    if (daemonProfilingView && daemonProfilingReady && (force || nextJson !== lastPostedProfilingJson)) {
-      lastPostedProfilingJson = nextJson;
-      void daemonProfilingView.webview.postMessage({ type: "daemonState", payload: latestDaemonPayload });
+    if (daemonProfilingView && daemonProfilingReady) {
+      const p = latestDaemonPayload;
+      const profilingKey = JSON.stringify([
+        p.online,
+        p.alerts,
+        p.workers,
+        p.schedules,
+        p.perfRows,
+        p.logs,
+        p.uriSpaces,
+      ]);
+      if (force || profilingKey !== lastPostedProfilingJson) {
+        lastPostedProfilingJson = profilingKey;
+        void daemonProfilingView.webview.postMessage({ type: "daemonState", payload: latestDaemonPayload });
+      }
     }
   };
   let dispatchCommandRef: (cmd: ViewNodeCommand) => Promise<void> = async () => {};
@@ -314,6 +346,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (msg?.type === "ready") {
           daemonProfilingReady = true;
           postDaemonPayload(true);
+          coordinator.triggerNow("builtin:daemon");
         } else if (msg?.type === "openUri" && typeof msg.uri === "string") {
           await dispatchCommandRef({ kind: "open_file", target_uri: msg.uri });
         }
@@ -402,6 +435,15 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.ViewColumn.Active,
       { enableScripts: true, retainContextWhenHidden: false },
     );
+    let panelDisposed = false;
+    panel.onDidDispose(() => {
+      panelDisposed = true;
+    });
+    const postToConfigPanel = (payload: unknown): void => {
+      if (!panelDisposed) {
+        void panel.webview.postMessage(payload);
+      }
+    };
     const nonce = generateCspNonce();
     let initial: Awaited<ReturnType<typeof loadModuleConfigForGui>>;
     try {
@@ -413,8 +455,13 @@ export function activate(context: vscode.ExtensionContext): void {
         headless,
       });
     } catch (err: unknown) {
-      panel.dispose();
+      if (!panelDisposed) {
+        panel.dispose();
+      }
       void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (panelDisposed) {
       return;
     }
     let panelLoadedColdLocal = initial.mode === "cold_local";
@@ -450,11 +497,12 @@ export function activate(context: vscode.ExtensionContext): void {
     };
     panel.webview.html = buildConfigWebviewHtml(nonce, modId, initial);
     panel.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
+      if (panelDisposed) return;
       try {
         if (msg.type === "loadLocal") {
           panelLoadedColdLocal = true;
           const loaded = await refreshPanelState(true);
-          await panel.webview.postMessage({ type: "state", payload: loaded });
+          postToConfigPanel({ type: "state", payload: loaded });
         } else if (msg.type === "save" && typeof msg.key === "string") {
           const effectiveSecret = schemaFieldContainsSecret(latestSchema, msg.key) || Boolean(msg.isSecret);
           const effectiveLocal = effectiveSecret || Boolean(msg.local);
@@ -466,27 +514,27 @@ export function activate(context: vscode.ExtensionContext): void {
             isSecret: effectiveSecret,
             rpc,
             headless,
-            onStatus: (text) => void panel.webview.postMessage({ type: "status", text }),
+            onStatus: (text) => postToConfigPanel({ type: "status", text }),
           });
           const refreshed = await refreshPanelState(effectiveLocal);
           syncHiddenIfNeeded(msg.key, refreshed);
-          await panel.webview.postMessage({ type: "state", payload: refreshed });
+          postToConfigPanel({ type: "state", payload: refreshed });
         } else if (msg.type === "clearSecret" && typeof msg.key === "string") {
           const ok = await vscode.window.showWarningMessage(`Clear local secret '${modId}.${msg.key}'?`, { modal: true }, "Clear");
-          if (ok !== "Clear") return;
+          if (ok !== "Clear" || panelDisposed) return;
           await clearLocalSecretField({ modId, key: msg.key, rpc, headless });
           const refreshed = await refreshPanelState(true);
-          await panel.webview.postMessage({ type: "state", payload: refreshed });
+          postToConfigPanel({ type: "state", payload: refreshed });
         } else if (msg.type === "unsetLocal" && typeof msg.key === "string") {
           await clearLocalSecretField({ modId, key: msg.key, rpc, headless });
           const refreshed = await refreshPanelState(true);
           syncHiddenIfNeeded(msg.key, refreshed);
-          await panel.webview.postMessage({ type: "state", payload: refreshed });
-          await panel.webview.postMessage({ type: "status", text: `Reset '${msg.key}' local override.` });
+          postToConfigPanel({ type: "state", payload: refreshed });
+          postToConfigPanel({ type: "status", text: `Reset '${msg.key}' local override.` });
         }
       } catch (err: unknown) {
         const emsg = err instanceof Error ? err.message : String(err);
-        await panel.webview.postMessage({ type: "status", text: `Error: ${emsg}` });
+        postToConfigPanel({ type: "status", text: `Error: ${emsg}` });
       }
     });
   };
@@ -542,32 +590,17 @@ export function activate(context: vscode.ExtensionContext): void {
   const dispatchCommand = async (cmd: ViewNodeCommand): Promise<void> => {
     try {
       if (cmd.kind === "open_file" && cmd.target_uri) {
-        const r = resolveSandboxedUri(cmd.target_uri, sandboxCtx, false);
-        if (!r.exists) {
-          void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
-          return;
-        }
-        if (cmd.preview === true && r.realPath.toLowerCase().endsWith(".md")) {
-          await vscode.commands.executeCommand("markdown.showPreview", vscode.Uri.file(r.realPath));
-          return;
-        }
-        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(r.realPath));
-        const ed = await vscode.window.showTextDocument(doc);
-        if (typeof cmd.line === "number" && cmd.line >= 1) {
-          const pos = new vscode.Position(cmd.line - 1, 0);
-          ed.selection = new vscode.Selection(pos, pos);
-          ed.revealRange(new vscode.Range(pos, pos));
-        }
+        await executeLocalResourceCommand(cmd.preview === true ? "open_preview" : "open_file", cmd.target_uri, cmd.line);
       } else if (cmd.kind === "open_git_diff" && cmd.target_uri) {
-        const r = resolveSandboxedUri(cmd.target_uri, sandboxCtx, false);
-        if (!r.exists) {
-          void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
-          return;
-        }
+        const r = resolveSandboxedUri(cmd.target_uri, sandboxCtx, true);
         const fileUri = vscode.Uri.file(r.realPath);
         try {
           await vscode.commands.executeCommand("git.openChange", fileUri);
         } catch {
+          if (!r.exists) {
+            void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
+            return;
+          }
           const doc = await vscode.workspace.openTextDocument(fileUri);
           await vscode.window.showTextDocument(doc);
         }
@@ -690,6 +723,24 @@ export function activate(context: vscode.ExtensionContext): void {
 
   let builtinTreeInitialized = false;
   let triggerContributedOnly = (): void => {};
+  let cachedPerfRows: PerfTimingRow[] = [];
+  let cachedLogShortcuts: DaemonLogShortcuts = { latestDaemonLogUri: null, latestPerfLogUri: null };
+  const callSelfTrackedTask = async (
+    taskId: string,
+    args: JsonObject,
+    opts: { priority: "background" | "foreground"; allowConditional: boolean },
+  ): Promise<JsonObject> => {
+    refreshTracker.recordSelfDispatch();
+    try {
+      return await rpc.callTask(taskId, args, opts);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("RPC_TIMEOUT") && !msg.includes("TASK_FAILED")) {
+        refreshTracker.cancelSelfDispatch();
+      }
+      throw err;
+    }
+  };
   const refreshBuiltins = async (): Promise<void> => {
     if (rpc.getState() === "ONLINE") {
       try {
@@ -705,24 +756,27 @@ export function activate(context: vscode.ExtensionContext): void {
       triggerContributedOnly();
     }
     updateDaemonStatusBar();
+    const profilingVisible = Boolean(daemonProfilingView && daemonProfilingView.visible);
     if (
       !builtinTreeInitialized ||
       (daemonWebviewView && daemonWebviewView.visible) ||
-      (daemonProfilingView && daemonProfilingView.visible)
+      profilingVisible
     ) {
       builtinTreeInitialized = true;
-      const perfScan = perfLogCache.scan();
-      const logShortcuts = {
-        latestDaemonLogUri: findLatestLogUri(realYscbRoot, "daemon"),
-        latestPerfLogUri: perfScan.latestPerfLogUri,
-      };
-      const perfRows = mergePerfTimings(latestSnap?.profiler_summary, perfScan.entries);
+      if (profilingVisible) {
+        const perfScan = perfLogCache.scan();
+        cachedLogShortcuts = {
+          latestDaemonLogUri: findLatestLogUri(realYscbRoot, "daemon"),
+          latestPerfLogUri: perfScan.latestPerfLogUri,
+        };
+        cachedPerfRows = mergePerfTimings(latestSnap?.profiler_summary, perfScan.entries);
+      }
       latestDaemonPayload = buildDaemonDashboardPayload(
         rpc.getState(),
         latestSnap,
         daemonBusyAction,
-        perfRows,
-        logShortcuts,
+        cachedPerfRows,
+        cachedLogShortcuts,
         sandboxCtx.uriMounts,
       );
       postDaemonPayload();
@@ -907,8 +961,7 @@ export function activate(context: vscode.ExtensionContext): void {
       let fromOnline = false;
       if (rpc.getState() === "ONLINE") {
         try {
-          refreshTracker.recordSelfDispatch();
-          const reply = await rpc.callTask(vspec.provider_task, {}, { priority: "background", allowConditional: false });
+          const reply = await callSelfTrackedTask(vspec.provider_task, {}, { priority: "background", allowConditional: false });
           const raw = extractRpcRawValue(reply);
           if (raw && typeof raw === "object" && !Array.isArray(raw)) {
             resp = raw as unknown as ViewTreeResponse;
@@ -993,8 +1046,7 @@ export function activate(context: vscode.ExtensionContext): void {
             rpc.getState() === "ONLINE"
           ) {
             try {
-              refreshTracker.recordSelfDispatch();
-              const reply = await rpc.callTask(act.task_id, merged, {
+              const reply = await callSelfTrackedTask(act.task_id, merged, {
                 priority: "foreground",
                 allowConditional: false,
               });
@@ -1036,8 +1088,7 @@ export function activate(context: vscode.ExtensionContext): void {
       let badge: StatusBarBadgeResponse | null = null;
       if (rpc.getState() === "ONLINE") {
         try {
-          refreshTracker.recordSelfDispatch();
-          const reply = await rpc.callTask(sbSpec.provider_task, {}, { priority: "background", allowConditional: false });
+          const reply = await callSelfTrackedTask(sbSpec.provider_task, {}, { priority: "background", allowConditional: false });
           const raw = extractRpcRawValue(reply);
           if (raw && typeof raw === "object" && !Array.isArray(raw)) {
             badge = raw as unknown as StatusBarBadgeResponse;
@@ -1079,8 +1130,7 @@ export function activate(context: vscode.ExtensionContext): void {
     coordinator.register(`diag:${dSpec.id}`, async () => {
       if (rpc.getState() !== "ONLINE") return;
       try {
-        refreshTracker.recordSelfDispatch();
-        const reply = await rpc.callTask(dSpec.provider_task, {}, { priority: "background", allowConditional: false });
+        const reply = await callSelfTrackedTask(dSpec.provider_task, {}, { priority: "background", allowConditional: false });
         const raw = extractRpcRawValue(reply);
         const resp = (extractJsonObjectField(raw, "data") ?? raw) as unknown as WorkspaceDiagnosticsResponse | null;
         if (!isProtectedBuiltinModule(dSpec.owner) && hiddenModules.has(dSpec.owner)) {
@@ -1433,6 +1483,15 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push({ dispose: () => consoleTerminal?.dispose() });
 
   // Built-in commands
+  const extractControlError = (resp: JsonObject, fallback: string): string =>
+    typeof resp.message === "string"
+      ? resp.message
+      : typeof resp.error === "string"
+        ? resp.error
+        : typeof (resp.error as JsonObject | undefined)?.message === "string"
+          ? String((resp.error as JsonObject).message)
+          : fallback;
+
   context.subscriptions.push(
     vscode.commands.registerCommand("yscb.startDaemon", async () => {
       if (daemonBusyAction) return;
@@ -1455,15 +1514,7 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         const resp = await rpc.sendControl("control_reload", { modules: [] });
         if (resp.ok === false) {
-          const msg =
-            typeof resp.message === "string"
-              ? resp.message
-              : typeof resp.error === "string"
-                ? resp.error
-                : typeof (resp.error as JsonObject | undefined)?.message === "string"
-                  ? String((resp.error as JsonObject).message)
-                  : "Daemon reload rejected.";
-          throw new Error(msg);
+          throw new Error(extractControlError(resp, "Daemon reload rejected."));
         }
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
@@ -1480,15 +1531,7 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         const resp = await rpc.sendControl("control_stop", { force: false });
         if (resp.ok === false) {
-          const msg =
-            typeof resp.message === "string"
-              ? resp.message
-              : typeof resp.error === "string"
-                ? resp.error
-                : typeof (resp.error as JsonObject | undefined)?.message === "string"
-                  ? String((resp.error as JsonObject).message)
-                  : "Daemon stop rejected.";
-          throw new Error(msg);
+          throw new Error(extractControlError(resp, "Daemon stop rejected."));
         }
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
@@ -1631,26 +1674,54 @@ export function activate(context: vscode.ExtensionContext): void {
   for (const sbSpec of wsManifest.contributes?.status_bar ?? []) registerWatchGlobs(`sb:${sbSpec.id}`, sbSpec.watch_globs);
   for (const dSpec of wsManifest.contributes?.diagnostics ?? []) registerWatchGlobs(`diag:${dSpec.id}`, dSpec.watch_globs);
 
-  const offlineSnapshotWatchers: Array<{ owner: string; providerId: string; uri: string; lastStat: string | null }> = [];
+  const offlineSnapshotWatchers: Array<{
+    owner: string;
+    providerId: string;
+    uri: string;
+    realPath: string | null;
+    lastStat: string | null;
+  }> = [];
+  const statCachedSnapshot = (entry: { uri: string; realPath: string | null }): string | null => {
+    if (entry.realPath) {
+      try {
+        const st = fs.lstatSync(entry.realPath);
+        if (st.isSymbolicLink()) {
+          return statOfflineSnapshotKey(entry.uri, sandboxCtx);
+        }
+        return st.isFile() ? `${st.mtimeMs}:${st.size}` : null;
+      } catch {
+        return null;
+      }
+    }
+    return statOfflineSnapshotKey(entry.uri, sandboxCtx);
+  };
   const registerOfflineSnapshotWatch = (owner: string, providerId: string, uri: string | null | undefined): void => {
     if (!uri) return;
-    const entry = { owner, providerId, uri, lastStat: statOfflineSnapshotKey(uri, sandboxCtx) };
-    offlineSnapshotWatchers.push(entry);
+    let realPath: string | null = null;
     try {
-      const resolved = resolveSandboxedUri(uri, sandboxCtx, true);
+      realPath = resolveSandboxedUri(uri, sandboxCtx, true).realPath;
+    } catch {
+      realPath = null;
+    }
+    const entry = { owner, providerId, uri, realPath, lastStat: statOfflineSnapshotKey(uri, sandboxCtx) };
+    offlineSnapshotWatchers.push(entry);
+    if (!realPath) return;
+    try {
       const w = vscode.workspace.createFileSystemWatcher(
-        new vscode.RelativePattern(path.dirname(resolved.realPath), path.basename(resolved.realPath)),
+        new vscode.RelativePattern(path.dirname(realPath), path.basename(realPath)),
       );
       const notify = () => {
-        entry.lastStat = statOfflineSnapshotKey(uri, sandboxCtx);
-        coordinator.scheduleDebounced(providerId);
+        entry.lastStat = statCachedSnapshot(entry);
+        if (rpc.getState() !== "ONLINE") {
+          coordinator.scheduleDebounced(providerId);
+        }
       };
       w.onDidCreate(notify);
       w.onDidChange(notify);
       w.onDidDelete(notify);
       context.subscriptions.push(w);
     } catch {
-      // Invalid URI safely ignored; offline polling will still skip it
+      // Invalid watcher safely ignored; offline polling will still stat it
     }
   };
   for (const vspec of wsManifest.contributes?.views ?? []) {
@@ -1675,8 +1746,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (hiddenSaveInFlight > 0 || rpc.getState() !== "ONLINE") return;
     const seqBefore = hiddenSaveSeq;
     try {
-      refreshTracker.recordSelfDispatch();
-      const reply = await rpc.callTask(
+      const reply = await callSelfTrackedTask(
         "core.config.get",
         { module: "vscode-support", key: "hidden_modules" },
         { priority: "background", allowConditional: false },
@@ -1755,7 +1825,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!isProtectedBuiltinModule(snap.owner) && hiddenModules.has(snap.owner)) {
           continue;
         }
-        const nextStat = statOfflineSnapshotKey(snap.uri, sandboxCtx);
+        const nextStat = statCachedSnapshot(snap);
         if (nextStat !== snap.lastStat) {
           snap.lastStat = nextStat;
           coordinator.triggerNow(snap.providerId);

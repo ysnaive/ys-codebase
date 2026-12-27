@@ -1325,3 +1325,75 @@ test("DaemonRefreshTracker prevents self-feedback loops, webview context & git c
   assert.ok(cHtml.includes('"dot"'));
   assert.ok(!cHtml.includes("data-tip="));
 });
+
+test("Wave 1 regressions: Core snapshot fields (source_task/resource_key/venv_group), port validation, and tracker selfBudget rollback", () => {
+  // 1. buildDaemonDashboardPayload maps Core source_task, resource_key, and venv_group cleanly
+  const coreFieldPayload = dashWeb.buildDaemonDashboardPayload(
+    "ONLINE",
+    {
+      state: "ready",
+      pid: 99,
+      boot_id: "boot-core-fields",
+      port: 49123,
+      uptime_sec: 10,
+      idle_ttl_remaining_sec: 590,
+      active_foreground_calls: 0,
+      tasks_handled: 7,
+      active_tier1_workers: [{ venv_group: "ast_tier1", pid: 777, rss_mb: 50, peak_rss_mb: 60, recycle_count: 1 }],
+      degraded_modules: [],
+      background_error_count: 1,
+      profiler_summary: {},
+      recent_background_errors: [{ code: "SYNC_ERR", source_task: "gdrive-workspace.poll", message: "boom" }],
+      in_flight_tasks: [],
+      active_locks: [{ resource_key: "gdws:sync", mode: "serialize" }],
+      quiesce_state: {},
+      daemon_rss_mb: 100,
+      total_in_flight_tasks: 0,
+      active_background_turns: 0,
+      queued_background_events: 0,
+      periodic_schedules: [],
+    },
+    null,
+    [],
+    { latestDaemonLogUri: null, latestPerfLogUri: null },
+    { project: "." },
+  );
+  assert.equal(coreFieldPayload.workers[0].group, "ast_tier1");
+  assert.ok(coreFieldPayload.alerts.some((a) => a.text.includes("gdrive-workspace.poll")));
+  assert.ok(coreFieldPayload.alerts.some((a) => a.text.includes("Lock gdws:sync [serialize]")));
+
+  // 2. readDaemonEndpointFile rejects invalid port numbers
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "yscb-port-check-"));
+  try {
+    const epPath = path.join(tmpDir, "daemon.json");
+    const realRoot = fs.realpathSync.native(tmpDir);
+    for (const badPort of [0, -1, 65536, 1234.5]) {
+      fs.writeFileSync(
+        epPath,
+        JSON.stringify({ pid: 1, host: "127.0.0.1", port: badPort, boot_id: "b1", auth_token: "t", workspace_root: realRoot }),
+        "utf8",
+      );
+      assert.equal(rpcMod.readDaemonEndpointFile(epPath, realRoot), null);
+    }
+    fs.writeFileSync(
+      epPath,
+      JSON.stringify({ pid: 1, host: "127.0.0.1", port: 49371, boot_id: "b1", auth_token: "t", workspace_root: realRoot }),
+      "utf8",
+    );
+    assert.notEqual(rpcMod.readDaemonEndpointFile(epPath, realRoot), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 3. DaemonRefreshTracker clears stale pre-snapshot budget and supports cancelSelfDispatch rollback
+  const tr = new views.DaemonRefreshTracker();
+  tr.recordSelfDispatch();
+  tr.recordSelfDispatch();
+  assert.equal(tr.observeSnapshot("boot-a", 10), false);
+  // First external mutation after initial snapshot must NOT be swallowed by pre-snapshot budget
+  assert.equal(tr.observeSnapshot("boot-a", 11), true);
+  // Failed pre-accept dispatch rolled back via cancelSelfDispatch does not swallow external mutation
+  tr.recordSelfDispatch();
+  tr.cancelSelfDispatch();
+  assert.equal(tr.observeSnapshot("boot-a", 12), true);
+});

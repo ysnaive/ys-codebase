@@ -65,6 +65,9 @@ export function readDaemonEndpointFile(
       typeof parsed.pid !== "number" ||
       typeof parsed.host !== "string" ||
       typeof parsed.port !== "number" ||
+      !Number.isInteger(parsed.port) ||
+      parsed.port < 1 ||
+      parsed.port > 65535 ||
       typeof parsed.boot_id !== "string" ||
       typeof parsed.auth_token !== "string" ||
       typeof parsed.workspace_root !== "string"
@@ -285,6 +288,7 @@ export class RpcConnectionFsm {
       }
       this.logFn(`RPC handshake timeout (boot=${ep.boot_id.slice(0, 8)}).`);
       this.staleBootId = ep.boot_id;
+      this.staleEndpointMtimeMs = this.readEndpointMtimeMs();
       this.disconnectToSleeping("HANDSHAKE_TIMEOUT");
     }, HANDSHAKE_TIMEOUT_MS);
 

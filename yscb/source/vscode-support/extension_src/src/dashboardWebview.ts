@@ -137,14 +137,12 @@ export function buildDaemonDashboardPayload(
     const obj = err as JsonObject;
     alerts.push({
       tone: "red",
-      text: `${String(obj.code ?? "BG_ERROR")}: ${String(obj.task_id ?? "unknown")} — ${String(obj.message ?? "")}`,
+      text: `${String(obj.code ?? "BG_ERROR")}: ${String(obj.source_task ?? obj.task_id ?? "unknown")} — ${String(obj.message ?? "")}`,
     });
   }
-  const lockLines: string[] = [];
   for (const lk of locks.slice(0, 6)) {
     const obj = lk as JsonObject;
-    const line = `Lock ${String(obj.name ?? "?")} [${String(obj.mode ?? "locked")}]`;
-    lockLines.push(line);
+    const line = `Lock ${String(obj.resource_key ?? obj.name ?? "?")} [${String(obj.mode ?? "locked")}]`;
     alerts.push({ tone: "muted", text: line });
   }
 
@@ -188,7 +186,7 @@ export function buildDaemonDashboardPayload(
 
   const workers = workersRaw.map((w) => {
     const obj = w as JsonObject;
-    const grp = String(obj.group ?? "worker");
+    const grp = String(obj.group ?? obj.venv_group ?? "worker");
     const pid = safeNum(obj.pid);
     const rss = safeNum(obj.rss_mb).toFixed(1);
     const peak = safeNum(obj.peak_rss_mb).toFixed(0);
@@ -804,29 +802,33 @@ function renderView(state) {
   const hasAnyGroup = nodes.some((n) => Array.isArray(n.children) && n.children.length > 0);
   let html = "";
   if (hc) {
-    const cleanTitle = String(hc.title || "").replace(/^[★☁]\s*/, "");
-    const cleanBc = String(hc.breadcrumb_label || "").replace(/^↑\s*/, "");
+    const cleanTitle = String(hc.title || "");
+    const cleanBc = String(hc.breadcrumb_label || "");
     const hasProg = typeof hc.progress_done === "number" && typeof hc.progress_total === "number" && hc.progress_total > 0;
     const alignWithIco = Boolean(cleanBc) || hasProg;
     const cardClick = hc.command ? ' data-click-node="__header__"' : '';
-    html += '<div class="card' + (hc.command ? ' clickable' : '') + '"' + cardClick + ctxAttr(ctxMap["__header__"]) + '>';
+    const hdrCtx = ctxAttr(ctxMap["__header__"]);
     if (cleanBc) {
       const bcClick = hc.breadcrumb_command ? ' data-click-node="__breadcrumb__"' : '';
-      html += '<div class="card-top-row">'
+      html += '<div class="card">'
+        + '<div class="card-top-row">'
         + '<div class="breadcrumb"' + bcClick + ctxAttr(ctxMap["__breadcrumb__"]) + '>'
         + svgIcon("arrow-up", "muted") + '<span class="bc-txt">' + esc(cleanBc) + '</span></div>'
         + (hc.badge ? badgeHtml(hc.badge, hc.badge_tone) : '')
         + '</div>'
+        + '<div class="' + (hc.command ? 'clickable' : '') + '"' + cardClick + hdrCtx + '>'
         + '<div class="title-line with-ico">'
         + svgIcon("dot", "muted") + '<span class="title-txt">' + esc(cleanTitle) + '</span></div>';
     } else if (alignWithIco) {
-      html += '<div class="card-top-row">'
+      html += '<div class="card' + (hc.command ? ' clickable' : '') + '"' + cardClick + hdrCtx + '>'
+        + '<div class="card-top-row">'
         + '<div class="title-line inline-title with-ico">'
         + svgIcon("dot", "muted") + '<span class="title-txt">' + esc(cleanTitle) + '</span></div>'
         + (hc.badge ? badgeHtml(hc.badge, hc.badge_tone) : '')
         + '</div>';
     } else {
-      html += '<div class="card-top-row">'
+      html += '<div class="card' + (hc.command ? ' clickable' : '') + '"' + cardClick + hdrCtx + '>'
+        + '<div class="card-top-row">'
         + '<div class="title-line inline-title">'
         + esc(cleanTitle) + '</div>'
         + (hc.badge ? badgeHtml(hc.badge, hc.badge_tone) : '')
@@ -855,6 +857,9 @@ function renderView(state) {
           + '<div class="kpi-val' + mTone + '">' + esc(m.value) + '</div>'
           + '</div>';
       }
+      html += '</div>';
+    }
+    if (cleanBc) {
       html += '</div>';
     }
     html += '</div>';

@@ -302,6 +302,12 @@ export class DaemonRefreshTracker {
     this.selfBudget += 1;
   }
 
+  cancelSelfDispatch(): void {
+    if (this.selfBudget > 0) {
+      this.selfBudget -= 1;
+    }
+  }
+
   reset(): void {
     this.lastBootId = null;
     this.lastTasksHandled = null;
@@ -312,6 +318,7 @@ export class DaemonRefreshTracker {
     if (this.lastBootId === null || this.lastTasksHandled === null) {
       this.lastBootId = bootId;
       this.lastTasksHandled = tasksHandled;
+      this.selfBudget = 0;
       return false;
     }
     if (bootId !== this.lastBootId) {
