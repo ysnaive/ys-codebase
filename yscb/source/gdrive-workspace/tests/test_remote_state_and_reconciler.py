@@ -420,3 +420,141 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
             out_dry_pref, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(prefer="local", dry_run=True))
             self.assertEqual(out_dry_pref.pushed_count, 1)
             self.assertEqual(out_dry_pref.quarantined_count, 1)
+
+    def test_state_sha_cache_prefer_remote_tombstone_cancel_and_step0_pending_delete(self) -> None:
+        """Verify state raw-bytes SHA cache, --prefer remote tombstone cancellation, and Step 0 stale pending_delete cleanup."""
+        from gdrive_workspace.config import PENDING_DELETED_SENTINEL
+        from gdrive_workspace.remote_state import load_canonical_remote_state_with_dups
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        self._clear_project_files(vfs)
+        git_dir = self.sandbox.project_dir / ".git"
+        git_dir.mkdir(parents=True, exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", default_branch="main")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+
+        with open_state_db(vfs, "storage.local://@/state_w3_a.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            vfs.write_bytes("project://app.py", b"M1")
+            run_reconcile(ctx, db, drive, cfg, SyncInput())
+
+            # 1. State raw-bytes cache: allow_cache_write=False never populates cache; allow_cache_write=True hits cache with 0 network calls
+            state_node = next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and not n.trashed)
+            cache_uri = "storage.local://@/cache/remote_state.cache"
+            if vfs.exists(cache_uri):
+                vfs.delete(cache_uri)
+            drive.network_calls = 0
+            load_canonical_remote_state_with_dups(
+                ctx, drive, "root_folder_1", prelisted_entries=(state_node.to_entry(),), allow_cache_write=False
+            )
+            self.assertFalse(vfs.exists(cache_uri))
+            self.assertEqual(drive.network_calls, 1)
+
+            drive.network_calls = 0
+            load_canonical_remote_state_with_dups(
+                ctx, drive, "root_folder_1", prelisted_entries=(state_node.to_entry(),), allow_cache_write=True
+            )
+            self.assertTrue(vfs.exists(cache_uri))
+            self.assertEqual(drive.network_calls, 1)
+
+            drive.network_calls = 0
+            load_canonical_remote_state_with_dups(
+                ctx, drive, "root_folder_1", prelisted_entries=(state_node.to_entry(),), allow_cache_write=False
+            )
+            self.assertEqual(drive.network_calls, 0)
+
+            # 2. Switch to feat/tomb, delete app.py (writes tombstone M1), remote updates main/app.py -> M2 (tombstone conflict)
+            (git_dir / "HEAD").write_text("ref: refs/heads/feat/tomb\n", encoding="utf-8")
+            run_reconcile(ctx, db, drive, cfg, SyncInput())
+            vfs.delete("project://app.py")
+            run_reconcile(ctx, db, drive, cfg, SyncInput())
+            app_node = next(n for n in drive.nodes.values() if n.name == "app.py" and not n.trashed)
+            drive.update_file_bytes(app_node.file_id, b"M2")
+
+            # --prefer remote on bidirectional sync pulls M2 AND cancels tombstone so next sync has 0 conflicts!
+            out_pref, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(prefer="remote"))
+            self.assertEqual(out_pref.pulled_count, 1)
+            self.assertEqual(vfs.read_bytes("project://app.py"), b"M2")
+            st_after = parse_workspace_state(
+                next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and not n.trashed).content
+            )
+            self.assertIsNone(st_after.get_tombstone("feat/tomb", "app.py").s)
+            out_next, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+            self.assertEqual(out_next.conflicts, ())
+
+            # 3. Step 0 stale is_pending_delete on main: remote has newer q > seen_seq & non-None r_sha -> delete stale row completely
+            (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            run_reconcile(ctx, db, drive, cfg, SyncInput())
+            drive.update_file_bytes(app_node.file_id, b"M3")
+            st_cur = parse_workspace_state(
+                next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and not n.trashed).content
+            )
+            m3_sha = hashlib.sha256(b"M3").hexdigest()
+            st_cur.pushed.setdefault("main", {})["app.py"] = SeqEntry(s=m3_sha, q=st_cur.next_seq)
+            st_cur.next_seq += 1
+            drive.update_file_bytes(state_node.file_id, st_cur.to_json_bytes())
+            # Seed crash-leftover pending delete with stale seen_seq=0
+            upsert_baseline(
+                db,
+                BaselineRow(
+                    branch="main", rel_path="app.py", baseline_sha256=hashlib.sha256(b"M2").hexdigest(),
+                    seen_seq=0, remote_file_id=app_node.file_id,
+                    remote_is_overlay=False, pending_pushed_sha=PENDING_DELETED_SENTINEL,
+                ),
+            )
+            vfs.delete("project://app.py")
+            out_step0, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+            # Stale pending delete cleared instead of overwriting remote M3; remote M3 pulled cleanly!
+            self.assertEqual(out_step0.pulled_count, 1)
+            self.assertEqual(vfs.read_bytes("project://app.py"), b"M3")
+            self.assertIsNone(load_baselines_snapshot(db)[("main", "app.py")].pending_pushed_sha)
+
+    def test_duplicate_folder_descendant_block_illegal_names_dot_filter_and_status_parity(self) -> None:
+        """Verify duplicate folder descendant blocking, illegal Drive names & colons, sync '.', and status --remote parity."""
+        from gdrive_workspace.reconciler import compute_status
+        from sdk import StatusInput
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        self._clear_project_files(vfs)
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", default_branch="main")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
+        dup_a = drive.add_folder(main_id, "dupdir")
+        dup_b = drive.add_folder(main_id, "dupdir")
+        drive.add_file(dup_a, "inside.txt", b"FROM_A")
+        drive.add_file(dup_b, "inside.txt", b"FROM_B")
+        # Illegal Drive entry names & colon filename must not crash scan
+        drive.add_file(main_id, "bad/slash.txt", b"BAD1")
+        drive.add_file(main_id, "..", b"BAD2")
+        drive.add_file(main_id, "colon:name.txt", b"COLON")
+        drive.add_file(main_id, "good.txt", b"GOOD")
+
+        with open_state_db(vfs, "storage.local://@/state_w3_b.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            # Read-only pull blocks dupdir/inside.txt descendant and skips illegal names without crashing
+            out_pull, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(direction="pull"))
+            self.assertEqual(out_pull.pulled_count, 1)
+            self.assertTrue(vfs.exists("project://good.txt"))
+            self.assertFalse(vfs.exists("project://dupdir/inside.txt"))
+            self.assertIn("bad/slash.txt", out_pull.skipped_security_excluded)
+            self.assertIn("..", out_pull.skipped_security_excluded)
+            self.assertTrue(any(c.kind == "REMOTE_DUPLICATE" and c.rel_path == "dupdir" for c in out_pull.conflicts))
+
+            # status --remote blocks dupdir/inside.txt identically (0 pending_pull for blocked descendant!)
+            st = compute_status(ctx, db, cfg, StatusInput(remote=True), drive=drive, case_sensitive_fs=False)
+            self.assertEqual(st.pending_pull_count, 0)
+            self.assertTrue(any(c.kind == "REMOTE_DUPLICATE" and c.rel_path == "dupdir" for c in st.conflicts))
+
+            # sync '.' normalizes to full sync (matches good.txt and local new.txt)
+            drive.nodes[dup_b].trashed = True
+            vfs.write_bytes("project://new.txt", b"NEW")
+            out_dot, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(paths=(".",)))
+            self.assertEqual(out_dot.pushed_count, 1)
+            self.assertEqual(out_dot.pulled_count, 1)
+            self.assertTrue(vfs.exists("project://dupdir/inside.txt"))

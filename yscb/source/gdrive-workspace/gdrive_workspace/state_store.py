@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final, Optional
+from typing import Final, Optional, Sequence
 
 from core.surface.sdk import (
     ErrorCode,
@@ -17,6 +17,7 @@ from .config import PENDING_DELETED_SENTINEL, STATE_DB_URI
 
 WM_ROOT_FOLDER_ID: Final[str] = "root_folder_id"
 WM_REPO_FOLDER_ID: Final[str] = "repo_folder_id"
+WM_BASE_FOLDER_ID: Final[str] = "base_folder_id"
 WM_DRIVE_ID: Final[str] = "drive_id"
 WM_CHANGES_PAGE_TOKEN: Final[str] = "changes_page_token"
 WM_LAST_FULL_SYNC_MS: Final[str] = "last_full_sync_ms"
@@ -106,6 +107,7 @@ class WatermarkSnapshot:
     last_active_branch: str
     baseline_count: int
     repo_folder_id: str = ""
+    base_folder_id: str = ""
 
 
 def open_state_db(vfs: ScopedVfs, uri: str = STATE_DB_URI) -> ModuleDatabase:
@@ -118,6 +120,7 @@ def read_watermarks_snapshot(db: ModuleDatabase) -> WatermarkSnapshot:
     with db.read_snapshot() as snap:
         root_id = snap.get_watermark(WM_ROOT_FOLDER_ID) or ""
         repo_id = snap.get_watermark(WM_REPO_FOLDER_ID) or ""
+        base_id = snap.get_watermark(WM_BASE_FOLDER_ID) or ""
         drive_id = snap.get_watermark(WM_DRIVE_ID) or ""
         token = snap.get_watermark(WM_CHANGES_PAGE_TOKEN) or ""
         raw_ts = snap.get_watermark(WM_LAST_FULL_SYNC_MS) or "0"
@@ -136,6 +139,7 @@ def read_watermarks_snapshot(db: ModuleDatabase) -> WatermarkSnapshot:
         last_active_branch=last_branch,
         baseline_count=cnt,
         repo_folder_id=repo_id,
+        base_folder_id=base_id,
     )
 
 
@@ -168,13 +172,16 @@ def initialize_watermarks(
     root_folder_id: str,
     drive_id: str,
     repo_folder_id: str = "",
+    base_folder_id: str = "",
 ) -> None:
-    """Persist initial (root_folder_id, drive_id, repo_folder_id) watermarks in a write transaction."""
+    """Persist initial (root_folder_id, drive_id, repo_folder_id, base_folder_id) watermarks in a write transaction."""
     with db.write_transaction() as tx:
         tx.set_watermark(WM_ROOT_FOLDER_ID, root_folder_id)
         tx.set_watermark(WM_DRIVE_ID, drive_id)
         if repo_folder_id:
             tx.set_watermark(WM_REPO_FOLDER_ID, repo_folder_id)
+        if base_folder_id:
+            tx.set_watermark(WM_BASE_FOLDER_ID, base_folder_id)
 
 
 def rebind_watermarks(
@@ -183,6 +190,7 @@ def rebind_watermarks(
     new_root_folder_id: str,
     new_drive_id: str,
     new_repo_folder_id: str = "",
+    new_base_folder_id: str = "",
 ) -> None:
     """Atomically reset baselines & upload sessions and bind new folder watermarks; keeps local_hash_cache."""
     with db.write_transaction() as tx:
@@ -191,6 +199,7 @@ def rebind_watermarks(
         tx.set_watermark(WM_ROOT_FOLDER_ID, new_root_folder_id)
         tx.set_watermark(WM_DRIVE_ID, new_drive_id)
         tx.set_watermark(WM_REPO_FOLDER_ID, new_repo_folder_id)
+        tx.set_watermark(WM_BASE_FOLDER_ID, new_base_folder_id)
         tx.set_watermark(WM_CHANGES_PAGE_TOKEN, "")
         tx.set_watermark(WM_LAST_FULL_SYNC_MS, "0")
 
@@ -202,6 +211,7 @@ def update_sync_watermarks(
     last_full_sync_ms: Optional[int] = None,
     last_active_branch: Optional[str] = None,
     repo_folder_id: Optional[str] = None,
+    base_folder_id: Optional[str] = None,
 ) -> None:
     """Update non-None watermark keys atomically."""
     with db.write_transaction() as tx:
@@ -213,6 +223,8 @@ def update_sync_watermarks(
             tx.set_watermark(WM_LAST_ACTIVE_BRANCH, last_active_branch)
         if repo_folder_id is not None:
             tx.set_watermark(WM_REPO_FOLDER_ID, repo_folder_id)
+        if base_folder_id is not None:
+            tx.set_watermark(WM_BASE_FOLDER_ID, base_folder_id)
 
 
 def load_hash_cache_snapshot(db: ModuleDatabase) -> dict[str, tuple[int, int, str, str]]:

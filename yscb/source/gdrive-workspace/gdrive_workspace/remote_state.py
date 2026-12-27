@@ -10,6 +10,7 @@ from typing import Mapping, Optional, Sequence
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 
+from ._prof import prof_scope
 from .classifier import encode_branch_slug, normalize_nfc, normalize_rel_path
 from .config import (
     MAX_JSON_FILE_BYTES,
@@ -174,14 +175,51 @@ class StateMutation:
     sha256: Optional[str]
 
 
+_REMOTE_STATE_CACHE_URI = "storage.local://@/cache/remote_state.cache"
+
+
+def _read_cached_state_bytes(ctx: TaskContext, file_id: str, expected_sha256: str) -> Optional[bytes]:
+    """Read raw canonical .yscb_workspace_state.json bytes from local cache iff (file_id, sha256) match exactly."""
+    if not file_id or not expected_sha256:
+        return None
+    try:
+        if not ctx.vfs.exists(_REMOTE_STATE_CACHE_URI):
+            return None
+        blob = ctx.vfs.read_bytes(_REMOTE_STATE_CACHE_URI)
+    except YscbError:
+        return None
+    sep = blob.find(b"\n")
+    if sep <= 0:
+        return None
+    expected_hdr = f"{file_id} {expected_sha256}".encode("ascii")
+    if blob[:sep] != expected_hdr:
+        return None
+    body = blob[sep + 1 :]
+    if hashlib.sha256(body).hexdigest() != expected_sha256:
+        return None
+    return body
+
+
+def _write_cached_state_bytes(ctx: TaskContext, file_id: str, sha256: str, raw_bytes: bytes) -> None:
+    """Persist verified raw canonical .yscb_workspace_state.json bytes keyed by (file_id, sha256)."""
+    if not file_id or not sha256:
+        return
+    try:
+        hdr = f"{file_id} {sha256}\n".encode("ascii")
+        ctx.vfs.write_bytes(_REMOTE_STATE_CACHE_URI, hdr + raw_bytes)
+    except YscbError:
+        return
+
+
 def load_canonical_remote_state_with_dups(
     ctx: TaskContext,
     drive: DriveClient,
     root_folder_id: str,
     *,
     prelisted_entries: Optional[Sequence[DriveEntry]] = None,
+    allow_cache_write: bool = False,
 ) -> tuple[Optional[DriveEntry], RemoteWorkspaceState, tuple[DriveEntry, ...]]:
-    """Read .yscb_workspace_state.json; merge concurrent duplicates in memory without mutating remote state."""
+    """Read .yscb_workspace_state.json with (file_id, sha256) raw-bytes cache; merge duplicates in memory."""
     found = (
         list(prelisted_entries)
         if prelisted_entries is not None
@@ -190,7 +228,18 @@ def load_canonical_remote_state_with_dups(
     if not found:
         return None, RemoteWorkspaceState.empty(), ()
     canonical = found[0]
-    state = parse_workspace_state(drive.download_small_bytes(ctx, canonical.file_id))
+    raw_bytes: Optional[bytes] = None
+    if canonical.sha256 is not None:
+        raw_bytes = _read_cached_state_bytes(ctx, canonical.file_id, canonical.sha256)
+    if raw_bytes is None:
+        raw_bytes = drive.download_small_bytes(ctx, canonical.file_id)
+        if (
+            allow_cache_write
+            and canonical.sha256 is not None
+            and hashlib.sha256(raw_bytes).hexdigest() == canonical.sha256
+        ):
+            _write_cached_state_bytes(ctx, canonical.file_id, canonical.sha256, raw_bytes)
+    state = parse_workspace_state(raw_bytes)
     dup_entries = tuple(found[1:])
     for dup in dup_entries:
         try:
@@ -204,20 +253,37 @@ def load_canonical_remote_state_with_dups(
     return canonical, state, dup_entries
 
 
-def load_canonical_remote_state(
-    ctx: TaskContext,
-    drive: DriveClient,
-    root_folder_id: str,
+def is_remote_state_prune_noop(
+    remote_state: RemoteWorkspaceState,
     *,
-    consolidate_duplicates: bool,
-    prelisted_entries: Optional[Sequence[DriveEntry]] = None,
-) -> tuple[Optional[DriveEntry], RemoteWorkspaceState]:
-    """Read .yscb_workspace_state.json merging duplicates in memory (duplicate quarantine is deferred until verified write)."""
-    _ = consolidate_duplicates
-    canonical, state, _dups = load_canonical_remote_state_with_dups(
-        ctx, drive, root_folder_id, prelisted_entries=prelisted_entries
+    canonical: Optional[DriveEntry],
+    active_branch: str,
+    default_branch: str,
+    prune_live_slugs: Optional[frozenset[str]],
+) -> bool:
+    """In-memory precheck returning True iff a prune-only commit would be byte-identical to canonical."""
+    if canonical is None or canonical.sha256 is None:
+        return False
+    base_branch = normalize_nfc(default_branch)
+    sim_branches = dict(remote_state.branches)
+    if active_branch != base_branch:
+        sim_branches[encode_branch_slug(active_branch)] = active_branch
+    sim_state = RemoteWorkspaceState(
+        v=remote_state.v,
+        next_seq=max(remote_state.next_seq, remote_state.max_existing_q() + 1),
+        branches=sim_branches,
+        pushed=remote_state.pushed,
+        tombstones=remote_state.tombstones,
     )
-    return canonical, state
+    if prune_live_slugs is not None:
+        sim_state = prune_workspace_state(
+            sim_state,
+            live_branch_slugs=prune_live_slugs,
+            active_branch=active_branch,
+            default_branch=base_branch,
+        )
+    sim_sha = hashlib.sha256(sim_state.to_json_bytes()).hexdigest()
+    return sim_sha == canonical.sha256
 
 
 def prune_workspace_state(
@@ -312,14 +378,17 @@ def commit_state_mutations_with_verify(
 ) -> tuple[RemoteWorkspaceState, dict[tuple[str, str, str], int]]:
     """3-phase no-If-Match monotonic merge, PATCH, best-effort revision rescue, and authoritative post-write verify."""
     if not mutations and prune_live_slugs is None:
-        _, existing = load_canonical_remote_state(ctx, drive, root_folder_id, consolidate_duplicates=False)
+        _, existing, _ = load_canonical_remote_state_with_dups(
+            ctx, drive, root_folder_id, allow_cache_write=True
+        )
         return existing, {}
 
     base_branch = normalize_nfc(default_branch)
     for _attempt in range(max_retries):
-        canonical, remote_state, dup_entries = load_canonical_remote_state_with_dups(
-            ctx, drive, root_folder_id
-        )
+        with prof_scope(ctx, "Load"):
+            canonical, remote_state, dup_entries = load_canonical_remote_state_with_dups(
+                ctx, drive, root_folder_id, allow_cache_write=True
+            )
         base_rev = canonical.head_revision_id if canonical is not None else None
         next_q = max(remote_state.next_seq, remote_state.max_existing_q() + 1)
         assigned: dict[tuple[str, str, str], int] = {}
@@ -354,38 +423,44 @@ def commit_state_mutations_with_verify(
         ):
             return remote_state, assigned
 
-        written = drive.upload_raw_bytes(
-            ctx,
-            payload=payload_bytes,
-            parent_id=root_folder_id,
-            name=REMOTE_STATE_FILENAME,
-            existing_file_id=canonical.file_id if canonical is not None else None,
-        )
-        rescued = _best_effort_rescue_revisions(
-            ctx, drive, written.file_id, base_rev=base_rev, my_rev=written.head_revision_id, current=remote_state
-        )
-        if rescued.to_json_bytes() != payload_bytes:
-            payload_bytes = rescued.to_json_bytes()
-            expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+        with prof_scope(ctx, "Upload"):
             written = drive.upload_raw_bytes(
                 ctx,
                 payload=payload_bytes,
                 parent_id=root_folder_id,
                 name=REMOTE_STATE_FILENAME,
-                existing_file_id=written.file_id,
+                existing_file_id=canonical.file_id if canonical is not None else None,
             )
+        with prof_scope(ctx, "Rescue"):
+            rescued = _best_effort_rescue_revisions(
+                ctx, drive, written.file_id, base_rev=base_rev, my_rev=written.head_revision_id, current=remote_state
+            )
+        if rescued.to_json_bytes() != payload_bytes:
+            payload_bytes = rescued.to_json_bytes()
+            expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+            with prof_scope(ctx, "Upload"):
+                written = drive.upload_raw_bytes(
+                    ctx,
+                    payload=payload_bytes,
+                    parent_id=root_folder_id,
+                    name=REMOTE_STATE_FILENAME,
+                    existing_file_id=written.file_id,
+                )
 
         if settle_sec > 0.0:
-            time.sleep(settle_sec)
-        verified = drive.get_file(
-            ctx,
-            written.file_id,
-            fields="id,name,mimeType,headRevisionId,sha256Checksum,parents,trashed,createdTime,modifiedTime,driveId,capabilities(canTrash)",
-        )
+            with prof_scope(ctx, "Settle"):
+                time.sleep(settle_sec)
+        with prof_scope(ctx, "Verify"):
+            verified = drive.get_file(
+                ctx,
+                written.file_id,
+                fields="id,name,mimeType,headRevisionId,sha256Checksum,parents,trashed,createdTime,modifiedTime,driveId,capabilities(canTrash)",
+            )
         # Authoritative parent & liveness assertion (guards against writing into a quarantined duplicate)
         if verified.trashed or root_folder_id not in verified.parents:
             continue
         if verified.sha256 == expected_sha:
+            _write_cached_state_bytes(ctx, written.file_id, expected_sha, payload_bytes)
             if dup_entries:
                 dup_stamp = make_batch_stamp("state_dup")
                 for dup in dup_entries:
@@ -401,7 +476,11 @@ def commit_state_mutations_with_verify(
             return rescued, assigned
 
         # Another writer overwrote concurrently; re-read and check whether all our keys survived with exact values
-        latest = parse_workspace_state(drive.download_small_bytes(ctx, written.file_id))
+        with prof_scope(ctx, "Verify"):
+            latest_raw = drive.download_small_bytes(ctx, written.file_id)
+        latest = parse_workspace_state(latest_raw)
+        if verified.sha256 is not None and hashlib.sha256(latest_raw).hexdigest() == verified.sha256:
+            _write_cached_state_bytes(ctx, written.file_id, verified.sha256, latest_raw)
         all_present = True
         for mut in mutations:
             tbl = latest.pushed if mut.kind == "pushed" else latest.tombstones

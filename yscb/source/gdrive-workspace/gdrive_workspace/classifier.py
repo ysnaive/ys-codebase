@@ -201,6 +201,29 @@ def classify_eligibility(
     return CompiledEligibilityClassifier(cfg).classify(rel_path, already_normalized=already_normalized)
 
 
+def is_illegal_remote_entry_name(name: str) -> bool:
+    """Return True if a single Google Drive entry name contains path separators, dot traversal, or control chars."""
+    if not name or name in (".", ".."):
+        return True
+    for ch in name:
+        code = ord(ch)
+        if ch in ("/", "\\") or code < 0x20 or code == 0x7F:
+            return True
+    return False
+
+
+def is_illegal_posix_rel_path(rel_path: str) -> bool:
+    """Cross-platform path safety check rejecting empty paths, '..' segments, backslashes, and control chars."""
+    if not rel_path or "\\" in rel_path:
+        return True
+    for seg in rel_path.split("/"):
+        if not seg or seg in (".", ".."):
+            return True
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in seg):
+            return True
+    return False
+
+
 def is_illegal_windows_rel_path(rel_path: str) -> bool:
     """Return True if any path segment violates Windows reserved device names or illegal characters."""
     norm = normalize_rel_path(rel_path)
@@ -211,7 +234,7 @@ def is_illegal_windows_rel_path(rel_path: str) -> bool:
             return True
         if seg.endswith((" ", ".")):
             return True
-        if any(ch in _WINDOWS_ILLEGAL_CHARS or ord(ch) < 0x20 for ch in seg):
+        if any(ch in _WINDOWS_ILLEGAL_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in seg):
             return True
         stem = seg.split(".", 1)[0].upper()
         if stem in _WINDOWS_RESERVED_STEMS:

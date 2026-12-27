@@ -27,7 +27,8 @@
 | 輪次 | UTC 時間 | 類型 | 目標模組 / 符號 | 假設摘要 | 關鍵指標 (Before -> After) | 回歸守門 | 裁決 | Commit |
 | :--- | :---: | :---: | :--- | :--- | :--- | :---: | :---: | :---: |
 | W1 | 11:27 | Profiling + Exit A | `gdrive-workspace/{_prof,reconciler}.py` | 補齊零開銷 `_prof.py` 剖析埋點、實作單路徑 `sync <path>` 遠端樹剪枝與 `ProgressEvent` 進度回報 | Live `sync docs/README.md --dry-run`: `60,150ms -> 3,142ms (-94.8%, 19.1×)`；合成單路徑 `net_calls`: `95 -> 7 (-92.6%)`；`status` CLI P50 `312.0ms -> 310.2ms` (零開銷)；黑盒 Self 拆解完畢 | Passed (17/17) | KEEP | `7b263c50` |
-| W2 | 11:57 | Exit A + Profiling + BUG + Hygiene | `gdrive-workspace/{drive_client,classifier,remote_state,state_store,quarantine,reconciler,watcher,git_probe,module_entry}.py` | BFS 批次列舉 `list_children_batch`、預編譯分類器、重複根列舉/無異動狀態檔/SQLite N+1 消除，並修復 5 項 P0 與 11 項 P1 實證缺陷 | Live 全倉 `sync --dry-run`: `60,738ms -> 7,062ms (-88.4%, 8.6×)`；單路徑 `sync`: `3,142ms -> ~2,550ms`；`status` Task `209.4ms -> 102.3ms (-51.1%)`（CLI P50 `312.0ms -> 281.0ms`）；合成 `status`/`full`/`single`: `-51.4%`/`-57.6%`/`-63.8%` | Passed (20/20) | KEEP | *(本波提交)* |
+| W2 | 11:57 | Exit A + Profiling + BUG + Hygiene | `gdrive-workspace/{drive_client,classifier,remote_state,state_store,quarantine,reconciler,watcher,git_probe,module_entry}.py` | BFS 批次列舉 `list_children_batch`、預編譯分類器、重複根列舉/無異動狀態檔/SQLite N+1 消除，並修復 5 項 P0 與 11 項 P1 實證缺陷 | Live 全倉 `sync --dry-run`: `60,738ms -> 7,062ms (-88.4%, 8.6×)`；單路徑 `sync`: `3,142ms -> ~2,550ms`；`status` Task `209.4ms -> 102.3ms (-51.1%)`（CLI P50 `312.0ms -> 281.0ms`）；合成 `status`/`full`/`single`: `-51.4%`/`-57.6%`/`-63.8%` | Passed (20/20) | KEEP | `28365c8c` |
+| W3 | 12:18 | Exit A + Profiling + BUG + Hygiene | `gdrive-workspace/{state_store,drive_client,remote_state,classifier,watcher,reconciler}.py`, `module_entry.py` | 狀態檔 `(file_id, sha256)` 本機原始位元組快取與記憶體預檢、三層頂部目錄批次預取、`--prefer remote` 墓碑解鎖、重複夾子孫阻斷、非法名/冒號防崩潰、Step 0 刪除清理與 Watcher 託管夾搬移偵測 | Live `status` CLI P50 `281.0ms -> 234.4ms (-16.6%, 累計 -24.9%)`；`ScanRemote` `6,036ms -> 5,641ms`（頂部 2 層 `ListRoot+ListRepo` 合併為 1 次 `PrefetchTopLevels 415ms`）；合成 `status`/`full`/`single`: `47.12ms`/`58.19ms (net 93)`/`49.86ms (net 5)`；狀態快取命中 0 網路下載 | Passed (23/23) | KEEP | *(本波提交)* |
 
 ---
 
@@ -57,7 +58,20 @@
   - 實機離線 `status`（611 檔）：CLI P50 **`312.0ms -> 281.0ms`**（`-9.9%`）；Daemon Task **`209.37ms -> 102.33ms`（-51.1%）**，其中 `Classify` `46.65ms -> 5.80ms`（`-87.6%`）、`Normalize` `0.29ms`、`BaselineUnion` `32.0ms -> 0.18ms`、`Task Self` `85.26ms -> 2.06ms`（`-97.6%`）。
   - 合成基準（`items=611, dirs=80`）：`status_offline` **`105.91 -> 51.44ms` (-51.4%)**；`full_dry_run` **`140.87 -> 59.70ms` (-57.6%)**；`single_path_dry_run` **`142.52 -> 51.64ms` (-63.8%)**，`net_calls` **`95 -> 6` (-93.7%)**。
 - **回歸驗證**：`dev check gdrive-workspace --strict` PASS（19 files, 0 fails/warns）；`dev test gdrive-workspace --all-scopes -j 2` PASS（**20/20**, +3 組新回歸測試，0 刪除斷言，0 ResourceWarning）；`@build` 熱部署與實機 `--profile` 通過。
-- **裁決理由**：**KEEP** — 全倉 8.6× 加速、離線核心降 51.1%、並根除 5 項 P0 資料遺失／狀態機缺陷與 11 項 P1 缺陷。
+- **裁決理由**：**KEEP** — 全倉 8.6× 加速、離線核心降 51.1%、並根除 5 項 P0 資料遺失／狀態機缺陷與 11 項 P1 缺陷（commit `28365c8c`）。
+
+### W3 / Wave 3（優化審計第 2/3 波）：狀態檔 SHA 快取、三層頂部預取與邊界狀態機硬化
+- **剖析依據／反詰結論與變更內容**：
+  - 三路 `no-ast-kdb` 盲眼探索（效能＋埋點／BUG／潔淨度）交由盲眼反方（`Devil's Advocate`）全數複審：0 筆假陽性、0 項 P0；`changes.list` 增量遠端樹快取因須 Schema v2 與雙游標設計分流 Exit B 登記至 `deferred_audit.md`（`DA-05`）；其餘 13.5 項 Exit A 依護欄全數落地：
+  - **效能與 Profiling 埋點**：① `remote_state.py` 新增 `(file_id, sha256)` 本機原始 `canonical` 位元組快取（僅寫入 `allow_cache_write=True` 路徑並於讀取重驗 SHA-256，重複檔仍強制合併；穩態命中免 1 次 `DownloadSmall` `~0.9–1.5s`）＋ `is_remote_state_prune_noop` 記憶體預檢短路（不影響空 overlay 夾蒸發）；② `state_store.py` 新增 `WM_BASE_FOLDER_ID` 水印並於 `rebind_watermarks` 清零、`init`/`sync` 持久化，`scan_remote_tree` 透過單次 `list_children_batch` 併抓 `[root, repo, base]` 頂部三層並驗證 `file_id` 一致性（失配自動退回）；③ 透傳 `RemoteTreeSnapshot.quarantine_folder_id` 預填隔離夾快取，並將 `list_revisions` `pageSize` 調升至 `1000`；④ 補齊 `drive_client.py`（`ListChildren`/`StartPageToken`）、`remote_state.py`（`Commit` 子階段）與 `reconciler.py`（`FastForwardGitignore`/`QuarantineLocal`/`QuarantineRemote`/`Evaporate`）零開銷 `prof_scope`。
+  - **BUG 與潔淨度修復**：① `--prefer remote` 於可寫雙向同步且下載落盤成功後取消分支活躍墓碑，解除墓碑衝突活鎖（`--pull` 維持唯讀不寫 Drive）；② `RemoteTreeSnapshot.duplicate_dir_prefixes` 記錄唯讀重複夾與可寫未合併子夾，同步阻斷 `run_reconcile` 與 `compute_status(remote=True)` 子孫路徑；③ `_scan_remote_subtree` 入口拒收含 `/`、`\`、控制字元或 `.`/`..` 之遠端檔名免遞迴污染，`_is_path_in_sync_space` 攔截 `ValueError` 使 Linux 遠端含 `:` 檔名不致崩潰，並全平台檢核 `is_illegal_posix_rel_path`；④ 修正 Step 0 `_flush_pending_baselines_step0` 對 `is_pending_delete` 的過期判定並帶 `was_delete=True` 清除殘留哨兵列；⑤ `AncestryNoiseFilter._known_managed_folders` 獨立於 `invalidate_all()` 確保託管夾搬移至 `.trash/` 必被偵測，且 `is_under_root` 僅視 404（`BUSINESS_FAILURE`）為 `False`、其餘網路／權限錯誤原樣重拋不毒化快取；⑥ 補齊 `state_store.py` `Sequence` 匯入、移除 `load_canonical_remote_state` 死包裝、統一 `norm_path_filters`（修復 `sync .`）並抽取共享 `_compute_precheck_blocks` 令 `status --remote` 與 `sync` 預檢對齊。
+- **量測數據（多輪中位數＋`item_count=611`）**：
+  - 實機離線 `status`（611 檔）：CLI P50 **`281.0ms -> 234.4ms`（-16.6%，累計自 Step 0 `312.0ms` 降 -24.9%）**，Daemon Task `100.50ms`。
+  - 實機全倉 `sync --dry-run --profile`：`ScanRemote` **`6,036ms -> 5,641.22ms`（-6.5%）**，原本 `ListRoot`＋`ListRepo` 2 次串行 RTT 合併為 1 次 `PrefetchTopLevels`（`415.41ms`，11 次 list）；`base_folder_id` 預熱後可再併入第 3 層省 ~388ms，且可寫穩態下狀態檔 SHA 快取免 `DownloadSmall`（單測驗證 0 網路下載）。
+  - 實機單路徑 `sync docs/README.md --dry-run --profile`：`2,526.29ms`（含冷 `gcp-support` 載入＋`ensure_token` `183.6ms`；不含一次性憑證初始化之 `ScanRemote` 僅 `1,170ms`，3 次 list）。
+  - 合成基準（`items=611, dirs=80`）：`status_offline` **`51.44 -> 47.12ms` (-8.4%，累計 -55.5%)**；`full_dry_run` **`59.70 -> 58.19ms` (`net_calls` 95 -> 93，累計 -58.7%)**；`single_path_dry_run` **`51.64 -> 49.86ms` (`net_calls` 6 -> 5，累計 -65.0%)**。
+- **回歸驗證**：`dev check gdrive-workspace --strict` PASS（19 files, 0 fails/warns）；`dev test gdrive-workspace --all-scopes -j 2` PASS（**23/23**, +3 組新回歸測試，0 刪除斷言，0 ResourceWarning）；`@build` 熱部署與實機 `--profile` 通過。
+- **裁決理由**：**KEEP** — 狀態快取與頂部批次預取消除穩態關鍵網路 RTT、離線 `status` P50 續降 16.6%，並修復 5 項邊界狀態機／安全 BUG 與 5 項潔淨度問題。
 
 ---
 

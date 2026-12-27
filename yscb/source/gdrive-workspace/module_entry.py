@@ -355,6 +355,7 @@ class GdriveWorkspaceModule(Module):
                         new_root_folder_id=folder_id,
                         new_drive_id=meta.drive_id,
                         new_repo_folder_id=repo_id,
+                        new_base_folder_id=main_id,
                     )
                     rebound = True
                 elif not wm.root_folder_id:
@@ -363,9 +364,10 @@ class GdriveWorkspaceModule(Module):
                         root_folder_id=folder_id,
                         drive_id=meta.drive_id,
                         repo_folder_id=repo_id,
+                        base_folder_id=main_id,
                     )
-                elif wm.repo_folder_id != repo_id:
-                    update_sync_watermarks(db, repo_folder_id=repo_id)
+                elif wm.repo_folder_id != repo_id or wm.base_folder_id != main_id:
+                    update_sync_watermarks(db, repo_folder_id=repo_id, base_folder_id=main_id)
             finally:
                 if owned_db:
                     db.close()
@@ -487,7 +489,7 @@ class GdriveWorkspaceModule(Module):
         try:
             wm = read_watermarks_snapshot(db)
             watch_root_id = wm.repo_folder_id or cfg.root_folder_id.strip()
-            if self._ancestry is None or self._ancestry._root_folder_id != watch_root_id:
+            if self._ancestry is None or self._ancestry.root_folder_id != watch_root_id:
                 self._ancestry = AncestryNoiseFilter(watch_root_id)
             drive = self._make_drive(wm.drive_id)
             tracked_ids = load_tracked_remote_file_ids(db)

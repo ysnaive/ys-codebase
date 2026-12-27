@@ -30,18 +30,30 @@ class AncestryNoiseFilter:
         self._root_folder_id = root_folder_id
         self._max_entries = max_entries
         self._cache: dict[str, bool] = {root_folder_id: True}
+        self._known_managed_folders: set[str] = {root_folder_id}
+
+    @property
+    def root_folder_id(self) -> str:
+        return self._root_folder_id
+
+    @property
+    def known_managed_folders(self) -> frozenset[str]:
+        return frozenset(self._known_managed_folders)
 
     @property
     def cache_size(self) -> int:
         return len(self._cache)
 
     def seed_managed_folders(self, folder_ids: list[str]) -> None:
-        """Pre-populate known managed folder IDs from a full tree scan."""
+        """Pre-populate known managed folder IDs from a full tree scan (survives cache invalidation)."""
         self._cache[self._root_folder_id] = True
+        self._known_managed_folders.add(self._root_folder_id)
         for fid in folder_ids:
-            if len(self._cache) >= self._max_entries:
-                break
-            if fid:
+            if not fid:
+                continue
+            if len(self._known_managed_folders) < self._max_entries:
+                self._known_managed_folders.add(fid)
+            if len(self._cache) < self._max_entries:
                 self._cache[fid] = True
 
     def invalidate_all(self) -> None:
@@ -66,9 +78,11 @@ class AncestryNoiseFilter:
             visited.append(cur)
             try:
                 meta = drive.get_file(ctx, cur, fields="id,parents,trashed,mimeType,name")
-            except YscbError:
-                result = False
-                break
+            except YscbError as exc:
+                if exc.detail.code == ErrorCode.BUSINESS_FAILURE:
+                    result = False
+                    break
+                raise
             if not meta.parents:
                 result = False
                 break
@@ -147,13 +161,21 @@ def poll_drive_changes(
             parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
             in_scope = any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
             is_tracked_moved_out = bool(fid and fid in tracked_file_ids)
+            is_known_managed_folder = bool(
+                fid and (fid in ancestry.known_managed_folders or fid == ancestry.root_folder_id)
+            )
             is_root_state_update = bool(
                 root_folder_id and name == REMOTE_STATE_FILENAME and root_folder_id in parent_ids
             )
-            if in_scope or is_tracked_moved_out or is_root_state_update:
+            if in_scope or is_tracked_moved_out or is_root_state_update or is_known_managed_folder:
                 if fid:
                     matched.append(fid)
-                if mime == DRIVE_FOLDER_MIME or bool(f_obj.get("trashed", False)) or is_tracked_moved_out:
+                if (
+                    mime == DRIVE_FOLDER_MIME
+                    or bool(f_obj.get("trashed", False))
+                    or is_tracked_moved_out
+                    or is_known_managed_folder
+                ):
                     needs_rescan = True
 
         return PollChangesResult(

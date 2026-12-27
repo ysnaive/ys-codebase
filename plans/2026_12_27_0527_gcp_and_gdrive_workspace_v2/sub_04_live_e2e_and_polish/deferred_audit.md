@@ -15,6 +15,7 @@
 | DA-02 | API 擴展 | `sdk.py::GDWS_SYNC_REF` 與 `module_entry.py::sync_cli` | `GDWS_SYNC_REF` 宣告 `SyncInput`（`direction`/`yes`），但註冊任務 `gdrive-workspace.sync` 接收 `SyncCliInput`（`pull`/`push`/`confirm_large`），跨模組 SDK 呼叫會 `CODEC_VALIDATION_FAILED` | 統一 `SyncInput` 需變更公開 SDK DTO 欄位與 CLI `--help` 介面（新增可選 `pull`/`push` 與 `--direction`） | 修復跨模組 `ctx.call(GDWS_SYNC_REF, ...)` 公開契約可用性 |
 | DA-03 | 語意變更 | `gdrive_workspace/reconciler.py`（無 Git 工作區 `fast_forward` 備份） | 無 `.git` 工作區（`has_git=False`）下遠端快轉覆寫不會自動將舊版備份至本地隔離區 | `tests/test_remote_state_and_reconciler.py:46,78` 於無 `.git` 下明確斷言 `out_b.quarantined_count == 0` | 強化無版控工作區快轉覆寫之本地可回滾保護 |
 | DA-04 | API 擴展 | `sdk.py::CleanInput.delete` 與 `module_entry.py::clean` | `CleanInput` 與 CLI 公開宣告 `--delete`，但 `clean()` 全函式未讀取 `req.delete` | 決定改為永久硬刪（須增 `DELETE /files/{id}` 並評估安全等級）、預設 dry-run 或移除欄位皆屬公開契約變更 | 消除公開契約無效參數並對齊文檔與實作語意 |
+| DA-05 | 架構擴展 | `reconciler.py::scan_remote_tree` 與 `state_store.py` | 穩態全量 `sync --dry-run` 之 `ListChildrenBatch` 仍佔 ~5.0s（~80 個遠端目錄 BFS 分層掃描） | 引入 `changes.list` 增量遠端樹快取須新增 SQLite Schema v2 資料表、雙游標不變量與目錄跨父節點搬移遞迴失效保護，超出不變性優化閉環範圍 | 穩態全量掃描網路呼叫可由 ~10 批降至 1 次 `changes.list`（估省 4–5s） |
 
 ---
 
@@ -43,3 +44,9 @@
 - **實測瓶頸證據**：`clean()` 無論傳入 `--delete` 與否均執行相同本地刪除與遠端 `trash_file` 行為。
 - **為何觸及不變性（Exit B 依據）**：調整 `--delete` 語意（或移除欄位）屬 Public SDK 與 CLI 契約變更。
 - **建議後續處置**：於 `sub_04` `code.iterate-dev` 確認是要移除 `--delete`、或讓無 `--delete` 時為 dry-run 預覽、或以 `--delete` 執行永久刪除。
+
+### DA-05：基於 `changes.list` 之遠端目錄樹增量快取
+- **目標模組 / 符號**：`yscb/source/gdrive-workspace/gdrive_workspace/reconciler.py::scan_remote_tree`、`state_store.py`
+- **實測瓶頸證據**：Wave 2 批次分層掃描將全倉 611 檔 / 80 目錄自 60.7s 降至 7.06s 後，`ListChildrenBatch`（10 批共 5,003ms）成為剩餘最大網路耗時。
+- **為何觸及不變性（Exit B 依據）**：以 `changes.list` 增量維護遠端樹快取需新增 SQLite Schema v2 資料表、維護與既有 `changes_page_token` 同步之雙游標邊界，並處理 Drive API 目錄搬移／更名不向子孫廣播變更與 `Scenario H` 游標倒推等一致性風險。
+- **建議後續處置**：若未來同步規模成長至數千目錄以上，另立正式 `code.full` 設計案引入受控 Schema v2 遠端樹快取與定期全量校驗。

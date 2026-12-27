@@ -325,3 +325,59 @@ class TestWatcherAndCli(WorkspaceTestFixture):
         self.assertFalse(_is_remote_trash_entry_expired("01_draft.png", fresh_iso, fresh_iso, days=30, cutoff_epoch=cutoff_epoch, cutoff_stamp=cutoff_stamp))
         self.assertTrue(_is_remote_trash_entry_expired("20200101_000000_sync", fresh_iso, fresh_iso, days=30, cutoff_epoch=cutoff_epoch, cutoff_stamp=cutoff_stamp))
         self.assertTrue(_is_remote_trash_entry_expired("old_notes.md", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z", days=30, cutoff_epoch=cutoff_epoch, cutoff_stamp=cutoff_stamp))
+
+    def test_watcher_managed_folder_move_survives_invalidation_and_transient_error_reraises(self) -> None:
+        """Moving a managed folder into .trash/ still triggers rescan after cache invalidation; transient errors re-raise without poisoning cache."""
+        from core.surface.sdk import ErrorCode, YscbError
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+        drive = FakeDriveClient(root_id="root_folder_1")
+
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
+        sub_id = drive.add_folder(main_id, "docs")
+        trash_id = drive.add_folder("root_folder_1", REMOTE_QUARANTINE_DIR)
+
+        ancestry = AncestryNoiseFilter(repo_id)
+        ancestry.seed_managed_folders([repo_id, main_id, sub_id])
+
+        # Move managed folder 'docs' out of repo/ into .trash/ -> folder change invalidates _cache, yet known_managed_folders catches it!
+        drive.move_entry(ctx, sub_id, old_parents=(main_id,), new_parent_id=trash_id)
+        drive.changes_log.append(
+            {
+                "fileId": sub_id,
+                "removed": False,
+                "file": {
+                    "id": sub_id,
+                    "name": "docs",
+                    "mimeType": "application/vnd.google-apps.folder",
+                    "parents": [trash_id],
+                    "trashed": False,
+                },
+            }
+        )
+        poll = poll_drive_changes(ctx, drive, page_token="100", ancestry=ancestry, root_folder_id="root_folder_1")
+        self.assertTrue(poll.cache_invalidated)
+        self.assertTrue(poll.needs_sync)
+        self.assertTrue(poll.needs_full_rescan)
+        self.assertIn(sub_id, poll.matched_file_ids)
+
+        # Transient ACCESS_DENIED during parent walk must re-raise and NOT poison _cache with False
+        class _TransientFailDrive:
+            def __init__(self) -> None:
+                self.fail = True
+
+            def get_file(self, _ctx: object, file_id: str, *, fields: str = "") -> object:
+                _ = fields
+                if self.fail:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, "token expired")
+                return drive.get_file(_ctx, file_id)
+
+        flaky = _TransientFailDrive()
+        with self.assertRaises(YscbError) as err_ctx:
+            ancestry.is_under_root(ctx, flaky, main_id)
+        self.assertEqual(err_ctx.exception.detail.code, ErrorCode.ACCESS_DENIED)
+        flaky.fail = False
+        self.assertTrue(ancestry.is_under_root(ctx, flaky, main_id))

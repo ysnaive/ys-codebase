@@ -167,36 +167,37 @@ class DriveClient:
         )
         entries: list[DriveEntry] = []
         page_token: Optional[str] = None
-        while True:
-            ctx.cancel_token.raise_if_cancelled()
-            params = self._base_params(is_list=True)
-            params["q"] = query
-            params["pageSize"] = "1000"
-            params["fields"] = fields
-            if page_token:
-                params["pageToken"] = page_token
-            resp = self._transport.request_json(
-                ctx,
-                GcpRestRequest(
-                    method="GET",
-                    url=f"{DRIVE_API_BASE}/files",
-                    params=params,
-                    include_quota_project=False,
-                    required_scopes=(DRIVE_SCOPE,),
-                ),
-            )
-            if not isinstance(resp.body, Mapping):
-                raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Unexpected Drive files.list payload for parent {parent_id}.")
-            raw_files = resp.body.get("files")
-            if isinstance(raw_files, list):
-                for item in raw_files:
-                    if isinstance(item, Mapping):
-                        entries.append(_parse_drive_entry(item))
-            nxt = resp.body.get("nextPageToken")
-            if isinstance(nxt, str) and nxt:
-                page_token = nxt
-            else:
-                break
+        with prof_scope(ctx, "Gdws/Drive/ListChildren"):
+            while True:
+                ctx.cancel_token.raise_if_cancelled()
+                params = self._base_params(is_list=True)
+                params["q"] = query
+                params["pageSize"] = "1000"
+                params["fields"] = fields
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = self._transport.request_json(
+                    ctx,
+                    GcpRestRequest(
+                        method="GET",
+                        url=f"{DRIVE_API_BASE}/files",
+                        params=params,
+                        include_quota_project=False,
+                        required_scopes=(DRIVE_SCOPE,),
+                    ),
+                )
+                if not isinstance(resp.body, Mapping):
+                    raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Unexpected Drive files.list payload for parent {parent_id}.")
+                raw_files = resp.body.get("files")
+                if isinstance(raw_files, list):
+                    for item in raw_files:
+                        if isinstance(item, Mapping):
+                            entries.append(_parse_drive_entry(item))
+                nxt = resp.body.get("nextPageToken")
+                if isinstance(nxt, str) and nxt:
+                    page_token = nxt
+                else:
+                    break
         entries.sort(key=lambda e: (e.created_time, e.file_id))
         return entries
 
@@ -467,7 +468,7 @@ class DriveClient:
         page_token: Optional[str] = None
         while True:
             params: dict[str, str] = {
-                "pageSize": "200",
+                "pageSize": "1000",
                 "fields": "nextPageToken,revisions(id,md5Checksum)",
             }
             if page_token:
@@ -518,20 +519,21 @@ class DriveClient:
 
     def get_start_page_token(self, ctx: TaskContext) -> str:
         """Obtain current Google Drive changes.getStartPageToken (Shared Drive aware)."""
-        params = self._base_params(is_list=False)
-        resp = self._transport.request_json(
-            ctx,
-            GcpRestRequest(
-                method="GET",
-                url=f"{DRIVE_API_BASE}/changes/startPageToken",
-                params=params,
-                include_quota_project=False,
-                required_scopes=(DRIVE_SCOPE,),
-            ),
-        )
-        if not isinstance(resp.body, Mapping) or not isinstance(resp.body.get("startPageToken"), str):
-            raise YscbError(ErrorCode.BUSINESS_FAILURE, "Drive changes.getStartPageToken omitted token.")
-        return str(resp.body["startPageToken"])
+        with prof_scope(ctx, "Gdws/Drive/StartPageToken"):
+            params = self._base_params(is_list=False)
+            resp = self._transport.request_json(
+                ctx,
+                GcpRestRequest(
+                    method="GET",
+                    url=f"{DRIVE_API_BASE}/changes/startPageToken",
+                    params=params,
+                    include_quota_project=False,
+                    required_scopes=(DRIVE_SCOPE,),
+                ),
+            )
+            if not isinstance(resp.body, Mapping) or not isinstance(resp.body.get("startPageToken"), str):
+                raise YscbError(ErrorCode.BUSINESS_FAILURE, "Drive changes.getStartPageToken omitted token.")
+            return str(resp.body["startPageToken"])
 
     def list_changes(self, ctx: TaskContext, page_token: str) -> tuple[list[Mapping[str, object]], str]:
         """Fetch incremental changes from changes.list starting at page_token; return (changes, new_start_token)."""
