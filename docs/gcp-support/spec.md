@@ -41,7 +41,7 @@ last_updated: "2026-12-27"
 - **公開 `TaskRef`**：`GCP_ENSURE_TOKEN_REF`（`EnsureTokenInput -> GcpAccessGrant`）、`GCP_REST_CALL_REF`（`GcpRestRequest -> GcpRestResponse`）、`GCP_POLL_OPERATION_REF`（`GcpPollOperationRequest -> GcpOperationResult`）。
 - **公開例外**：`GcpResumableSessionExpiredError`（繼承 `YscbError(ErrorCode.TRANSPORT_LOST)`，於 `resume_session_uri` 回 HTTP `404`/`410` 時拋出）。
 - **無狀態傳輸器 `GcpTransport`**：
-  - `request_json(ctx, req)`：自動取票、`401` 去重刷新與冪等退避重試。
-  - `upload_stream(ctx, ...)`：支援 `auto` / `media` / `multipart` / `resumable`（強制 `chunk_bytes` 為 `256 KiB` 正整數倍，`308` 進度續傳，`404/410` 拋 `GcpResumableSessionExpiredError`）。
+  - `request_json(ctx, req)`：自動取票、`401` 去重刷新與冪等退避重試，並對凍結 `MappingProxyType` 載荷自動遞迴解凍為標準 JSON 序列化。
+  - `upload_stream(ctx, ...)`：支援 `auto` / `media` / `multipart` / `resumable`（強制 `chunk_bytes` 為 `256 KiB` 正整數倍，`308` 進度續傳，`404/410` 拋 `GcpResumableSessionExpiredError`，支援凍結 metadata 解凍）。
   - `download_to_vfs(ctx, ...)`：經 `ScopedVfs.write_stream` 寫入呼叫端 `storage.local://@/staging/*.part`，核驗 `expected_sha256`（不符拋 `STORAGE_CORRUPT`）後原子 `move`，`finally` 保證 `0` 殘留。
   - `poll_operation(ctx, req)`：輪詢 AIP-151 Operation URL 至 `done=True`（預設 `include_quota_project=True`）。
