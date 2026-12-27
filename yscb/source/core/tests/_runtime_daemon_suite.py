@@ -5610,3 +5610,27 @@ def _run_live_execution_inspection_probes(
         and snap_done.in_flight_tasks == (),
         f"Quiesce state did not return to idle after resume: {snap_done}",
     )
+
+    # Internal background task dispatched via _dispatch_bg_task must also appear in in_flight_tasks
+    holder_entered.clear()
+    holder_release.clear()
+    daemon_insp._dispatch_bg_task(TaskId("inspmod.hold_lock"), {}, detached=True)
+    check(holder_entered.wait(timeout=5.0), "Internal background task did not enter barrier")
+    wait_until(
+        lambda: any(
+            t.get("task_id") == "inspmod.hold_lock" and t.get("priority") == "background"
+            for t in daemon_insp.snapshot_status().in_flight_tasks
+        ),
+        timeout_sec=5.0,
+    )
+    snap_bg = daemon_insp.snapshot_status()
+    check(
+        snap_bg.total_in_flight_tasks == 1
+        and snap_bg.in_flight_tasks[0].get("stage") == "running",
+        f"Expected internal bg task in in_flight_tasks: {snap_bg.in_flight_tasks}",
+    )
+    holder_release.set()
+    wait_until(
+        lambda: daemon_insp.snapshot_status().in_flight_tasks == () and daemon_insp.snapshot_status().active_background_turns == 0,
+        timeout_sec=5.0,
+    )

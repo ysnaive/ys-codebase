@@ -48,5 +48,6 @@ flowchart TD
 3. **無 `If-Match` 單調 `{s, q}` 寫後核驗＋本地持久閘門**：`.yscb_workspace_state.json` 以 `(q, s is not None, s)` 全序合併、`PATCH` 後檢驗 `(not trashed, root in parents, sha256)` 並搭配分頁 `revisions.list` 救援；唯有核驗通過才清除 `branch_baselines.pending_pushed_sha`（`--pull` / `--dry-run` / `status` 嚴禁清除待刷標記）。
 4. **高效批次掃描與雙本機唯讀友善快取**：`DriveClient.list_children_batch` 搭配 `storage.local://@/cache/remote_folders.cache`（三鍵 `(root, repo, base)` 校驗之目錄拓撲快取）與 `storage.local://@/cache/remote_state.cache`（`(file_id, sha256)` 原始狀態檔快取），加速穩態全掃與單路徑剪枝掃描；唯讀路徑嚴禁寫入快取。
 5. **明確括號 `EffectiveRemote` 與換綁柵欄**：非預設分支採 `(base - active_tombstones) ⊕ <slug>`（實體 overlay 永勝出）；換綁 `root_folder_id` 未帶 `--rebind` 一律 Fail-Closed 攔截；新 clone 空水位時離線 `status` 保持零網路零 DB 寫入。
+6. **選配無頭 VS Code 儀表板整合（`vscode_providers.py`）**：透過 `optional` 依賴 `vscode-support >= 2.0.0.0` 與私有 `vscode_dtos.py` 回退維持無頭隔離；提供純唯讀零網路之 `Google Drive Workspace` 定高儀表板、條件狀態列與純衝突 Problems 診斷（大檔僅做 KPI 統計不發告警），並於同步後寫入離線快照支援休眠顯示。
 
 詳盡 CLI、組態、五階對帳與公開 SDK 契約見 [spec.md](./spec.md)。

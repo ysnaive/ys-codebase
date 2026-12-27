@@ -30,9 +30,10 @@ from vscode_support._paths import (
 
 EXT_ROOT_REL: Final[str] = ".vscode/extensions/yscb-vscode"
 _TOP_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
-    {"id": "yscb.daemonRuntime", "name": "Daemon & Runtime"},
+    {"id": "yscb.daemonRuntime", "name": "Daemon & Runtime", "type": "webview"},
 )
 _BOTTOM_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
+    {"id": "yscb.daemonProfiling", "name": "Daemon Profiling", "type": "webview"},
     {"id": "yscb.modulesConfig", "name": "Modules & Config"},
 )
 
@@ -139,13 +140,19 @@ def _serialize_action_spec(
     out: dict[str, JsonValue] = {
         "id": act.id,
         "title": act.title,
-        "task_id": str(act.task_id),
         "icon": act.icon,
         "inline": act.inline,
+        "run_in_terminal": act.run_in_terminal,
         "default_args": dict(act.default_args),
     }
+    if act.task_id is not None:
+        out["task_id"] = str(act.task_id)
+    if act.local_command is not None:
+        out["local_command"] = act.local_command
     if act.confirm_message is not None:
         out["confirm_message"] = act.confirm_message
+    if act.task_id is None:
+        return out
     mod_id = act.task_id.module_id.value
     meta = _load_module_tasks_by_id(ctx, mod_id, tasks_cache).get(str(act.task_id))
     if isinstance(meta, Mapping):
@@ -207,13 +214,19 @@ def _build_package_json_and_manifest(
         {"command": "yscb.openLatestDaemonLog", "title": "YSCB: Open Latest Daemon Log", "icon": "$(output)"},
         {"command": "yscb.hideModule", "title": "YSCB: Hide Module UI (Local)", "icon": "$(eye-closed)"},
         {"command": "yscb.unhideModule", "title": "YSCB: Unhide Module UI (Local)", "icon": "$(eye)"},
+        {"command": "yscb.node.openInEditor", "title": "Open in Editor", "icon": "$(go-to-file)"},
+        {"command": "yscb.node.openPreview", "title": "Open Preview", "icon": "$(open-preview)"},
+        {"command": "yscb.node.openPreviewSide", "title": "Open Preview to the Side", "icon": "$(open-preview)"},
+        {"command": "yscb.node.revealInExplorer", "title": "Reveal in Explorer", "icon": "$(folder-opened)"},
+        {"command": "yscb.node.copyRelativePath", "title": "Copy Relative Path", "icon": "$(copy)"},
+        {"command": "yscb.node.copyPath", "title": "Copy Path", "icon": "$(clippy)"},
     ]
     view_title_menus: list[dict[str, str]] = [
-        {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime && !yscb.daemonOnline", "group": "navigation@1"},
-        {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline", "group": "navigation@1"},
-        {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline", "group": "navigation@2"},
-        {"command": "yscb.openConsole", "when": "view == yscb.daemonRuntime", "group": "navigation@3"},
-        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime", "group": "navigation@4"},
+        {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime && !yscb.daemonOnline && yscb.daemonHover", "group": "navigation@1"},
+        {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline && yscb.daemonHover", "group": "navigation@1"},
+        {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline && yscb.daemonHover", "group": "navigation@2"},
+        {"command": "yscb.openConsole", "when": "view == yscb.daemonRuntime && yscb.daemonHover", "group": "navigation@3"},
+        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime && yscb.daemonHover", "group": "navigation@4"},
         {"command": "yscb.openConfigGui", "when": "view == yscb.modulesConfig", "group": "navigation@1"},
         {"command": "yscb.syncWorkspace", "when": "view == yscb.modulesConfig", "group": "navigation@2"},
     ]
@@ -228,18 +241,89 @@ def _build_package_json_and_manifest(
             "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:unhide_module\\b/",
             "group": "inline@1",
         },
+        {
+            "command": "yscb.node.openInEditor",
+            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:file\\b/",
+            "group": "0_open@1",
+        },
+        {
+            "command": "yscb.node.openPreview",
+            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:md\\b/",
+            "group": "0_open@2",
+        },
+        {
+            "command": "yscb.node.openPreviewSide",
+            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:md\\b/",
+            "group": "0_open@3",
+        },
+        {
+            "command": "yscb.node.revealInExplorer",
+            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/",
+            "group": "2_nav@1",
+        },
+        {
+            "command": "yscb.node.copyRelativePath",
+            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/",
+            "group": "2_nav@2",
+        },
+        {
+            "command": "yscb.node.copyPath",
+            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/",
+            "group": "2_nav@3",
+        },
+    ]
+    webview_context_menus: list[dict[str, str]] = [
+        {
+            "command": "yscb.node.openInEditor",
+            "when": "webviewSection == yscbNode && yscbResFile",
+            "group": "0_open@1",
+        },
+        {
+            "command": "yscb.node.openPreview",
+            "when": "webviewSection == yscbNode && yscbResMd",
+            "group": "0_open@2",
+        },
+        {
+            "command": "yscb.node.openPreviewSide",
+            "when": "webviewSection == yscbNode && yscbResMd",
+            "group": "0_open@3",
+        },
+        {
+            "command": "yscb.node.revealInExplorer",
+            "when": "webviewSection == yscbNode && yscbResAny",
+            "group": "2_nav@1",
+        },
+        {
+            "command": "yscb.node.copyRelativePath",
+            "when": "webviewSection == yscbNode && yscbResAny",
+            "group": "2_nav@2",
+        },
+        {
+            "command": "yscb.node.copyPath",
+            "when": "webviewSection == yscbNode && yscbResAny",
+            "group": "2_nav@3",
+        },
     ]
     synthesized_view_ids: list[str] = []
     runtime_views: list[dict[str, object]] = []
     command_palette_menus: list[dict[str, str]] = [
         {"command": "yscb.hideModule", "when": "false"},
         {"command": "yscb.unhideModule", "when": "false"},
+        {"command": "yscb.node.openInEditor", "when": "false"},
+        {"command": "yscb.node.openPreview", "when": "false"},
+        {"command": "yscb.node.openPreviewSide", "when": "false"},
+        {"command": "yscb.node.revealInExplorer", "when": "false"},
+        {"command": "yscb.node.copyRelativePath", "when": "false"},
+        {"command": "yscb.node.copyPath", "when": "false"},
     ]
     tasks_cache: dict[str, dict[str, Mapping[str, object]]] = {}
     for _order, owner, vid, vspec in ordered_views:
         full_view_id = f"yscb.contrib.{owner}.{vid}"
         synthesized_view_ids.append(full_view_id)
-        views_list.append({"id": full_view_id, "name": vspec.title, "when": f"!yscb.hidden.{owner}"})
+        view_entry: dict[str, str] = {"id": full_view_id, "name": vspec.title, "when": f"!yscb.hidden.{owner}"}
+        if vspec.render_mode == "dashboard":
+            view_entry["type"] = "webview"
+        views_list.append(view_entry)
         for idx, act in enumerate(vspec.header_actions):
             cmd_id = f"yscb.action.{owner}.{vid}.hdr.{act.id}"
             commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
@@ -253,13 +337,22 @@ def _build_package_json_and_manifest(
         for idx, act in enumerate(vspec.item_actions):
             cmd_id = f"yscb.action.{owner}.{vid}.item.{act.id}"
             commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
-            view_item_menus.append(
-                {
-                    "command": cmd_id,
-                    "when": f"view == {full_view_id} && viewItem =~ /\\bact:{act.id}\\b/",
-                    "group": f"{'inline' if act.inline else '1_actions'}@{idx + 1}",
-                }
-            )
+            if vspec.render_mode == "dashboard":
+                webview_context_menus.append(
+                    {
+                        "command": cmd_id,
+                        "when": f"yscbViewId == {full_view_id} && webviewSection == yscbNode && yscbAct_{act.id}",
+                        "group": f"1_actions@{idx + 1}",
+                    }
+                )
+            else:
+                view_item_menus.append(
+                    {
+                        "command": cmd_id,
+                        "when": f"view == {full_view_id} && viewItem =~ /\\bact:{act.id}\\b/",
+                        "group": f"{'inline' if act.inline else '1_actions'}@{idx + 1}",
+                    }
+                )
             command_palette_menus.append({"command": cmd_id, "when": "false"})
         runtime_views.append(
             {
@@ -271,6 +364,9 @@ def _build_package_json_and_manifest(
                 "watch_globs": list(vspec.watch_globs),
                 "order": vspec.order,
                 "offline_snapshot_uri": str(vspec.offline_snapshot_uri) if vspec.offline_snapshot_uri is not None else None,
+                "render_mode": vspec.render_mode,
+                "include_git_changes": vspec.include_git_changes,
+                "git_changes_exclude_uris": [str(u) for u in vspec.git_changes_exclude_uris],
                 "header_actions": [_serialize_action_spec(a, ctx, tasks_cache) for a in vspec.header_actions],
                 "item_actions": [_serialize_action_spec(a, ctx, tasks_cache) for a in vspec.item_actions],
             }
@@ -338,6 +434,7 @@ def _build_package_json_and_manifest(
             "menus": {
                 "view/title": view_title_menus,
                 "view/item/context": view_item_menus,
+                "webview/context": webview_context_menus,
                 "commandPalette": command_palette_menus,
             },
         },

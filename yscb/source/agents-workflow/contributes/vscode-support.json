@@ -4,6 +4,11 @@
       "title": "Workflow & Plans",
       "provider_task": "agents-workflow.vscode_plans_view",
       "order": 10,
+      "render_mode": "dashboard",
+      "include_git_changes": true,
+      "git_changes_exclude_uris": [
+        "aw.plans://"
+      ],
       "offline_snapshot_uri": "cache://agents-workflow/vscode_plans_view.json",
       "watch_globs": [
         "**/plan.md",
@@ -20,7 +25,69 @@
         "**/.cache/agents-workflow/active_plan.json"
       ],
       "header_actions": [],
-      "item_actions": []
+      "item_actions": [
+        {
+          "id": "open_plan_editor",
+          "title": "Open plan.md (Editor)",
+          "local_command": "open_file",
+          "icon": "go-to-file",
+          "inline": false
+        },
+        {
+          "id": "open_plan_preview",
+          "title": "Open plan.md (Preview)",
+          "local_command": "open_preview",
+          "icon": "open-preview",
+          "inline": false
+        },
+        {
+          "id": "set_active_plan",
+          "title": "Set Active Plan",
+          "task_id": "agents-workflow.plan_set_active",
+          "icon": "star-full",
+          "inline": false
+        },
+        {
+          "id": "archive_plan",
+          "title": "Archive Completed Plan",
+          "task_id": "agents-workflow.plan_archive",
+          "icon": "archive",
+          "inline": false,
+          "confirm_message": "Archive this completed top-level plan into plans/archived/?"
+        },
+        {
+          "id": "promote_roadmap",
+          "title": "Promote to New Plan",
+          "task_id": "agents-workflow.roadmap_promote",
+          "icon": "rocket",
+          "inline": false,
+          "confirm_message": "Promote this roadmap proposal into a new active plan?"
+        },
+        {
+          "id": "promote_todo_new",
+          "title": "Promote TODO to New Plan",
+          "task_id": "agents-workflow.todo_promote",
+          "icon": "new-file",
+          "inline": false,
+          "confirm_message": "Create a new active plan from this TODO item?"
+        },
+        {
+          "id": "promote_todo_active",
+          "title": "Attach TODO to Active Plan",
+          "task_id": "agents-workflow.todo_promote",
+          "icon": "add",
+          "inline": false,
+          "confirm_message": "Attach this TODO item to the current active plan?"
+        },
+        {
+          "id": "remove_queue_item",
+          "title": "Remove from Queue",
+          "task_id": "agents-workflow.queue_remove",
+          "icon": "trash",
+          "inline": false,
+          "confirm_message": "Remove this item from QUEUE.md?"
+        }
+      ]
     }
   },
   "diagnostics": {

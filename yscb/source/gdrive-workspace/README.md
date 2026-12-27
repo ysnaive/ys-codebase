@@ -12,7 +12,7 @@ Zero-dependency Tier 0 Google Drive collaborative workspace, remote backup, and 
   - Pure 64-hex SHA-256 three-way reconciliation with `<root>/.yscb_workspace_state.json` `{s, q}` monotonic fast-forward bridging, `<root>/<repo_dir>/<branch>/` Sparse Overlay branches, and symmetric `.trash/` quarantine safety net.
 - `yscb gdrive-workspace status [--remote] [--json]`
   - Lock-free read-only MVCC status snapshot (offline by default with explicit `offline` pending-pull note, `watch_paused_reason`, opt-in guidance, and conflict remediation; also backs the `yscb doctor` health probe).
-- `yscb gdrive-workspace watch [on|off] [--json]`
+- `yscb gdrive-workspace watch [on|off|toggle] [--json]`
   - Inspect or toggle local background automatic sync (`watch_enabled` in `config.local.json`) with prerequisite checks on `watch on` and automatic recovery after `yscb gcp auth login`.
 
 ## Setup & Maintenance Commands
@@ -39,3 +39,4 @@ Zero-dependency Tier 0 Google Drive collaborative workspace, remote backup, and 
 
 - `GDWS_SYNC_REF` (`SyncInput -> SyncOutput`), `GDWS_STATUS_REF` (`StatusInput -> StatusOutput`), `GDWS_CLEAN_REF` (`CleanInput -> CleanOutput`).
 - Structured diagnostic DTOs: `ConflictItem`, `LargeFileWarning`.
+- Optional VS Code integration (`contributes/vscode-support.json`): fixed-height `Google Drive Workspace` dashboard (`render_mode="dashboard"`), conditional status bar, conflict-only Problems diagnostics, and zero-wake offline snapshots (gracefully headless when `vscode-support` is absent).

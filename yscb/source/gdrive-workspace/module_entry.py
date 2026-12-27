@@ -65,6 +65,18 @@ from gdrive_workspace.state_store import (
     update_sync_watermarks,
 )
 from gdrive_workspace.watcher import AncestryNoiseFilter, poll_drive_changes
+from gdrive_workspace.vscode_dtos import (
+    StatusBarBadgeResponse,
+    ViewTreeResponse,
+    WorkspaceDiagnosticsResponse,
+)
+from gdrive_workspace.vscode_providers import (
+    build_diagnostics_response,
+    build_status_bar_response,
+    build_workspace_view_response,
+    persist_last_sync_conflicts,
+    refresh_vscode_snapshots,
+)
 from sdk import (
     CleanInput,
     CleanOutput,
@@ -90,9 +102,9 @@ class SyncCliInput:
 
 @dataclass(frozen=True, slots=True)
 class WatchCliInput:
-    """CLI input for 'yscb gdrive-workspace watch [on|off]'."""
+    """CLI input for 'yscb gdrive-workspace watch [on|off|toggle]'."""
 
-    mode: Annotated[Optional[str], Arg(summary="Optional mode: 'on' or 'off'")] = None
+    mode: Annotated[Optional[str], Arg(summary="Optional mode: 'on', 'off', or 'toggle'")] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +255,7 @@ class GdriveWorkspaceModule(Module):
         self._watch_auth_paused = True
         self._watch_paused_reason = reason
         self._paused_auth_expires_ms = exp_ms
+        refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
 
     def _clear_watch_auth_pause(self) -> None:
         self._watch_auth_paused = False
@@ -256,6 +269,7 @@ class GdriveWorkspaceModule(Module):
         now_ms = int(time.time() * 1000)
         if ready and (exp_ms != self._paused_auth_expires_ms or exp_ms > now_ms):
             self._clear_watch_auth_pause()
+            refresh_vscode_snapshots(ctx, watch_paused_reason="")
             ctx.logger.info("gdrive-workspace background watch resumed after GCP credential refresh.")
             return True
         return False
@@ -322,6 +336,11 @@ class GdriveWorkspaceModule(Module):
             if self._ancestry is not None and managed_folders:
                 self._ancestry.seed_managed_folders(managed_folders)
             self._clear_watch_auth_pause()
+            if not sync_req.dry_run:
+                persist_last_sync_conflicts(
+                    ctx, cfg.root_folder_id.strip(), out.conflicts, target_paths=sync_req.paths
+                )
+                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
             return out
         finally:
             if owned_db:
@@ -362,8 +381,10 @@ class GdriveWorkspaceModule(Module):
         warnings: list[str] = []
         if req.mode is not None:
             m = req.mode.strip().lower()
+            if m == "toggle":
+                m = "off" if ctx.load_config(GdriveWorkspaceConfig).watch_enabled else "on"
             if m not in ("on", "off"):
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid watch mode {req.mode!r}; use 'on' or 'off'.")
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid watch mode {req.mode!r}; use 'on', 'off', or 'toggle'.")
             _unwrap_core_config_set(ctx, key="watch_enabled", value="true" if m == "on" else "false", local=True)
             enabled = m == "on"
             if enabled:
@@ -390,6 +411,8 @@ class GdriveWorkspaceModule(Module):
         db = self._get_db(ctx)
         try:
             wm = read_watermarks_snapshot(db)
+            if req.mode is not None:
+                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
             return WatchOutput(
                 watch_enabled=enabled,
                 last_full_sync_ms=wm.last_full_sync_ms,
@@ -475,6 +498,8 @@ class GdriveWorkspaceModule(Module):
 
             _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
             self._clear_watch_auth_pause()
+            persist_last_sync_conflicts(ctx, folder_id, ())
+            refresh_vscode_snapshots(ctx, watch_paused_reason="")
             init_notes: list[str] = []
             try:
                 if not ctx.spaces.list_files(SYNC_SPACE_ID):
@@ -546,6 +571,8 @@ class GdriveWorkspaceModule(Module):
             finally:
                 if owned_db:
                     db.close()
+            if not req.dry_run:
+                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason)
             return CleanOutput(
                 local_removed_count=local_removed,
                 remote_removed_count=remote_removed,
@@ -663,6 +690,39 @@ class GdriveWorkspaceModule(Module):
             summary=msg,
             items=(HealthCheckItem(code="gdws.ok", severity="ok", message=msg),),
         )
+
+    @task(
+        cli=None,
+        name="gdrive-workspace.vscode_view",
+        summary="Read-only VS Code TreeView payload for Google Drive Workspace",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def vscode_view(self, ctx: TaskContext) -> ViewTreeResponse:
+        """Return strictly read-only Google Drive Workspace sidebar tree (zero network, zero DB creation)."""
+        return build_workspace_view_response(ctx, watch_paused_reason=self._watch_paused_reason)
+
+    @task(
+        cli=None,
+        name="gdrive-workspace.vscode_status_bar",
+        summary="Read-only conditional VS Code status bar alert badge for Google Drive Workspace",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def vscode_status_bar(self, ctx: TaskContext) -> StatusBarBadgeResponse:
+        """Return conditional status bar alert badge (visible only on conflicts or paused watch)."""
+        return build_status_bar_response(ctx, watch_paused_reason=self._watch_paused_reason)
+
+    @task(
+        cli=None,
+        name="gdrive-workspace.vscode_diagnostics",
+        summary="Read-only VS Code Problems diagnostics for unresolved Google Drive sync conflicts",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def vscode_diagnostics(self, ctx: TaskContext) -> WorkspaceDiagnosticsResponse:
+        """Project unresolved sync conflicts as Problems errors (zero Large File warnings)."""
+        return build_diagnostics_response(ctx)
 
     @task(
         cli=None,

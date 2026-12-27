@@ -70,6 +70,44 @@ class _FallbackViewNode:
     action_ids: tuple[str, ...] = ()
     action_args: Mapping[str, JsonObject] = field(default_factory=_empty_nested_args)
     children: tuple[_FallbackViewNode, ...] = ()
+    resource_uri: Optional[SemanticUri] = None
+    resource_kind: Literal["", "file", "dir"] = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackViewMetricItem:
+    """Fallback KPI metric tile inside a dashboard ViewHeaderCard."""
+
+    label: str
+    value: str
+    subtext: str = ""
+    tone: Literal["", "green", "yellow", "red", "blue", "muted"] = ""
+    tooltip: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _FallbackViewHeaderCard:
+    """Fallback pinned dashboard summary card rendered above view nodes."""
+
+    title: str
+    subtitle: str = ""
+    badge: str = ""
+    badge_tone: Literal["", "green", "yellow", "red", "blue", "muted"] = ""
+    breadcrumb_label: str = ""
+    breadcrumb_tooltip: str = ""
+    breadcrumb_command: Optional[_FallbackViewNodeCommand] = None
+    breadcrumb_resource_uri: Optional[SemanticUri] = None
+    progress_done: Optional[int] = None
+    progress_total: Optional[int] = None
+    progress_label: str = ""
+    alert_text: str = ""
+    alert_tone: Literal["", "yellow", "red", "blue"] = ""
+    metrics: tuple[_FallbackViewMetricItem, ...] = ()
+    resource_uri: Optional[SemanticUri] = None
+    resource_kind: Literal["", "file", "dir"] = ""
+    command: Optional[_FallbackViewNodeCommand] = None
+    action_ids: tuple[str, ...] = ()
+    action_args: Mapping[str, JsonObject] = field(default_factory=_empty_nested_args)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +117,7 @@ class _FallbackViewTreeResponse:
     protocol_version: int = 1
     nodes: tuple[_FallbackViewNode, ...] = ()
     empty_message: str = ""
+    header_card: Optional[_FallbackViewHeaderCard] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +143,8 @@ try:
     from yscb.vscode_support.sdk import (
         VIEW_PROTOCOL_VERSION,
         QuickPickItemSpec,
+        ViewHeaderCard,
+        ViewMetricItem,
         ViewNode,
         ViewNodeCommand,
         ViewTreeResponse,
@@ -116,6 +157,8 @@ except ImportError:
     HAS_VSCODE_SUPPORT_SDK = False
     VIEW_PROTOCOL_VERSION = 1
     QuickPickItemSpec = _FallbackQuickPickItemSpec
+    ViewHeaderCard = _FallbackViewHeaderCard
+    ViewMetricItem = _FallbackViewMetricItem
     ViewNode = _FallbackViewNode
     ViewNodeCommand = _FallbackViewNodeCommand
     ViewTreeResponse = _FallbackViewTreeResponse
@@ -127,6 +170,8 @@ __all__ = [
     "HAS_VSCODE_SUPPORT_SDK",
     "VIEW_PROTOCOL_VERSION",
     "QuickPickItemSpec",
+    "ViewHeaderCard",
+    "ViewMetricItem",
     "ViewNode",
     "ViewNodeCommand",
     "ViewTreeResponse",

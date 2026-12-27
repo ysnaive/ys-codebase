@@ -9,6 +9,7 @@ export type ConnectionState = "SLEEPING" | "CONNECTING" | "ONLINE" | "STOPPING";
 const PROTOCOL_VERSION = 2;
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT_MS = 2000;
+const STARTUP_RETRY_BACKOFF_MS: readonly number[] = [250, 600, 1200];
 
 interface WireFrame {
   kind: string;
@@ -105,6 +106,10 @@ export class RpcConnectionFsm {
   private currentBootId: string | null = null;
   private currentPort: number | null = null;
   private staleBootId: string | null = null;
+  private staleEndpointMtimeMs: number | null = null;
+  private bootRetryBootId: string | null = null;
+  private bootRetryCount = 0;
+  private retryTimer: NodeJS.Timeout | null = null;
   private nextStreamId = 1;
   private recvBuffer: Buffer = Buffer.alloc(0);
   private pendingControls = new Map<string, PendingControl>();
@@ -190,15 +195,39 @@ export class RpcConnectionFsm {
     return sid;
   }
 
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private readEndpointMtimeMs(): number | null {
+    try {
+      return fs.statSync(this.endpointPath).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+
   tryConnectFromDisk(force = false): void {
     if (this.state === "STOPPING") {
       return;
     }
     if (force) {
+      this.clearRetryTimer();
       this.staleBootId = null;
+      this.staleEndpointMtimeMs = null;
+      this.bootRetryBootId = null;
+      this.bootRetryCount = 0;
     }
     const ep = readDaemonEndpointFile(this.endpointPath, this.realYscbRoot, this.platform);
     if (!ep) {
+      this.clearRetryTimer();
+      this.staleBootId = null;
+      this.staleEndpointMtimeMs = null;
+      this.bootRetryBootId = null;
+      this.bootRetryCount = 0;
       if (this.state === "SLEEPING") {
         return;
       }
@@ -206,10 +235,21 @@ export class RpcConnectionFsm {
       return;
     }
     if (!force && this.staleBootId !== null && ep.boot_id === this.staleBootId) {
-      return;
+      const mtimeNow = this.readEndpointMtimeMs();
+      if (mtimeNow === null || mtimeNow === this.staleEndpointMtimeMs) {
+        return;
+      }
+      this.staleBootId = null;
+      this.staleEndpointMtimeMs = null;
+      this.bootRetryBootId = null;
+      this.bootRetryCount = 0;
     }
     if ((this.state === "ONLINE" || this.state === "CONNECTING") && this.currentBootId === ep.boot_id) {
       return;
+    }
+    if (this.bootRetryBootId !== ep.boot_id) {
+      this.bootRetryBootId = ep.boot_id;
+      this.bootRetryCount = 0;
     }
     this.connectEndpoint(ep);
   }
@@ -263,15 +303,49 @@ export class RpcConnectionFsm {
       this.recvBuffer = Buffer.alloc(0);
       this.rejectAllPending(tag);
 
-      // Zero blind retries: inspect disk daemon.json once; only reconnect if a NEW same-workspace boot_id exists
+      // Bounded startup-race retry: if daemon.json was written moments before listen(),
+      // allow up to STARTUP_RETRY_BACKOFF_MS.length retries before marking the boot_id stale.
+      const wasConnecting = this.state === "CONNECTING";
       const fresh = readDaemonEndpointFile(this.endpointPath, this.realYscbRoot, this.platform);
-      if (!fresh || (fresh.boot_id === closedBoot && fresh.port === closedPort)) {
-        this.staleBootId = closedBoot;
+      if (!fresh) {
+        this.staleBootId = null;
+        this.staleEndpointMtimeMs = null;
+        this.bootRetryBootId = null;
+        this.bootRetryCount = 0;
         this.currentBootId = null;
         this.currentPort = null;
         this.setState("SLEEPING");
         return;
       }
+      if (fresh.boot_id === closedBoot && fresh.port === closedPort) {
+        this.currentBootId = null;
+        this.currentPort = null;
+        if (
+          wasConnecting &&
+          tag === "RPC_TRANSPORT_ERROR" &&
+          closedBoot !== null &&
+          this.bootRetryCount < STARTUP_RETRY_BACKOFF_MS.length
+        ) {
+          const delayMs = STARTUP_RETRY_BACKOFF_MS[this.bootRetryCount];
+          this.bootRetryBootId = closedBoot;
+          this.bootRetryCount += 1;
+          this.setState("SLEEPING");
+          this.clearRetryTimer();
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            if (this.state === "SLEEPING") {
+              this.tryConnectFromDisk(false);
+            }
+          }, delayMs);
+          return;
+        }
+        this.staleBootId = closedBoot;
+        this.staleEndpointMtimeMs = this.readEndpointMtimeMs();
+        this.setState("SLEEPING");
+        return;
+      }
+      this.bootRetryBootId = fresh.boot_id;
+      this.bootRetryCount = 0;
       this.connectEndpoint(fresh);
     };
 
@@ -339,9 +413,15 @@ export class RpcConnectionFsm {
         frame.payload?.protocol === PROTOCOL_VERSION &&
         frame.payload?.boot_id === expectedBoot
       ) {
+        this.clearRetryTimer();
+        this.staleBootId = null;
+        this.staleEndpointMtimeMs = null;
+        this.bootRetryBootId = null;
+        this.bootRetryCount = 0;
         this.setState("ONLINE");
       } else {
         this.staleBootId = expectedBoot;
+        this.staleEndpointMtimeMs = this.readEndpointMtimeMs();
         this.disconnectToSleeping("HELLO_REJECTED");
       }
       return;
@@ -381,6 +461,7 @@ export class RpcConnectionFsm {
   }
 
   private disconnectToSleeping(reason: string): void {
+    this.clearRetryTimer();
     this.connectionEpoch += 1;
     if (this.socket) {
       const old = this.socket;

@@ -209,6 +209,207 @@ export function sanitizeViewTree(resp: ViewTreeResponse): ViewNode[] {
   return walk(Array.isArray(resp.nodes) ? resp.nodes : [], 1);
 }
 
+export interface NodeResourceInfo {
+  uri: string;
+  kind: "file" | "dir";
+  isMarkdown: boolean;
+}
+
+export function resolveNodeResource(node: ViewNode | undefined | null): NodeResourceInfo | null {
+  if (!node || typeof node !== "object") {
+    return null;
+  }
+  const explicitUri = typeof node.resource_uri === "string" && node.resource_uri.trim() ? node.resource_uri.trim() : null;
+  const cmdUri =
+    node.command?.kind === "open_file" && typeof node.command.target_uri === "string" && node.command.target_uri.trim()
+      ? node.command.target_uri.trim()
+      : null;
+  const uri = explicitUri ?? cmdUri;
+  if (!uri) {
+    return null;
+  }
+  const kind: "file" | "dir" = node.resource_kind === "dir" ? "dir" : "file";
+  const isMarkdown = kind === "file" && uri.toLowerCase().endsWith(".md");
+  return { uri, kind, isMarkdown };
+}
+
+export function buildNodeContextValue(node: ViewNode, allowedActionIds: ReadonlySet<string>): string | undefined {
+  const tokens: string[] = [];
+  const res = resolveNodeResource(node);
+  if (res) {
+    tokens.push("res:any", res.kind === "dir" ? "res:dir" : "res:file");
+    if (res.isMarkdown) {
+      tokens.push("res:md");
+    }
+  }
+  if (Array.isArray(node.action_ids) && node.action_ids.length > 0) {
+    for (const id of node.action_ids) {
+      if (allowedActionIds.has(id)) {
+        tokens.push(`act:${id}`);
+      }
+    }
+  }
+  return tokens.length > 0 ? `yscbNode ${tokens.join(" ")}` : undefined;
+}
+
+export function buildWebviewContextAttrs(
+  viewId: string,
+  nodeId: string,
+  node: ViewNode,
+  allowedActionIds: ReadonlySet<string>,
+): Record<string, string | boolean> | null {
+  const res = resolveNodeResource(node);
+  const validActs = Array.isArray(node.action_ids)
+    ? node.action_ids.filter((id) => allowedActionIds.has(id))
+    : [];
+  if (!res && validActs.length === 0) {
+    return null;
+  }
+  const ctx: Record<string, string | boolean> = {
+    webviewSection: "yscbNode",
+    preventDefaultContextMenuItems: true,
+    yscbViewId: viewId,
+    yscbNodeId: nodeId,
+  };
+  if (res) {
+    ctx.yscbResAny = true;
+    if (res.kind === "dir") {
+      ctx.yscbResDir = true;
+    } else {
+      ctx.yscbResFile = true;
+      if (res.isMarkdown) {
+        ctx.yscbResMd = true;
+      }
+    }
+  }
+  for (const aid of validActs) {
+    ctx[`yscbAct_${aid}`] = true;
+  }
+  return ctx;
+}
+
+/**
+ * Tracks Daemon tasks_handled while subtracting background RPCs initiated by this
+ * extension itself, preventing 2s self-feedback refresh loops while keeping
+ * external CLI/Agent mutations live.
+ */
+export class DaemonRefreshTracker {
+  private lastBootId: string | null = null;
+  private lastTasksHandled: number | null = null;
+  private selfBudget = 0;
+
+  recordSelfDispatch(): void {
+    this.selfBudget += 1;
+  }
+
+  reset(): void {
+    this.lastBootId = null;
+    this.lastTasksHandled = null;
+    this.selfBudget = 0;
+  }
+
+  observeSnapshot(bootId: string, tasksHandled: number): boolean {
+    if (this.lastBootId === null || this.lastTasksHandled === null) {
+      this.lastBootId = bootId;
+      this.lastTasksHandled = tasksHandled;
+      return false;
+    }
+    if (bootId !== this.lastBootId) {
+      this.lastBootId = bootId;
+      this.lastTasksHandled = tasksHandled;
+      this.selfBudget = 0;
+      return true;
+    }
+    const delta = Math.max(0, tasksHandled - this.lastTasksHandled);
+    this.lastTasksHandled = tasksHandled;
+    if (delta === 0) {
+      return false;
+    }
+    const absorbed = Math.min(delta, this.selfBudget);
+    this.selfBudget -= absorbed;
+    return delta - absorbed > 0;
+  }
+}
+
+export interface GitChangedFileItem {
+  relPosixPath: string;
+  badge: string;
+  badgeColor: "" | "green" | "yellow" | "red" | "blue" | "muted";
+}
+
+export function isPathUnderAnyPrefix(relPosixPath: string, excludePrefixes: readonly string[]): boolean {
+  const norm = relPosixPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  for (const rawPref of excludePrefixes) {
+    const pref = rawPref.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!pref || pref === ".") {
+      continue;
+    }
+    if (norm === pref || norm.startsWith(`${pref}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildGitChangedSectionNode(
+  items: readonly GitChangedFileItem[],
+  excludePrefixes: readonly string[],
+): ViewNode | null {
+  const filtered = items
+    .filter((it) => it.relPosixPath && !isPathUnderAnyPrefix(it.relPosixPath, excludePrefixes))
+    .sort((a, b) => a.relPosixPath.localeCompare(b.relPosixPath));
+  if (filtered.length === 0) {
+    return null;
+  }
+  const children: ViewNode[] = filtered.slice(0, 100).map((it) => {
+    const slash = it.relPosixPath.lastIndexOf("/");
+    const base = slash >= 0 ? it.relPosixPath.slice(slash + 1) : it.relPosixPath;
+    const dir = slash >= 0 ? it.relPosixPath.slice(0, slash) : "";
+    const uri = `project://${it.relPosixPath}`;
+    return {
+      id: `yscb:git:file:${it.relPosixPath}`,
+      label: `${it.badge}  ${base}`,
+      description: dir,
+      tooltip: `[${it.badge}] ${it.relPosixPath} (Click for Git Diff)`,
+      icon: "diff",
+      icon_color: it.badgeColor,
+      command: { kind: "open_git_diff", target_uri: uri },
+      resource_uri: uri,
+      resource_kind: "file",
+    };
+  });
+  if (filtered.length > 100) {
+    children.push({
+      id: "yscb:git:overflow",
+      label: `… and ${filtered.length - 100} more changed file(s)`,
+      icon: "ellipsis",
+      icon_color: "muted",
+    });
+  }
+  return {
+    id: "yscb:git:changed",
+    label: `Changed Files (${filtered.length})`,
+    icon: "git-branch",
+    icon_color: "blue",
+    expanded: false,
+    children,
+  };
+}
+
+export function insertGitChangedSection(nodes: readonly ViewNode[], gitNode: ViewNode | null): ViewNode[] {
+  if (!gitNode) {
+    return [...nodes];
+  }
+  const out = [...nodes];
+  const firstGroupIdx = out.findIndex((n) => Array.isArray(n.children) && n.children.length > 0);
+  if (firstGroupIdx >= 0) {
+    out.splice(firstGroupIdx, 0, gitNode);
+  } else {
+    out.push(gitNode);
+  }
+  return out;
+}
+
 export function isProtectedBuiltinModule(modId: string): boolean {
   return BUILTIN_PROTECTED_MODULES.has(modId);
 }

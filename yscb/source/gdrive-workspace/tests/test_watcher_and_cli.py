@@ -546,3 +546,136 @@ class TestWatcherAndCli(WorkspaceTestFixture):
         mod.on_config_changed(auth_ctx)
         self.assertFalse(mod._watch_auth_paused)
         self.assertEqual(mod._watch_paused_reason, "")
+
+    def test_vscode_providers_readonly_no_db_conflicts_stats_only_and_snapshots(self) -> None:
+        """Verify gdrive-workspace VS Code providers: zero DB creation, stats-only Large Files, pure conflict diagnostics, and offline snapshots."""
+        import importlib
+        import json
+        import sys
+        from core.surface.sdk import SemanticUri
+        from gdrive_workspace.config import STATE_DB_URI
+        from gdrive_workspace.state_store import open_state_db
+        from gdrive_workspace import vscode_dtos
+        from gdrive_workspace.vscode_providers import (
+            VSCODE_STATUS_BAR_SNAPSHOT_URI,
+            VSCODE_VIEW_SNAPSHOT_URI,
+            build_diagnostics_response,
+            build_status_bar_response,
+            build_workspace_view_response,
+            persist_last_sync_conflicts,
+            refresh_vscode_snapshots,
+        )
+        from sdk import ConflictItem
+
+        # 1. Headless fallback works cleanly without vscode-support
+        orig_mod = sys.modules.get("yscb.vscode_support.sdk", ...)
+        try:
+            sys.modules["yscb.vscode_support.sdk"] = None  # type: ignore[assignment]
+            reloaded = importlib.reload(vscode_dtos)
+            self.assertFalse(reloaded.HAS_VSCODE_SUPPORT_SDK)
+            n = reloaded.ViewNode(id="n1", label="Drive", resource_uri=SemanticUri("project", "a.txt"), resource_kind="file")
+            self.assertEqual(n.resource_kind, "file")
+        finally:
+            if orig_mod is ...:
+                sys.modules.pop("yscb.vscode_support.sdk", None)
+            else:
+                sys.modules["yscb.vscode_support.sdk"] = orig_mod  # type: ignore[assignment]
+            importlib.reload(vscode_dtos)
+
+        # 2. Unbound workspace with missing state.db must NOT create state.db
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        db_uri = SemanticUri.parse(STATE_DB_URI)
+        self.assertFalse(vfs.exists(db_uri))
+        unbound_ctx = FakeSyncTaskContext(vfs, GdriveWorkspaceConfig(root_folder_id=""))
+        v_unbound = build_workspace_view_response(unbound_ctx)
+        sb_unbound = build_status_bar_response(unbound_ctx)
+        d_unbound = build_diagnostics_response(unbound_ctx)
+        self.assertFalse(vfs.exists(db_uri))
+        self.assertIsNotNone(v_unbound.header_card)
+        assert v_unbound.header_card is not None
+        self.assertIn("Not Bound", v_unbound.header_card.title)
+        self.assertEqual(v_unbound.header_card.badge, "UNBOUND")
+        self.assertFalse(sb_unbound.visible)
+        self.assertEqual(d_unbound.items, ())
+
+        # 3. Bound workspace with opted-in files (including large file) + persisted conflict
+        assets_dir = self.sandbox.project_dir / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        (assets_dir / "notes.md").write_text("# Hello\n", encoding="utf-8")
+        # 2 MiB file with threshold 1 MiB -> counts as Large File stat ONLY (zero Problems warning)
+        (assets_dir / "big.bin").write_bytes(b"X" * (2 * 1024 * 1024))
+        cfg = GdriveWorkspaceConfig(root_folder_id="rf_bound_1", git_large_file_warn_mb=1)
+        ctx = FakeSyncTaskContext(vfs, cfg)
+        db = open_state_db(vfs)
+        db.close()
+
+        conflict = ConflictItem("main", "assets/notes.md", "CONTENT_CONFLICT", "aaa", "bbb", "Resolve via --prefer")
+        persist_last_sync_conflicts(ctx, "rf_bound_1", (conflict,))
+        view = build_workspace_view_response(ctx)
+        sec_ids = [n.id for n in view.nodes]
+        self.assertEqual(sec_ids, ["gdws:conflicts:strip"])
+
+        # Large Files appears ONLY as KPI stat tile inside header_card (no warning section, zero Problems warning)
+        assert view.header_card is not None
+        metrics_by_lbl = {m.label: m for m in view.header_card.metrics}
+        large_metric = next(v for k, v in metrics_by_lbl.items() if k.startswith("Large"))
+        self.assertIn("1 file(s)", large_metric.value)
+        self.assertNotIn("gdws:section:large", sec_ids)
+
+        conflict_node = view.nodes[0]
+        self.assertEqual(conflict_node.description, "assets/notes.md")
+        self.assertEqual(conflict_node.action_ids, ("resolve_prefer_local", "resolve_prefer_remote"))
+        self.assertEqual(conflict_node.resource_kind, "file")
+
+        # Problems panel projects ONLY conflict (error), strictly zero Large File warnings
+        diags = build_diagnostics_response(ctx)
+        self.assertEqual(len(diags.items), 1)
+        self.assertEqual(diags.items[0].severity, "error")
+        self.assertEqual(diags.items[0].code, "gdrive:CONTENT_CONFLICT")
+        self.assertTrue(str(diags.items[0].file_uri).endswith("assets/notes.md"))
+
+        # Status bar visible on conflict (error), warning on paused watch, hidden when healthy
+        sb_conf = build_status_bar_response(ctx)
+        self.assertTrue(sb_conf.visible)
+        self.assertEqual(sb_conf.severity, "error")
+        persist_last_sync_conflicts(ctx, "rf_bound_1", (), target_paths=("assets/notes.md",))
+        self.assertFalse(build_status_bar_response(ctx).visible)
+        sb_paused = build_status_bar_response(ctx, watch_paused_reason="OAuth expired")
+        self.assertTrue(sb_paused.visible)
+        self.assertEqual(sb_paused.severity, "warning")
+
+        # Offline snapshots written cleanly (including header_card)
+        refresh_vscode_snapshots(ctx, watch_paused_reason="OAuth expired")
+        self.assertTrue(vfs.exists(VSCODE_VIEW_SNAPSHOT_URI))
+        self.assertTrue(vfs.exists(VSCODE_STATUS_BAR_SNAPSHOT_URI))
+        snap_view = json.loads(vfs.read_text(VSCODE_VIEW_SNAPSHOT_URI))
+        self.assertEqual(snap_view["protocol_version"], 1)
+        self.assertEqual(snap_view["header_card"]["badge"], "WATCH PAUSED")
+        snap_sb = json.loads(vfs.read_text(VSCODE_STATUS_BAR_SNAPSHOT_URI))
+        self.assertTrue(snap_sb["visible"])
+
+        # watch toggle flips watch_enabled and rejects invalid mode with CONFIG_INVALID
+        from core.surface.sdk import ErrorCode, TaskOutcome, YscbError
+        from module_entry import GdriveWorkspaceModule, WatchCliInput
+
+        toggled_vals: list[str] = []
+
+        class _WatchToggleCtx(FakeSyncTaskContext):
+            def call(self, ref: object, payload: object) -> TaskOutcome[object]:
+                if getattr(ref, "task_id", None) is not None and str(ref.task_id) == "core.config.set":
+                    val = getattr(payload, "value", "")
+                    toggled_vals.append(str(val))
+                    self._cfg = GdriveWorkspaceConfig(root_folder_id="rf_bound_1", watch_enabled=(val == "true"))
+                    return TaskOutcome(ok=True, value=None)
+                return TaskOutcome(ok=False, value=None)
+
+        w_ctx = _WatchToggleCtx(vfs, GdriveWorkspaceConfig(root_folder_id="rf_bound_1", watch_enabled=False))
+        mod = GdriveWorkspaceModule()
+        w1 = mod.watch(WatchCliInput(mode="toggle"), w_ctx)
+        self.assertTrue(w1.watch_enabled)
+        w2 = mod.watch(WatchCliInput(mode="toggle"), w_ctx)
+        self.assertFalse(w2.watch_enabled)
+        self.assertEqual(toggled_vals, ["true", "false"])
+        with self.assertRaises(YscbError) as cm:
+            mod.watch(WatchCliInput(mode="invalid_mode"), w_ctx)
+        self.assertEqual(cm.exception.detail.code, ErrorCode.CONFIG_INVALID)

@@ -9,12 +9,13 @@ source_paths:
   - "yscb/source/vscode-support/extension_src/src/configWebview.ts"
   - "yscb/source/vscode-support/extension_src/src/safetyRouter.ts"
   - "yscb/source/vscode-support/extension_src/src/activityConsole.ts"
+  - "yscb/source/vscode-support/extension_src/src/dashboardWebview.ts"
 related_docs:
   - "./README.md"
   - "./design.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `vscode-support` 2.0 下游使用端規格書 (`spec`)
@@ -44,10 +45,11 @@ last_updated: "2026-12-26"
 1. **多版本隔離與 Dev Container 同域**：
    - 合成之 `.vscode/extensions/yscb-vscode/package.json` 固定宣告 `"extensionKind": ["workspace"]` 與小寫容器 `yscb-explorer`，確保遠端容器內執行且零全域 `.vsix` 衝突。
    - 當 `daemon.json` 不存在或其 `workspace_root` 與當前環境 `realYscbRoot` 不符（如宿主机殘留於 Bind Mount）時，擴充維持 `SLEEPING` 態並執行 **0 次 TCP 建連**與 **0 次背景冷啟動 Python**。
-2. **Core Daemon 觀測、零 Idle TTL 污染與防雪崩**：
-   - 內建單一 0px 固定寬度底部狀態列膠囊（文字恆為 `<icon> YSCB`，僅切換前方圖示與警示底色；點擊開啟 YS-Codebase 側邊欄，Hover 顯示粗粒度防閃爍 Markdown 遙測與快捷動作）、`Daemon & Runtime`（展開保持純淨標題並呈現全遙測與日誌／Perf／URI Spaces 捷徑，收合時標題顯示精簡狀態）、貢獻模組視圖（居中依 `order` 排列）與置底之 `Modules & Config` 視圖。
-   - 在線心跳僅發 `CONTROL_STATUS`（`stream_id=0`）；拉取視圖／狀態列／診斷 `@task` 固定 `priority="background"` 與 `allow_conditional=false`，**0 次刷新 Daemon Idle TTL**；`ViewNodeCommand` 支援選配 `preview: bool = False`（對 `.md` 呼叫原生 `markdown.showPreview`）。
-   - 檔案事件經 `350 ms` debounce、Single-Flight `dirty` 合併、視圖可見性閘門與全域最多 `4` 筆並發上限節流。
+2. **Core Daemon 觀測、宣告式儀表板、零 Idle TTL 污染與背景即時同步**：
+   - 內建單一 0px 固定寬度底部狀態列膠囊（文字恆為 `<icon> YSCB`，僅切換前方圖示與警示底色；點擊開啟側邊欄，Hover 顯示粗粒度防閃爍遙測）、定高精簡儀表板 `Daemon & Runtime`（`PID:Port · UP`、單排 `MEM`/`HEALTH` 含 `{n}T`、單行灰階 `IN-FLIGHT` 附 450ms Hover 詳情、標題列按鈕於滑鼠移入儀表板時顯示）、居中貢獻視圖、獨立 `Daemon Profiling` 視圖（`Workers & Schedules`、`Perf Timings` SVG 柱狀圖、`Diagnostics & Locks`、`Logs & URI Spaces`）與置底 `Modules & Config`。
+   - 貢獻視圖支援 `render_mode: "tree" | "dashboard"`（`ViewHeaderCard`、`ViewMetricItem`、CSP 安全內聯單色 SVG）、通用檔案／目錄右鍵選單（`Open in Editor`、`Open Preview`、`Open Preview to the Side`、`Reveal in Explorer`、`Copy Relative Path`、`Copy Path`，涵蓋原生 TreeView 與 Webview `webview/context`）以及零領域偏見之 `vscode.git` 變動檔整合（`include_git_changes` 與 `git_changes_exclude_uris`）。
+   - 在線心跳僅發 `CONTROL_STATUS`（`stream_id=0`）；拉取視圖／狀態列／診斷 `@task` 固定 `priority="background"` 與 `allow_conditional=false`，**0 次刷新 Daemon Idle TTL**；透過 `DaemonRefreshTracker` 扣除擴充自發 RPC 僅於外部任務異動 `tasks_handled` 時背景更新，並搭配視窗切回重整、自動監看 `offline_snapshot_uri` 離線 mtime 輪詢（零喚醒）與 `ECONNREFUSED` 啟動競態有界重試自癒。
+   - 檔案事件經 `350 ms` debounce、Single-Flight `dirty` 合併、視圖可見性閘門與全域最多 `4` 筆並發上限節流；`ViewNodeCommand` 支援選配 `preview: bool = False`（對 `.md` 呼叫原生 `markdown.showPreview`）。
 3. **`hidden_modules` 本機隱藏與 Pylance 解耦契約**：
    - 開發者可於 `config.local`（或透過 `Modules & Config` 行內眼睛按鈕採 0ms 樂觀更新寫回）設定 `hidden_modules`，經 `views[].when: "!yscb.hidden.<owner>"` 與 `setContext` 零重載徹底隱藏／還原對應模組之貢獻視圖折疊區塊、清空診斷並暫停其背景輪詢；`core` 與 `vscode-support` 內建系統視圖永不被隱藏防鎖死，且 Pylance `yscb.<mod>.sdk` 橋接 100% 不受影響。
 4. **互動控制台與全域活動串流 (`YSCB Console`)**：

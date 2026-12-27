@@ -1241,6 +1241,7 @@ class WorkspaceDaemon(InboundCallHandler):
         while True:
             due_epoch: Optional[int] = None
             dirty_batch: Optional[_DirtyBatch] = None
+            dirty_in_flight_key: str = ""
             probe_deferred_boot = stop_due_to_ttl = do_mem_sweep = False
             self._sync_long_period_ttl_exemption()
             with self._cond:
@@ -1281,6 +1282,7 @@ class WorkspaceDaemon(InboundCallHandler):
                             dirty_batch = cand
                             self._active_bg_turns += 1
                             self._lifecycle_ops_in_flight += 1
+                            dirty_in_flight_key = self._register_bg_in_flight_locked("core.fs_watch_sync")
                 elif not self._dirty.has_pending:
                     self._fg_yield_since = None
                 if (
@@ -1311,6 +1313,7 @@ class WorkspaceDaemon(InboundCallHandler):
                     pending_cfg = self._process_dirty_batch(dirty_batch)
                 finally:
                     with self._cond:
+                        self._active_rpc_calls.pop(dirty_in_flight_key, None)
                         self._lifecycle_ops_in_flight = max(0, self._lifecycle_ops_in_flight - 1)
                         self._active_bg_turns = max(0, self._active_bg_turns - 1)
                         self._cond.notify_all()
@@ -1377,51 +1380,56 @@ class WorkspaceDaemon(InboundCallHandler):
                         return
                     cfg_paths = self._cfg_notify_queue.popleft()
                     in_flight_cfg = cfg_paths
-                path_strs = [str(p) for p in sorted(cfg_paths, key=str)]
-                cfg_task = self._watch_cfg.on_config_changed_task
-                cfg_subs = self._dispatcher.subscribed_modules(CONFIG_CHANGED_EVENT_ID)
-                if (
-                    gate.is_globally_gated()
-                    or (cfg_task is not None and gate.is_call_gated_for_quiesce(cfg_task.module_id))
-                    or any(gate.is_call_gated_for_quiesce(mid) for mid in cfg_subs)
-                ):
-                    self._requeue_config_notifications_from_worker(cfg_paths)
-                    return
-                if cfg_task is not None:
-                    with self._cond:
-                        task_pending = frozenset(cfg_paths - self._cfg_task_done_paths)
-                    if task_pending:
-                        self._run_acquired_bg_task(
-                            cfg_task,
-                            {"changed_paths": [str(p) for p in sorted(task_pending, key=str)]},
-                        )
-                        with self._cond:
-                            self._cfg_task_done_paths.update(task_pending)
-                self._sync_space_watcher(resync_existing=False)
-                with self._cond:
-                    if self._stopping or self._stopped:
-                        self._cfg_notify_queue.clear()
-                        self._cfg_task_done_paths.clear()
-                        self._cfg_notify_worker_running = False
-                        self._active_bg_turns = max(0, self._active_bg_turns - 1)
-                        self._cond.notify_all()
-                        return
-                cfg_subs = self._dispatcher.subscribed_modules(CONFIG_CHANGED_EVENT_ID)
-                if gate.is_globally_gated() or any(gate.is_call_gated_for_quiesce(mid) for mid in cfg_subs):
-                    self._requeue_config_notifications_from_worker(cfg_paths)
-                    return
-                rep = self._dispatcher.emit_background_event(CONFIG_CHANGED_EVENT_ID, {"changed_paths": path_strs})
-                bg_err = rep.fatal_event_error or rep.primary_result.error
-                if bg_err is not None and bg_err.code == ErrorCode.DAEMON_UNAVAILABLE:
-                    with self._cond:
-                        shutting_down = self._stopping or self._stopped
-                    if not shutting_down:
+                    cfg_in_flight_key = self._register_bg_in_flight_locked("core.config_changed")
+                try:
+                    path_strs = [str(p) for p in sorted(cfg_paths, key=str)]
+                    cfg_task = self._watch_cfg.on_config_changed_task
+                    cfg_subs = self._dispatcher.subscribed_modules(CONFIG_CHANGED_EVENT_ID)
+                    if (
+                        gate.is_globally_gated()
+                        or (cfg_task is not None and gate.is_call_gated_for_quiesce(cfg_task.module_id))
+                        or any(gate.is_call_gated_for_quiesce(mid) for mid in cfg_subs)
+                    ):
                         self._requeue_config_notifications_from_worker(cfg_paths)
                         return
-                with self._cond:
-                    self._cfg_task_done_paths.difference_update(cfg_paths)
-                    in_flight_cfg = None
-                self._record_bg_diags(rep.teardown_diagnostics, rep.event_diagnostics, bg_err)
+                    if cfg_task is not None:
+                        with self._cond:
+                            task_pending = frozenset(cfg_paths - self._cfg_task_done_paths)
+                        if task_pending:
+                            self._run_acquired_bg_task(
+                                cfg_task,
+                                {"changed_paths": [str(p) for p in sorted(task_pending, key=str)]},
+                            )
+                            with self._cond:
+                                self._cfg_task_done_paths.update(task_pending)
+                    self._sync_space_watcher(resync_existing=False)
+                    with self._cond:
+                        if self._stopping or self._stopped:
+                            self._cfg_notify_queue.clear()
+                            self._cfg_task_done_paths.clear()
+                            self._cfg_notify_worker_running = False
+                            self._active_bg_turns = max(0, self._active_bg_turns - 1)
+                            self._cond.notify_all()
+                            return
+                    cfg_subs = self._dispatcher.subscribed_modules(CONFIG_CHANGED_EVENT_ID)
+                    if gate.is_globally_gated() or any(gate.is_call_gated_for_quiesce(mid) for mid in cfg_subs):
+                        self._requeue_config_notifications_from_worker(cfg_paths)
+                        return
+                    rep = self._dispatcher.emit_background_event(CONFIG_CHANGED_EVENT_ID, {"changed_paths": path_strs})
+                    bg_err = rep.fatal_event_error or rep.primary_result.error
+                    if bg_err is not None and bg_err.code == ErrorCode.DAEMON_UNAVAILABLE:
+                        with self._cond:
+                            shutting_down = self._stopping or self._stopped
+                        if not shutting_down:
+                            self._requeue_config_notifications_from_worker(cfg_paths)
+                            return
+                    with self._cond:
+                        self._cfg_task_done_paths.difference_update(cfg_paths)
+                        in_flight_cfg = None
+                    self._record_bg_diags(rep.teardown_diagnostics, rep.event_diagnostics, bg_err)
+                finally:
+                    with self._cond:
+                        self._active_rpc_calls.pop(cfg_in_flight_key, None)
         except BaseException:
             with self._cond:
                 if self._cfg_notify_worker_running:
@@ -1536,6 +1544,7 @@ class WorkspaceDaemon(InboundCallHandler):
                         )
                         if not gated:
                             next_batch = self._deferred_ev_queue.popleft()
+                            ev_in_flight_key = self._register_bg_in_flight_locked(str(next_batch.target_task_id))
                             break
                         if self._stopping:
                             self._deferred_ev_queue.clear()
@@ -1544,7 +1553,11 @@ class WorkspaceDaemon(InboundCallHandler):
                             self._cond.notify_all()
                             return
                         self._cond.wait(timeout=0.05)
-                rep = self._dispatcher.run_deferred_background_subscriber(next_batch)
+                try:
+                    rep = self._dispatcher.run_deferred_background_subscriber(next_batch)
+                finally:
+                    with self._cond:
+                        self._active_rpc_calls.pop(ev_in_flight_key, None)
                 bg_err = rep.fatal_event_error or rep.primary_result.error
                 if bg_err is not None and bg_err.code == ErrorCode.DAEMON_UNAVAILABLE:
                     with self._cond:
@@ -2650,18 +2663,34 @@ class WorkspaceDaemon(InboundCallHandler):
             if inst_lk is not None:
                 inst_lk.release()
 
+    def _register_bg_in_flight_locked(self, task_id: str) -> str:
+        """入內部背景任務識別碼 -> 持_cond登記至_active_rpc_calls納入in_flight_tasks快照 -> 回entry_key。"""
+        call_id = f"bg-{uuid.uuid4().hex[:12]}"
+        entry_key = f"{call_id}:{uuid.uuid4().hex}"
+        self._active_rpc_calls[entry_key] = _ActiveRpcEntry(
+            call_id=call_id,
+            trace_id=call_id,
+            task_id=task_id,
+            priority=ExecutionPriority.BACKGROUND.value,
+            started_at=time.monotonic(),
+            stage="running",
+        )
+        return entry_key
+
     def _dispatch_bg_task(self, task_id: TaskId, raw_input: JsonObject, *, detached: bool = False) -> None:
         """入TaskId、輸入字典與detached旗標 -> 容器就緒且未閘控時同步或開背景執行緒執行內部任務 -> 回None。"""
         with self._cond:
             if self._base_phase_locked() != ContainerState.READY or self._deferred_boot_warmup or self._dispatcher.reload_gate.is_call_gated_for_quiesce(task_id.module_id):
                 return
             self._active_bg_turns += 1
+            bg_in_flight_key = self._register_bg_in_flight_locked(str(task_id))
 
         def _run_bg_slot() -> None:
             try:
                 self._run_acquired_bg_task(task_id, raw_input)
             finally:
                 with self._cond:
+                    self._active_rpc_calls.pop(bg_in_flight_key, None)
                     self._active_bg_turns = max(0, self._active_bg_turns - 1)
                     self._cond.notify_all()
 
@@ -2672,6 +2701,7 @@ class WorkspaceDaemon(InboundCallHandler):
             threading.Thread(target=_run_bg_slot, name=f"yscb-daemon-bg-{task_id}", daemon=True).start()
         except BaseException:
             with self._cond:
+                self._active_rpc_calls.pop(bg_in_flight_key, None)
                 self._active_bg_turns = max(0, self._active_bg_turns - 1)
                 self._cond.notify_all()
             raise

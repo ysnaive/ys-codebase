@@ -12,6 +12,7 @@ const rpcMod = require("../out/rpcClient.js");
 const offline = require("../out/offlineStore.js");
 const views = require("../out/viewCoordinator.js");
 const cfgWeb = require("../out/configWebview.js");
+const dashWeb = require("../out/dashboardWebview.js");
 const consoleMod = require("../out/activityConsole.js");
 
 function mkTmpDir(prefix) {
@@ -978,4 +979,349 @@ test("TaskCliIndexCache, resolveCacheWatchTarget, nested schemaFieldContainsSecr
   assert.equal(rows[0].source, "online");
   assert.equal(rows[1].turn_id, "new-2");
   assert.equal(rows[2].turn_id, "old-1");
+});
+
+test("Node resource context values, offline snapshot stat tracking, and RPC startup-race bounded retry", async () => {
+  // 1. resolveNodeResource & buildNodeContextValue
+  const mdFileNode = {
+    id: "n:md",
+    label: "plan.md",
+    command: { kind: "open_file", target_uri: "aw.plans://demo/plan.md", preview: true },
+  };
+  assert.deepEqual(views.resolveNodeResource(mdFileNode), {
+    uri: "aw.plans://demo/plan.md",
+    kind: "file",
+    isMarkdown: true,
+  });
+  assert.equal(views.buildNodeContextValue(mdFileNode, new Set()), "yscbNode res:any res:file res:md");
+
+  const pyFileNode = {
+    id: "n:py",
+    label: "app.py",
+    command: { kind: "open_file", target_uri: "project://app.py" },
+    action_ids: ["resolve_local", "disallowed_act"],
+  };
+  assert.equal(
+    views.buildNodeContextValue(pyFileNode, new Set(["resolve_local"])),
+    "yscbNode res:any res:file act:resolve_local",
+  );
+
+  const dirNode = {
+    id: "n:dir",
+    label: "demo_plan",
+    resource_uri: "aw.plans://demo",
+    resource_kind: "dir",
+    action_ids: ["set_active_plan"],
+  };
+  assert.deepEqual(views.resolveNodeResource(dirNode), {
+    uri: "aw.plans://demo",
+    kind: "dir",
+    isMarkdown: false,
+  });
+  assert.equal(
+    views.buildNodeContextValue(dirNode, new Set(["set_active_plan"])),
+    "yscbNode res:any res:dir act:set_active_plan",
+  );
+  assert.equal(views.buildNodeContextValue({ id: "n:plain", label: "Summary" }, new Set()), undefined);
+
+  // 2. statOfflineSnapshotKey detects updates and rejects symlinks/denylisted targets
+  const tmp = mkTmpDir("yscb-offstat-");
+  try {
+    const realRoot = fs.realpathSync.native(tmp);
+    const cacheDir = path.join(realRoot, ".cache", "demo");
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const snapPath = path.join(cacheDir, "view.json");
+    const sbCtx = {
+      realProjectRoot: realRoot,
+      realHostDir: realRoot,
+      realYscbRoot: realRoot,
+      uriMounts: { project: ".", cache: ".cache" },
+    };
+    assert.equal(offline.statOfflineSnapshotKey("cache://demo/view.json", sbCtx), null);
+    fs.writeFileSync(snapPath, '{"nodes":[]}');
+    const k1 = offline.statOfflineSnapshotKey("cache://demo/view.json", sbCtx);
+    assert.equal(typeof k1, "string");
+    fs.writeFileSync(snapPath, '{"nodes":[{"id":"1","label":"Updated"}]}');
+    const k2 = offline.statOfflineSnapshotKey("cache://demo/view.json", sbCtx);
+    assert.notEqual(k1, k2);
+    fs.symlinkSync(path.dirname(realRoot), path.join(cacheDir, "escape.json"));
+    assert.equal(offline.statOfflineSnapshotKey("cache://demo/escape.json", sbCtx), null);
+    assert.equal(offline.statOfflineSnapshotKey("project://.env", sbCtx), null);
+
+    // 3. RPC FSM recovers from transient ECONNREFUSED startup race without manual force
+    const probeSrv = net.createServer();
+    await new Promise((res) => probeSrv.listen(0, "127.0.0.1", res));
+    const freePort = probeSrv.address().port;
+    await new Promise((res) => probeSrv.close(res));
+
+    const daemonDir = path.join(realRoot, ".cache", "daemon");
+    fs.mkdirSync(daemonDir, { recursive: true });
+    const epPath = path.join(daemonDir, "daemon.json");
+    const bootId = "race-boot-001";
+    fs.writeFileSync(
+      epPath,
+      JSON.stringify({
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: freePort,
+        boot_id: bootId,
+        auth_token: "tok-race",
+        workspace_root: realRoot,
+      }),
+    );
+
+    const fsm = new rpcMod.RpcConnectionFsm(epPath, realRoot, realRoot);
+    let srv = null;
+    try {
+      // First connect hits ECONNREFUSED; FSM schedules bounded retry (250ms)
+      fsm.tryConnectFromDisk(false);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(fsm.getState(), "SLEEPING");
+
+      // Now bind the server on the same port and wait for automatic bounded retry to reach ONLINE
+      srv = net.createServer((sock) => {
+        let buf = Buffer.alloc(0);
+        sock.on("data", (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          while (buf.length >= 4) {
+            const len = buf.readUInt32BE(0);
+            if (buf.length < 4 + len) break;
+            const frame = JSON.parse(buf.subarray(4, 4 + len).toString("utf8"));
+            buf = buf.subarray(4 + len);
+            if (frame.kind === "hello") {
+              sock.write(rpcMod.encodeRpcFrame({ kind: "hello_ack", stream_id: 0, payload: { ok: true, protocol: 2, boot_id: bootId } }));
+            }
+          }
+        });
+      });
+      await new Promise((res) => srv.listen(freePort, "127.0.0.1", res));
+      await new Promise((resolve, reject) => {
+        if (fsm.getState() === "ONLINE") return resolve();
+        const timer = setTimeout(() => reject(new Error("FSM did not recover from startup race")), 1500);
+        fsm.onStateChange((st) => {
+          if (st === "ONLINE") {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+      assert.equal(fsm.getState(), "ONLINE");
+    } finally {
+      fsm.dispose();
+      if (srv) await new Promise((res) => srv.close(res));
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DaemonRefreshTracker prevents self-feedback loops, webview context & git changed filter, and dashboard HTML CSP", () => {
+  // 1. DaemonRefreshTracker absorbs extension's own background RPCs and triggers only on external tasks
+  const tracker = new views.DaemonRefreshTracker();
+  assert.equal(tracker.observeSnapshot("boot-1", 100), false);
+  // External task runs (+1)
+  assert.equal(tracker.observeSnapshot("boot-1", 101), true);
+  // Extension dispatches 5 background view/diag RPCs
+  for (let i = 0; i < 5; i += 1) tracker.recordSelfDispatch();
+  // Partial completion (3 of 5) + remaining (2 of 5) -> 0 re-triggers!
+  assert.equal(tracker.observeSnapshot("boot-1", 104), false);
+  assert.equal(tracker.observeSnapshot("boot-1", 106), false);
+  // External task finishes concurrently with 1 self RPC (+2 total, 1 self) -> triggers!
+  tracker.recordSelfDispatch();
+  assert.equal(tracker.observeSnapshot("boot-1", 108), true);
+  // Boot change always triggers and resets self budget
+  tracker.recordSelfDispatch();
+  assert.equal(tracker.observeSnapshot("boot-2", 1), true);
+
+  // 2. buildWebviewContextAttrs & git changed filtering (excludes aw.plans:// prefix)
+  const ctxAttrs = views.buildWebviewContextAttrs(
+    "yscb.contrib.agents-workflow.plans",
+    "aw:file:demo:plan.md",
+    {
+      id: "aw:file:demo:plan.md",
+      label: "plan.md",
+      command: { kind: "open_file", target_uri: "aw.plans://demo/plan.md", preview: true },
+      action_ids: ["open_plan_editor", "blocked_act"],
+    },
+    new Set(["open_plan_editor"]),
+  );
+  assert.deepEqual(ctxAttrs, {
+    webviewSection: "yscbNode",
+    preventDefaultContextMenuItems: true,
+    yscbViewId: "yscb.contrib.agents-workflow.plans",
+    yscbNodeId: "aw:file:demo:plan.md",
+    yscbResAny: true,
+    yscbResFile: true,
+    yscbResMd: true,
+    yscbAct_open_plan_editor: true,
+  });
+
+  const gitNode = views.buildGitChangedSectionNode(
+    [
+      { relPosixPath: "plans/2026_12_27_demo/plan.md", badge: "M", badgeColor: "yellow" },
+      { relPosixPath: "yscb/source/core/engine.py", badge: "M", badgeColor: "yellow" },
+      { relPosixPath: "docs/README.md", badge: "U", badgeColor: "green" },
+    ],
+    ["plans"],
+  );
+  assert.ok(gitNode);
+  assert.equal(gitNode.label, "Changed Files (2)");
+  assert.equal(gitNode.expanded, false);
+  assert.equal(gitNode.children[0].command.kind, "open_git_diff");
+  assert.equal(gitNode.children.some((c) => c.id.includes("plans/")), false);
+
+  const inserted = views.insertGitChangedSection(
+    [
+      { id: "f1", label: "plan.md" },
+      { id: "other", label: "Other Open Plans", children: [{ id: "p2", label: "p2" }] },
+    ],
+    gitNode,
+  );
+  assert.deepEqual(inserted.map((n) => n.id), ["f1", "yscb:git:changed", "other"]);
+
+  // 3. Dashboard payload & HTML include strict CSP nonce, In-Flight, and Advanced drawer
+  const daemonPayload = dashWeb.buildDaemonDashboardPayload(
+    "ONLINE",
+    {
+      state: "ready",
+      pid: 1234,
+      boot_id: "abcdef123456",
+      port: 55123,
+      uptime_sec: 125,
+      idle_ttl_remaining_sec: 300,
+      active_foreground_calls: 0,
+      tasks_handled: 42,
+      active_tier1_workers: [{ group: "ast", pid: 2222, rss_mb: 75.4, peak_rss_mb: 80, recycle_count: 0 }],
+      degraded_modules: [],
+      background_error_count: 0,
+      profiler_summary: {},
+      recent_background_errors: [],
+      in_flight_tasks: [],
+      active_locks: [],
+      quiesce_state: {},
+      daemon_rss_mb: 120.5,
+      total_in_flight_tasks: 0,
+      active_background_turns: 0,
+      queued_background_events: 0,
+      periodic_schedules: [{ task_id: "gdws.poll", enabled: true, interval_sec: 60, in_flight: false, last_completed_utc_ms: null, next_due_in_sec: 10 }],
+    },
+    null,
+    [],
+    { latestDaemonLogUri: "cache://logs/daemon/d.jsonl", latestPerfLogUri: null },
+    { project: "." },
+  );
+  assert.equal(daemonPayload.badgeText, "READY");
+  assert.equal(daemonPayload.badgeTone, "green");
+  assert.equal(daemonPayload.ttlPercent, 50);
+  assert.equal(daemonPayload.healthTone, "");
+  assert.equal(daemonPayload.inFlightTask, "");
+  assert.equal(daemonPayload.inFlightCount, 0);
+  assert.equal(daemonPayload.tasksValue, "42");
+  assert.equal(daemonPayload.workers.length, 1);
+  assert.equal(daemonPayload.schedules.length, 1);
+
+  const runningPayload = dashWeb.buildDaemonDashboardPayload(
+    "ONLINE",
+    {
+      state: "ready",
+      pid: 1234,
+      boot_id: "abcdef123456",
+      port: 55123,
+      uptime_sec: 125,
+      idle_ttl_remaining_sec: 300,
+      active_foreground_calls: 0,
+      tasks_handled: 43,
+      active_tier1_workers: [],
+      degraded_modules: [],
+      background_error_count: 0,
+      profiler_summary: {},
+      recent_background_errors: [],
+      in_flight_tasks: [{ task_id: "gdrive-workspace.poll_remote_periodic", priority: "background", elapsed_ms: 85 }],
+      active_locks: [],
+      quiesce_state: {},
+      daemon_rss_mb: 120.5,
+      total_in_flight_tasks: 1,
+      active_background_turns: 1,
+      queued_background_events: 0,
+      periodic_schedules: [],
+    },
+    null,
+    [],
+    { latestDaemonLogUri: null, latestPerfLogUri: null },
+    { project: "." },
+  );
+  assert.equal(runningPayload.badgeText, "RUNNING");
+  assert.equal(runningPayload.badgeTone, "green");
+  assert.equal(runningPayload.inFlightCount, 1);
+  assert.equal(runningPayload.inFlightTask, "gdrive-workspace.poll_remote_periodic");
+
+  const warmingPayload = dashWeb.buildDaemonDashboardPayload(
+    "ONLINE",
+    {
+      state: "warming",
+      pid: 1234,
+      boot_id: "abcdef123456",
+      port: 55123,
+      uptime_sec: 1,
+      idle_ttl_remaining_sec: 600,
+      active_foreground_calls: 0,
+      tasks_handled: 0,
+      active_tier1_workers: [],
+      degraded_modules: [],
+      background_error_count: 0,
+      profiler_summary: {},
+      recent_background_errors: [],
+      in_flight_tasks: [],
+      active_locks: [],
+      quiesce_state: {},
+      daemon_rss_mb: 90.0,
+      total_in_flight_tasks: 0,
+      active_background_turns: 0,
+      queued_background_events: 0,
+      periodic_schedules: [],
+    },
+    null,
+    [],
+    { latestDaemonLogUri: null, latestPerfLogUri: null },
+    { project: "." },
+  );
+  assert.equal(warmingPayload.badgeText, "RUNNING");
+  assert.equal(warmingPayload.inFlightTask, "warming");
+
+  const offlinePayload = dashWeb.buildDaemonDashboardPayload(
+    "SLEEPING",
+    null,
+    null,
+    [],
+    { latestDaemonLogUri: null, latestPerfLogUri: null },
+    { project: "." },
+  );
+  assert.equal(offlinePayload.badgeText, "OFFLINE");
+  assert.equal(offlinePayload.badgeTone, "muted");
+  assert.equal(offlinePayload.inFlightTask, "");
+  assert.equal(offlinePayload.inFlightCount, 0);
+  assert.equal(offlinePayload.memoryValue, "-");
+  assert.equal(offlinePayload.tasksValue, "0");
+
+  const dHtml = dashWeb.buildDaemonDashboardHtml("testnonce123");
+  assert.ok(dHtml.includes("nonce-testnonce123"));
+  assert.ok(dHtml.includes("In-Flight"));
+  assert.ok(dHtml.includes("yscb-tip"));
+  assert.ok(dHtml.includes("if-task"));
+  assert.ok(dHtml.includes("if-num"));
+  assert.ok(dHtml.includes("450"));
+  assert.ok(dHtml.includes("towardHeader"));
+  const pHtml = dashWeb.buildDaemonProfilingHtml("testnonce789");
+  assert.ok(pHtml.includes("nonce-testnonce789"));
+  assert.ok(pHtml.includes("Perf Timings"));
+  const cHtml = dashWeb.buildContribDashboardHtml("testnonce456", "yscb.contrib.aw.plans");
+  assert.ok(cHtml.includes("nonce-testnonce456"));
+  assert.ok(cHtml.includes("data-vscode-context"));
+  assert.ok(cHtml.includes("flat-row"));
+  assert.ok(cHtml.includes("section-sep"));
+  assert.ok(cHtml.includes("title-line"));
+  assert.ok(cHtml.includes("with-ico"));
+  assert.ok(cHtml.includes("prog-row"));
+  assert.ok(cHtml.includes('"dot"'));
+  assert.ok(!cHtml.includes("data-tip="));
 });

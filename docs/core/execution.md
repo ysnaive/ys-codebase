@@ -157,7 +157,7 @@ stateDiagram-v2
 
 | 控制幀 | 請求負載 | 核心回應與行為 |
 | :--- | :--- | :--- |
-| `CONTROL_STATUS` | 無 | `{"ok": True, "status": <DaemonStatusSnapshot>}`（含主進程 `daemon_rss_mb`、`in_flight_tasks` 與截斷前 `total_in_flight_tasks`、`active_background_turns`、`queued_background_events`、`periodic_schedules`、最近 16 筆背景錯誤與 `profiler_summary`，不續命 TTL） |
+| `CONTROL_STATUS` | 無 | `{"ok": True, "status": <DaemonStatusSnapshot>}`（含主進程 `daemon_rss_mb`、涵蓋 RPC 與內部背景任務之 `in_flight_tasks` 與截斷前 `total_in_flight_tasks`、`active_background_turns`、`queued_background_events`、`periodic_schedules`、最近 16 筆背景錯誤與 `profiler_summary`，不續命 TTL） |
 | `CONTROL_QUIESCE` | `DaemonQuiesceControl(lease_sec, drain_timeout_sec)` | 成功進入全域靜默回傳 `state`、`epoch` 與 `teardown_diagnostics`；排水逾時回 `error="daemon_busy"` |
 | `CONTROL_RESUME` | `DaemonResumeControl(expected_epoch)` | 回傳 `state`、`reloaded`、`restart_required` 與 `teardown_diagnostics`（若 `installer.lock` 忙則排入監督迴圈延遲恢復） |
 | `CONTROL_RELOAD` | `DaemonReloadControl(modules)` | 熱重載指定或全部模組；預熱／靜默期回 `deferred=True`；若 `core` 異動回 `restart_required=True` 並排空退出 |

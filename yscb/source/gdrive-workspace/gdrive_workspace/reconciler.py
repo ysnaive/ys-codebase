@@ -1885,7 +1885,7 @@ def run_reconcile(
     )
 
 
-def compute_status(
+def compute_status_with_details(
     ctx: TaskContext,
     db: ModuleDatabase,
     cfg: GdriveWorkspaceConfig,
@@ -1894,8 +1894,8 @@ def compute_status(
     drive: Optional[DriveClient] = None,
     initial_wm: Optional[WatermarkSnapshot] = None,
     case_sensitive_fs: Optional[bool] = None,
-) -> StatusOutput:
-    """100% read-only MVCC status computation (zero DB writes; zero network when req.remote=False)."""
+) -> tuple[StatusOutput, tuple[str, ...]]:
+    """100% read-only MVCC status computation returning (StatusOutput, sorted pending_push_paths)."""
     wm = initial_wm if initial_wm is not None else read_watermarks_snapshot(db)
     wm_init = enforce_rebind_fence(cfg.root_folder_id, wm)
     with prof_scope(ctx, "Gdws/GitProbe/Head"):
@@ -1932,6 +1932,7 @@ def compute_status(
         all_local_paths = sorted(local_path_set)
 
     pending_push = 0
+    pending_push_paths: list[str] = []
     pending_pull = 0
     conflicts: list[ConflictItem] = []
     skipped_sec: tuple[str, ...] = ()
@@ -1997,6 +1998,7 @@ def compute_status(
                 )
                 if rule == "local_only":
                     pending_push += 1
+                    pending_push_paths.append(p)
                 elif rule in ("fast_forward", "remote_only"):
                     pending_pull += 1
                 elif rule == "conflict":
@@ -2018,6 +2020,7 @@ def compute_status(
                 if dirty_base == dirty_active:
                     if dirty_base:
                         pending_push += 1
+                        pending_push_paths.append(p)
                 else:
                     ambiguous_paths.append(p)
             if ambiguous_paths:
@@ -2030,13 +2033,15 @@ def compute_status(
                     l_sha = local_files[p].sha256 if p in local_files else None
                     if _is_offline_dirty(bk, p, l_sha):
                         pending_push += 1
+                        pending_push_paths.append(p)
         else:
             for p in all_local_paths:
                 l_sha = local_files[p].sha256 if p in local_files else None
                 if _is_offline_dirty(base_branch, p, l_sha):
                     pending_push += 1
+                    pending_push_paths.append(p)
 
-    return StatusOutput(
+    out = StatusOutput(
         root_folder_id=cfg.root_folder_id.strip(),
         drive_id=resolved_drive_id,
         watermark_initialized=wm_init,
@@ -2054,3 +2059,27 @@ def compute_status(
         remote_checked=bool(req.remote and drive is not None),
         opted_in_files=len(local_files),
     )
+    return (out, tuple(sorted(pending_push_paths)))
+
+
+def compute_status(
+    ctx: TaskContext,
+    db: ModuleDatabase,
+    cfg: GdriveWorkspaceConfig,
+    req: StatusInput,
+    *,
+    drive: Optional[DriveClient] = None,
+    initial_wm: Optional[WatermarkSnapshot] = None,
+    case_sensitive_fs: Optional[bool] = None,
+) -> StatusOutput:
+    """100% read-only MVCC status computation (zero DB writes; zero network when req.remote=False)."""
+    out, _ = compute_status_with_details(
+        ctx,
+        db,
+        cfg,
+        req,
+        drive=drive,
+        initial_wm=initial_wm,
+        case_sensitive_fs=case_sensitive_fs,
+    )
+    return out

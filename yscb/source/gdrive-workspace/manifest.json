@@ -16,6 +16,10 @@
     "knowledge-db": {
       "version": ">=2.0.0.0",
       "hint": "Contribute Local/Remote/SparseOverlay/Quarantine lexicon entries"
+    },
+    "vscode-support": {
+      "version": ">=2.0.0.0",
+      "hint": "Integrate Google Drive Workspace sidebar, conditional alerts, and conflict diagnostics"
     }
   },
   "pip_dependencies": {},

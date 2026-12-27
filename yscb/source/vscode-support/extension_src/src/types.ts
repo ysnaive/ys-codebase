@@ -2,12 +2,22 @@ export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
 export type JsonObject = { [key: string]: JsonValue };
 
+export type LocalViewCommand =
+  | "open_file"
+  | "open_preview"
+  | "open_preview_side"
+  | "reveal_in_explorer"
+  | "copy_relative_path"
+  | "copy_path";
+
 export interface ViewActionSpec {
   id: string;
   title: string;
-  task_id: string;
+  task_id?: string | null;
+  local_command?: LocalViewCommand | null;
   icon: string;
   inline: boolean;
+  run_in_terminal?: boolean;
   default_args: JsonObject;
   confirm_message?: string;
   cli_command_path?: string[];
@@ -25,6 +35,9 @@ export interface ContributedViewRuntimeSpec {
   watch_globs: string[];
   order: number;
   offline_snapshot_uri: string | null;
+  render_mode?: "tree" | "dashboard";
+  include_git_changes?: boolean;
+  git_changes_exclude_uris?: string[];
   header_actions: ViewActionSpec[];
   item_actions: ViewActionSpec[];
 }
@@ -115,7 +128,7 @@ export interface QuickPickItemSpec {
 }
 
 export interface ViewNodeCommand {
-  kind: "open_file" | "open_diff" | "run_task" | "pick_and_run" | "open_config";
+  kind: "open_file" | "open_diff" | "open_git_diff" | "run_task" | "pick_and_run" | "open_config";
   target_uri?: string | null;
   left_uri?: string | null;
   right_uri?: string | null;
@@ -127,6 +140,36 @@ export interface ViewNodeCommand {
   pick_arg_key?: string | null;
   pick_items?: QuickPickItemSpec[];
   target_module?: string | null;
+}
+
+export interface ViewMetricItem {
+  label: string;
+  value: string;
+  subtext?: string;
+  tone?: "" | "green" | "yellow" | "red" | "blue" | "muted";
+  tooltip?: string;
+}
+
+export interface ViewHeaderCard {
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  badge_tone?: "" | "green" | "yellow" | "red" | "blue" | "muted";
+  breadcrumb_label?: string;
+  breadcrumb_tooltip?: string;
+  breadcrumb_command?: ViewNodeCommand | null;
+  breadcrumb_resource_uri?: string | null;
+  progress_done?: number | null;
+  progress_total?: number | null;
+  progress_label?: string;
+  alert_text?: string;
+  alert_tone?: "" | "yellow" | "red" | "blue";
+  metrics?: ViewMetricItem[];
+  resource_uri?: string | null;
+  resource_kind?: "" | "file" | "dir";
+  command?: ViewNodeCommand | null;
+  action_ids?: string[];
+  action_args?: Record<string, JsonObject>;
 }
 
 export interface ViewNode {
@@ -141,12 +184,15 @@ export interface ViewNode {
   action_ids?: string[];
   action_args?: Record<string, JsonObject>;
   children?: ViewNode[];
+  resource_uri?: string | null;
+  resource_kind?: "" | "file" | "dir";
 }
 
 export interface ViewTreeResponse {
   protocol_version: number;
   nodes: ViewNode[];
   empty_message?: string;
+  header_card?: ViewHeaderCard | null;
 }
 
 export interface StatusBarBadgeResponse {

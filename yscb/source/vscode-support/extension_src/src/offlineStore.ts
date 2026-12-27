@@ -118,6 +118,25 @@ export function readOfflineSnapshotUri<T>(
   }
 }
 
+export function statOfflineSnapshotKey(
+  uriStr: string,
+  sandboxCtx: SandboxContext,
+): string | null {
+  try {
+    const resolved = resolveSandboxedUri(uriStr, sandboxCtx, false);
+    if (!resolved.exists) {
+      return null;
+    }
+    const st = fs.lstatSync(resolved.realPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return null;
+    }
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Offline zero-spawn reader for Config GUI:
  * reads .vscode/schemas/config/<modId>.schema.json and <yscb_root>/config/<modId>/config.project.json ONLY.

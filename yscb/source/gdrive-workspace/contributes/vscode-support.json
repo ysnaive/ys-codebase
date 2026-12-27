@@ -1,0 +1,99 @@
+{
+  "views": {
+    "workspace": {
+      "title": "Google Drive Workspace",
+      "provider_task": "gdrive-workspace.vscode_view",
+      "order": 20,
+      "render_mode": "dashboard",
+      "offline_snapshot_uri": "cache://gdrive-workspace/vscode_view.json",
+      "watch_globs": [
+        "**/config.project.json",
+        "**/.cache/gdrive-workspace/last_sync_summary.json",
+        "**/.cache/gdrive-workspace/vscode_view.json"
+      ],
+      "header_actions": [
+        {
+          "id": "sync_dry_run",
+          "title": "Sync (Dry-Run)",
+          "task_id": "gdrive-workspace.sync_cli",
+          "icon": "eye",
+          "default_args": {
+            "dry_run": true
+          }
+        },
+        {
+          "id": "sync_now",
+          "title": "Sync Workspace",
+          "task_id": "gdrive-workspace.sync_cli",
+          "icon": "cloud-upload",
+          "default_args": {}
+        },
+        {
+          "id": "toggle_watch",
+          "title": "Toggle Background Watch",
+          "task_id": "gdrive-workspace.watch",
+          "icon": "radio-tower",
+          "default_args": {
+            "mode": "toggle"
+          }
+        },
+        {
+          "id": "check_remote",
+          "title": "Check Remote Status",
+          "task_id": "gdrive-workspace.status",
+          "icon": "cloud-download",
+          "run_in_terminal": true,
+          "default_args": {
+            "remote": true
+          }
+        }
+      ],
+      "item_actions": [
+        {
+          "id": "resolve_prefer_local",
+          "title": "Resolve: Prefer Local",
+          "task_id": "gdrive-workspace.sync_cli",
+          "icon": "arrow-up",
+          "inline": false,
+          "confirm_message": "Resolve this conflict by overwriting Google Drive with your LOCAL file?"
+        },
+        {
+          "id": "resolve_prefer_remote",
+          "title": "Resolve: Prefer Remote",
+          "task_id": "gdrive-workspace.sync_cli",
+          "icon": "arrow-down",
+          "inline": false,
+          "confirm_message": "Resolve this conflict by overwriting your local file with the REMOTE Google Drive version?"
+        },
+        {
+          "id": "push_single_file",
+          "title": "Push File to Drive",
+          "task_id": "gdrive-workspace.sync_cli",
+          "icon": "cloud-upload",
+          "inline": false
+        }
+      ]
+    }
+  },
+  "status_bar": {
+    "alerts": {
+      "provider_task": "gdrive-workspace.vscode_status_bar",
+      "offline_snapshot_uri": "cache://gdrive-workspace/vscode_status_bar.json",
+      "watch_globs": [
+        "**/.cache/gdrive-workspace/last_sync_summary.json",
+        "**/.cache/gdrive-workspace/vscode_status_bar.json"
+      ],
+      "alignment": "left",
+      "priority": 40
+    }
+  },
+  "diagnostics": {
+    "conflicts": {
+      "title": "Google Drive Sync Conflicts",
+      "provider_task": "gdrive-workspace.vscode_diagnostics",
+      "watch_globs": [
+        "**/.cache/gdrive-workspace/last_sync_summary.json"
+      ]
+    }
+  }
+}

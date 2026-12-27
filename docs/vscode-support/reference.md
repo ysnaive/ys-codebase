@@ -56,7 +56,7 @@ last_updated: "2026-12-27"
 
 | 擴充點 | `payload_type` | `MergeStrategy` | 說明 |
 | :--- | :--- | :---: | :--- |
-| `views` | `Mapping[str, ContributedViewSpec]` | `MERGE` | 側邊欄原生 TreeView（`title`, `provider_task`, `watch_globs`, `order`, `offline_snapshot_uri`, `header_actions`, `item_actions`） |
+| `views` | `Mapping[str, ContributedViewSpec]` | `MERGE` | 側邊欄原生 TreeView 或宣告式儀表板（`title`, `provider_task`, `watch_globs`, `order`, `offline_snapshot_uri`, `render_mode`, `include_git_changes`, `git_changes_exclude_uris`, `header_actions`, `item_actions`） |
 | `status_bar` | `Mapping[str, ContributedStatusBarSpec]` | `MERGE` | 狀態列膠囊徽章（`provider_task`, `watch_globs`, `offline_snapshot_uri`, `alignment`, `priority`） |
 | `json_schemas` | `Mapping[str, JsonSchemaBindingSpec]` | `MERGE` | 自訂 JSON `file_match` 至 `schema_uri` 綁定 |
 | `diagnostics` | `Mapping[str, ContributedDiagnosticsSpec]` | `MERGE` | Problems 面板批次診斷提供者（`title`, `provider_task`, `watch_globs`） |
@@ -66,5 +66,5 @@ last_updated: "2026-12-27"
 ## 4. `yscb.vscode_support.sdk` 公開常數與 DTO
 
 - **常數與驗證器**：`VIEW_PROTOCOL_VERSION = 1`、`MAX_VIEW_TREE_DEPTH = 12`、`MAX_VIEW_TOTAL_NODES = 1000`、`CONTRIB_ID_PATTERN`、`MODULE_ID_PATTERN`、`validate_contrib_identifier`。
-- **ViewProtocol v1 回傳 DTO**：`ViewTreeResponse`、`ViewNode`、`ViewNodeCommand`（`open_file` 支援選配 `preview: bool = False` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
+- **ViewProtocol v1 回傳與宣告 DTO**：`ViewTreeResponse`（含選配 `header_card: ViewHeaderCard | None`）、`ViewHeaderCard`、`ViewMetricItem`、`ViewNode`（支援 `resource_uri` / `resource_kind` 啟用通用檔案與目錄右鍵選單）、`ViewNodeCommand`（`open_file` 支援選配 `preview: bool = False` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`ViewActionSpec`（`task_id` 與 `local_command` 互斥，支援 `confirm_message` 與 `run_in_terminal`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
 - **任務輸入輸出與 `TaskRef`**：`VscodeSyncInput`、`VscodeProjectionReport`（繼承 `HumanRenderable`）、`VSCODE_STATUS_REF`、`VSCODE_SYNC_REF`、`VSCODE_REVERT_REF`。

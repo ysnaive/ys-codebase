@@ -49,7 +49,7 @@ last_updated: "2026-12-27"
 | `aw roadmap list` / `aw roadmap promote <topic> [--slug <s>] [-p <plan>] [-s <ref>...] [--model <M>]` | `SAFE` | 列示或實體搬移長期路線圖提案入計畫 |
 | `aw todo add <text> [--tag <t>]` / `list [-a] [--tag <t>]` / `promote <ids...> [--slug <s>] [-p <plan>] [--model <M>]` | `SAFE` | 單調 `TODO-XX` 待辦追加、查詢與晉升 |
 | `aw queue list\|add <entry>\|insert <entry> [--index N]\|pop\|remove <index>` | `SAFE` | 零足跡選配有序佇列（取空自動刪 `QUEUE.md`） |
-| *(SDK-only)* `agents-workflow.vscode_plans_view` | `SAFE` | 建構唯讀 `Workflow & Plans` 文件結構樹（同步離線快照 `cache://agents-workflow/vscode_plans_view.json`） |
+| *(SDK-only)* `agents-workflow.vscode_plans_view` | `SAFE` | 建構唯讀 `Workflow & Plans` 儀表板與文件結構樹（含右鍵動作與離線快照 `cache://agents-workflow/vscode_plans_view.json`） |
 | *(SDK-only)* `agents-workflow.vscode_plan_diagnostics` | `SAFE` | 純唯讀評測 Active Plan 單一前沿步階並回報 VS Code Problems 診斷 |
 | *(SDK-only)* `agents-workflow.health_check` | `SAFE` | 註冊至 `core` `health_checks` 擴充點之純唯讀發布新鮮度與最近自動同步狀態探針 |
 

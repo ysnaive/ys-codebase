@@ -8,12 +8,14 @@ source_paths:
   - "yscb/source/vscode-support/extension_src/src/safetyRouter.ts"
   - "yscb/source/vscode-support/extension_src/src/rpcClient.ts"
   - "yscb/source/vscode-support/extension_src/src/offlineStore.ts"
+  - "yscb/source/vscode-support/extension_src/src/dashboardWebview.ts"
+  - "yscb/source/vscode-support/extension_src/src/viewCoordinator.ts"
 related_docs:
   - "./README.md"
   - "./spec.md"
   - "./design.md"
   - "./reference.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `vscode-support` 2.0 設計備忘與防坑邊界 (`DESIGN_NOTES`)
@@ -64,3 +66,15 @@ last_updated: "2026-12-26"
 > 切勿先對截斷區塊呼叫 `.toString("utf8")` 再用字串 `.indexOf("\n")` 丟棄殘缺首行！
 
 - **工程根因**：當 `offset > 0` 切在 3-byte 或 4-byte UTF-8 字元中間時，先解碼會產生 U+FFFD 亂碼或錯位；而當單行長度超過讀取視窗（`64 KiB`）時 `Buffer.indexOf(0x0A)` 為 `-1`，須整塊安全丟棄回傳 `[]` 避免將半行誤解析或崩潰。
+
+---
+
+## DN-06：側邊欄 `WebviewView` 右鍵上下文、嚴格 CSP 進度條與背景刷新防自循環
+
+> [!CAUTION]
+> 切勿於側邊欄 `WebviewView` 使用 `webview == <id>` 匹配 `webview/context`、於嚴格 CSP 內寫入行內 `style="width:..."`，或在未扣抵自發 RPC 的情況下直接以 `tasks_handled` 遞增觸發全量刷新！
+
+- **工程根因**：
+  1. VS Code 內建 `webview == <id>` 僅套用於編輯器 `WebviewPanel`，不套用於側邊欄 `registerWebviewViewProvider`；側邊欄 `webview/context` 選單條件必須匹配節點 `data-vscode-context` 注入之自訂鍵 `yscbViewId == <full_view_id>`。
+  2. `style-src 'nonce-...'`（無 `'unsafe-inline'`）會靜默剝離 HTML 元素的行內 `style="width:..."`，導致柱狀圖與進度條全寬顯示；所有動態寬度條須改採內聯 SVG `<rect width="..."/>` 呈現屬性。
+  3. 擴充背景呼叫 `vscode_view`/`vscode_diagnostics` 亦會推進 Daemon `tasks_handled`，`DaemonRefreshTracker` 必先以 `recordSelfDispatch()` 預扣自發額度，僅在外部 CLI／Agent 產生 `externalDelta > 0` 時觸發增量刷新，徹底杜絕每輪心跳自循環。

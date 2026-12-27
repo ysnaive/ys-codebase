@@ -557,6 +557,65 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
                 sys.modules["yscb.vscode_support.sdk"] = orig_mod  # type: ignore[assignment]
             importlib.reload(vscode_dtos)
 
+    def test_vscode_plan_dir_context_actions_and_encoding(self) -> None:
+        """Verify _plan_dir_actions gates set_active/archive by plan state & hierarchy and _encode_node serializes resource fields."""
+        from core.surface.sdk import SemanticUri
+        from agents_workflow.vscode_dtos import ViewHeaderCard, ViewNode
+        from agents_workflow.vscode_providers import _encode_header_card, _encode_node, _format_plan_title, _plan_dir_actions
+
+        self.assertEqual(_format_plan_title("2026_12_26_1335_vscode_support_v2_migration"), "VS Code Support v2 Migration")
+        self.assertEqual(
+            _format_plan_title("sub_04_context_menu_live_refresh_and_gdrive_ui"),
+            "#04 Context Menu Live Refresh and GDrive UI",
+        )
+        hc_enc = _encode_header_card(
+            ViewHeaderCard(
+                title="#04 Context Menu",
+                badge="ACTIVE",
+                badge_tone="blue",
+                breadcrumb_label="VS Code Support v2 Migration",
+                progress_done=6,
+                progress_total=8,
+                progress_label="code.p06",
+            )
+        )
+        self.assertIsNotNone(hc_enc)
+        self.assertEqual(hc_enc["breadcrumb_label"], "VS Code Support v2 Migration")  # type: ignore[index]
+        self.assertEqual(hc_enc["progress_done"], 6)  # type: ignore[index]
+
+        top_u = SemanticUri("aw.plans", "2026_12_27_demo")
+        sub_u = SemanticUri("aw.plans", "2026_12_27_demo/sub_01_ui")
+
+        # Active top-level ACTIVE plan: open_plan_* only (no set_active, no archive)
+        ids_a, args_a = _plan_dir_actions("2026_12_27_demo", top_u, "ACTIVE", is_active=True, is_top_level=True)
+        self.assertEqual(ids_a, ("open_plan_editor", "open_plan_preview"))
+        self.assertEqual(args_a["open_plan_editor"]["target_uri"], "aw.plans://2026_12_27_demo/plan.md")
+
+        # Non-active top-level CLOSED plan: open_plan_* + set_active_plan + archive_plan
+        ids_c, args_c = _plan_dir_actions("2026_12_27_demo", top_u, "CLOSED", is_active=False, is_top_level=True)
+        self.assertEqual(ids_c, ("open_plan_editor", "open_plan_preview", "set_active_plan", "archive_plan"))
+        self.assertEqual(args_c["set_active_plan"]["selector"], "2026_12_27_demo")
+        self.assertEqual(args_c["archive_plan"]["selector"], "2026_12_27_demo")
+
+        # Sub-plan even when CLOSED must never offer archive_plan
+        ids_s, args_s = _plan_dir_actions("2026_12_27_demo/sub_01_ui", sub_u, "CLOSED", is_active=False, is_top_level=False)
+        self.assertEqual(ids_s, ("open_plan_editor", "open_plan_preview", "set_active_plan"))
+        self.assertNotIn("archive_plan", args_s)
+
+        encoded = _encode_node(
+            ViewNode(
+                id="aw:plan:2026_12_27_demo",
+                label="demo",
+                action_ids=ids_c,
+                action_args=args_c,
+                resource_uri=top_u,
+                resource_kind="dir",
+            )
+        )
+        self.assertEqual(encoded["resource_uri"], "aw.plans://2026_12_27_demo")
+        self.assertEqual(encoded["resource_kind"], "dir")
+        self.assertEqual(encoded["action_ids"], list(ids_c))
+
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
@@ -1520,33 +1579,49 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             assert_outcome_ok(self, cli.call(todo_add_ref, TodoAddInput(text="Clean dead helper", tag="tech-debt")))
             assert_outcome_ok(self, cli.call(queue_add_ref, QueueAddInput(entry="Run nightly perf audit")))
 
-            # 3. Verify 3-section focused Active Plan (Layout B), date-prefix stripping, Markdown preview, and zero archived
+            # 3. Verify dashboard header_card (↑ Parent breadcrumb, #XX Title Case), flat active files, and zero archived
             tree = assert_outcome_ok(self, cli.call(view_ref, Empty()))
-            sec_ids = [n.id for n in tree.nodes]
-            self.assertEqual(sec_ids, ["aw:section:active", "aw:section:other", "aw:backlog"])
-            active_sec, other_sec, backlog_sec = tree.nodes
-            self.assertTrue(active_sec.expanded)
-            self.assertIn("sub_01_ui", active_sec.description)
-            self.assertIn("aw.discuss@init", active_sec.description)
+            self.assertIsNotNone(tree.header_card)
+            hc = tree.header_card
+            assert hc is not None
+            self.assertEqual(hc.breadcrumb_label, "Umbrella Main")
+            self.assertEqual(hc.title, "#01 UI")
+            self.assertEqual(hc.progress_label, "aw.discuss@init")
+            self.assertEqual(hc.resource_kind, "dir")
+            self.assertEqual(hc.action_ids, ("open_plan_editor", "open_plan_preview"))
+
+            other_sec = next(n for n in tree.nodes if n.id == "aw:section:other")
+            backlog_sec = next(n for n in tree.nodes if n.id == "aw:backlog")
+            active_file_nodes = [n for n in tree.nodes if n.id.startswith("aw:file:")]
             self.assertFalse(other_sec.expanded)
             self.assertFalse(backlog_sec.expanded)
-            # Date prefix stripped in display labels
-            self.assertEqual(other_sec.children[0].label, "other_open")
+            # Title Case formatting & dir resource_uri / context actions
+            self.assertEqual(other_sec.children[0].label, "Other Open")
             self.assertIsNone(other_sec.children[0].command)
-            self.assertEqual(other_sec.children[0].action_ids, ())
-            self.assertEqual(other_sec.children[0].action_args, {})
-            # Active Plan directly lists Parent link + focused sub-plan real files (no extra wrapper, all .md preview=True)
-            self.assertEqual(active_sec.children[0].label, "Parent: umbrella_main")
-            self.assertTrue(active_sec.children[0].command is not None and active_sec.children[0].command.preview)
-            active_file_nodes = active_sec.children[1:]
+            self.assertEqual(other_sec.children[0].resource_kind, "dir")
+            self.assertIsNotNone(other_sec.children[0].resource_uri)
+            self.assertEqual(
+                other_sec.children[0].action_ids,
+                ("open_plan_editor", "open_plan_preview", "set_active_plan"),
+            )
+            self.assertEqual(other_sec.children[0].action_args["set_active_plan"]["selector"], p_other.plan_rel)
             active_file_labels = [c.label for c in active_file_nodes]
-            self.assertEqual(active_file_labels[0], "plan.md")
+            self.assertNotIn("plan.md", active_file_labels)
             self.assertIn("discuss_init.md", active_file_labels)
+            self.assertIsNotNone(hc.command)
+            assert hc.command is not None
+            self.assertTrue(str(hc.command.target_uri).endswith("/plan.md"))
             self.assertTrue(all(c.command is not None and c.command.preview for c in active_file_nodes))
             serialized_tree = json.dumps(str(tree))
             self.assertNotIn("2026_01_01_old", serialized_tree)
             backlog_by_id = {c.id: c for c in backlog_sec.children}
             self.assertEqual(set(backlog_by_id.keys()), {"aw:backlog:queue", "aw:backlog:todo", "aw:backlog:roadmap"})
+            self.assertEqual(backlog_by_id["aw:backlog:queue"].children[0].action_ids, ("remove_queue_item",))
+            self.assertEqual(
+                backlog_by_id["aw:backlog:todo"].children[0].action_ids,
+                ("promote_todo_new", "promote_todo_active"),
+            )
+            self.assertEqual(backlog_by_id["aw:backlog:roadmap"].children[0].action_ids, ("promote_roadmap",))
             self.assertFalse(backlog_by_id["aw:backlog:queue"].children[0].command.preview)  # type: ignore[union-attr]
             self.assertFalse(backlog_by_id["aw:backlog:todo"].children[0].command.preview)  # type: ignore[union-attr]
             self.assertTrue(backlog_by_id["aw:backlog:roadmap"].children[0].command.preview)  # type: ignore[union-attr]
@@ -1556,7 +1631,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertTrue(snap_path.is_file())
             snap_doc = json.loads(snap_path.read_text(encoding="utf-8"))
             self.assertEqual(snap_doc["protocol_version"], 1)
-            self.assertEqual([n["id"] for n in snap_doc["nodes"]], sec_ids)
+            self.assertEqual(snap_doc["header_card"]["title"], "#01 UI")
 
             # 5. Verify diagnostics are strictly read-only and point to aw.plans://<sub_rel>/discuss_init.md
             sub_dir = self.sandbox.project_dir / "plans" / sub_rel

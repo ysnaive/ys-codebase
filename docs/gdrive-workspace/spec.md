@@ -35,7 +35,7 @@ last_updated: "2026-12-27"
 | :--- | :--- | :--- | :--- |
 | `yscb gdrive-workspace sync [paths...] [--pull\|--push] [--prefer local\|remote] [--delete] [--dry-run] [--confirm-large]` | `gdrive-workspace.sync_cli` | `CONDITIONAL` / `gdws:sync` | 五階純雜湊對帳（支援單路徑遠端樹剪枝與 `ProgressEvent` 回報）；`>500` 檔或 `>500 MiB` 未帶 `--confirm-large` 拋 `SECURITY_GATED`；僅全量無衝突雙向同步推進 `changes_page_token` 與執行死分支／墓碑 GC |
 | `yscb gdrive-workspace status [--remote]` | `gdrive-workspace.status` | `SAFE` / 無鎖 MVCC | 100% 唯讀 `read_snapshot()`（零 DB 寫入、預設離線標註 `pending_pull=offline`，揭露 `watch_paused_reason`、0 opt-in 提示與衝突修復建議） |
-| `yscb gdrive-workspace watch [on\|off]` | `gdrive-workspace.watch` | `CONDITIONAL` | 檢視或切換 `config.local.json` 之 `watch_enabled`（`watch on` 前置健檢綁定、憑證與 Daemon 在線狀態；透過 `CONFIG_CHANGED_EVENT` 與輪詢於重新登入後自動解除認證暫停） |
+| `yscb gdrive-workspace watch [on\|off\|toggle]` | `gdrive-workspace.watch` | `CONDITIONAL` | 檢視或切換 `config.local.json` 之 `watch_enabled`（`watch on` 前置健檢綁定、憑證與 Daemon 在線狀態；透過 `CONFIG_CHANGED_EVENT` 與輪詢於重新登入後自動解除認證暫停） |
 | *(內部探針：`core` `health_checks`)* | `gdrive-workspace.health_check` | `SAFE` / 純本地（支援 `--remote`） | 核驗 `root_folder_id`、`/gdws_sync` 檔案數、`watch_paused_reason` 與本機衝突數，供 `yscb doctor` 彙總 |
 | `yscb gdrive-workspace init <folder_id_or_url> [--local] [--rebind]` | `gdrive-workspace.init` | `CONDITIONAL` / `gdws:sync` | 先檢本機 `--rebind` 柵欄再驗證根夾與 `driveId`，預建 `<repo_dir>/<default_branch>/`、`<root>/.trash/` 與統一 `<root>/README.md` |
 | `yscb gdrive-workspace clean [--days 30] [--dry-run]` | `gdrive-workspace.clean` | `CONDITIONAL` / `gdws:sync` | 檢核重綁柵欄後清理（或 `--dry-run` 零副作用預覽）逾期本地／雲端 `.trash/` 隔離批次與超過 7 天之過期 `upload_sessions` |
@@ -48,3 +48,9 @@ last_updated: "2026-12-27"
   - `GDWS_CLEAN_REF`（`gdrive-workspace.clean`，`CleanInput(days, dry_run) -> CleanOutput`）
 - **五階三方規則**：① `L == R`（對齊基準並安全蒸發等於基底分支之冗餘 overlay）→ ② `M != None and seen_seq < M.q and L == M.s and R != L`（多本地端 `git pull` 安全快轉；`.gitignore` 大檔快轉前自動備份至本地隔離區）→ ③ `B == R and L != B`（僅本地異動）→ ④ `B == L and R != B`（僅遠端異動）→ ⑤ 其餘（真衝突，未傳 `--prefer` 跳過報 `CONTENT_CONFLICT`；重複夾與同名檔夾碰撞標記 `REMOTE_DUPLICATE` 並阻斷子孫）。
 - **單向隔離與背景監視**：`--pull` 跳過 Step 0 補刷且絕不改動遠端或刪除待刷標記；`--push` 絕不改動本地；背景 `@on_event(SPACE_UPDATED_EVENT)` 與 `@periodic(60s)` 皆掛載 `DAEMON_ONLY`＋`lock="gdws:sync"`，其中 `AncestryNoiseFilter` 維護存活於 `invalidate_all()` 之 `known_managed_folders` 確保託管夾移出或刪除必觸發重掃。
+
+## 4. 選配 VS Code 整合契約 (`contributes/vscode-support.json`)
+
+- **無頭零硬依賴與零副作用讀取**：`manifest.json` 僅宣告 `"optional"` 依賴 `vscode-support >= 2.0.0.0`（私有 `gdrive_workspace/vscode_dtos.py` 於未裝時回退等價冷凍 dataclass）；全部 provider（`gdrive-workspace.vscode_view`、`gdrive-workspace.vscode_status_bar`、`gdrive-workspace.vscode_diagnostics`）皆為無鎖 `SAFE` 純本地唯讀，無 `state.db` 時絕不建庫且零網路呼叫。
+- **`Google Drive Workspace` 定高儀表板**：採 `render_mode="dashboard"`，頂欄呈現當前分支與 `WATCH ON/OFF/PAUSED/UNBOUND` 狀態徽章、次行顯示 `Root ... · MM-DD HH:MM UTC`，內含 2×2 KPI（`Pending Push`、`Opted-in`、`Quarantine`、`Large >=50M` — **大檔僅計數統計，零 Warning 節點與零 Problems 警告**）及單行 `Conflicts` 條；標題列提供 `Sync (Dry-Run)`、`Sync`、`Toggle Watch` 與終端型 `Check Remote`（`run_in_terminal=true`）。
+- **條件狀態列、純衝突診斷與離線快照**：健康無衝突無暫停時狀態列回傳 `visible=False` 隱藏；Problems 面板僅投射真實檔案衝突（`severity="error"`）；同步與視圖刷新寫入 `cache://gdrive-workspace/{last_sync_summary,vscode_view,vscode_status_bar}.json` 供休眠零喚醒顯示。

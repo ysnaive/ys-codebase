@@ -27,6 +27,7 @@ from .plan_ledger import (
     read_active_plan_rel,
 )
 from .vscode_dtos import (
+    ViewHeaderCard,
     ViewNode,
     ViewNodeCommand,
     ViewTreeResponse,
@@ -38,12 +39,63 @@ VSCODE_PLANS_SNAPSHOT_URI: Final[SemanticUri] = SemanticUri("cache", "agents-wor
 _TODO_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^\s*-\s+\[\s\]\s+\*\*(TODO-\d+)\*\*(.*)$")
 _QUEUE_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+)\.\s+(.*)$")
 _DATE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}_\d{2}_\d{2}(?:_\d{4})?_")
+_SUB_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^sub_(\d+)_(.*)$")
+_UPPER_TOKENS: Final[Mapping[str, str]] = {
+    "ui": "UI",
+    "ux": "UX",
+    "api": "API",
+    "cli": "CLI",
+    "sdk": "SDK",
+    "aw": "AW",
+    "ast": "AST",
+    "kdb": "KDB",
+    "gcp": "GCP",
+    "mcp": "MCP",
+    "db": "DB",
+    "rpc": "RPC",
+    "ttl": "TTL",
+    "id": "ID",
+    "json": "JSON",
+    "dag": "DAG",
+    "ci": "CI",
+    "e2e": "E2E",
+    "vscode": "VS Code",
+    "gdrive": "GDrive",
+}
+_MINOR_WORDS: Final[frozenset[str]] = frozenset({"and", "or", "of", "in", "to", "for", "on", "the"})
 _ICON_COLOR = Literal["", "green", "yellow", "red", "blue", "muted"]
 
 
 def _strip_date_prefix(name: str) -> str:
     stripped = _DATE_PREFIX_RE.sub("", name, count=1)
     return stripped or name
+
+
+def _humanize_slug(slug: str) -> str:
+    tokens = [t for t in slug.replace("-", "_").split("_") if t]
+    if not tokens:
+        return slug
+    out: list[str] = []
+    for idx, tok in enumerate(tokens):
+        low = tok.lower()
+        if low in _UPPER_TOKENS:
+            out.append(_UPPER_TOKENS[low])
+        elif len(low) >= 2 and low[0] == "v" and low[1:].isdigit():
+            out.append(low)
+        elif idx > 0 and low in _MINOR_WORDS:
+            out.append(low)
+        else:
+            out.append(tok[0].upper() + tok[1:])
+    return " ".join(out)
+
+
+def _format_plan_title(name: str) -> str:
+    """Format raw plan/sub-plan directory name into compact Title Case (sub_XX_foo -> #XX Foo)."""
+    leaf = _strip_date_prefix(name.rsplit("/", 1)[-1])
+    m = _SUB_PREFIX_RE.match(leaf)
+    if m is not None:
+        return f"#{m.group(1)} {_humanize_slug(m.group(2))}"
+    return _humanize_slug(leaf)
 
 
 def _truncate(text: str, limit: int = 64) -> str:
@@ -69,8 +121,9 @@ def _build_plan_file_nodes(
     plan_u: SemanticUri,
     *,
     prescanned_files: Optional[tuple[SemanticUri, ...]] = None,
+    include_ledger: bool = True,
 ) -> tuple[ViewNode, ...]:
-    """List real document files inside plan_u with plan.md pinned first; .md opens in Markdown Preview."""
+    """List real document files inside plan_u with plan.md pinned first when included; .md opens in Markdown Preview."""
     entries: list[SemanticUri] = []
     if prescanned_files is not None:
         entries = list(prescanned_files)
@@ -89,6 +142,8 @@ def _build_plan_file_nodes(
             if not st.exists or st.is_dir:
                 continue
             entries.append(ent)
+    if not include_ledger:
+        entries = [ent for ent in entries if ent.name != PLAN_LEDGER_FILENAME]
     entries.sort(key=lambda u: (0 if u.name == PLAN_LEDGER_FILENAME else 1, u.name.lower(), u.name))
 
     nodes: list[ViewNode] = []
@@ -211,6 +266,30 @@ def _load_plan_status(
     return _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
 
 
+def _plan_dir_actions(
+    plan_rel: str,
+    plan_u: SemanticUri,
+    p_state: PlanState,
+    *,
+    is_active: bool,
+    is_top_level: bool,
+) -> tuple[tuple[str, ...], dict[str, dict[str, str]]]:
+    """Build context-menu action IDs and arguments for a plan or sub-plan directory node."""
+    ledger_uri = str(plan_u.join(PLAN_LEDGER_FILENAME))
+    action_ids: list[str] = ["open_plan_editor", "open_plan_preview"]
+    action_args: dict[str, dict[str, str]] = {
+        "open_plan_editor": {"target_uri": ledger_uri},
+        "open_plan_preview": {"target_uri": ledger_uri},
+    }
+    if not is_active:
+        action_ids.append("set_active_plan")
+        action_args["set_active_plan"] = {"selector": plan_rel}
+    if is_top_level and p_state == "CLOSED":
+        action_ids.append("archive_plan")
+        action_args["archive_plan"] = {"selector": plan_rel}
+    return (tuple(action_ids), action_args)
+
+
 def _build_plan_node(
     ctx: TaskContext,
     plan_rel: str,
@@ -220,6 +299,7 @@ def _build_plan_node(
     *,
     display_name: str,
     expanded: bool,
+    is_active: bool = False,
     sub_nodes: tuple[ViewNode, ...] = (),
     prescanned_files: Optional[tuple[SemanticUri, ...]] = None,
 ) -> Optional[ViewNode]:
@@ -231,6 +311,13 @@ def _build_plan_node(
     desc = f"{p_state} · {f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
     file_nodes = _build_plan_file_nodes(ctx, plan_rel, plan_u, prescanned_files=prescanned_files)
     children = (*file_nodes, *sub_nodes)
+    act_ids, act_args = _plan_dir_actions(
+        plan_rel,
+        plan_u,
+        p_state,
+        is_active=is_active,
+        is_top_level="/" not in plan_rel,
+    )
     return ViewNode(
         id=f"aw:plan:{plan_rel}",
         label=display_name,
@@ -240,11 +327,21 @@ def _build_plan_node(
         icon_color=color,
         expanded=expanded,
         command=None,
+        action_ids=act_ids,
+        action_args=act_args,
         children=children,
+        resource_uri=plan_u,
+        resource_kind="dir",
     )
 
 
-def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewNode]:
+def _build_backlog_section(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    *,
+    has_active_plan: bool = False,
+    default_expanded: bool = False,
+) -> Optional[ViewNode]:
     rm_dir = aw_cfg.paths.roadmap
     try:
         rm_entries = sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name)
@@ -291,6 +388,8 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
                         icon="list-ordered",
                         icon_color="blue",
                         command=ViewNodeCommand(kind="open_file", target_uri=q_uri, line=line_no),
+                        action_ids=("remove_queue_item",),
+                        action_args={"remove_queue_item": {"index": int(m.group(1))}},
                     )
                 )
         if q_children:
@@ -319,6 +418,15 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
                 continue
             tid = m.group(1)
             rest = m.group(2).strip()
+            todo_act_ids: tuple[str, ...] = (
+                ("promote_todo_new", "promote_todo_active") if has_active_plan else ("promote_todo_new",)
+            )
+            todo_slug = tid.lower().replace("-", "_")
+            todo_act_args: dict[str, dict[str, object]] = {
+                "promote_todo_new": {"todo_ids": [tid], "slug": todo_slug},
+            }
+            if has_active_plan:
+                todo_act_args["promote_todo_active"] = {"todo_ids": [tid]}
             todo_children.append(
                 ViewNode(
                     id=f"aw:todo:{line_no}:{tid}",
@@ -328,6 +436,8 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
                     icon="checklist",
                     icon_color="yellow",
                     command=ViewNodeCommand(kind="open_file", target_uri=todo_uri, line=line_no),
+                    action_ids=todo_act_ids,
+                    action_args=todo_act_args,
                 )
             )
         if todo_children:
@@ -360,6 +470,8 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
                 icon="milestone",
                 icon_color="muted",
                 command=ViewNodeCommand(kind="open_file", target_uri=ent, preview=True),
+                action_ids=("promote_roadmap",),
+                action_args={"promote_roadmap": {"topic": ent.name}},
             )
         )
     if rm_children:
@@ -381,7 +493,7 @@ def _build_backlog_section(ctx: TaskContext, aw_cfg: AwConfig) -> Optional[ViewN
         id="aw:backlog",
         label=f"Backlog & Queue ({total_items})",
         icon="inbox",
-        expanded=False,
+        expanded=default_expanded,
         children=tuple(groups),
     )
 
@@ -395,19 +507,20 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
             on_resume_steps = _on_resume_step_ids(step_specs)
             active_rel = read_active_plan_rel(ctx)
 
-        active_section: Optional[ViewNode] = None
+        header_card: Optional[ViewHeaderCard] = None
+        active_flat_nodes: list[ViewNode] = []
         other_children: list[ViewNode] = []
         with ctx.profiler.scope_relative("Aw/VscodePlansScanTrees"):
             all_plans = _scan_plans_with_files(ctx, aw_cfg)
             for top_rel, top_u, top_files, subs in all_plans:
-                short_top = _strip_date_prefix(top_rel)
+                pretty_top = _format_plan_title(top_rel)
                 matched_sub = next(((sr, su) for sr, su in subs if sr == active_rel), None)
                 if active_rel == top_rel:
                     top_st = _load_plan_status(ctx, top_u, top_rel, step_specs, on_resume_steps)
                     if top_st is None:
                         continue
                     p_state, f_id, done, total = top_st
-                    status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+                    _icon, color = _plan_visual(p_state)
                     sub_nodes = tuple(
                         n
                         for sub_rel, sub_u in subs
@@ -418,54 +531,63 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                                 sub_u,
                                 step_specs,
                                 on_resume_steps,
-                                display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
+                                display_name=_format_plan_title(sub_rel),
                                 expanded=False,
                             )
                         )
                         is not None
                     )
-                    active_section = ViewNode(
-                        id="aw:section:active",
-                        label="Active Plan",
-                        description=f"{short_top} · {status_part}",
-                        tooltip=f"{top_rel}\n{p_state} · {status_part}",
-                        icon="star-full",
-                        icon_color="blue",
-                        expanded=True,
-                        children=(
-                            *_build_plan_file_nodes(ctx, top_rel, top_u, prescanned_files=top_files),
-                            *sub_nodes,
-                        ),
+                    act_ids, act_args = _plan_dir_actions(
+                        top_rel, top_u, p_state, is_active=True, is_top_level=True
                     )
+                    header_card = ViewHeaderCard(
+                        title=pretty_top,
+                        badge=p_state,
+                        badge_tone=color,
+                        progress_done=done,
+                        progress_total=total,
+                        progress_label=f_id or p_state,
+                        resource_uri=top_u,
+                        resource_kind="dir",
+                        command=ViewNodeCommand(kind="open_file", target_uri=top_u.join(PLAN_LEDGER_FILENAME), preview=True),
+                        action_ids=act_ids,
+                        action_args=act_args,
+                    )
+                    active_flat_nodes.extend(
+                        _build_plan_file_nodes(ctx, top_rel, top_u, prescanned_files=top_files, include_ledger=False)
+                    )
+                    active_flat_nodes.extend(sub_nodes)
                     continue
 
                 if matched_sub is not None:
                     sub_rel, sub_u = matched_sub
-                    short_sub = _strip_date_prefix(sub_rel.rsplit("/", 1)[-1])
+                    pretty_sub = _format_plan_title(sub_rel)
                     sub_st = _load_plan_status(ctx, sub_u, sub_rel, step_specs, on_resume_steps)
                     if sub_st is not None:
                         p_state, f_id, done, total = sub_st
-                        status_part = f"{f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
+                        _icon, color = _plan_visual(p_state)
                         parent_ledger_uri = top_u.join(PLAN_LEDGER_FILENAME)
-                        parent_link = ViewNode(
-                            id=f"aw:active:parent:{top_rel}",
-                            label=f"Parent: {short_top}",
-                            description=PLAN_LEDGER_FILENAME,
-                            tooltip=f"Open parent plan {parent_ledger_uri} (Markdown Preview)",
-                            icon="arrow-up",
-                            icon_color="muted",
-                            command=ViewNodeCommand(kind="open_file", target_uri=parent_ledger_uri, preview=True),
+                        act_ids, act_args = _plan_dir_actions(
+                            sub_rel, sub_u, p_state, is_active=True, is_top_level=False
                         )
-                        active_section = ViewNode(
-                            id="aw:section:active",
-                            label="Active Plan",
-                            description=f"{short_sub} · {status_part}",
-                            tooltip=f"{sub_rel}\n{p_state} · {status_part}",
-                            icon="star-full",
-                            icon_color="blue",
-                            expanded=True,
-                            children=(parent_link, *_build_plan_file_nodes(ctx, sub_rel, sub_u)),
+                        header_card = ViewHeaderCard(
+                            title=pretty_sub,
+                            badge=p_state,
+                            badge_tone=color,
+                            breadcrumb_label=pretty_top,
+                            breadcrumb_tooltip=f"Open parent plan {parent_ledger_uri} (Markdown Preview)",
+                            breadcrumb_command=ViewNodeCommand(kind="open_file", target_uri=parent_ledger_uri, preview=True),
+                            breadcrumb_resource_uri=parent_ledger_uri,
+                            progress_done=done,
+                            progress_total=total,
+                            progress_label=f_id or p_state,
+                            resource_uri=sub_u,
+                            resource_kind="dir",
+                            command=ViewNodeCommand(kind="open_file", target_uri=sub_u.join(PLAN_LEDGER_FILENAME), preview=True),
+                            action_ids=act_ids,
+                            action_args=act_args,
                         )
+                        active_flat_nodes.extend(_build_plan_file_nodes(ctx, sub_rel, sub_u, include_ledger=False))
                     sibling_nodes = tuple(
                         n
                         for sr, su in subs
@@ -477,7 +599,7 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                                 su,
                                 step_specs,
                                 on_resume_steps,
-                                display_name=_strip_date_prefix(sr.rsplit("/", 1)[-1]),
+                                display_name=_format_plan_title(sr),
                                 expanded=False,
                             )
                         )
@@ -490,7 +612,7 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                             top_u,
                             step_specs,
                             on_resume_steps,
-                            display_name=short_top,
+                            display_name=pretty_top,
                             expanded=False,
                             sub_nodes=sibling_nodes,
                             prescanned_files=top_files,
@@ -509,7 +631,7 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                             sub_u,
                             step_specs,
                             on_resume_steps,
-                            display_name=_strip_date_prefix(sub_rel.rsplit("/", 1)[-1]),
+                            display_name=_format_plan_title(sub_rel),
                             expanded=False,
                         )
                     )
@@ -521,7 +643,7 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                     top_u,
                     step_specs,
                     on_resume_steps,
-                    display_name=short_top,
+                    display_name=pretty_top,
                     expanded=False,
                     sub_nodes=sub_nodes,
                     prescanned_files=top_files,
@@ -529,28 +651,50 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                 if top_node is not None:
                     other_children.append(top_node)
 
+        has_active = header_card is not None
         sections: list[ViewNode] = []
-        if active_section is not None:
-            sections.append(active_section)
+        if has_active:
+            sections.extend(active_flat_nodes)
         if other_children:
             sections.append(
                 ViewNode(
                     id="aw:section:other",
-                    label=f"Other Open Plans ({len(other_children)})",
+                    label=f"Other Open Plans ({len(other_children)})" if has_active else f"Open Plans ({len(other_children)})",
                     icon="folder",
                     icon_color="muted",
-                    expanded=False,
+                    expanded=not has_active,
                     children=tuple(other_children),
                 )
             )
         with ctx.profiler.scope_relative("Aw/VscodePlansBacklog"):
-            backlog_node = _build_backlog_section(ctx, aw_cfg)
+            backlog_node = _build_backlog_section(
+                ctx,
+                aw_cfg,
+                has_active_plan=has_active,
+                default_expanded=not has_active and not other_children,
+            )
         if backlog_node is not None:
             sections.append(backlog_node)
 
-        if not sections:
-            return ViewTreeResponse(nodes=(), empty_message="No active plans or backlog items yet.")
-        return ViewTreeResponse(nodes=tuple(sections), empty_message="")
+        if not has_active:
+            if not sections:
+                return ViewTreeResponse(
+                    nodes=(),
+                    empty_message="No active plans or backlog items yet.",
+                    header_card=ViewHeaderCard(
+                        title="No Active Plan",
+                        subtitle="No open plans or backlog items yet.",
+                        badge="IDLE",
+                        badge_tone="muted",
+                    ),
+                )
+            header_card = ViewHeaderCard(
+                title="No Active Plan",
+                subtitle="Right-click a plan below to set active.",
+                badge="IDLE",
+                badge_tone="muted",
+            )
+        return ViewTreeResponse(nodes=tuple(sections), empty_message="", header_card=header_card)
 
 
 def build_plan_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsResponse:
@@ -675,6 +819,37 @@ def _encode_node(node: ViewNode) -> dict[str, object]:
         "action_ids": list(node.action_ids),
         "action_args": _encode_wire_value(node.action_args),
         "children": [_encode_node(ch) for ch in node.children],
+        "resource_uri": str(node.resource_uri) if node.resource_uri is not None else None,
+        "resource_kind": node.resource_kind,
+    }
+
+
+def _encode_header_card(hc: Optional[ViewHeaderCard]) -> Optional[dict[str, object]]:
+    if hc is None:
+        return None
+    return {
+        "title": hc.title,
+        "subtitle": hc.subtitle,
+        "badge": hc.badge,
+        "badge_tone": hc.badge_tone,
+        "breadcrumb_label": hc.breadcrumb_label,
+        "breadcrumb_tooltip": hc.breadcrumb_tooltip,
+        "breadcrumb_command": _encode_command(hc.breadcrumb_command),
+        "breadcrumb_resource_uri": str(hc.breadcrumb_resource_uri) if hc.breadcrumb_resource_uri is not None else None,
+        "progress_done": hc.progress_done,
+        "progress_total": hc.progress_total,
+        "progress_label": hc.progress_label,
+        "alert_text": hc.alert_text,
+        "alert_tone": hc.alert_tone,
+        "metrics": [
+            {"label": m.label, "value": m.value, "subtext": m.subtext, "tone": m.tone, "tooltip": m.tooltip}
+            for m in hc.metrics
+        ],
+        "resource_uri": str(hc.resource_uri) if hc.resource_uri is not None else None,
+        "resource_kind": hc.resource_kind,
+        "command": _encode_command(hc.command),
+        "action_ids": list(hc.action_ids),
+        "action_args": _encode_wire_value(hc.action_args),
     }
 
 
@@ -687,6 +862,7 @@ def refresh_vscode_plans_snapshot(ctx: TaskContext) -> None:
                 "protocol_version": resp.protocol_version,
                 "nodes": [_encode_node(n) for n in resp.nodes],
                 "empty_message": resp.empty_message,
+                "header_card": _encode_header_card(resp.header_card),
             }
             payload = json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
             if ctx.vfs.exists(VSCODE_PLANS_SNAPSHOT_URI):

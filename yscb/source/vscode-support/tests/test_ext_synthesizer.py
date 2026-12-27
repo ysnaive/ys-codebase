@@ -174,7 +174,7 @@ class TestSdkContractsAndWhitelist(LogicalTestFixture):
         explorer_views = pkg_doc["contributes"]["views"]["yscb-explorer"]  # type: ignore[index]
         self.assertEqual(
             [v["id"] for v in explorer_views],
-            ["yscb.daemonRuntime", "yscb.contrib.agents-workflow.plans", "yscb.modulesConfig"],
+            ["yscb.daemonRuntime", "yscb.contrib.agents-workflow.plans", "yscb.daemonProfiling", "yscb.modulesConfig"],
         )
         self.assertEqual(explorer_views[1]["when"], "!yscb.hidden.agents-workflow")
 
@@ -351,6 +351,128 @@ class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
         )
         rel_findings = rel_out["findings"] if isinstance(rel_out, dict) else rel_out.findings
         self.assertEqual(tuple(rel_findings), ())
+
+    def test_generic_resource_context_menus_and_local_action_spec(self) -> None:
+        from vscode_support.ext_synthesizer import _build_package_json_and_manifest
+
+        # ViewActionSpec requires exactly one of task_id or local_command
+        with self.assertRaises(ValueError):
+            ViewActionSpec(id="missing_target", title="Bad")
+        with self.assertRaises(ValueError):
+            ViewActionSpec(id="both_targets", title="Bad", task_id=TaskId("demo.run"), local_command="open_file")
+
+        local_act = ViewActionSpec(id="open_plan_editor", title="Open plan.md", local_command="open_file", inline=False)
+        term_act = ViewActionSpec(
+            id="check_remote", title="Check Remote", task_id=TaskId("demo.status"), run_in_terminal=True
+        )
+        node = ViewNode(
+            id="p1",
+            label="plan",
+            resource_uri=SemanticUri("project", "plans/demo"),
+            resource_kind="dir",
+        )
+        self.assertEqual(node.resource_kind, "dir")
+
+        class _Origin:
+            final_owner = "demo"
+
+        class _Prov:
+            def origin_for(self, _ptr: str) -> _Origin:
+                return _Origin()
+
+        class _Agg:
+            provenance = _Prov()
+
+            def has_point(self, name: str) -> bool:
+                return name == "views"
+
+            def decode_point(self, name: str, _tp: object) -> dict[str, ContributedViewSpec]:
+                return {
+                    "main": ContributedViewSpec(
+                        title="Demo",
+                        provider_task=TaskId("demo.view"),
+                        header_actions=(term_act,),
+                        item_actions=(local_act,),
+                    )
+                }
+
+        class _Vfs:
+            def exists(self, _uri: SemanticUri) -> bool:
+                return False
+
+        class _Ctx:
+            vfs = _Vfs()
+
+            def load_contributes(self) -> _Agg:
+                return _Agg()
+
+        pkg, catalog, _, _ = _build_package_json_and_manifest(_Ctx())  # type: ignore[arg-type]
+        contributes = pkg["contributes"]
+        assert isinstance(contributes, dict)
+        item_menus = contributes["menus"]["view/item/context"]
+        menu_cmds = {m["command"]: m for m in item_menus}
+        for cmd in (
+            "yscb.node.openInEditor",
+            "yscb.node.openPreview",
+            "yscb.node.openPreviewSide",
+            "yscb.node.revealInExplorer",
+            "yscb.node.copyRelativePath",
+            "yscb.node.copyPath",
+        ):
+            self.assertIn(cmd, menu_cmds)
+        self.assertIn("res:file", menu_cmds["yscb.node.openInEditor"]["when"])
+        self.assertIn("res:md", menu_cmds["yscb.node.openPreview"]["when"])
+        self.assertIn("res:any", menu_cmds["yscb.node.revealInExplorer"]["when"])
+        self.assertEqual(menu_cmds["yscb.action.demo.main.item.open_plan_editor"]["group"], "1_actions@1")
+
+        cp_cmds = {m["command"] for m in contributes["menus"]["commandPalette"] if m.get("when") == "false"}
+        self.assertIn("yscb.node.openInEditor", cp_cmds)
+        self.assertIn("yscb.node.copyPath", cp_cmds)
+
+        view_rt = catalog["views"][0]
+        self.assertTrue(view_rt["header_actions"][0]["run_in_terminal"])
+        self.assertEqual(view_rt["item_actions"][0]["local_command"], "open_file")
+        self.assertNotIn("task_id", view_rt["item_actions"][0])
+
+        # Dashboard render_mode synthesizes type="webview", webview/context menus, and git change config
+        class _DashAgg:
+            provenance = _Prov()
+
+            def has_point(self, name: str) -> bool:
+                return name == "views"
+
+            def decode_point(self, name: str, _tp: object) -> dict[str, ContributedViewSpec]:
+                return {
+                    "dash": ContributedViewSpec(
+                        title="Dashboard",
+                        provider_task=TaskId("demo.view"),
+                        render_mode="dashboard",
+                        include_git_changes=True,
+                        git_changes_exclude_uris=(SemanticUri("project", "plans"),),
+                        item_actions=(local_act,),
+                    )
+                }
+
+        class _DashCtx:
+            vfs = _Vfs()
+
+            def load_contributes(self) -> _DashAgg:
+                return _DashAgg()
+
+        d_pkg, d_cat, _, _ = _build_package_json_and_manifest(_DashCtx())  # type: ignore[arg-type]
+        d_views = {v["id"]: v for v in d_pkg["contributes"]["views"]["yscb-explorer"]}
+        self.assertEqual(d_views["yscb.daemonRuntime"].get("type"), "webview")
+        self.assertEqual(d_views["yscb.daemonProfiling"].get("type"), "webview")
+        self.assertEqual(d_views["yscb.contrib.demo.dash"].get("type"), "webview")
+        wv_menus = {m["command"]: m for m in d_pkg["contributes"]["menus"]["webview/context"]}
+        self.assertIn("yscb.node.openInEditor", wv_menus)
+        self.assertIn("yscb.action.demo.dash.item.open_plan_editor", wv_menus)
+        self.assertIn("yscbAct_open_plan_editor", wv_menus["yscb.action.demo.dash.item.open_plan_editor"]["when"])
+        self.assertIn("yscbViewId == yscb.contrib.demo.dash", wv_menus["yscb.action.demo.dash.item.open_plan_editor"]["when"])
+        d_rt = d_cat["views"][0]
+        self.assertEqual(d_rt["render_mode"], "dashboard")
+        self.assertTrue(d_rt["include_git_changes"])
+        self.assertEqual(d_rt["git_changes_exclude_uris"], ["project://plans"])
 
 
 if __name__ == "__main__":

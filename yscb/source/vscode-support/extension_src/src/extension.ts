@@ -8,6 +8,7 @@ import {
   ContributedViewRuntimeSpec,
   DaemonStatusSnapshot,
   JsonObject,
+  LocalViewCommand,
   StatusBarBadgeResponse,
   ViewActionSpec,
   ViewNode,
@@ -41,16 +42,31 @@ import {
   PerfLogCache,
   readOfflineJsonFile,
   readOfflineSnapshotUri,
+  statOfflineSnapshotKey,
 } from "./offlineStore";
 import {
-  buildDaemonRuntimeNodes,
   buildDaemonStatusBarState,
+  buildGitChangedSectionNode,
+  buildNodeContextValue,
+  buildWebviewContextAttrs,
   computeNextHiddenModules,
+  DaemonRefreshTracker,
+  GitChangedFileItem,
+  insertGitChangedSection,
   isProtectedBuiltinModule,
   isWatchPathExcluded,
   RefreshCoordinator,
+  resolveNodeResource,
   sanitizeViewTree,
 } from "./viewCoordinator";
+import {
+  buildContribDashboardHtml,
+  buildDaemonDashboardHtml,
+  buildDaemonDashboardPayload,
+  buildDaemonProfilingHtml,
+  DaemonDashboardPayload,
+  flattenDashboardNodeIndex,
+} from "./dashboardWebview";
 import {
   buildConfigWebviewHtml,
   clearLocalSecretField,
@@ -104,11 +120,9 @@ class YscbTreeProvider implements vscode.TreeDataProvider<ViewNode> {
         arguments: [el.command],
       };
     }
-    if (Array.isArray(el.action_ids) && el.action_ids.length > 0) {
-      const validIds = el.action_ids.filter((id) => this.allowedActionIds.has(id));
-      if (validIds.length > 0) {
-        item.contextValue = `yscbNode ${validIds.map((id) => `act:${id}`).join(" ")}`;
-      }
+    const ctxVal = buildNodeContextValue(el, this.allowedActionIds);
+    if (ctxVal) {
+      item.contextValue = ctxVal;
     }
     return item;
   }
@@ -202,16 +216,137 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const coordinator = new RefreshCoordinator();
   context.subscriptions.push({ dispose: () => coordinator.dispose() });
-  const daemonProvider = new YscbTreeProvider();
-  const modulesProvider = new YscbTreeProvider(new Set(["hide_module", "unhide_module"]));
-  context.subscriptions.push(daemonProvider, modulesProvider);
+  const refreshTracker = new DaemonRefreshTracker();
+  const dashboardNodeIndexes = new Map<string, Map<string, ViewNode>>();
+  const resolveCommandNode = (arg: unknown): ViewNode | undefined => {
+    if (!arg || typeof arg !== "object") return undefined;
+    const rec = arg as Record<string, unknown>;
+    if (typeof rec.yscbViewId === "string" && typeof rec.yscbNodeId === "string") {
+      return dashboardNodeIndexes.get(rec.yscbViewId)?.get(rec.yscbNodeId);
+    }
+    if (typeof rec.id === "string" && typeof rec.label === "string") {
+      return arg as ViewNode;
+    }
+    return undefined;
+  };
 
-  const daemonView = vscode.window.createTreeView("yscb.daemonRuntime", { treeDataProvider: daemonProvider });
+  let daemonWebviewView: vscode.WebviewView | null = null;
+  let daemonWebviewReady = false;
+  let daemonHovered = false;
+  let daemonHoverTimer: NodeJS.Timeout | null = null;
+  const setDaemonHoverContext = (active: boolean): void => {
+    if (daemonHoverTimer) {
+      clearTimeout(daemonHoverTimer);
+      daemonHoverTimer = null;
+    }
+    if (daemonHovered === active) return;
+    daemonHovered = active;
+    void vscode.commands.executeCommand("setContext", "yscb.daemonHover", active);
+  };
+  void vscode.commands.executeCommand("setContext", "yscb.daemonHover", false);
+  let daemonProfilingView: vscode.WebviewView | null = null;
+  let daemonProfilingReady = false;
+  let latestDaemonPayload: DaemonDashboardPayload | null = null;
+  let lastPostedDaemonJson = "";
+  let lastPostedProfilingJson = "";
+  const postDaemonPayload = (force = false): void => {
+    if (!latestDaemonPayload) return;
+    const nextJson = JSON.stringify(latestDaemonPayload);
+    if (daemonWebviewView && daemonWebviewReady && (force || nextJson !== lastPostedDaemonJson)) {
+      lastPostedDaemonJson = nextJson;
+      void daemonWebviewView.webview.postMessage({ type: "daemonState", payload: latestDaemonPayload });
+    }
+    if (daemonProfilingView && daemonProfilingReady && (force || nextJson !== lastPostedProfilingJson)) {
+      lastPostedProfilingJson = nextJson;
+      void daemonProfilingView.webview.postMessage({ type: "daemonState", payload: latestDaemonPayload });
+    }
+  };
+  let dispatchCommandRef: (cmd: ViewNodeCommand) => Promise<void> = async () => {};
+  let syncDaemonTitleRef = (): void => {};
+  const daemonWebviewProvider: vscode.WebviewViewProvider = {
+    resolveWebviewView(webviewView: vscode.WebviewView): void {
+      daemonWebviewView = webviewView;
+      daemonWebviewReady = false;
+      webviewView.webview.options = { enableScripts: true };
+      webviewView.webview.html = buildDaemonDashboardHtml(generateCspNonce());
+      webviewView.webview.onDidReceiveMessage((msg: Record<string, unknown>) => {
+        if (msg?.type === "ready") {
+          daemonWebviewReady = true;
+          postDaemonPayload(true);
+        } else if (msg?.type === "hover") {
+          if (msg.active === true) {
+            setDaemonHoverContext(true);
+          } else {
+            if (daemonHoverTimer) clearTimeout(daemonHoverTimer);
+            const delayMs = msg.towardHeader === true ? 2500 : 150;
+            daemonHoverTimer = setTimeout(() => {
+              daemonHoverTimer = null;
+              setDaemonHoverContext(false);
+            }, delayMs);
+          }
+        }
+      });
+      webviewView.onDidChangeVisibility(() => {
+        syncDaemonTitleRef();
+        if (webviewView.visible) {
+          coordinator.triggerNow("builtin:daemon");
+        } else {
+          setDaemonHoverContext(false);
+        }
+      });
+      webviewView.onDidDispose(() => {
+        setDaemonHoverContext(false);
+        if (daemonWebviewView === webviewView) {
+          daemonWebviewView = null;
+          daemonWebviewReady = false;
+        }
+      });
+      syncDaemonTitleRef();
+    },
+  };
+  const daemonProfilingProvider: vscode.WebviewViewProvider = {
+    resolveWebviewView(webviewView: vscode.WebviewView): void {
+      daemonProfilingView = webviewView;
+      daemonProfilingReady = false;
+      webviewView.webview.options = { enableScripts: true };
+      webviewView.webview.html = buildDaemonProfilingHtml(generateCspNonce());
+      webviewView.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
+        if (msg?.type === "ready") {
+          daemonProfilingReady = true;
+          postDaemonPayload(true);
+        } else if (msg?.type === "openUri" && typeof msg.uri === "string") {
+          await dispatchCommandRef({ kind: "open_file", target_uri: msg.uri });
+        }
+      });
+      webviewView.onDidChangeVisibility(() => {
+        if (webviewView.visible) {
+          coordinator.triggerNow("builtin:daemon");
+        }
+      });
+      webviewView.onDidDispose(() => {
+        if (daemonProfilingView === webviewView) {
+          daemonProfilingView = null;
+          daemonProfilingReady = false;
+        }
+      });
+    },
+  };
+  const modulesProvider = new YscbTreeProvider(new Set(["hide_module", "unhide_module"]));
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider("yscb.daemonRuntime", daemonWebviewProvider, {
+      webviewOptions: { retainContextWhenHidden: false },
+    }),
+    vscode.window.registerWebviewViewProvider("yscb.daemonProfiling", daemonProfilingProvider, {
+      webviewOptions: { retainContextWhenHidden: false },
+    }),
+    modulesProvider,
+  );
+
   const modulesView = vscode.window.createTreeView("yscb.modulesConfig", { treeDataProvider: modulesProvider });
   const daemonStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   daemonStatusBar.command = "workbench.view.extension.yscb-explorer";
   daemonStatusBar.show();
-  context.subscriptions.push(daemonView, modulesView, daemonStatusBar);
+  context.subscriptions.push(modulesView, daemonStatusBar);
 
   let daemonBusyAction: "starting" | "stopping" | "reloading" | null = null;
   let hiddenModules = new Set<string>(Array.isArray(wsManifest.hidden_modules) ? wsManifest.hidden_modules : []);
@@ -224,8 +359,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const contribViewHandles: Array<{
     owner: string;
     viewId: string;
-    treeView: vscode.TreeView<ViewNode>;
-    provider: YscbTreeProvider;
+    includeGitChanges: boolean;
+    clearView: () => void;
     resetDedup: () => void;
   }> = [];
   const contribStatusHandles: Array<{ owner: string; providerId: string; item: vscode.StatusBarItem }> = [];
@@ -356,6 +491,54 @@ export function activate(context: vscode.ExtensionContext): void {
     });
   };
 
+  const executeLocalResourceCommand = async (
+    kind: LocalViewCommand,
+    targetUri: string | undefined,
+    line?: number | null,
+  ): Promise<void> => {
+    if (!targetUri) return;
+    try {
+      const r = resolveSandboxedUri(targetUri, sandboxCtx, false);
+      if (!r.exists) {
+        void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
+        return;
+      }
+      const fileUri = vscode.Uri.file(r.realPath);
+      if (kind === "open_file") {
+        const doc = await vscode.workspace.openTextDocument(fileUri);
+        const ed = await vscode.window.showTextDocument(doc);
+        if (typeof line === "number" && line >= 1) {
+          const pos = new vscode.Position(line - 1, 0);
+          ed.selection = new vscode.Selection(pos, pos);
+          ed.revealRange(new vscode.Range(pos, pos));
+        }
+      } else if (kind === "open_preview") {
+        if (r.realPath.toLowerCase().endsWith(".md")) {
+          await vscode.commands.executeCommand("markdown.showPreview", fileUri);
+        } else {
+          const doc = await vscode.workspace.openTextDocument(fileUri);
+          await vscode.window.showTextDocument(doc);
+        }
+      } else if (kind === "open_preview_side") {
+        if (r.realPath.toLowerCase().endsWith(".md")) {
+          await vscode.commands.executeCommand("markdown.showPreviewToSide", fileUri);
+        } else {
+          const doc = await vscode.workspace.openTextDocument(fileUri);
+          await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        }
+      } else if (kind === "reveal_in_explorer") {
+        await vscode.commands.executeCommand("revealInExplorer", fileUri);
+      } else if (kind === "copy_relative_path") {
+        const rel = path.relative(realProjectRoot, r.realPath).replace(/\\/g, "/");
+        await vscode.env.clipboard.writeText(rel || ".");
+      } else if (kind === "copy_path") {
+        await vscode.env.clipboard.writeText(r.realPath);
+      }
+    } catch (err: unknown) {
+      void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const dispatchCommand = async (cmd: ViewNodeCommand): Promise<void> => {
     try {
       if (cmd.kind === "open_file" && cmd.target_uri) {
@@ -374,6 +557,19 @@ export function activate(context: vscode.ExtensionContext): void {
           const pos = new vscode.Position(cmd.line - 1, 0);
           ed.selection = new vscode.Selection(pos, pos);
           ed.revealRange(new vscode.Range(pos, pos));
+        }
+      } else if (cmd.kind === "open_git_diff" && cmd.target_uri) {
+        const r = resolveSandboxedUri(cmd.target_uri, sandboxCtx, false);
+        if (!r.exists) {
+          void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
+          return;
+        }
+        const fileUri = vscode.Uri.file(r.realPath);
+        try {
+          await vscode.commands.executeCommand("git.openChange", fileUri);
+        } catch {
+          const doc = await vscode.workspace.openTextDocument(fileUri);
+          await vscode.window.showTextDocument(doc);
         }
       } else if (cmd.kind === "open_diff" && cmd.left_uri && cmd.right_uri) {
         const l = resolveSandboxedUri(cmd.left_uri, sandboxCtx, false);
@@ -402,6 +598,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
     }
   };
+  dispatchCommandRef = dispatchCommand;
   context.subscriptions.push(vscode.commands.registerCommand("yscb._dispatchNodeCommand", dispatchCommand));
 
   let lastStatusBarText = "";
@@ -410,11 +607,16 @@ export function activate(context: vscode.ExtensionContext): void {
   let lastDaemonOnline: boolean | null = null;
 
   const syncDaemonHeaderTitle = (collapsedTitle: string): void => {
-    daemonView.description = undefined;
-    const desiredTitle = daemonView.visible ? "Daemon & Runtime" : collapsedTitle;
-    if (daemonView.title !== desiredTitle) {
-      daemonView.title = desiredTitle;
+    if (!daemonWebviewView) return;
+    daemonWebviewView.description = undefined;
+    const desiredTitle = daemonWebviewView.visible ? "Daemon & Runtime" : collapsedTitle;
+    if (daemonWebviewView.title !== desiredTitle) {
+      daemonWebviewView.title = desiredTitle;
     }
+  };
+  syncDaemonTitleRef = () => {
+    const sb = buildDaemonStatusBarState(rpc.getState(), latestSnap, daemonBusyAction);
+    syncDaemonHeaderTitle(sb.collapsedTitle);
   };
 
   const updateDaemonStatusBar = (): void => {
@@ -487,6 +689,7 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   let builtinTreeInitialized = false;
+  let triggerContributedOnly = (): void => {};
   const refreshBuiltins = async (): Promise<void> => {
     if (rpc.getState() === "ONLINE") {
       try {
@@ -496,65 +699,206 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     } else {
       latestSnap = null;
+      refreshTracker.reset();
+    }
+    if (latestSnap && refreshTracker.observeSnapshot(latestSnap.boot_id, latestSnap.tasks_handled)) {
+      triggerContributedOnly();
     }
     updateDaemonStatusBar();
-    if (!builtinTreeInitialized || daemonView.visible) {
+    if (
+      !builtinTreeInitialized ||
+      (daemonWebviewView && daemonWebviewView.visible) ||
+      (daemonProfilingView && daemonProfilingView.visible)
+    ) {
       builtinTreeInitialized = true;
       const perfScan = perfLogCache.scan();
       const logShortcuts = {
         latestDaemonLogUri: findLatestLogUri(realYscbRoot, "daemon"),
         latestPerfLogUri: perfScan.latestPerfLogUri,
       };
-      const baseNodes = buildDaemonRuntimeNodes(rpc.getState(), latestSnap, logShortcuts, sandboxCtx.uriMounts);
       const perfRows = mergePerfTimings(latestSnap?.profiler_summary, perfScan.entries);
-      if (perfRows.length > 0) {
-        const spacesIdx = baseNodes.findIndex((n) => n.id === "daemon:spaces");
-        const perfNode: ViewNode = {
-          id: "daemon:perf",
-          label: `Recent Perf Timings (${perfRows.length})`,
-          icon: "dashboard",
-          children: perfRows.slice(0, 15).map((r) => ({
-            id: `daemon:perf:${r.turn_id}`,
-            label: r.task_id,
-            description: `${r.duration_ms.toFixed(1)}ms (${r.source}${typeof r.count === "number" ? `, n=${r.count}` : ""})`,
-            tooltip: r.source_uri ? `Open ${r.source_uri}` : undefined,
-            icon: "graph",
-            command: r.source_uri ? { kind: "open_file", target_uri: r.source_uri } : null,
-          })),
-        };
-        if (spacesIdx >= 0) {
-          baseNodes.splice(spacesIdx, 0, perfNode);
-        } else {
-          baseNodes.push(perfNode);
-        }
-      }
-      daemonProvider.setNodes(baseNodes);
+      latestDaemonPayload = buildDaemonDashboardPayload(
+        rpc.getState(),
+        latestSnap,
+        daemonBusyAction,
+        perfRows,
+        logShortcuts,
+        sandboxCtx.uriMounts,
+      );
+      postDaemonPayload();
     }
   };
 
   coordinator.register("builtin:daemon", refreshBuiltins, true);
-  daemonView.onDidChangeVisibility((e) => {
-    const sb = buildDaemonStatusBarState(rpc.getState(), latestSnap, daemonBusyAction);
-    syncDaemonHeaderTitle(sb.collapsedTitle);
-    if (e.visible) {
-      coordinator.triggerNow("builtin:daemon");
+
+  // Lazy vscode.git observer (0 subprocesses, 0 Daemon wake) for views opting into include_git_changes
+  interface VsGitChange { uri: vscode.Uri; status: number; }
+  interface VsGitRepo {
+    rootUri: vscode.Uri;
+    state: {
+      workingTreeChanges: VsGitChange[];
+      indexChanges: VsGitChange[];
+      mergeChanges: VsGitChange[];
+      onDidChange: vscode.Event<void>;
+    };
+  }
+  interface VsGitApi {
+    repositories: VsGitRepo[];
+    onDidOpenRepository: vscode.Event<VsGitRepo>;
+    onDidCloseRepository: vscode.Event<VsGitRepo>;
+  }
+  let gitApi: VsGitApi | null = null;
+  const watchedGitRepos = new WeakSet<VsGitRepo>();
+  const notifyGitViews = (): void => {
+    for (const h of contribViewHandles) {
+      if (h.includeGitChanges) coordinator.scheduleDebounced(h.viewId);
     }
-  });
+  };
+  const attachGitRepo = (repo: VsGitRepo): void => {
+    if (watchedGitRepos.has(repo)) return;
+    watchedGitRepos.add(repo);
+    context.subscriptions.push(repo.state.onDidChange(notifyGitViews));
+  };
+  const initGitObserver = async (): Promise<void> => {
+    const ext = vscode.extensions.getExtension("vscode.git");
+    if (!ext) return;
+    try {
+      const exportsObj = ext.isActive ? ext.exports : await ext.activate();
+      const api = exportsObj?.getAPI?.(1) as VsGitApi | undefined;
+      if (!api) return;
+      gitApi = api;
+      for (const r of api.repositories ?? []) attachGitRepo(r);
+      context.subscriptions.push(
+        api.onDidOpenRepository((r) => {
+          attachGitRepo(r);
+          notifyGitViews();
+        }),
+        api.onDidCloseRepository(() => notifyGitViews()),
+      );
+      notifyGitViews();
+    } catch {
+      // Non-Git workspace or git extension disabled
+    }
+  };
+  const mapGitStatus = (code: number): { badge: string; badgeColor: "" | "green" | "yellow" | "red" | "blue" | "muted" } => {
+    if (code === 7 || code === 1) return { badge: "U", badgeColor: "green" };
+    if (code === 6 || code === 2) return { badge: "D", badgeColor: "red" };
+    if (code === 3) return { badge: "R", badgeColor: "blue" };
+    if (code >= 12 && code <= 16) return { badge: "!", badgeColor: "red" };
+    return { badge: "M", badgeColor: "yellow" };
+  };
+  const collectGitChangedItems = (): GitChangedFileItem[] => {
+    if (!gitApi) return [];
+    const byRel = new Map<string, GitChangedFileItem>();
+    for (const repo of gitApi.repositories ?? []) {
+      const all = [
+        ...(repo.state.mergeChanges ?? []),
+        ...(repo.state.workingTreeChanges ?? []),
+        ...(repo.state.indexChanges ?? []),
+      ];
+      for (const ch of all) {
+        if (!ch?.uri?.fsPath) continue;
+        const rel = path.relative(realProjectRoot, ch.uri.fsPath).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        if (!byRel.has(rel)) {
+          const st = mapGitStatus(ch.status);
+          byRel.set(rel, { relPosixPath: rel, ...st });
+        }
+      }
+    }
+    return Array.from(byRel.values());
+  };
+  const resolveExcludePrefixes = (uris: readonly string[] | undefined): string[] => {
+    const out: string[] = [];
+    for (const u of uris ?? []) {
+      try {
+        const res = resolveSandboxedUri(u, sandboxCtx, true);
+        const rel = path.relative(realProjectRoot, res.realPath).replace(/\\/g, "/");
+        if (rel && !rel.startsWith("..")) out.push(rel);
+      } catch {
+        // Ignore unmapped exclude URI
+      }
+    }
+    return out;
+  };
 
   // Register contributed views, status bars, and diagnostics
   const regContribView = (vspec: ContributedViewRuntimeSpec): void => {
     const allowed = new Set(vspec.item_actions.map((a) => a.id));
-    const prov = new YscbTreeProvider(allowed);
-    const tv = vscode.window.createTreeView(vspec.view_id, { treeDataProvider: prov });
-    context.subscriptions.push(prov, tv);
-    let lastRespJson: string | null = null;
+    const isDashboard = vspec.render_mode === "dashboard";
+    const includeGit = vspec.include_git_changes === true;
+    const gitExcludePrefixes = includeGit ? resolveExcludePrefixes(vspec.git_changes_exclude_uris) : [];
+    let lastRenderJson: string | null = null;
+    let lastDashPayload: Record<string, unknown> | null = null;
+    let dashViewRef: vscode.WebviewView | null = null;
+    let dashReady = false;
+    let treeProv: YscbTreeProvider | null = null;
+    let treeViewRef: vscode.TreeView<ViewNode> | null = null;
+
+    const postDashState = (): void => {
+      if (dashViewRef && dashReady && lastDashPayload) {
+        void dashViewRef.webview.postMessage({ type: "viewState", payload: lastDashPayload });
+      }
+    };
+
+    if (isDashboard) {
+      const dashProvider: vscode.WebviewViewProvider = {
+        resolveWebviewView(wv: vscode.WebviewView): void {
+          dashViewRef = wv;
+          dashReady = false;
+          wv.webview.options = { enableScripts: true };
+          wv.webview.html = buildContribDashboardHtml(generateCspNonce(), vspec.view_id);
+          wv.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
+            if (msg?.type === "ready") {
+              dashReady = true;
+              postDashState();
+            } else if (msg?.type === "clickNode" && typeof msg.nodeId === "string") {
+              const target = dashboardNodeIndexes.get(vspec.view_id)?.get(msg.nodeId);
+              if (target?.command) await dispatchCommand(target.command);
+            }
+          });
+          wv.onDidChangeVisibility(() => {
+            coordinator.setVisible(vspec.view_id, wv.visible);
+            if (wv.visible) postDashState();
+          });
+          wv.onDidDispose(() => {
+            if (dashViewRef === wv) {
+              dashViewRef = null;
+              dashReady = false;
+            }
+          });
+          coordinator.setVisible(vspec.view_id, wv.visible);
+          coordinator.triggerNow(vspec.view_id);
+        },
+      };
+      context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider(vspec.view_id, dashProvider, {
+          webviewOptions: { retainContextWhenHidden: false },
+        }),
+      );
+    } else {
+      treeProv = new YscbTreeProvider(allowed);
+      treeViewRef = vscode.window.createTreeView(vspec.view_id, { treeDataProvider: treeProv });
+      context.subscriptions.push(treeProv, treeViewRef);
+      treeViewRef.onDidChangeVisibility((e) => coordinator.setVisible(vspec.view_id, e.visible));
+    }
+
     contribViewHandles.push({
       owner: vspec.owner,
       viewId: vspec.view_id,
-      treeView: tv,
-      provider: prov,
+      includeGitChanges: includeGit,
+      clearView: () => {
+        if (treeProv && treeViewRef) {
+          treeProv.setNodes([]);
+          treeViewRef.message = undefined;
+        } else {
+          dashboardNodeIndexes.delete(vspec.view_id);
+          lastDashPayload = { header_card: null, nodes: [], empty_message: "", context_map: {} };
+          postDashState();
+        }
+      },
       resetDedup: () => {
-        lastRespJson = null;
+        lastRenderJson = null;
       },
     });
     const cacheKey = `yscb.viewCache.${vspec.view_id}`;
@@ -563,6 +907,7 @@ export function activate(context: vscode.ExtensionContext): void {
       let fromOnline = false;
       if (rpc.getState() === "ONLINE") {
         try {
+          refreshTracker.recordSelfDispatch();
           const reply = await rpc.callTask(vspec.provider_task, {}, { priority: "background", allowConditional: false });
           const raw = extractRpcRawValue(reply);
           if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -583,35 +928,72 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!resp) {
         resp = context.workspaceState.get<ViewTreeResponse>(cacheKey) ?? null;
       }
-      const serialized = resp ? JSON.stringify(resp) : "";
-      if (serialized === lastRespJson) {
+      const baseNodes = resp ? sanitizeViewTree(resp) : [];
+      const mergedNodes = includeGit
+        ? insertGitChangedSection(baseNodes, buildGitChangedSectionNode(collectGitChangedItems(), gitExcludePrefixes))
+        : baseNodes;
+      const renderObj = {
+        header_card: resp?.header_card ?? null,
+        nodes: mergedNodes,
+        empty_message: resp?.empty_message ?? "",
+      };
+      const serialized = JSON.stringify(renderObj);
+      if (serialized === lastRenderJson) {
         return;
       }
-      if (fromOnline && resp) {
+      if ((fromOnline || vspec.offline_snapshot_uri) && resp) {
         try {
           await context.workspaceState.update(cacheKey, resp);
         } catch (err: unknown) {
           output.appendLine(`[view:${vspec.view_id}] cache persist failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      lastRespJson = serialized;
-      const nextNodes = resp ? sanitizeViewTree(resp) : [];
-      prov.setNodes(nextNodes);
-      tv.message = nextNodes.length === 0 && resp?.empty_message ? resp.empty_message : undefined;
+      lastRenderJson = serialized;
+      if (isDashboard) {
+        const nodeIndex = flattenDashboardNodeIndex(renderObj.header_card, mergedNodes);
+        dashboardNodeIndexes.set(vspec.view_id, nodeIndex);
+        const contextMap: Record<string, Record<string, string | boolean>> = {};
+        for (const [nid, nd] of nodeIndex.entries()) {
+          const attrs = buildWebviewContextAttrs(vspec.view_id, nid, nd, allowed);
+          if (attrs) contextMap[nid] = attrs;
+        }
+        lastDashPayload = { ...renderObj, context_map: contextMap };
+        postDashState();
+      } else if (treeProv && treeViewRef) {
+        treeProv.setNodes(mergedNodes);
+        treeViewRef.message = mergedNodes.length === 0 && resp?.empty_message ? resp.empty_message : undefined;
+      }
     };
-    coordinator.register(vspec.view_id, runner, tv.visible);
-    tv.onDidChangeVisibility((e) => coordinator.setVisible(vspec.view_id, e.visible));
+    coordinator.register(vspec.view_id, runner, isDashboard ? false : Boolean(treeViewRef?.visible));
 
     const bindAction = (cmdId: string, act: ViewActionSpec): void => {
       context.subscriptions.push(
-        vscode.commands.registerCommand(cmdId, async (node?: ViewNode) => {
+        vscode.commands.registerCommand(cmdId, async (rawArg?: unknown) => {
+          const node = resolveCommandNode(rawArg);
           if (act.confirm_message) {
             const ans = await vscode.window.showWarningMessage(act.confirm_message, { modal: true }, "Confirm");
             if (ans !== "Confirm") return;
           }
           const merged: JsonObject = { ...act.default_args, ...(node?.action_args?.[act.id] ?? {}) };
-          if (act.security_tier === "safe" && !act.interactive_tty && !act.confirm_message && rpc.getState() === "ONLINE") {
+          if (act.local_command) {
+            const rawTarget =
+              typeof merged.target_uri === "string" && merged.target_uri.trim()
+                ? merged.target_uri.trim()
+                : resolveNodeResource(node)?.uri;
+            const lineNum = typeof merged.line === "number" ? merged.line : node?.command?.line;
+            await executeLocalResourceCommand(act.local_command, rawTarget, lineNum);
+            return;
+          }
+          if (!act.task_id) return;
+          if (
+            act.security_tier === "safe" &&
+            !act.interactive_tty &&
+            !act.confirm_message &&
+            !act.run_in_terminal &&
+            rpc.getState() === "ONLINE"
+          ) {
             try {
+              refreshTracker.recordSelfDispatch();
               const reply = await rpc.callTask(act.task_id, merged, {
                 priority: "foreground",
                 allowConditional: false,
@@ -654,6 +1036,7 @@ export function activate(context: vscode.ExtensionContext): void {
       let badge: StatusBarBadgeResponse | null = null;
       if (rpc.getState() === "ONLINE") {
         try {
+          refreshTracker.recordSelfDispatch();
           const reply = await rpc.callTask(sbSpec.provider_task, {}, { priority: "background", allowConditional: false });
           const raw = extractRpcRawValue(reply);
           if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -696,6 +1079,7 @@ export function activate(context: vscode.ExtensionContext): void {
     coordinator.register(`diag:${dSpec.id}`, async () => {
       if (rpc.getState() !== "ONLINE") return;
       try {
+        refreshTracker.recordSelfDispatch();
         const reply = await rpc.callTask(dSpec.provider_task, {}, { priority: "background", allowConditional: false });
         const raw = extractRpcRawValue(reply);
         const resp = (extractJsonObjectField(raw, "data") ?? raw) as unknown as WorkspaceDiagnosticsResponse | null;
@@ -753,10 +1137,7 @@ export function activate(context: vscode.ExtensionContext): void {
       coordinator.setSuspended(h.viewId, hidden);
       if (hidden) {
         h.resetDedup();
-        h.provider.setNodes([]);
-        h.treeView.message = undefined;
-      } else {
-        h.treeView.message = undefined;
+        h.clearView();
       }
     }
     for (const h of contribStatusHandles) {
@@ -1129,6 +1510,25 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("yscb.openLatestDaemonLog", () => openLatestLog("daemon")),
     vscode.commands.registerCommand("yscb.hideModule", (node?: ViewNode) => setModuleHidden(node, true)),
     vscode.commands.registerCommand("yscb.unhideModule", (node?: ViewNode) => setModuleHidden(node, false)),
+    vscode.commands.registerCommand("yscb.node.openInEditor", (rawArg?: unknown) => {
+      const node = resolveCommandNode(rawArg);
+      return executeLocalResourceCommand("open_file", resolveNodeResource(node)?.uri, node?.command?.line);
+    }),
+    vscode.commands.registerCommand("yscb.node.openPreview", (rawArg?: unknown) =>
+      executeLocalResourceCommand("open_preview", resolveNodeResource(resolveCommandNode(rawArg))?.uri),
+    ),
+    vscode.commands.registerCommand("yscb.node.openPreviewSide", (rawArg?: unknown) =>
+      executeLocalResourceCommand("open_preview_side", resolveNodeResource(resolveCommandNode(rawArg))?.uri),
+    ),
+    vscode.commands.registerCommand("yscb.node.revealInExplorer", (rawArg?: unknown) =>
+      executeLocalResourceCommand("reveal_in_explorer", resolveNodeResource(resolveCommandNode(rawArg))?.uri),
+    ),
+    vscode.commands.registerCommand("yscb.node.copyRelativePath", (rawArg?: unknown) =>
+      executeLocalResourceCommand("copy_relative_path", resolveNodeResource(resolveCommandNode(rawArg))?.uri),
+    ),
+    vscode.commands.registerCommand("yscb.node.copyPath", (rawArg?: unknown) =>
+      executeLocalResourceCommand("copy_path", resolveNodeResource(resolveCommandNode(rawArg))?.uri),
+    ),
     vscode.commands.registerCommand("yscb.daemonStatusBarMenu", async () => {
       const online = rpc.getState() === "ONLINE";
       const items: Array<{ label: string; description: string; action: string }> = [
@@ -1231,17 +1631,51 @@ export function activate(context: vscode.ExtensionContext): void {
   for (const sbSpec of wsManifest.contributes?.status_bar ?? []) registerWatchGlobs(`sb:${sbSpec.id}`, sbSpec.watch_globs);
   for (const dSpec of wsManifest.contributes?.diagnostics ?? []) registerWatchGlobs(`diag:${dSpec.id}`, dSpec.watch_globs);
 
-  const triggerAllContributed = (): void => {
-    coordinator.triggerNow("builtin:daemon");
+  const offlineSnapshotWatchers: Array<{ owner: string; providerId: string; uri: string; lastStat: string | null }> = [];
+  const registerOfflineSnapshotWatch = (owner: string, providerId: string, uri: string | null | undefined): void => {
+    if (!uri) return;
+    const entry = { owner, providerId, uri, lastStat: statOfflineSnapshotKey(uri, sandboxCtx) };
+    offlineSnapshotWatchers.push(entry);
+    try {
+      const resolved = resolveSandboxedUri(uri, sandboxCtx, true);
+      const w = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(path.dirname(resolved.realPath), path.basename(resolved.realPath)),
+      );
+      const notify = () => {
+        entry.lastStat = statOfflineSnapshotKey(uri, sandboxCtx);
+        coordinator.scheduleDebounced(providerId);
+      };
+      w.onDidCreate(notify);
+      w.onDidChange(notify);
+      w.onDidDelete(notify);
+      context.subscriptions.push(w);
+    } catch {
+      // Invalid URI safely ignored; offline polling will still skip it
+    }
+  };
+  for (const vspec of wsManifest.contributes?.views ?? []) {
+    registerOfflineSnapshotWatch(vspec.owner, vspec.view_id, vspec.offline_snapshot_uri);
+  }
+  for (const sbSpec of wsManifest.contributes?.status_bar ?? []) {
+    registerOfflineSnapshotWatch(sbSpec.owner, `sb:${sbSpec.id}`, sbSpec.offline_snapshot_uri);
+  }
+
+  triggerContributedOnly = (): void => {
     for (const v of wsManifest.contributes?.views ?? []) coordinator.triggerNow(v.view_id);
     for (const s of wsManifest.contributes?.status_bar ?? []) coordinator.triggerNow(`sb:${s.id}`);
     for (const d of wsManifest.contributes?.diagnostics ?? []) coordinator.triggerNow(`diag:${d.id}`);
+  };
+
+  const triggerAllContributed = (): void => {
+    coordinator.triggerNow("builtin:daemon");
+    triggerContributedOnly();
   };
 
   const reconcileHiddenModulesFromDaemon = async (): Promise<void> => {
     if (hiddenSaveInFlight > 0 || rpc.getState() !== "ONLINE") return;
     const seqBefore = hiddenSaveSeq;
     try {
+      refreshTracker.recordSelfDispatch();
       const reply = await rpc.callTask(
         "core.config.get",
         { module: "vscode-support", key: "hidden_modules" },
@@ -1281,15 +1715,60 @@ export function activate(context: vscode.ExtensionContext): void {
     triggerAllContributed();
   });
 
+  context.subscriptions.push(
+    vscode.window.onDidChangeWindowState((winState) => {
+      if (!winState.focused) return;
+      rpc.tryConnectFromDisk(false);
+      triggerAllContributed();
+    }),
+  );
+
   const pollMs = Math.max(500, Math.min(30000, wsManifest.status_poll_ms || 2000));
+  let unfocusedTickCount = 0;
   const pollHandle = setInterval(() => {
-    if (vscode.window.state.focused && rpc.getState() === "ONLINE") {
-      coordinator.triggerNow("builtin:daemon");
+    const connState = rpc.getState();
+    const focused = vscode.window.state.focused;
+    if (connState === "ONLINE") {
+      if (focused) {
+        unfocusedTickCount = 0;
+        coordinator.triggerNow("builtin:daemon");
+      } else {
+        unfocusedTickCount += 1;
+        // Keep side-by-side unfocused windows live at reduced cadence (zero Idle TTL pollution)
+        if (unfocusedTickCount % 2 === 0) {
+          coordinator.triggerNow("builtin:daemon");
+        }
+      }
+      return;
+    }
+    if (connState === "SLEEPING") {
+      if (!focused) {
+        unfocusedTickCount += 1;
+        if (unfocusedTickCount % 3 !== 0) {
+          return;
+        }
+      } else {
+        unfocusedTickCount = 0;
+      }
+      rpc.tryConnectFromDisk(false);
+      for (const snap of offlineSnapshotWatchers) {
+        if (!isProtectedBuiltinModule(snap.owner) && hiddenModules.has(snap.owner)) {
+          continue;
+        }
+        const nextStat = statOfflineSnapshotKey(snap.uri, sandboxCtx);
+        if (nextStat !== snap.lastStat) {
+          snap.lastStat = nextStat;
+          coordinator.triggerNow(snap.providerId);
+        }
+      }
     }
   }, pollMs);
   context.subscriptions.push({ dispose: () => clearInterval(pollHandle) });
 
   applyHiddenModules();
+  if (contribViewHandles.some((h) => h.includeGitChanges)) {
+    void initGitObserver();
+  }
   rpc.tryConnectFromDisk();
   triggerAllContributed();
 }

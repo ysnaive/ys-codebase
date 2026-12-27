@@ -83,19 +83,32 @@ class ViewActionSpec:
 
     id: str
     title: str
-    task_id: TaskId
+    task_id: Optional[TaskId] = None
+    local_command: Optional[
+        Literal[
+            "open_file",
+            "open_preview",
+            "open_preview_side",
+            "reveal_in_explorer",
+            "copy_relative_path",
+            "copy_path",
+        ]
+    ] = None
     icon: str = "play"
     inline: bool = True
+    run_in_terminal: bool = False
     default_args: JsonObject = field(default_factory=_empty_json_object)
     confirm_message: Optional[str] = None
 
     def __post_init__(self) -> None:
         validate_contrib_identifier(self.id, label="ViewActionSpec.id")
+        if (self.task_id is None) == (self.local_command is None):
+            raise ValueError("ViewActionSpec must specify exactly one of 'task_id' or 'local_command'.")
 
 
 @dataclass(frozen=True, slots=True)
 class ContributedViewSpec:
-    """Declarative sidebar collapsible TreeView contribution spec."""
+    """Declarative sidebar collapsible TreeView or compact Dashboard Webview contribution spec."""
 
     title: str
     provider_task: TaskId
@@ -104,6 +117,9 @@ class ContributedViewSpec:
     offline_snapshot_uri: Optional[SemanticUri] = None
     header_actions: tuple[ViewActionSpec, ...] = ()
     item_actions: tuple[ViewActionSpec, ...] = ()
+    render_mode: Literal["tree", "dashboard"] = "tree"
+    include_git_changes: bool = False
+    git_changes_exclude_uris: tuple[SemanticUri, ...] = ()
 
     def __post_init__(self) -> None:
         header_ids = tuple(act.id for act in self.header_actions)
@@ -112,6 +128,8 @@ class ContributedViewSpec:
         item_ids = tuple(act.id for act in self.item_actions)
         if len(item_ids) != len(set(item_ids)):
             raise ValueError("ContributedViewSpec.item_actions contains duplicate action IDs.")
+        if self.render_mode not in ("tree", "dashboard"):
+            raise ValueError(f"ContributedViewSpec.render_mode must be 'tree' or 'dashboard', got {self.render_mode!r}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +222,44 @@ class ViewNode:
     action_ids: tuple[str, ...] = ()
     action_args: Mapping[str, JsonObject] = field(default_factory=_empty_nested_args)
     children: tuple[ViewNode, ...] = ()
+    resource_uri: Optional[SemanticUri] = None
+    resource_kind: Literal["", "file", "dir"] = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ViewMetricItem:
+    """Single KPI metric tile displayed inside a dashboard ViewHeaderCard."""
+
+    label: str
+    value: str
+    subtext: str = ""
+    tone: Literal["", "green", "yellow", "red", "blue", "muted"] = ""
+    tooltip: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ViewHeaderCard:
+    """Pinned compact dashboard summary card rendered above view nodes in dashboard mode."""
+
+    title: str
+    subtitle: str = ""
+    badge: str = ""
+    badge_tone: Literal["", "green", "yellow", "red", "blue", "muted"] = ""
+    breadcrumb_label: str = ""
+    breadcrumb_tooltip: str = ""
+    breadcrumb_command: Optional[ViewNodeCommand] = None
+    breadcrumb_resource_uri: Optional[SemanticUri] = None
+    progress_done: Optional[int] = None
+    progress_total: Optional[int] = None
+    progress_label: str = ""
+    alert_text: str = ""
+    alert_tone: Literal["", "yellow", "red", "blue"] = ""
+    metrics: tuple[ViewMetricItem, ...] = ()
+    resource_uri: Optional[SemanticUri] = None
+    resource_kind: Literal["", "file", "dir"] = ""
+    command: Optional[ViewNodeCommand] = None
+    action_ids: tuple[str, ...] = ()
+    action_args: Mapping[str, JsonObject] = field(default_factory=_empty_nested_args)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +269,7 @@ class ViewTreeResponse:
     protocol_version: int = VIEW_PROTOCOL_VERSION
     nodes: tuple[ViewNode, ...] = ()
     empty_message: str = ""
+    header_card: Optional[ViewHeaderCard] = None
 
 
 @dataclass(frozen=True, slots=True)
