@@ -48,11 +48,6 @@ def _discover_active_module_roots(ctx: TaskContext) -> dict[str, SemanticUri]:
             name = ent_uri.rel_path.rsplit("/", 1)[-1]
             if not name or name.startswith(".") or name == "__pycache__" or name in roots:
                 continue
-            try:
-                if not ctx.vfs.stat(ent_uri).is_dir:
-                    continue
-            except (OSError, YscbError):
-                continue
             if ctx.vfs.exists(SemanticUri(scheme, f"{name}/manifest.json")):
                 roots[name] = ent_uri
     return dict(sorted(roots.items()))

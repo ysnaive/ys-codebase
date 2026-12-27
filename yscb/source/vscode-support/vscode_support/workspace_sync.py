@@ -236,12 +236,13 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
                         if isinstance(exp_dist_sha, str) and exp_dist_sha != dist_sha:
                             warnings.append("Local extension dist/extension.js hash differs from yscb-workspace.json; run 'python yscb.py vscode sync'.")
                         mod_dist_uri = SemanticUri("module", "vscode-support/assets/extension/dist/extension.js")
-                        if ctx.vfs.exists(mod_dist_uri):
-                            mod_dist_sha = sha256_hex(ctx.vfs.read_bytes(mod_dist_uri))
-                            if mod_dist_sha != dist_sha:
+                        try:
+                            if ctx.vfs.read_bytes(mod_dist_uri) != dist_bytes:
                                 warnings.append(
                                     "Local extension dist/extension.js is outdated vs installed vscode-support module; run 'python yscb.py vscode sync'."
                                 )
+                        except (FileNotFoundError, OSError, YscbError):
+                            pass
                         ctb = ws_doc.get("contributes")
                         raw_v = ctb.get("views") if isinstance(ctb, Mapping) else None
                         if isinstance(raw_v, list):
@@ -284,8 +285,6 @@ def run_sync(
         existing = parse_jsonc_object(existing_text)
         prev = _read_prev_managed(existing)
         prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
-        if not prev:
-            warnings.append("VS Code workspace settings are not synced yet; run 'python yscb.py vscode sync'.")
         agg = ctx.load_contributes()
 
     with ctx.profiler.scope_relative("Vscode/StubBridge"):

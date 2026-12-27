@@ -178,6 +178,23 @@ class TestSdkContractsAndWhitelist(LogicalTestFixture):
         )
         self.assertEqual(explorer_views[1]["when"], "!yscb.hidden.agents-workflow")
 
+    def test_config_changed_mapper_fail_open_filter(self) -> None:
+        from core.surface.sdk import ConfigChangedEventPayload
+        from module_entry import _map_relevant_config_changed
+
+        # Unrelated module config files / keys are skipped
+        self.assertIsNone(_map_relevant_config_changed([ConfigChangedEventPayload(("gdrive-workspace:watch_enabled",))]))
+        self.assertIsNone(
+            _map_relevant_config_changed([ConfigChangedEventPayload(("yscb/config.local/gdrive-workspace/config.local.json",))])
+        )
+        # Core, vscode-support, root config, contributes, directories, and empty batches fail-open
+        self.assertIsNotNone(_map_relevant_config_changed([ConfigChangedEventPayload(("vscode-support:hidden_modules",))]))
+        self.assertIsNotNone(_map_relevant_config_changed([ConfigChangedEventPayload(("core:agent_env_prefixes",))]))
+        self.assertIsNotNone(_map_relevant_config_changed([ConfigChangedEventPayload(("yscb/config/gdrive-workspace/contribute.json",))]))
+        self.assertIsNotNone(_map_relevant_config_changed([ConfigChangedEventPayload(("yscb.config.json",))]))
+        self.assertIsNotNone(_map_relevant_config_changed([ConfigChangedEventPayload(("yscb/config",))]))
+        self.assertIsNotNone(_map_relevant_config_changed([ConfigChangedEventPayload(())]))
+
 
 class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
     """Verify Route A package.json synthesis, extensionKind, reverse cleanup, and dev validator."""
@@ -189,6 +206,8 @@ class TestExtensionSynthesizerAndValidator(WorkspaceTestFixture):
 
         rep = self.assert_outcome_ok(c.call("vscode-support.sync", {"dry_run": False}))
         self.assertTrue(rep["extension_synced"] if isinstance(rep, dict) else rep.extension_synced)
+        rep_warns = rep.get("warnings", ()) if isinstance(rep, dict) else rep.warnings
+        self.assertFalse(any("not synced yet" in str(w) for w in rep_warns))
 
         # Verify CLI alias 'vscode status --json' works end-to-end
         cli_st = self.assert_cli_ok(self.run_cli(["--cold", "--json", "vscode", "status"]))

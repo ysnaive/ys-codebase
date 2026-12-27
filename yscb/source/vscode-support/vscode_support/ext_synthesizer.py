@@ -183,7 +183,6 @@ def _build_package_json_and_manifest(
 ) -> tuple[dict[str, object], dict[str, object], tuple[str, ...], list[str]]:
     """Synthesize deterministic VS Code package.json and extension runtime contributes catalog."""
     eff_agg = agg if agg is not None else ctx.load_contributes()
-    warnings: list[str] = []
 
     raw_views = eff_agg.decode_point("views", dict[str, ContributedViewSpec]) if eff_agg.has_point("views") else {}
     raw_status_bar = (
@@ -444,7 +443,7 @@ def _build_package_json_and_manifest(
         "status_bar": runtime_status_bars,
         "diagnostics": runtime_diags,
     }
-    return (package_doc, runtime_catalog, tuple(synthesized_view_ids), warnings)
+    return (package_doc, runtime_catalog, tuple(synthesized_view_ids), [])
 
 
 def synthesize_local_extension(
@@ -477,7 +476,7 @@ def synthesize_local_extension(
         bundle_sha = sha256_hex(bundle_bytes)
 
     with ctx.profiler.scope_relative("Vscode/ExtSynthesizer/BuildManifests"):
-        package_doc, runtime_catalog, synthesized_views, warnings = _build_package_json_and_manifest(ctx, agg=agg)
+        package_doc, runtime_catalog, synthesized_views, _warnings = _build_package_json_and_manifest(ctx, agg=agg)
         pkg_bytes = encode_deterministic_json(package_doc)
         pkg_sha = sha256_hex(pkg_bytes)
 
@@ -516,7 +515,7 @@ def synthesize_local_extension(
         extension_synced=True,
         synthesized_views=synthesized_views,
         changed=changed,
-        warnings=tuple(warnings),
+        warnings=(),
         package_json_sha256=pkg_sha,
         bundle_sha256=bundle_sha,
     )

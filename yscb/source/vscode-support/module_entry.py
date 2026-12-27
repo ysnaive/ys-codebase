@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import re
 from typing import ClassVar, Optional
 
 from core.surface.sdk import (
     CONFIG_CHANGED_EVENT,
+    ConfigChangedEventPayload,
     ConcurrencyMode,
     Empty,
     ErrorCode,
@@ -39,6 +41,40 @@ from vscode_support.workspace_sync import (
     run_sync,
     run_validate_contributes_and_bundle,
 )
+
+
+_RELEVANT_CONFIG_MODULES = frozenset({"core", "vscode-support"})
+_MODULE_KEY_EVENT_RE = re.compile(r"^([a-z][a-z0-9_-]{0,63}):.+$")
+_MODULE_CFG_FILE_RE = re.compile(
+    r"^(?:.*/)?config(?:\.local)?/([a-z][a-z0-9_-]{0,63})/config\.(?:project|local)\.json$"
+)
+
+
+def _is_unrelated_module_config_change(path_str: str) -> bool:
+    """Return True only when path_str unequivocally targets an unrelated module's config file/key."""
+    norm = path_str.replace("\\", "/").strip()
+    if not norm:
+        return False
+    m = _MODULE_KEY_EVENT_RE.fullmatch(norm)
+    if m is not None:
+        return m.group(1) not in _RELEVANT_CONFIG_MODULES
+    m = _MODULE_CFG_FILE_RE.fullmatch(norm)
+    if m is not None:
+        return m.group(1) not in _RELEVANT_CONFIG_MODULES
+    return False
+
+
+def _map_relevant_config_changed(batch: Sequence[ConfigChangedEventPayload]) -> Empty | None:
+    """Fail-open filter: skip sync only when every changed path targets an unrelated module's config."""
+    if not batch:
+        return None
+    for payload in batch:
+        if not payload.changed_paths:
+            return Empty()
+        for raw_path in payload.changed_paths:
+            if not _is_unrelated_module_config_change(raw_path):
+                return Empty()
+    return None
 
 
 def _map_self_removing(batch: Sequence[ModuleLifecycleEventPayload]) -> Empty | None:
@@ -89,6 +125,21 @@ class VscodeSupportModule(Module):
     def revert(self, ctx: TaskContext) -> VscodeProjectionReport:
         return run_revert(ctx)
 
+    def _run_auto_sync(self, ctx: TaskContext, *, trigger: str) -> VscodeProjectionReport:
+        cfg = ctx.load_config(VscodeSupportConfig)
+        if not cfg.auto_sync:
+            return VscodeProjectionReport(ok=True)
+        rep = run_sync(ctx, dry_run=False, cfg=cfg)
+        if not rep.ok:
+            detail = "; ".join(rep.warnings) or "VS Code workspace sync failed"
+            ctx.logger.error("vscode-support auto_sync on %s failed: %s", trigger, detail)
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"vscode-support auto_sync failed: {detail}",
+                remediation="Run 'python yscb.py vscode status' and 'python yscb.py vscode sync'.",
+            )
+        return rep
+
     @task(
         name="on_reloaded",
         summary="Reconcile VS Code projection on workspace reload when auto_sync is enabled",
@@ -98,19 +149,7 @@ class VscodeSupportModule(Module):
     )
     @on_event(WORKSPACE_RELOADED_EVENT)
     def on_reloaded(self, ctx: TaskContext) -> VscodeProjectionReport:
-        cfg = ctx.load_config(VscodeSupportConfig)
-        if not cfg.auto_sync:
-            return VscodeProjectionReport(ok=True)
-        rep = run_sync(ctx, dry_run=False, cfg=cfg)
-        if not rep.ok:
-            detail = "; ".join(rep.warnings) or "VS Code workspace sync failed"
-            ctx.logger.error("vscode-support auto_sync on reload failed: %s", detail)
-            raise YscbError(
-                ErrorCode.BUSINESS_FAILURE,
-                f"vscode-support auto_sync failed: {detail}",
-                remediation="Run 'python yscb.py vscode status' and 'python yscb.py vscode sync'.",
-            )
-        return rep
+        return self._run_auto_sync(ctx, trigger="reload")
 
     @task(
         name="on_config_changed",
@@ -119,21 +158,9 @@ class VscodeSupportModule(Module):
         lock="vscode:sync",
         concurrency=ConcurrencyMode.SERIALIZE,
     )
-    @on_event(CONFIG_CHANGED_EVENT)
+    @on_event(CONFIG_CHANGED_EVENT, mapper=_map_relevant_config_changed)
     def on_config_changed(self, ctx: TaskContext) -> VscodeProjectionReport:
-        cfg = ctx.load_config(VscodeSupportConfig)
-        if not cfg.auto_sync:
-            return VscodeProjectionReport(ok=True)
-        rep = run_sync(ctx, dry_run=False, cfg=cfg)
-        if not rep.ok:
-            detail = "; ".join(rep.warnings) or "VS Code workspace sync failed"
-            ctx.logger.error("vscode-support auto_sync on config change failed: %s", detail)
-            raise YscbError(
-                ErrorCode.BUSINESS_FAILURE,
-                f"vscode-support auto_sync failed: {detail}",
-                remediation="Run 'python yscb.py vscode status' and 'python yscb.py vscode sync'.",
-            )
-        return rep
+        return self._run_auto_sync(ctx, trigger="config change")
 
     @task(
         cli=None,
