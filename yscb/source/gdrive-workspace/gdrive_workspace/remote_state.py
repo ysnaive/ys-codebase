@@ -212,10 +212,12 @@ def prune_workspace_state(
     *,
     live_branch_slugs: frozenset[str],
     active_branch: str = "main",
+    default_branch: str = "main",
     max_null_tombstones: int = MAX_NULL_TOMBSTONES,
 ) -> RemoteWorkspaceState:
-    """Prune dead branch keys while preserving main, active_branch, live slugs, and branches with active tombstones."""
-    live_branches: set[str] = {"main", active_branch}
+    """Prune dead branch keys while preserving default_branch, active_branch, live slugs, and active tombstones."""
+    base_branch = normalize_nfc(default_branch)
+    live_branches: set[str] = {base_branch, active_branch}
     for b_name, by_p in state.tombstones.items():
         if any(e.s is not None for e in by_p.values()):
             live_branches.add(b_name)
@@ -290,6 +292,7 @@ def commit_state_mutations_with_verify(
     root_folder_id: str,
     mutations: list[StateMutation],
     active_branch: str,
+    default_branch: str = "main",
     prune_live_slugs: Optional[frozenset[str]] = None,
     settle_sec: float = STATE_VERIFY_SETTLE_SEC,
     max_retries: int = STATE_WRITE_RETRY_MAX,
@@ -299,6 +302,7 @@ def commit_state_mutations_with_verify(
         _, existing = load_canonical_remote_state(ctx, drive, root_folder_id, consolidate_duplicates=False)
         return existing, {}
 
+    base_branch = normalize_nfc(default_branch)
     for _attempt in range(max_retries):
         canonical, remote_state = load_canonical_remote_state(
             ctx, drive, root_folder_id, consolidate_duplicates=True
@@ -307,7 +311,7 @@ def commit_state_mutations_with_verify(
         next_q = max(remote_state.next_seq, remote_state.max_existing_q() + 1)
         assigned: dict[tuple[str, str, str], int] = {}
 
-        if active_branch != "main":
+        if active_branch != base_branch:
             remote_state.branches[encode_branch_slug(active_branch)] = active_branch
 
         for mut in mutations:
@@ -322,6 +326,7 @@ def commit_state_mutations_with_verify(
                 remote_state,
                 live_branch_slugs=prune_live_slugs,
                 active_branch=active_branch,
+                default_branch=base_branch,
             )
 
         payload_bytes = remote_state.to_json_bytes()

@@ -22,8 +22,10 @@ from sdk import ConflictItem, StatusOutput, SyncInput, SyncOutput
 from .classifier import (
     classify_eligibility,
     detect_case_collisions,
+    encode_base_branch_dir,
     encode_branch_slug,
     is_illegal_windows_rel_path,
+    normalize_nfc,
     normalize_rel_path,
 )
 from .config import (
@@ -31,8 +33,7 @@ from .config import (
     MASS_PUSH_WARN_BYTES,
     MASS_PUSH_WARN_FILES,
     PENDING_DELETED_SENTINEL,
-    REMOTE_BRANCHES_DIR,
-    REMOTE_MAIN_DIR,
+    REMOTE_QUARANTINE_DIR,
     RESUMABLE_THRESHOLD_BYTES,
     SYNC_SPACE_ID,
     GdriveWorkspaceConfig,
@@ -89,10 +90,10 @@ class LocalFileInfo:
 
 @dataclass(slots=True)
 class RemoteTreeSnapshot:
-    """Scanned remote files under main/ and branches/<slug>/ with duplicate & native doc diagnostics."""
+    """Scanned remote files under <repo_dir>/<default_branch>/ and <repo_dir>/<slug>/."""
 
+    repo_folder_id: Optional[str]
     main_folder_id: Optional[str]
-    branches_folder_id: Optional[str]
     active_overlay_folder_id: Optional[str]
     live_branch_slugs: frozenset[str]
     main_files: dict[str, DriveEntry]
@@ -299,12 +300,30 @@ def scan_remote_tree(
     allow_dedupe_write: bool,
     batch_stamp: str,
 ) -> RemoteTreeSnapshot:
-    """Scan main/ and active branches/<slug>/ (if present) on Google Drive."""
-    top = drive.list_children(ctx, root_folder_id)
-    main_dir = next((e for e in top if e.is_folder and e.name == REMOTE_MAIN_DIR), None)
-    branches_dir = next((e for e in top if e.is_folder and e.name == REMOTE_BRANCHES_DIR), None)
+    """Scan <root>/<repo_dir>/<base_dir>/ and active <root>/<repo_dir>/<slug>/ on Google Drive."""
+    base_branch = normalize_nfc(cfg.default_branch)
+    base_dir_name = encode_base_branch_dir(base_branch)
+    root_top = drive.list_children(ctx, root_folder_id)
+    repo_dir_entry = next((e for e in root_top if e.is_folder and e.name == cfg.repo_dir), None)
+    if repo_dir_entry is None:
+        return RemoteTreeSnapshot(
+            repo_folder_id=None,
+            main_folder_id=None,
+            active_overlay_folder_id=None,
+            live_branch_slugs=frozenset(),
+            main_files={},
+            overlay_files={},
+            managed_folder_ids=[],
+            duplicate_conflicts=[],
+            skipped_native_docs=[],
+            skipped_security_excluded=[],
+        )
 
-    managed: list[str] = [root_folder_id]
+    repo_id = repo_dir_entry.file_id
+    repo_children = drive.list_children(ctx, repo_id)
+    main_dir = next((e for e in repo_children if e.is_folder and e.name == base_dir_name), None)
+
+    managed: list[str] = [repo_id]
     dup_conflicts: list[ConflictItem] = []
     skipped_native: list[str] = []
     skipped_sec: list[str] = []
@@ -314,7 +333,7 @@ def scan_remote_tree(
         main_files = _scan_remote_subtree(
             ctx, drive, cfg,
             root_folder_id=root_folder_id, subtree_folder_id=main_dir.file_id,
-            branch_label="main", allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
+            branch_label=base_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
             managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
             skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
         )
@@ -322,26 +341,25 @@ def scan_remote_tree(
     live_slugs: set[str] = set()
     overlay_dir: Optional[DriveEntry] = None
     overlay_files: dict[str, DriveEntry] = {}
-    active_slug = encode_branch_slug(active_branch) if active_branch != "main" else ""
-    if branches_dir is not None:
-        managed.append(branches_dir.file_id)
-        for child in drive.list_children(ctx, branches_dir.file_id):
-            if child.is_folder:
-                live_slugs.add(child.name)
-                if active_slug and child.name == active_slug and overlay_dir is None:
-                    overlay_dir = child
-        if overlay_dir is not None:
-            overlay_files = _scan_remote_subtree(
-                ctx, drive, cfg,
-                root_folder_id=root_folder_id, subtree_folder_id=overlay_dir.file_id,
-                branch_label=active_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
-                managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
-                skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
-            )
+    active_slug = encode_branch_slug(active_branch) if active_branch != base_branch else ""
+    for child in repo_children:
+        if not child.is_folder or child.name in (base_dir_name, REMOTE_QUARANTINE_DIR):
+            continue
+        live_slugs.add(child.name)
+        if active_slug and child.name == active_slug and overlay_dir is None:
+            overlay_dir = child
+    if overlay_dir is not None:
+        overlay_files = _scan_remote_subtree(
+            ctx, drive, cfg,
+            root_folder_id=root_folder_id, subtree_folder_id=overlay_dir.file_id,
+            branch_label=active_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
+            managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
+            skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+        )
 
     return RemoteTreeSnapshot(
+        repo_folder_id=repo_id,
         main_folder_id=main_dir.file_id if main_dir is not None else None,
-        branches_folder_id=branches_dir.file_id if branches_dir is not None else None,
         active_overlay_folder_id=overlay_dir.file_id if overlay_dir is not None else None,
         live_branch_slugs=frozenset(live_slugs),
         main_files=main_files,
@@ -360,12 +378,13 @@ def resolve_effective_remote_entry(
     tree: RemoteTreeSnapshot,
     remote_state: RemoteWorkspaceState,
     local_pending_delete_row: Optional[BaselineRow],
+    default_branch: str = "main",
 ) -> tuple[Optional[DriveEntry], bool, bool]:
-    """Evaluate EffectiveRemote(branch_key) = (main - active_tombstones[branch_key]) ⊕ branches/<slug>.
+    """Evaluate EffectiveRemote(branch_key) = (base - active_tombstones[branch_key]) ⊕ <slug>.
 
-    Returns (entry_or_none, is_overlay, is_tombstone_conflict_with_updated_main).
+    Returns (entry_or_none, is_overlay, is_tombstone_conflict_with_updated_base).
     """
-    if branch_key == "main":
+    if branch_key == normalize_nfc(default_branch):
         return tree.main_files.get(rel_path), False, False
 
     # Entity overlay ALWAYS wins over any stale tombstone
@@ -401,8 +420,9 @@ def _flush_pending_baselines_step0(
     db: ModuleDatabase,
     drive: DriveClient,
     *,
-    root_folder_id: str,
+    repo_folder_id: str,
     active_branch: str,
+    default_branch: str,
     tree: RemoteTreeSnapshot,
     remote_state: RemoteWorkspaceState,
 ) -> RemoteWorkspaceState:
@@ -410,13 +430,19 @@ def _flush_pending_baselines_step0(
     pending = load_pending_baselines(db)
     if not pending:
         return remote_state
+    base_branch = normalize_nfc(default_branch)
     mutations: list[StateMutation] = []
     clear_stale: list[tuple[str, str, int, bool]] = []
     to_commit: list[tuple[str, str, bool]] = []
 
     for row in pending:
         r_entry, _, _ = resolve_effective_remote_entry(
-            row.branch, row.rel_path, tree=tree, remote_state=remote_state, local_pending_delete_row=None
+            row.branch,
+            row.rel_path,
+            tree=tree,
+            remote_state=remote_state,
+            local_pending_delete_row=None,
+            default_branch=base_branch,
         )
         r_sha = r_entry.sha256 if r_entry is not None else None
         m_entry = remote_state.get_pushed(row.branch, row.rel_path)
@@ -426,7 +452,7 @@ def _flush_pending_baselines_step0(
             continue
         if row.is_pending_delete:
             mutations.append(StateMutation(kind="pushed", branch=row.branch, rel_path=row.rel_path, sha256=None))
-            if row.branch != "main" and not row.remote_is_overlay:
+            if row.branch != base_branch and not row.remote_is_overlay:
                 mutations.append(
                     StateMutation(kind="tombstone", branch=row.branch, rel_path=row.rel_path, sha256=row.baseline_sha256)
                 )
@@ -445,9 +471,10 @@ def _flush_pending_baselines_step0(
     new_state, assigned = commit_state_mutations_with_verify(
         ctx,
         drive,
-        root_folder_id=root_folder_id,
+        root_folder_id=repo_folder_id,
         mutations=mutations,
         active_branch=active_branch,
+        default_branch=base_branch,
     )
     committed = [
         (b, p, assigned[("pushed", b, p)], was_del)
@@ -463,24 +490,31 @@ def _ensure_remote_parent_chain(
     drive: DriveClient,
     *,
     root_folder_id: str,
+    cfg: GdriveWorkspaceConfig,
     branch_key: str,
     rel_path: str,
     tree: RemoteTreeSnapshot,
     folder_cache: dict[tuple[str, str], str],
 ) -> str:
-    """Lazily create main/ or branches/<slug>/ and intermediate parent folders for rel_path."""
-    if branch_key == "main":
+    """Lazily create <repo_dir>/<base_dir>/ or <repo_dir>/<slug>/ and intermediate parent folders for rel_path."""
+    repo_id = tree.repo_folder_id
+    if not repo_id:
+        repo_id = drive.ensure_folder(ctx, root_folder_id, cfg.repo_dir)
+        tree.repo_folder_id = repo_id
+        if repo_id not in tree.managed_folder_ids:
+            tree.managed_folder_ids.append(repo_id)
+
+    base_branch = normalize_nfc(cfg.default_branch)
+    if branch_key == base_branch:
         base_id = tree.main_folder_id
         if not base_id:
-            base_id = drive.ensure_folder(ctx, root_folder_id, REMOTE_MAIN_DIR)
+            base_id = drive.ensure_folder(ctx, repo_id, encode_base_branch_dir(base_branch))
             tree.main_folder_id = base_id
     else:
         base_id = tree.active_overlay_folder_id
         if not base_id:
-            br_root = tree.branches_folder_id or drive.ensure_folder(ctx, root_folder_id, REMOTE_BRANCHES_DIR)
-            tree.branches_folder_id = br_root
             slug = encode_branch_slug(branch_key)
-            base_id = drive.ensure_folder(ctx, br_root, slug)
+            base_id = drive.ensure_folder(ctx, repo_id, slug)
             tree.active_overlay_folder_id = base_id
 
     parent_rel = PurePosixPath(rel_path).parent
@@ -699,12 +733,17 @@ def run_reconcile(
     can_write_local = (req.direction in ("both", "pull")) and (not req.dry_run)
     batch_stamp = make_batch_stamp("sync")
 
+    base_branch = normalize_nfc(cfg.default_branch)
     pre_scan_token = drive.get_start_page_token(ctx) if is_full_both else ""
     tree = scan_remote_tree(
         ctx, drive, cfg,
         root_folder_id=root_id, active_branch=branch_state.active_branch,
         allow_dedupe_write=can_write_remote, batch_stamp=batch_stamp,
     )
+    if tree.repo_folder_id is None and can_write_remote:
+        tree.repo_folder_id = drive.ensure_folder(ctx, root_id, cfg.repo_dir)
+        tree.managed_folder_ids.append(tree.repo_folder_id)
+
     _, remote_state = load_canonical_remote_state(
         ctx, drive, root_id, consolidate_duplicates=can_write_remote
     )
@@ -712,7 +751,9 @@ def run_reconcile(
     if can_write_remote:
         remote_state = _flush_pending_baselines_step0(
             ctx, db, drive,
-            root_folder_id=root_id, active_branch=branch_state.active_branch,
+            repo_folder_id=root_id,
+            active_branch=branch_state.active_branch,
+            default_branch=base_branch,
             tree=tree, remote_state=remote_state,
         )
 
@@ -727,7 +768,7 @@ def run_reconcile(
     # Soft-excluded paths: drop stale local baseline rows without deleting remote files or writing tombstones
     if not req.dry_run and soft_excluded_local:
         for norm_ex in soft_excluded_local:
-            for bk in ("main", branch_state.active_branch):
+            for bk in (base_branch, branch_state.active_branch):
                 row_ex = all_baselines.get((bk, norm_ex))
                 if row_ex is not None and not row_ex.is_pending_delete:
                     delete_baseline(db, bk, norm_ex)
@@ -735,10 +776,12 @@ def run_reconcile(
 
     all_paths: set[str] = set(local_files.keys()) | set(tree.main_files.keys()) | set(tree.overlay_files.keys())
     for (bk, rp) in all_baselines:
-        if bk in ("main", branch_state.active_branch) and classify_eligibility(rp, cfg) == "eligible":
+        if bk in (base_branch, branch_state.active_branch) and classify_eligibility(rp, cfg) == "eligible":
             all_paths.add(rp)
 
-    path_to_branch, gitignored_set = resolve_branch_keys(ctx, branch_state, sorted(all_paths))
+    path_to_branch, gitignored_set = resolve_branch_keys(
+        ctx, branch_state, sorted(all_paths), default_branch=base_branch
+    )
     filtered_paths = sorted(p for p in all_paths if _matches_path_filter(p, req.paths))
 
     # Pre-check: case collisions, route shadows, duplicate conflicts
@@ -747,7 +790,7 @@ def run_reconcile(
     fs_case_sensitive = case_sensitive_fs if case_sensitive_fs is not None else probe_case_sensitive_fs(ctx)
     paths_by_bk: dict[str, list[str]] = {}
     for p in filtered_paths:
-        bk = path_to_branch.get(p, "main")
+        bk = path_to_branch.get(p, base_branch)
         paths_by_bk.setdefault(bk, []).append(p)
     for bk, bk_paths in paths_by_bk.items():
         for _k, colliding in detect_case_collisions(bk, bk_paths, case_sensitive_fs=fs_case_sensitive).items():
@@ -764,9 +807,9 @@ def run_reconcile(
                     )
                 )
 
-    if branch_state.active_branch != "main":
+    if branch_state.active_branch != base_branch:
         for p in filtered_paths:
-            if path_to_branch.get(p) == "main" and p in tree.overlay_files:
+            if path_to_branch.get(p) == base_branch and p in tree.overlay_files:
                 blocked_paths.add(p)
                 conflicts.append(
                     ConflictItem(
@@ -775,7 +818,7 @@ def run_reconcile(
                         kind="ROUTE_SHADOW",
                         local_sha256=local_files[p].sha256 if p in local_files else None,
                         remote_sha256=tree.overlay_files[p].sha256,
-                        remediation=f"'{p}' is routed to main/ locally via .gitignore but exists in branch overlay; align .gitignore.",
+                        remediation=f"'{p}' is routed to {base_branch}/ locally via .gitignore but exists in branch overlay; align .gitignore.",
                     )
                 )
 
@@ -785,9 +828,9 @@ def run_reconcile(
     for p in filtered_paths:
         if p in blocked_paths:
             continue
-        bk = path_to_branch.get(p, "main")
+        bk = path_to_branch.get(p, base_branch)
         # Route migration: drop stale baseline in alternate branch key
-        alt_bk = branch_state.active_branch if bk == "main" else "main"
+        alt_bk = branch_state.active_branch if bk == base_branch else base_branch
         if not req.dry_run and alt_bk != bk and (alt_bk, p) in all_baselines:
             alt_row = all_baselines[(alt_bk, p)]
             if not alt_row.is_pending_delete:
@@ -798,7 +841,7 @@ def run_reconcile(
         eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
         seen_seq = b_row.seen_seq if b_row is not None else 0
         r_entry, r_is_ov, tomb_conflict = resolve_effective_remote_entry(
-            bk, p, tree=tree, remote_state=remote_state, local_pending_delete_row=b_row
+            bk, p, tree=tree, remote_state=remote_state, local_pending_delete_row=b_row, default_branch=base_branch
         )
         l_info = local_files.get(p)
         l_sha = l_info.sha256 if l_info is not None else None
@@ -856,8 +899,8 @@ def run_reconcile(
                     if need_pend is not None:
                         state_mutations.append(StateMutation("pushed", bk, p, l_sha))
                         pending_to_commit.append((bk, p, False))
-                # Auto-evaporate redundant branch overlay identical to main/
-                if can_write_remote and bk != "main" and r_is_ov and r_entry is not None:
+                # Auto-evaporate redundant branch overlay identical to default_branch base
+                if can_write_remote and bk != base_branch and r_is_ov and r_entry is not None:
                     main_ent = tree.main_files.get(p)
                     if main_ent is not None and main_ent.sha256 == r_sha:
                         drive.trash_file(ctx, r_entry.file_id)
@@ -916,9 +959,9 @@ def run_reconcile(
                 continue
             if l_info is not None:
                 if can_write_remote:
-                    target_existing = r_entry if (bk == "main" or r_is_ov) else None
+                    target_existing = r_entry if (bk == base_branch or r_is_ov) else None
                     parent_id = _ensure_remote_parent_chain(
-                        ctx, drive, root_folder_id=root_id, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
+                        ctx, drive, root_folder_id=root_id, cfg=cfg, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
                     )
                     uploaded = _upload_with_resumable_session(
                         ctx, db, drive,
@@ -932,12 +975,12 @@ def run_reconcile(
                             branch=bk, rel_path=p, baseline_sha256=l_info.sha256,
                             seen_seq=seen_seq,
                             remote_file_id=uploaded.file_id,
-                            remote_is_overlay=(bk != "main"),
+                            remote_is_overlay=(bk != base_branch),
                             pending_pushed_sha=l_info.sha256,
                         ),
                     )
                     state_mutations.append(StateMutation("pushed", bk, p, l_info.sha256))
-                    if bk != "main":
+                    if bk != base_branch:
                         tomb_prev = remote_state.get_tombstone(bk, p)
                         if tomb_prev is not None and tomb_prev.s is not None:
                             state_mutations.append(StateMutation("tombstone", bk, p, None))
@@ -946,7 +989,7 @@ def run_reconcile(
             else:
                 if can_write_remote:
                     orig_b = b_row.baseline_sha256 if b_row is not None else (r_sha or "")
-                    if r_entry is not None and (bk == "main" or r_is_ov):
+                    if r_entry is not None and (bk == base_branch or r_is_ov):
                         was_del, _ = quarantine_or_delete_remote_entry(
                             ctx, drive, root_folder_id=root_id, entry=r_entry,
                             rel_path=p, batch_stamp=batch_stamp, delete=req.delete,
@@ -966,7 +1009,7 @@ def run_reconcile(
                         ),
                     )
                     state_mutations.append(StateMutation("pushed", bk, p, None))
-                    if bk != "main" and not r_is_ov:
+                    if bk != base_branch and not r_is_ov:
                         state_mutations.append(StateMutation("tombstone", bk, p, orig_b))
                     pending_to_commit.append((bk, p, True))
                 else:
@@ -992,7 +1035,7 @@ def run_reconcile(
 
         if req.prefer == "local":
             if can_write_remote:
-                if r_entry is not None and (bk == "main" or r_is_ov):
+                if r_entry is not None and (bk == base_branch or r_is_ov):
                     was_del, _ = quarantine_or_delete_remote_entry(
                         ctx, drive, root_folder_id=root_id, entry=r_entry,
                         rel_path=p, batch_stamp=batch_stamp, delete=req.delete,
@@ -1003,7 +1046,7 @@ def run_reconcile(
                         quarantined_count += 1
                 if l_info is not None:
                     parent_id = _ensure_remote_parent_chain(
-                        ctx, drive, root_folder_id=root_id, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
+                        ctx, drive, root_folder_id=root_id, cfg=cfg, branch_key=bk, rel_path=p, tree=tree, folder_cache=folder_cache
                     )
                     uploaded = _upload_with_resumable_session(
                         ctx, db, drive,
@@ -1015,11 +1058,11 @@ def run_reconcile(
                         BaselineRow(
                             branch=bk, rel_path=p, baseline_sha256=l_info.sha256,
                             seen_seq=seen_seq, remote_file_id=uploaded.file_id,
-                            remote_is_overlay=(bk != "main"), pending_pushed_sha=l_info.sha256,
+                            remote_is_overlay=(bk != base_branch), pending_pushed_sha=l_info.sha256,
                         ),
                     )
                     state_mutations.append(StateMutation("pushed", bk, p, l_info.sha256))
-                    if bk != "main":
+                    if bk != base_branch:
                         state_mutations.append(StateMutation("tombstone", bk, p, None))
                     pending_to_commit.append((bk, p, False))
                     pushed_count += 1
@@ -1034,7 +1077,7 @@ def run_reconcile(
                         ),
                     )
                     state_mutations.append(StateMutation("pushed", bk, p, None))
-                    if bk != "main":
+                    if bk != base_branch:
                         state_mutations.append(StateMutation("tombstone", bk, p, orig_b))
                     pending_to_commit.append((bk, p, True))
         elif req.prefer == "remote":
@@ -1063,7 +1106,7 @@ def run_reconcile(
                 elif b_row is not None and not b_row.is_pending_delete:
                     delete_baseline(db, bk, p)
 
-    # Commit _workspace_state.json mutations with post-write verify & authoritative local WAL clear
+    # Commit .yscb_workspace_state.json mutations at root_id with post-write verify & authoritative local WAL clear
     can_advance_cursor = is_full_both and not conflicts
     if can_write_remote and (state_mutations or can_advance_cursor):
         _, assigned = commit_state_mutations_with_verify(
@@ -1072,6 +1115,7 @@ def run_reconcile(
             root_folder_id=root_id,
             mutations=state_mutations,
             active_branch=branch_state.active_branch,
+            default_branch=base_branch,
             prune_live_slugs=tree.live_branch_slugs if can_advance_cursor else None,
         )
         committed = [
@@ -1081,7 +1125,7 @@ def run_reconcile(
         ]
         clear_pending_after_verify(db, committed)
         # Evaporate empty active branch overlay folder on full clean sync
-        if can_advance_cursor and branch_state.active_branch != "main" and tree.active_overlay_folder_id and not tree.overlay_files:
+        if can_advance_cursor and branch_state.active_branch != base_branch and tree.active_overlay_folder_id and not tree.overlay_files:
             drive.trash_file(ctx, tree.active_overlay_folder_id)
             evaporated_count += 1
 
@@ -1091,6 +1135,7 @@ def run_reconcile(
             changes_page_token=pre_scan_token,
             last_full_sync_ms=int(time.time() * 1000),
             last_active_branch=branch_state.active_branch,
+            repo_folder_id=tree.repo_folder_id,
         )
 
     return (
@@ -1134,8 +1179,11 @@ def compute_status(
     baselines = load_baselines_snapshot(db)
     q_stats = inspect_local_quarantine(ctx)
 
-    all_local_paths = sorted(set(local_files.keys()) | {rp for bk, rp in baselines if bk in ("main", branch_state.active_branch)})
-    path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths)
+    base_branch = normalize_nfc(cfg.default_branch)
+    all_local_paths = sorted(
+        set(local_files.keys()) | {rp for bk, rp in baselines if bk in (base_branch, branch_state.active_branch)}
+    )
+    path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths, default_branch=base_branch)
 
     pending_push = 0
     pending_pull = 0
@@ -1154,14 +1202,14 @@ def compute_status(
         skipped_sec = tuple(tree.skipped_security_excluded)
         conflicts.extend(tree.duplicate_conflicts)
         union_paths = sorted(set(all_local_paths) | set(tree.main_files.keys()) | set(tree.overlay_files.keys()))
-        path_to_branch, _ = resolve_branch_keys(ctx, branch_state, union_paths)
+        path_to_branch, _ = resolve_branch_keys(ctx, branch_state, union_paths, default_branch=base_branch)
         for p in union_paths:
-            bk = path_to_branch.get(p, "main")
+            bk = path_to_branch.get(p, base_branch)
             b_row = baselines.get((bk, p))
             eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
             seen_seq = b_row.seen_seq if b_row is not None else 0
             r_entry, _, tomb_conflict = resolve_effective_remote_entry(
-                bk, p, tree=tree, remote_state=remote_state, local_pending_delete_row=b_row
+                bk, p, tree=tree, remote_state=remote_state, local_pending_delete_row=b_row, default_branch=base_branch
             )
             l_sha = local_files[p].sha256 if p in local_files else None
             r_sha = r_entry.sha256 if r_entry is not None else None
@@ -1179,7 +1227,7 @@ def compute_status(
                 )
     else:
         for p in all_local_paths:
-            bk = path_to_branch.get(p, "main")
+            bk = path_to_branch.get(p, base_branch)
             b_row = baselines.get((bk, p))
             eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
             l_sha = local_files[p].sha256 if p in local_files else None

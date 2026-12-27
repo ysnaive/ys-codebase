@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 
 from core.surface.sdk import ErrorCode, YscbError
 from dev.testing import WorkspaceTestFixture
@@ -42,6 +43,9 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
     """Covers Scenarios A, B, C, D, H, J from R02 Verification Gate."""
 
     def _clear_project_files(self, vfs: object) -> None:
+        git_dir = self.sandbox.project_dir / ".git"
+        if git_dir.exists():
+            shutil.rmtree(git_dir)
         for uri in list(vfs.iter_entries("project://", recursive=False)):
             if uri.rel_path and not uri.rel_path.startswith("."):
                 vfs.delete(uri, recursive=True)
@@ -144,7 +148,8 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
         (git_dir / "HEAD").write_text("ref: refs/heads/feat/ui\n", encoding="utf-8")
 
         drive = FakeDriveClient(root_id="root_folder_1")
-        main_id = drive.add_folder("root_folder_1", "main")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
         main_sha = hashlib.sha256(b"LEGACY_MAIN").hexdigest()
         drive.add_file(main_id, "legacy.py", b"LEGACY_MAIN")
         cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", branch_mode="auto")
@@ -181,13 +186,13 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
             st = parse_workspace_state(state_node.content)
             self.assertEqual(st.get_tombstone("feat/ui", "legacy.py").s, main_sha)
 
-            # Now remote recreates entity overlay under branches/<slug>/legacy.py -> overlay ALWAYS wins over tombstone!
-            br_root = drive.ensure_folder(ctx, "root_folder_1", "branches")
-            ov_dir = drive.ensure_folder(ctx, br_root, encode_branch_slug("feat/ui"))
+            # Now remote recreates entity overlay directly under repo/<slug>/legacy.py (no intermediate branches/ folder)
+            ov_dir = drive.ensure_folder(ctx, repo_id, encode_branch_slug("feat/ui"))
             drive.add_file(ov_dir, "legacy.py", b"RECREATED_IN_OVERLAY")
             out_reborn, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
             self.assertEqual(out_reborn.pulled_count, 1)
             self.assertEqual(vfs.read_bytes("project://legacy.py"), b"RECREATED_IN_OVERLAY")
+            self.assertFalse(any(n.name == "branches" and not n.trashed for n in drive.nodes.values()))
 
     def test_scenario_h_and_j_unidirectional_isolation_partial_cursor_and_resumable_410(self) -> None:
         vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
@@ -248,3 +253,49 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
             self.assertIsNone(load_upload_session(db, "main", "big.bin"))
             big_node = next(n for n in drive.nodes.values() if n.name == "big.bin" and not n.trashed)
             self.assertEqual(big_node.sha256, big_sha)
+
+    def test_repo_layer_custom_default_branch_and_free_zone_isolation(self) -> None:
+        """Verify custom repo_dir + default_branch layout, flat branch siblings under repo_dir, and free-zone isolation."""
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        self._clear_project_files(vfs)
+        git_dir = self.sandbox.project_dir / ".git"
+        git_dir.mkdir(parents=True, exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/core_v2\n", encoding="utf-8")
+
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", repo_dir="ws_repo", default_branch="core_v2")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        # External free-zone file outside ws_repo/ must NEVER be synced or enter managed_folder_ids
+        free_dir = drive.add_folder("root_folder_1", "free_notes")
+        drive.add_file(free_dir, "draft.md", b"CLOUD_ONLY_DRAFT")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+
+        with open_state_db(vfs, "storage.local://@/state_custom.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            vfs.write_bytes("project://base.txt", b"BASE_V1")
+            out_base, managed = run_reconcile(ctx, db, drive, cfg, SyncInput())
+            self.assertEqual(out_base.pushed_count, 1)
+            self.assertEqual(out_base.pulled_count, 0)
+            self.assertFalse(vfs.exists("project://draft.md"))
+            self.assertNotIn("root_folder_1", managed)
+            self.assertNotIn(free_dir, managed)
+
+            # Verify ws_repo/core_v2/base.txt and root/.yscb_workspace_state.json exist in pure-branch layout
+            repo_node = next(n for n in drive.nodes.values() if n.name == "ws_repo" and "root_folder_1" in n.parents)
+            base_node = next(n for n in drive.nodes.values() if n.name == "core_v2" and repo_node.file_id in n.parents)
+            file_node = next(n for n in drive.nodes.values() if n.name == "base.txt" and base_node.file_id in n.parents)
+            self.assertEqual(file_node.content, b"BASE_V1")
+            state_node = next(n for n in drive.nodes.values() if n.name == REMOTE_STATE_FILENAME and "root_folder_1" in n.parents)
+            self.assertEqual(parse_workspace_state(state_node.content).get_pushed("core_v2", "base.txt").s, file_node.sha256)
+            # ws_repo/ contains strictly branch folders (no state JSON or README)
+            self.assertFalse(any(n.name == REMOTE_STATE_FILENAME and repo_node.file_id in n.parents for n in drive.nodes.values()))
+
+            # Switch to non-default branch 'feat/ui' and push diff -> lands directly under ws_repo/feat__ui--<sha8>/ (no branches/)
+            (git_dir / "HEAD").write_text("ref: refs/heads/feat/ui\n", encoding="utf-8")
+            vfs.write_bytes("project://feat.txt", b"FEAT_ONLY")
+            out_feat, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+            self.assertEqual(out_feat.pushed_count, 1)
+            slug = encode_branch_slug("feat/ui")
+            ov_node = next(n for n in drive.nodes.values() if n.name == slug and repo_node.file_id in n.parents)
+            feat_file = next(n for n in drive.nodes.values() if n.name == "feat.txt" and ov_node.file_id in n.parents)
+            self.assertEqual(feat_file.content, b"FEAT_ONLY")
+            self.assertFalse(any(n.name == "branches" and not n.trashed for n in drive.nodes.values()))

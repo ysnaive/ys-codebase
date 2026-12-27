@@ -12,3 +12,4 @@
 - [ ] **TODO-45** `[perf]` 擴充 [core] SpaceFilesInput 與 SpaceClient.list_files 支援選配 'include_hashes: bool = True'，使 'ast grep' 免查 SQLite 雜湊快取與重算髒檔 blake2b（每次省 5-15ms，源自 perf-loop EB-02）
 - [ ] **TODO-46** `[perf]` 擴充 [dev] CheckValidatorInput 透傳預編譯 'tasks_index'（或支援批次外部驗證），消除 'dev check --all' 時 [agents-workflow] 重複呼叫 'core.compile_contracts' 與基底檢核（再省 32-60ms，源自 perf-loop EB-03）
 - [ ] **TODO-47** `[ast]` 增強 [ast] Linker Pass 2 非 '__init__.py' 門面檔（如 'sdk.py'）具名再匯出鏈展開，並於 Tier 2 'self.field.method()' 沿父類繼承鏈與 'partial_peers' 查找欄位型別（源自 perf-loop EB-09）
+- [ ] **TODO-48** `[agents-workflow]` 統一 aw.revision 與 code.iterate-dev 載體規格：兩者目前共用 revision_log.md 但使用不同模板 (revision_log.tmpl.md 僅含 §1 vs iterate_revision_log.tmpl.md 含 §0/§1/§2)，同計畫並用易觸發 ANTI_TAMPER 衝突，建議將 code.iterate-dev 獨立載體或整合相容模板

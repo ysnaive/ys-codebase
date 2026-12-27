@@ -16,6 +16,7 @@ from core.surface.sdk import (
 from .config import PENDING_DELETED_SENTINEL, STATE_DB_URI
 
 WM_ROOT_FOLDER_ID: Final[str] = "root_folder_id"
+WM_REPO_FOLDER_ID: Final[str] = "repo_folder_id"
 WM_DRIVE_ID: Final[str] = "drive_id"
 WM_CHANGES_PAGE_TOKEN: Final[str] = "changes_page_token"
 WM_LAST_FULL_SYNC_MS: Final[str] = "last_full_sync_ms"
@@ -104,6 +105,7 @@ class WatermarkSnapshot:
     last_full_sync_ms: int
     last_active_branch: str
     baseline_count: int
+    repo_folder_id: str = ""
 
 
 def open_state_db(vfs: ScopedVfs, uri: str = STATE_DB_URI) -> ModuleDatabase:
@@ -115,6 +117,7 @@ def read_watermarks_snapshot(db: ModuleDatabase) -> WatermarkSnapshot:
     """Lock-free MVCC read of watermarks and baseline count (zero SQLite writes)."""
     with db.read_snapshot() as snap:
         root_id = snap.get_watermark(WM_ROOT_FOLDER_ID) or ""
+        repo_id = snap.get_watermark(WM_REPO_FOLDER_ID) or ""
         drive_id = snap.get_watermark(WM_DRIVE_ID) or ""
         token = snap.get_watermark(WM_CHANGES_PAGE_TOKEN) or ""
         raw_ts = snap.get_watermark(WM_LAST_FULL_SYNC_MS) or "0"
@@ -132,6 +135,7 @@ def read_watermarks_snapshot(db: ModuleDatabase) -> WatermarkSnapshot:
         last_full_sync_ms=last_ms,
         last_active_branch=last_branch,
         baseline_count=cnt,
+        repo_folder_id=repo_id,
     )
 
 
@@ -158,20 +162,35 @@ def enforce_rebind_fence(config_root_folder_id: str, wm: WatermarkSnapshot) -> b
     return bool(wm.root_folder_id)
 
 
-def initialize_watermarks(db: ModuleDatabase, *, root_folder_id: str, drive_id: str) -> None:
-    """Persist initial (root_folder_id, drive_id) watermarks in a write transaction."""
+def initialize_watermarks(
+    db: ModuleDatabase,
+    *,
+    root_folder_id: str,
+    drive_id: str,
+    repo_folder_id: str = "",
+) -> None:
+    """Persist initial (root_folder_id, drive_id, repo_folder_id) watermarks in a write transaction."""
     with db.write_transaction() as tx:
         tx.set_watermark(WM_ROOT_FOLDER_ID, root_folder_id)
         tx.set_watermark(WM_DRIVE_ID, drive_id)
+        if repo_folder_id:
+            tx.set_watermark(WM_REPO_FOLDER_ID, repo_folder_id)
 
 
-def rebind_watermarks(db: ModuleDatabase, *, new_root_folder_id: str, new_drive_id: str) -> None:
-    """Atomically reset baselines & upload sessions and bind new (root_folder_id, drive_id); keeps local_hash_cache."""
+def rebind_watermarks(
+    db: ModuleDatabase,
+    *,
+    new_root_folder_id: str,
+    new_drive_id: str,
+    new_repo_folder_id: str = "",
+) -> None:
+    """Atomically reset baselines & upload sessions and bind new folder watermarks; keeps local_hash_cache."""
     with db.write_transaction() as tx:
         tx.execute("DELETE FROM branch_baselines")
         tx.execute("DELETE FROM upload_sessions")
         tx.set_watermark(WM_ROOT_FOLDER_ID, new_root_folder_id)
         tx.set_watermark(WM_DRIVE_ID, new_drive_id)
+        tx.set_watermark(WM_REPO_FOLDER_ID, new_repo_folder_id)
         tx.set_watermark(WM_CHANGES_PAGE_TOKEN, "")
         tx.set_watermark(WM_LAST_FULL_SYNC_MS, "0")
 
@@ -182,6 +201,7 @@ def update_sync_watermarks(
     changes_page_token: Optional[str] = None,
     last_full_sync_ms: Optional[int] = None,
     last_active_branch: Optional[str] = None,
+    repo_folder_id: Optional[str] = None,
 ) -> None:
     """Update non-None watermark keys atomically."""
     with db.write_transaction() as tx:
@@ -191,6 +211,8 @@ def update_sync_watermarks(
             tx.set_watermark(WM_LAST_FULL_SYNC_MS, str(last_full_sync_ms))
         if last_active_branch is not None:
             tx.set_watermark(WM_LAST_ACTIVE_BRANCH, last_active_branch)
+        if repo_folder_id is not None:
+            tx.set_watermark(WM_REPO_FOLDER_ID, repo_folder_id)
 
 
 def load_hash_cache_snapshot(db: ModuleDatabase) -> dict[str, tuple[int, int, str, str]]:

@@ -33,7 +33,6 @@ from yscb.gcp_support.sdk import GcpTransport
 from gdrive_workspace.classifier import extract_folder_id
 from gdrive_workspace.config import (
     DRIVE_FOLDER_MIME,
-    REMOTE_MAIN_DIR,
     REMOTE_QUARANTINE_DIR,
     STATE_DB_URI,
     SYNC_SPACE_ID,
@@ -44,6 +43,7 @@ from gdrive_workspace.config import (
 from gdrive_workspace.drive_client import DriveClient
 from gdrive_workspace.quarantine import clean_local_quarantine
 from gdrive_workspace.reconciler import compute_status, run_reconcile
+from gdrive_workspace.remote_guide import ensure_remote_repo_scaffold
 from gdrive_workspace.state_store import (
     STATE_DB_MIGRATIONS,
     clean_expired_upload_sessions,
@@ -114,14 +114,21 @@ class InitOutput(HumanRenderable):
 
     root_folder_id: str
     drive_id: str
+    repo_folder_id: str
     main_folder_id: str
+    quarantine_folder_id: str
+    repo_dir: str
+    default_branch: str
     rebound: bool
 
     def render_text(self) -> str:
         tag = " (REBOUND)" if self.rebound else ""
         return (
             f"[gdws init{tag}] Bound root_folder_id={self.root_folder_id} "
-            f"drive_id={self.drive_id or '(my-drive)'} main_folder_id={self.main_folder_id}"
+            f"drive_id={self.drive_id or '(my-drive)'} "
+            f"repo={self.repo_dir}({self.repo_folder_id}) "
+            f"base={self.default_branch}({self.main_folder_id}) "
+            f"quarantine={self.quarantine_folder_id}"
         )
 
 
@@ -272,7 +279,8 @@ class GdriveWorkspaceModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def init(self, req: InitCliInput, ctx: TaskContext) -> InitOutput:
-        """Verify Drive root folder access, ensure main/, persist root_folder_id, and enforce rebind fence."""
+        """Verify Drive root folder access, ensure repo/<default_branch> + _quarantine + READMEs, and enforce rebind fence."""
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
         folder_id = extract_folder_id(req.folder)
         if not folder_id:
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid Google Drive folder ID or URL: {req.folder!r}")
@@ -281,7 +289,9 @@ class GdriveWorkspaceModule(Module):
         if meta.trashed or meta.mime_type != DRIVE_FOLDER_MIME:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Drive target '{folder_id}' is trashed or not a folder.")
         drive.set_drive_id(meta.drive_id)
-        main_id = drive.ensure_folder(ctx, folder_id, REMOTE_MAIN_DIR)
+        repo_id, main_id, quarantine_id = ensure_remote_repo_scaffold(
+            ctx, drive, root_folder_id=folder_id, cfg=cfg
+        )
 
         owned_db = self._db is None
         db = self._get_db(ctx)
@@ -295,7 +305,12 @@ class GdriveWorkspaceModule(Module):
                         f"Workspace is already bound to '{wm.root_folder_id}'. "
                         f"Pass '--rebind' to safely reset baselines and switch to '{folder_id}'.",
                     )
-                rebind_watermarks(db, new_root_folder_id=folder_id, new_drive_id=meta.drive_id)
+                rebind_watermarks(
+                    db,
+                    new_root_folder_id=folder_id,
+                    new_drive_id=meta.drive_id,
+                    new_repo_folder_id=repo_id,
+                )
                 rebound = True
             elif not wm.root_folder_id:
                 if wm.baseline_count > 0:
@@ -304,16 +319,37 @@ class GdriveWorkspaceModule(Module):
                             ErrorCode.BUSINESS_FAILURE,
                             "Existing baselines found with empty watermark; pass '--rebind' to reset safely.",
                         )
-                    rebind_watermarks(db, new_root_folder_id=folder_id, new_drive_id=meta.drive_id)
+                    rebind_watermarks(
+                        db,
+                        new_root_folder_id=folder_id,
+                        new_drive_id=meta.drive_id,
+                        new_repo_folder_id=repo_id,
+                    )
                     rebound = True
                 else:
-                    initialize_watermarks(db, root_folder_id=folder_id, drive_id=meta.drive_id)
+                    initialize_watermarks(
+                        db,
+                        root_folder_id=folder_id,
+                        drive_id=meta.drive_id,
+                        repo_folder_id=repo_id,
+                    )
+            elif wm.repo_folder_id != repo_id:
+                update_sync_watermarks(db, repo_folder_id=repo_id)
         finally:
             if owned_db:
                 db.close()
 
         _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
-        return InitOutput(root_folder_id=folder_id, drive_id=meta.drive_id, main_folder_id=main_id, rebound=rebound)
+        return InitOutput(
+            root_folder_id=folder_id,
+            drive_id=meta.drive_id,
+            repo_folder_id=repo_id,
+            main_folder_id=main_id,
+            quarantine_folder_id=quarantine_id,
+            repo_dir=cfg.repo_dir,
+            default_branch=cfg.default_branch,
+            rebound=rebound,
+        )
 
     @task(
         cli="clean",
@@ -337,7 +373,9 @@ class GdriveWorkspaceModule(Module):
             wm = read_watermarks_snapshot(db)
             if cfg.root_folder_id.strip():
                 drive = self._make_drive(wm.drive_id)
-                q_dirs = drive.list_children(ctx, cfg.root_folder_id.strip(), name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME)
+                q_dirs = drive.list_children(
+                    ctx, cfg.root_folder_id.strip(), name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME
+                )
                 if q_dirs:
                     cutoff_stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time() - max(0, req.days) * 86400.0))
                     for batch in drive.list_children(ctx, q_dirs[0].file_id):
@@ -387,9 +425,9 @@ class GdriveWorkspaceModule(Module):
         db = self._get_db(ctx)
         try:
             wm = read_watermarks_snapshot(db)
-            root_id = cfg.root_folder_id.strip()
-            if self._ancestry is None or self._ancestry._root_folder_id != root_id:
-                self._ancestry = AncestryNoiseFilter(root_id)
+            watch_root_id = wm.repo_folder_id or cfg.root_folder_id.strip()
+            if self._ancestry is None or self._ancestry._root_folder_id != watch_root_id:
+                self._ancestry = AncestryNoiseFilter(watch_root_id)
             drive = self._make_drive(wm.drive_id)
             poll = poll_drive_changes(ctx, drive, page_token=wm.changes_page_token, ancestry=self._ancestry)
             if poll.needs_sync:

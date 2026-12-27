@@ -12,6 +12,7 @@ from dev.testing import WorkspaceTestFixture
 from gdrive_workspace.classifier import (
     classify_eligibility,
     detect_case_collisions,
+    encode_base_branch_dir,
     encode_branch_slug,
     is_illegal_windows_rel_path,
     normalize_rel_path,
@@ -85,7 +86,8 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
         vfs.write_bytes("project://temp_cache/a.dat", b"cache-data\n")
 
         drive = FakeDriveClient(root_id="root_folder_1")
-        main_id = drive.add_folder("root_folder_1", "main")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
         drive.add_file(main_id, ".env", b"REMOTE_POISON_ENV=999\n")
         cfg_initial = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
         ctx = FakeSyncTaskContext(vfs, cfg_initial)
@@ -177,7 +179,8 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
         # End-to-end reconcile flags CASE_COLLISION on case-insensitive disk
         vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
         drive = FakeDriveClient(root_id="root_folder_1")
-        main_id = drive.add_folder("root_folder_1", "main")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
         drive.add_file(main_id, "Icon.png", b"IMG1")
         drive.add_file(main_id, "icon.png", b"IMG2")
         cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
@@ -188,3 +191,16 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
             self.assertEqual(out.exit_code(), 1)
             kinds = {c.kind for c in out.conflicts}
             self.assertIn("CASE_COLLISION", kinds)
+
+        # Config validation for repo_dir & default_branch + encode_base_branch_dir behavior
+        self.assertEqual(encode_base_branch_dir("main"), "main")
+        self.assertEqual(encode_base_branch_dir("core_v2"), "core_v2")
+        self.assertIn("--", encode_base_branch_dir("release/v2"))
+        for bad_repo in ("", "a/b", "..", ".trash", "README.md"):
+            with self.assertRaises(YscbError) as err:
+                GdriveWorkspaceConfig(repo_dir=bad_repo)
+            self.assertEqual(err.exception.detail.code, ErrorCode.CONFIG_INVALID)
+        for bad_branch in ("", "HEAD", "..", ".trash", ".yscb_workspace_state.json"):
+            with self.assertRaises(YscbError) as err:
+                GdriveWorkspaceConfig(default_branch=bad_branch)
+            self.assertEqual(err.exception.detail.code, ErrorCode.CONFIG_INVALID)

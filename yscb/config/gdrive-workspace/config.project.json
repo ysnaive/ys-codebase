@@ -1,8 +1,14 @@
 {
-  "root_folder_id": "",
+  "root_folder_id": "1MeDEInAzn11JobNbfA_6uQ2OPpRTGAhF",
   "branch_mode": "auto",
-  "exclude": [],
+  "exclude": [
+    "plans/archived/**",
+    ".agents/**",
+    ".vscode/**"
+  ],
   "include": [],
   "watch_enabled": false,
-  "git_large_file_warn_mb": 50
+  "git_large_file_warn_mb": 50,
+  "default_branch": "core_v2",
+  "repo_dir": "repo"
 }

@@ -39,12 +39,12 @@
     },
     "gcp-support": {
       "version": "0.1.0.build",
-      "installed_at": "2026-12-27T06:21:29Z",
+      "installed_at": "2026-12-27T07:14:32Z",
       "provider": "./yscb/release"
     },
     "gdrive-workspace": {
       "version": "0.1.0.build",
-      "installed_at": "2026-12-27T06:19:11Z",
+      "installed_at": "2026-12-27T08:16:33Z",
       "provider": "./yscb/release"
     }
   }

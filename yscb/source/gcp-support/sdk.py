@@ -256,13 +256,27 @@ def _parse_range_last_byte(range_header: Optional[str]) -> int:
         return -1
 
 
+def _thaw_json(value: object) -> object:
+    """Recursively convert frozen MappingProxyType / sequence trees into stdlib JSON-serializable objects."""
+    if isinstance(value, Mapping):
+        return {str(k): _thaw_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_json(item) for item in value]
+    return value
+
+
+def _encode_json_compact(value: object) -> bytes:
+    """Serialize any JSON value (including DataclassCodec-frozen MappingProxyType) to compact UTF-8 bytes."""
+    return json.dumps(_thaw_json(value), separators=(",", ":")).encode("utf-8")
+
+
 def _build_multipart_payload(
     metadata: JsonObject,
     content_type: str,
     file_bytes: bytes,
 ) -> tuple[str, bytes]:
     boundary = f"yscb_gcp_{uuid.uuid4().hex}"
-    meta_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
+    meta_bytes = _encode_json_compact(metadata)
     parts = [
         f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8"),
         meta_bytes,
@@ -336,7 +350,7 @@ class GcpTransport:
         if req.if_match_etag:
             base_headers["If-Match"] = req.if_match_etag
         if req.body is not None:
-            payload_bytes = json.dumps(req.body, separators=(",", ":")).encode("utf-8")
+            payload_bytes = _encode_json_compact(req.body)
             base_headers.setdefault("Content-Type", "application/json; charset=UTF-8")
         base_headers.setdefault("Accept", "application/json")
 
@@ -430,7 +444,7 @@ class GcpTransport:
                     raise _map_http_status_error(status, detail, session_uri) from exc
         else:
             init_url = _append_query_params(url, {"uploadType": "resumable"})
-            init_body = json.dumps(metadata, separators=(",", ":")).encode("utf-8") if metadata is not None else b""
+            init_body = _encode_json_compact(metadata) if metadata is not None else b""
             init_extra: dict[str, str] = {
                 "X-Upload-Content-Type": content_type,
                 "X-Upload-Content-Length": str(total_bytes),

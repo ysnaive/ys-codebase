@@ -29,12 +29,13 @@ class GitBranchState:
 
 
 def probe_git_branch(ctx: TaskContext, cfg: GdriveWorkspaceConfig) -> GitBranchState:
-    """Read-only probe of project://.git/HEAD following branch_mode rules."""
+    """Read-only probe of project://.git/HEAD following branch_mode and default_branch rules."""
+    base_branch = normalize_nfc(cfg.default_branch)
     if cfg.branch_mode == "flat-main":
-        return GitBranchState(has_git=False, active_branch="main", detached_head=False)
+        return GitBranchState(has_git=False, active_branch=base_branch, detached_head=False)
     git_st = ctx.vfs.stat("project://.git")
     if not git_st.exists:
-        return GitBranchState(has_git=False, active_branch="main", detached_head=False)
+        return GitBranchState(has_git=False, active_branch=base_branch, detached_head=False)
 
     head_uri = "project://.git/HEAD"
     if not git_st.is_dir:
@@ -153,20 +154,23 @@ def resolve_branch_keys(
     ctx: TaskContext,
     branch_state: GitBranchState,
     eligible_paths: Sequence[str],
+    *,
+    default_branch: str = "main",
 ) -> tuple[dict[str, str], frozenset[str]]:
-    """Model B+ routing: map each eligible path to 'main' (if gitignored or on main) or active_branch.
+    """Model B+ routing: map each eligible path to default_branch (if gitignored or on base) or active_branch.
 
-    Returns (path_to_branch_key, gitignored_set). Zero git subprocesses when on 'main' or no .git.
+    Returns (path_to_branch_key, gitignored_set). Zero git subprocesses when on default_branch or no .git.
     """
-    if not branch_state.has_git or branch_state.active_branch == "main":
-        return ({normalize_rel_path(p): "main" for p in eligible_paths if normalize_rel_path(p)}, frozenset())
+    base_branch = normalize_nfc(default_branch)
+    if not branch_state.has_git or branch_state.active_branch == base_branch:
+        return ({normalize_rel_path(p): base_branch for p in eligible_paths if normalize_rel_path(p)}, frozenset())
     ignored = find_gitignored_paths(ctx, eligible_paths, strict=True)
     mapping: dict[str, str] = {}
     for p in eligible_paths:
         norm = normalize_rel_path(p)
         if not norm:
             continue
-        mapping[norm] = "main" if norm in ignored else branch_state.active_branch
+        mapping[norm] = base_branch if norm in ignored else branch_state.active_branch
     return mapping, ignored
 
 

@@ -9,9 +9,15 @@ import re
 import unicodedata
 from typing import Final, Literal, Sequence
 
-from .config import DEFAULT_BUILD_EXCLUDES, HARD_SECURITY_EXCLUDES, GdriveWorkspaceConfig
+from .config import (
+    DEFAULT_BUILD_EXCLUDES,
+    HARD_SECURITY_EXCLUDES,
+    REMOTE_RESERVED_REPO_NAMES,
+    GdriveWorkspaceConfig,
+)
 
 _BRANCH_UNSAFE_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+_BASE_BRANCH_SAFE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _WINDOWS_RESERVED_STEMS: Final[frozenset[str]] = frozenset(
     {
         "CON", "PRN", "AUX", "NUL",
@@ -45,6 +51,14 @@ def encode_branch_slug(branch_name: str) -> str:
     digest = hashlib.sha256(nfc_name.encode("utf-8")).hexdigest()[:8]
     cleaned = _BRANCH_UNSAFE_RE.sub("__", nfc_name).strip("_.")[:48] or "branch"
     return f"{cleaned}--{digest}"
+
+
+def encode_base_branch_dir(default_branch: str) -> str:
+    """Human-readable folder name for default_branch under repo/; falls back to slug when unsafe."""
+    nfc_name = normalize_nfc(default_branch.strip())
+    if _BASE_BRANCH_SAFE_RE.match(nfc_name) and nfc_name not in REMOTE_RESERVED_REPO_NAMES:
+        return nfc_name
+    return encode_branch_slug(nfc_name)
 
 
 def extract_folder_id(folder_id_or_url: str) -> str:

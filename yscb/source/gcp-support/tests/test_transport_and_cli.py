@@ -8,6 +8,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from types import MappingProxyType
 from typing import Mapping, Optional
 
 from core.filesystem.vfs import ReadonlyPolicy, UriMountTable, VfsEchoGuard, VfsHub, build_standard_mount_rules
@@ -245,3 +246,50 @@ class TestTransportAndCli(WorkspaceTestFixture):
         self.assertTrue(rev_out.local_removed)
         self.assertTrue(gcp_vfs.exists("config.local://@/client_secret.json"))
         self.assertFalse(gcp_vfs.exists("config.local://@/credentials.json"))
+
+    def test_transport_serializes_frozen_mappingproxy_payloads(self) -> None:
+        """DataclassCodec-frozen MappingProxyType bodies and metadata serialize cleanly in JSON/multipart/resumable paths."""
+        vfs = self._provision_vfs("caller-mod")
+        vfs.write_bytes("project://note.txt", b"hello frozen")
+        ctx = _TransportTaskCtx(vfs, self._fresh_grant)
+        seen_payloads: list[bytes] = []
+
+        def _opener(req: urllib.request.Request, _t: float) -> _StreamHttpResponse:
+            seen_payloads.append(req.data if isinstance(req.data, bytes) else b"")
+            if "uploadType=resumable" in req.full_url:
+                return _StreamHttpResponse(200, [b""], headers={"Location": "https://example.invalid/session/frozen"})
+            return _StreamHttpResponse(200, [b'{"id":"f1","trashed":true}'])
+
+        transport = GcpTransport(opener=_opener)
+        frozen_body = MappingProxyType({"trashed": True, "nested": MappingProxyType({"tags": ("a", "b")})})
+        resp = transport.request_json(
+            ctx,
+            GcpRestRequest(method="PATCH", url="https://example.invalid/files/f1", body=frozen_body),
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(json.loads(seen_payloads[0].decode("utf-8")), {"trashed": True, "nested": {"tags": ["a", "b"]}})
+
+        frozen_meta = MappingProxyType({"name": "note.txt", "appProperties": MappingProxyType({"k": "v"})})
+        mp_resp = transport.upload_stream(
+            ctx,
+            method="POST",
+            url="https://example.invalid/upload/files",
+            src_uri="project://note.txt",
+            content_type="text/plain",
+            metadata=frozen_meta,
+            mode="multipart",
+        )
+        self.assertEqual(mp_resp.status_code, 200)
+        self.assertIn(b'{"name":"note.txt","appProperties":{"k":"v"}}', seen_payloads[1])
+
+        res_resp = transport.upload_stream(
+            ctx,
+            method="POST",
+            url="https://example.invalid/upload/files",
+            src_uri="project://note.txt",
+            content_type="text/plain",
+            metadata=frozen_meta,
+            mode="resumable",
+        )
+        self.assertEqual(res_resp.status_code, 200)
+        self.assertEqual(json.loads(seen_payloads[2].decode("utf-8")), {"name": "note.txt", "appProperties": {"k": "v"}})
