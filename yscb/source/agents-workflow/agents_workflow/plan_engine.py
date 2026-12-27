@@ -1363,6 +1363,30 @@ def _archive_copy_through_readonly(
             ctx.vfs.write_bytes_through_readonly(dst_ent, ctx.vfs.read_bytes(ent))
 
 
+def _restore_missing_from_archive(
+    ctx: TaskContext,
+    arch_dir: SemanticUri,
+    src_dir: SemanticUri,
+) -> bool:
+    """Restore any files deleted from `src_dir` back from `arch_dir` before cleaning `arch_dir`."""
+    try:
+        if not ctx.vfs.exists(src_dir):
+            ctx.vfs.mkdir(src_dir, parents=True)
+        for ent in sorted(ctx.vfs.iter_entries(arch_dir, recursive=False), key=lambda u: u.name):
+            st = ctx.vfs.stat(ent)
+            if not st.exists:
+                continue
+            target_ent = src_dir.join(ent.name)
+            if st.is_dir:
+                if not _restore_missing_from_archive(ctx, ent, target_ent):
+                    return False
+            elif not ctx.vfs.exists(target_ent):
+                ctx.vfs.write_bytes(target_ent, ctx.vfs.read_bytes(ent))
+        return True
+    except Exception:
+        return False
+
+
 def _verify_plan_ready_for_archive(
     ctx: TaskContext,
     plan_u: SemanticUri,
@@ -1455,15 +1479,23 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
     archived_ld = _prepend_audit(top_ld, "ARCHIVE", model_lbl, f"結案封存至 {dst_u}")
     _write_plan_ledger(ctx, top_u, archived_ld)
 
+    copy_done = False
     try:
         with prof_scope(ctx, "Aw/PlanArchiveCopyAndDelete"):
             _archive_copy_through_readonly(ctx, top_u, dst_u)
+            copy_done = True
             ctx.vfs.delete(top_u, recursive=True)
     except Exception:
-        if ctx.vfs.exists(dst_u):
+        restored_source = True
+        if copy_done and ctx.vfs.exists(dst_u):
+            restored_source = _restore_missing_from_archive(ctx, dst_u, top_u)
+        if restored_source and ctx.vfs.exists(dst_u):
             ctx.vfs.delete_through_readonly(dst_u, recursive=True)
         if ctx.vfs.exists(top_u):
-            _write_plan_ledger(ctx, top_u, top_ld)
+            try:
+                _write_plan_ledger(ctx, top_u, top_ld)
+            except Exception:
+                pass
         raise
 
     cur_active = read_active_plan_rel(ctx)

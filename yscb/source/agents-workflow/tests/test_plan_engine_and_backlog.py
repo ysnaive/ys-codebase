@@ -411,6 +411,117 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         self.assertEqual(len(written_ledgers), 2)
         self.assertEqual(written_ledgers[-1], orig_ld)
 
+    def test_archive_partial_source_delete_restores_missing_files_or_preserves_backup(self) -> None:
+        """Partial source delete restores missing files before cleaning dst, or preserves dst if restore fails."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri, YscbError
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.plan_engine import PlanArchiveInput, _run_plan_archive_scoped
+
+        top_rel = "2026_12_27_0320_partial_del"
+        top_u = SemanticUri.parse(f"project://plans/{top_rel}")
+        dst_u = SemanticUri.parse(f"project://plans/archived/2026/12/{top_rel}")
+        orig_ld = object()
+        archived_ld = object()
+
+        def _run_case(*, fail_restore_write: bool) -> tuple[dict[str, bytes], set[str], list[str], list[object]]:
+            files: dict[str, bytes] = {
+                str(top_u.join("P01.md")): b"# P01\n",
+                str(top_u.join("sub_01/plan.md")): b"# sub\n",
+                str(top_u.join("P07.md")): b"# locked\n",
+            }
+            dirs: set[str] = {str(top_u), str(top_u.join("sub_01"))}
+            deleted_ro: list[str] = []
+            written_lds: list[object] = []
+
+            class _MemVfs:
+                def exists(self, u: SemanticUri) -> bool:
+                    s = str(u)
+                    return s in dirs or s in files
+
+                def stat(self, u: SemanticUri) -> object:
+                    s = str(u)
+                    return SimpleNamespace(exists=(s in dirs or s in files), is_dir=(s in dirs))
+
+                def mkdir(self, u: SemanticUri, parents: bool = False) -> None:
+                    _ = parents
+                    dirs.add(str(u))
+
+                def iter_entries(self, u: SemanticUri, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                    _ = recursive
+                    prefix = str(u).rstrip("/") + "/"
+                    names: set[str] = set()
+                    for k in (*dirs, *files.keys()):
+                        if k.startswith(prefix):
+                            rest = k[len(prefix) :]
+                            if rest:
+                                names.add(rest.split("/", 1)[0])
+                    return tuple(u.join(n) for n in sorted(names))
+
+                def read_bytes(self, u: SemanticUri) -> bytes:
+                    return files[str(u)]
+
+                def write_bytes(self, u: SemanticUri, data: bytes) -> None:
+                    if fail_restore_write:
+                        raise OSError("disk read-only during restore")
+                    files[str(u)] = data
+
+                def write_bytes_through_readonly(self, u: SemanticUri, data: bytes) -> None:
+                    parent = str(u).rsplit("/", 1)[0]
+                    dirs.add(parent)
+                    dirs.add(str(dst_u))
+                    files[str(u)] = data
+
+                def delete(self, u: SemanticUri, recursive: bool = False) -> None:
+                    if u == top_u and recursive:
+                        files.pop(str(top_u.join("P01.md")), None)
+                        files.pop(str(top_u.join("sub_01/plan.md")), None)
+                        dirs.discard(str(top_u.join("sub_01")))
+                        raise YscbError(ErrorCode.READONLY_VIOLATION, "P07.md locked on Windows")
+                    files.pop(str(u), None)
+
+                def delete_through_readonly(self, u: SemanticUri, recursive: bool = False) -> None:
+                    _ = recursive
+                    deleted_ro.append(str(u))
+                    prefix = str(u).rstrip("/") + "/"
+                    for k in [k for k in files if k == str(u) or k.startswith(prefix)]:
+                        files.pop(k, None)
+                    for d in [d for d in dirs if d == str(u) or d.startswith(prefix)]:
+                        dirs.discard(d)
+
+            class _Ctx:
+                vfs = _MemVfs()
+                caller_env: dict[str, str] = {}
+
+                def load_config(self, _cls: object) -> AwConfig:
+                    return AwConfig()
+
+            with (
+                patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
+                patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=(top_rel, top_u)),
+                patch("agents_workflow.plan_engine._verify_plan_ready_for_archive", return_value=None),
+                patch("agents_workflow.plan_engine._read_plan_ledger", return_value=orig_ld),
+                patch("agents_workflow.plan_engine._prepend_audit", return_value=archived_ld),
+                patch("agents_workflow.plan_engine._write_plan_ledger", side_effect=lambda _c, _u, ld: written_lds.append(ld)),
+            ):
+                with self.assertRaises(YscbError) as cm:
+                    _run_plan_archive_scoped(_Ctx(), PlanArchiveInput(selector=top_rel))  # type: ignore[arg-type]
+                self.assertEqual(cm.exception.detail.code, ErrorCode.READONLY_VIOLATION)
+            return (files, dirs, deleted_ro, written_lds)
+
+        files_ok, _dirs_ok, del_ok, lds_ok = _run_case(fail_restore_write=False)
+        self.assertEqual(files_ok.get(str(top_u.join("P01.md"))), b"# P01\n")
+        self.assertEqual(files_ok.get(str(top_u.join("sub_01/plan.md"))), b"# sub\n")
+        self.assertEqual(files_ok.get(str(top_u.join("P07.md"))), b"# locked\n")
+        self.assertEqual(del_ok, [str(dst_u)])
+        self.assertEqual(lds_ok[-1], orig_ld)
+
+        files_fail, _dirs_fail, del_fail, _lds_fail = _run_case(fail_restore_write=True)
+        self.assertEqual(del_fail, [])
+        self.assertEqual(files_fail.get(str(dst_u.join("P01.md"))), b"# P01\n")
+        self.assertEqual(files_fail.get(str(dst_u.join("sub_01/plan.md"))), b"# sub\n")
+
     def test_vscode_dtos_headless_fallback_and_safe_plan_file_uri(self) -> None:
         """Headless fallback DTOs work without vscode-support and _safe_plan_file_uri rejects unsafe paths."""
         import importlib

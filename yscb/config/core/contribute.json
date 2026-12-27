@@ -15,7 +15,8 @@
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
-        ".changes"
+        ".changes",
+        "node_modules"
       ],
       "compose": [],
       "watch": true,

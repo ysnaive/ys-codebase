@@ -9,3 +9,6 @@
 - [ ] **TODO-42** `[devcontainer]` 宿主端 Dev Container 設定將 `tmpfs` mount 從 `ys_codebase/.cache` 改為 `yscb/.cache`，重建容器後刪除空目錄 `ys_codebase/` 並移除 `.gitignore` 過渡條目 `/ys_codebase/`
 - [ ] **TODO-43** `[core]` SpaceClient 新增批次 resolve_uris API，消除增量同步大批量異動 (SpaceDiffBatch) 跨行程 N+1 IPC [DA-01]
 - [ ] **TODO-44** `[core]` Core Public SDK 設計受控平行執行原語 (整合 CancellationToken 與執行緒池隔離) 並支援 AST Tree-sitter 2-thread 平行解析 [DA-11]
+- [ ] **TODO-45** `[perf]` 擴充 [core] SpaceFilesInput 與 SpaceClient.list_files 支援選配 'include_hashes: bool = True'，使 'ast grep' 免查 SQLite 雜湊快取與重算髒檔 blake2b（每次省 5-15ms，源自 perf-loop EB-02）
+- [ ] **TODO-46** `[perf]` 擴充 [dev] CheckValidatorInput 透傳預編譯 'tasks_index'（或支援批次外部驗證），消除 'dev check --all' 時 [agents-workflow] 重複呼叫 'core.compile_contracts' 與基底檢核（再省 32-60ms，源自 perf-loop EB-03）
+- [ ] **TODO-47** `[ast]` 增強 [ast] Linker Pass 2 非 '__init__.py' 門面檔（如 'sdk.py'）具名再匯出鏈展開，並於 Tier 2 'self.field.method()' 沿父類繼承鏈與 'partial_peers' 查找欄位型別（源自 perf-loop EB-09）

@@ -1662,7 +1662,7 @@ def _compile_all_tiers(
                 )
                 continue
             skill_descriptions[sid] = fm_desc.strip()
-            rewritten = rewrite_frontmatter_name(out_txt, eff_names[sid])
+            rewritten = rewrite_frontmatter_name(out_txt, eff_names[sid]).replace("\r\n", "\n").replace("\r", "\n")
         except ValueError as exc:
             diags.append(MacroDiagnostic(call_id=f"fm:{sid}", message=f"Skill '{sid}' invalid Post-Stage-2 YAML frontmatter: {exc}"))
             continue
@@ -1929,4 +1929,5 @@ def _compile_skill_companions_and_other_tiers(
                         severity="WARN",
                     )
                 )
-        artifacts.append(CompiledFileArtifact(out_u, tier, kind, out_txt.encode("utf-8"), marker=marker))
+        norm_out_txt = out_txt.replace("\r\n", "\n").replace("\r", "\n")
+        artifacts.append(CompiledFileArtifact(out_u, tier, kind, norm_out_txt.encode("utf-8"), marker=marker))

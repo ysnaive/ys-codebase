@@ -220,7 +220,7 @@ def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple
     if first is prev:
         return (clean_doc_summary(_node_text(prev, source_bytes)), _node_span(prev, source_bytes))
     raw_block = source_bytes[first.start_byte : prev.end_byte].decode("utf-8", errors="replace")
-    block_span = make_span_from_points(first.start_byte, prev.end_byte, first.start_point, prev.end_point, source_bytes)
+    block_span = make_span_from_points(source_bytes, first.start_byte, prev.end_byte, first.start_point, prev.end_point)
     return (clean_doc_summary(raw_block), block_span)
 
 

@@ -441,7 +441,12 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertEqual(roots["Box"].kind, "type_alias")
 
     def test_ts_inline_type_mixed_imports_csharp_using_and_multiline_doc_chain(self) -> None:
-        ts_src = "import DefaultComp, { type Alpha as AlphaT, type as TypeAlias, Beta } from './dep';\n"
+        ts_src = (
+            "import DefaultComp, { type Alpha as AlphaT, type as TypeAlias, Beta } from './dep';\n"
+            "// First line of leading comment doc\n"
+            "// Second line of leading comment doc\n"
+            "export function bootApp(): void {}\n"
+        )
         cs_src = (
             "using System.IO;\n"
             "using MyApp.IO;\n"
@@ -463,13 +468,15 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
                             ast_sdk.FileParseItem("web/app.ts", inline_content=ts_src),
                             ast_sdk.FileParseItem("cs/Widget.cs", inline_content=cs_src),
                             ast_sdk.FileParseItem("cpp/main.cpp", inline_content=cpp_src),
-                        )
+                        ),
+                        include_parts=True,
                     ),
                 ),
             )
             self.assertEqual(out.errors, {})
             by_fp = {g.file_path: g for g in out.graphs}
-            ts_imps = {(i.local_alias, i.target_expr) for i in by_fp["web/app.ts"].imports}
+            ts_g = by_fp["web/app.ts"]
+            ts_imps = {(i.local_alias, i.target_expr) for i in ts_g.imports}
             self.assertEqual(
                 ts_imps,
                 {
@@ -479,6 +486,9 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
                     ("Beta", "./dep:Beta"),
                 },
             )
+            boot_fn = next(n for n in ts_g.root_nodes if n.name == "bootApp")
+            self.assertEqual(boot_fn.doc_summary, "First line of leading comment doc")
+            self.assertEqual((boot_fn.parts["doc"].start_line, boot_fn.parts["doc"].end_line), (2, 3))
             cs_g = by_fp["cs/Widget.cs"]
             cs_imps = {(i.local_alias, i.target_expr) for i in cs_g.imports}
             self.assertEqual(cs_imps, {("*:System.IO", "System.IO"), ("*:MyApp.IO", "MyApp.IO")})

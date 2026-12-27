@@ -592,7 +592,11 @@ def materialize_workspace_bundle(
                 if not dry_run:
                     if art.kind == "entry_inject":
                         cur_txt = ctx.vfs.read_text(art.output_uri) if exists_now else None
-                        merged = _inject_managed_block(cur_txt, art.content_bytes.decode("utf-8"), art.marker or "YSCB_AGENTS")
+                        merged = (
+                            _inject_managed_block(cur_txt, art.content_bytes.decode("utf-8"), art.marker or "YSCB_AGENTS")
+                            .replace("\r\n", "\n")
+                            .replace("\r", "\n")
+                        )
                         ctx.vfs.write_text(art.output_uri, merged)
                         disk_bytes_for_hash = merged.encode("utf-8")
                     elif art.kind in ("skill_script", "skill_asset"):
