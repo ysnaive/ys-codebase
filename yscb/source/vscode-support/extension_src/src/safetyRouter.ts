@@ -380,12 +380,10 @@ export function defaultPythonProbe(executable: string, launcherFlags: string[]):
   }
 }
 
-export type TaskCliActionSpec = TaskCliSpec;
-
 export function buildCliArgvFromTask(
   taskId: string,
   args: Record<string, unknown> = {},
-  cliSpec?: TaskCliActionSpec,
+  cliSpec?: TaskCliSpec,
 ): string[] {
   let argv: string[];
   if (Array.isArray(cliSpec?.cli_command_path) && cliSpec.cli_command_path.length > 0) {

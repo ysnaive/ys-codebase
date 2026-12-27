@@ -288,8 +288,6 @@ body {
 .title-line.with-ico { display: flex; align-items: center; gap: 5px; }
 .title-line > span.title-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .title-line.inline-title { margin-top: 0; }
-.title-line.clickable { cursor: pointer; }
-.title-line.clickable:hover { color: var(--vscode-textLink-foreground); }
 .breadcrumb {
   display: inline-flex; align-items: center; gap: 5px;
   font-size: 11px; color: var(--vscode-descriptionForeground);
@@ -299,13 +297,9 @@ body {
 .breadcrumb:hover { color: var(--vscode-textLink-foreground); text-decoration: underline; }
 .prog-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; margin-top: 3px; }
 .prog-row.aligned { padding-left: 19px; }
-.bar-svg { display: block; width: 100%; height: 3px; margin-top: 3px; }
 .bar-bg { fill: rgba(128,128,128,0.22); }
 .bar-fg { fill: var(--vscode-testing-iconPassed, #3fb950); }
 .bar-fg.tone-blue { fill: var(--vscode-textLink-foreground, #3794ff); }
-.bar-fg.tone-yellow { fill: var(--vscode-list-warningForeground, #cca700); }
-.bar-fg.tone-red { fill: var(--vscode-testing-iconFailed, #f14c4c); }
-.bar-fg.tone-muted { fill: rgba(128,128,128,0.35); }
 .kpi-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 4px; margin-top: 5px; }
 .kpi {
   border: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.16));
@@ -720,7 +714,7 @@ export function flattenDashboardNodeIndex(
   return index;
 }
 
-export function buildContribDashboardHtml(nonce: string, viewId: string): string {
+export function buildContribDashboardHtml(nonce: string, _viewId?: string): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -732,7 +726,6 @@ export function buildContribDashboardHtml(nonce: string, viewId: string): string
 <div id="root"><div class="empty-msg">Loading…</div></div>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
-const VIEW_ID = ${JSON.stringify(viewId)};
 const openState = new Map();
 function esc(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
@@ -838,7 +831,7 @@ function renderView(state) {
       html += '<div class="subtitle-line">' + esc(hc.subtitle) + '</div>';
     }
     if (hasProg) {
-      html += '<div class="prog-row' + (alignWithIco ? ' aligned' : '') + '">'
+      html += '<div class="prog-row aligned">'
         + '<span class="mono-sub">' + esc(hc.progress_label || "") + '</span>'
         + '<span class="mono-sub">' + hc.progress_done + ' / ' + hc.progress_total + '</span>'
         + '</div>';

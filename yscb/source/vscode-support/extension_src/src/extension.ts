@@ -245,6 +245,7 @@ export function activate(context: vscode.ExtensionContext): void {
     daemonHovered = active;
     void vscode.commands.executeCommand("setContext", "yscb.daemonHover", active);
   };
+  context.subscriptions.push({ dispose: () => setDaemonHoverContext(false) });
   void vscode.commands.executeCommand("setContext", "yscb.daemonHover", false);
   let daemonProfilingView: vscode.WebviewView | null = null;
   let daemonProfilingReady = false;
@@ -730,15 +731,20 @@ export function activate(context: vscode.ExtensionContext): void {
     args: JsonObject,
     opts: { priority: "background" | "foreground"; allowConditional: boolean },
   ): Promise<JsonObject> => {
-    refreshTracker.recordSelfDispatch();
+    refreshTracker.beginSelfCall();
+    let counted = false;
     try {
-      return await rpc.callTask(taskId, args, opts);
+      const reply = await rpc.callTask(taskId, args, opts);
+      counted = true;
+      return reply;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes("RPC_TIMEOUT") && !msg.includes("TASK_FAILED")) {
-        refreshTracker.cancelSelfDispatch();
+      if (msg.includes("TASK_TIMEOUT")) {
+        counted = true;
       }
       throw err;
+    } finally {
+      refreshTracker.finishSelfCall(counted);
     }
   };
   const refreshBuiltins = async (): Promise<void> => {
@@ -919,10 +925,13 @@ export function activate(context: vscode.ExtensionContext): void {
             if (dashViewRef === wv) {
               dashViewRef = null;
               dashReady = false;
+              coordinator.setVisible(vspec.view_id, false);
             }
           });
-          coordinator.setVisible(vspec.view_id, wv.visible);
-          coordinator.triggerNow(vspec.view_id);
+          const flushed = coordinator.setVisible(vspec.view_id, wv.visible);
+          if (!flushed && wv.visible && lastDashPayload === null) {
+            coordinator.triggerNow(vspec.view_id);
+          }
         },
       };
       context.subscriptions.push(

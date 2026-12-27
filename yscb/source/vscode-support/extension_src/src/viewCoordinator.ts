@@ -63,12 +63,14 @@ export class RefreshCoordinator {
     this.visible.set(providerId, initiallyVisible);
   }
 
-  setVisible(providerId: string, isVisible: boolean): void {
+  setVisible(providerId: string, isVisible: boolean): boolean {
     this.visible.set(providerId, isVisible);
     if (isVisible && this.stale.has(providerId) && !this.suspended.has(providerId)) {
       this.stale.delete(providerId);
       this.triggerNow(providerId);
+      return true;
     }
+    return false;
   }
 
   setSuspended(providerId: string, isSuspended: boolean): void {
@@ -297,6 +299,8 @@ export class DaemonRefreshTracker {
   private lastBootId: string | null = null;
   private lastTasksHandled: number | null = null;
   private selfBudget = 0;
+  private inFlightSelf = 0;
+  private preAbsorbedInFlight = 0;
 
   recordSelfDispatch(): void {
     this.selfBudget += 1;
@@ -308,10 +312,29 @@ export class DaemonRefreshTracker {
     }
   }
 
+  beginSelfCall(): void {
+    this.inFlightSelf += 1;
+  }
+
+  finishSelfCall(counted: boolean): void {
+    if (this.inFlightSelf > 0) {
+      this.inFlightSelf -= 1;
+    }
+    if (this.preAbsorbedInFlight > 0) {
+      this.preAbsorbedInFlight -= 1;
+      return;
+    }
+    if (counted && this.lastBootId !== null) {
+      this.selfBudget += 1;
+    }
+  }
+
   reset(): void {
     this.lastBootId = null;
     this.lastTasksHandled = null;
     this.selfBudget = 0;
+    this.inFlightSelf = 0;
+    this.preAbsorbedInFlight = 0;
   }
 
   observeSnapshot(bootId: string, tasksHandled: number): boolean {
@@ -319,12 +342,14 @@ export class DaemonRefreshTracker {
       this.lastBootId = bootId;
       this.lastTasksHandled = tasksHandled;
       this.selfBudget = 0;
+      this.preAbsorbedInFlight = 0;
       return false;
     }
     if (bootId !== this.lastBootId) {
       this.lastBootId = bootId;
       this.lastTasksHandled = tasksHandled;
       this.selfBudget = 0;
+      this.preAbsorbedInFlight = 0;
       return true;
     }
     const delta = Math.max(0, tasksHandled - this.lastTasksHandled);
@@ -332,9 +357,16 @@ export class DaemonRefreshTracker {
     if (delta === 0) {
       return false;
     }
-    const absorbed = Math.min(delta, this.selfBudget);
-    this.selfBudget -= absorbed;
-    return delta - absorbed > 0;
+    const absorbedCompleted = Math.min(delta, this.selfBudget);
+    this.selfBudget -= absorbedCompleted;
+    let remaining = delta - absorbedCompleted;
+    if (remaining > 0) {
+      const availableInFlight = Math.max(0, this.inFlightSelf - this.preAbsorbedInFlight);
+      const absorbedInFlight = Math.min(remaining, availableInFlight);
+      this.preAbsorbedInFlight += absorbedInFlight;
+      remaining -= absorbedInFlight;
+    }
+    return remaining > 0;
   }
 }
 

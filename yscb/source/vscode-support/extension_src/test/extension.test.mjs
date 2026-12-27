@@ -1397,3 +1397,40 @@ test("Wave 1 regressions: Core snapshot fields (source_task/resource_key/venv_gr
   tr.cancelSelfDispatch();
   assert.equal(tr.observeSnapshot("boot-a", 12), true);
 });
+
+test("Wave 2 regressions: setVisible return prevents double-fetch and beginSelfCall/finishSelfCall handles concurrent startup & pre-absorb", async () => {
+  // 1. RefreshCoordinator.setVisible returns true when flushing stale so caller skips redundant triggerNow
+  let runs = 0;
+  const rc = new views.RefreshCoordinator(10, 4);
+  rc.register(
+    "v1",
+    async () => {
+      runs += 1;
+      await new Promise((r) => setTimeout(r, 20));
+    },
+    false,
+  );
+  rc.triggerNow("v1"); // hidden -> marks stale
+  const flushed = rc.setVisible("v1", true);
+  assert.equal(flushed, true);
+  if (!flushed) rc.triggerNow("v1");
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(runs, 1);
+  // Second setVisible when not stale returns false
+  assert.equal(rc.setVisible("v1", true), false);
+  rc.dispose();
+
+  // 2. DaemonRefreshTracker.beginSelfCall/finishSelfCall keeps in-flight startup calls across initial observeSnapshot
+  const tr = new views.DaemonRefreshTracker();
+  tr.beginSelfCall(); // e.g. 57ms vscode_view started on ONLINE
+  assert.equal(tr.observeSnapshot("boot-z", 10), false); // control_status returns first before view finishes
+  tr.finishSelfCall(true); // vscode_view completes, Daemon tasks_handled becomes 11
+  assert.equal(tr.observeSnapshot("boot-z", 11), false); // absorbed cleanly -> zero 2s refresh storm
+  assert.equal(tr.observeSnapshot("boot-z", 12), true); // real external CLI mutation triggers refresh
+
+  // 3. Pre-absorption race: Daemon increments tasks_handled before TCP RESULT reaches finishSelfCall
+  tr.beginSelfCall();
+  assert.equal(tr.observeSnapshot("boot-z", 13), false); // pre-absorbed from inFlightSelf
+  tr.finishSelfCall(true); // consumes preAbsorbedInFlight without double-crediting selfBudget
+  assert.equal(tr.observeSnapshot("boot-z", 14), true); // next external task still triggers immediately
+});
