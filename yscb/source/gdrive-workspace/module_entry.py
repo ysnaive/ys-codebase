@@ -248,26 +248,28 @@ class GdriveWorkspaceModule(Module):
         self._seen_large_warnings: set[tuple[str, int]] = set()
         self._watch_auth_paused = False
         self._watch_paused_reason = ""
+        self._paused_auth_ready = False
         self._paused_auth_expires_ms = 0
 
     def _pause_watch_on_auth(self, ctx: TaskContext, reason: str) -> None:
-        _, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
+        ready, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
         self._watch_auth_paused = True
         self._watch_paused_reason = reason
+        self._paused_auth_ready = ready
         self._paused_auth_expires_ms = exp_ms
         refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
 
     def _clear_watch_auth_pause(self) -> None:
         self._watch_auth_paused = False
         self._watch_paused_reason = ""
+        self._paused_auth_ready = False
         self._paused_auth_expires_ms = 0
 
     def _maybe_resume_watch_auth(self, ctx: TaskContext) -> bool:
         if not self._watch_auth_paused:
             return True
         ready, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
-        now_ms = int(time.time() * 1000)
-        if ready and (exp_ms != self._paused_auth_expires_ms or exp_ms > now_ms):
+        if ready and ((not self._paused_auth_ready) or (exp_ms != self._paused_auth_expires_ms)):
             self._clear_watch_auth_pause()
             refresh_vscode_snapshots(ctx, watch_paused_reason="", db=self._db)
             ctx.logger.info("gdrive-workspace background watch resumed after GCP credential refresh.")

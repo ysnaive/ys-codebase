@@ -547,6 +547,15 @@ class TestWatcherAndCli(WorkspaceTestFixture):
         self.assertFalse(mod._watch_auth_paused)
         self.assertEqual(mod._watch_paused_reason, "")
 
+        # 4. 403 ACCESS_DENIED with valid non-expired token stays paused until token actually refreshes
+        mod._pause_watch_on_auth(auth_ctx, "403 forbidden")
+        self.assertTrue(mod._watch_auth_paused)
+        mod.on_config_changed(auth_ctx)
+        self.assertTrue(mod._watch_auth_paused)
+        auth_state["exp"] += 60_000
+        mod.on_config_changed(auth_ctx)
+        self.assertFalse(mod._watch_auth_paused)
+
     def test_vscode_providers_readonly_no_db_conflicts_stats_only_and_snapshots(self) -> None:
         """Verify gdrive-workspace VS Code providers: zero DB creation, stats-only Large Files, pure conflict diagnostics, and offline snapshots."""
         import importlib
@@ -669,6 +678,17 @@ class TestWatcherAndCli(WorkspaceTestFixture):
             assert v_mismatch.header_card is not None
             self.assertEqual(v_mismatch.header_card.badge, "WATCH PAUSED")
             self.assertIn("rebind", v_mismatch.header_card.alert_text.lower())
+
+            # 5. Directory prefix and '.' target_paths clear nested conflicts cleanly
+            c1 = ConflictItem("main", "docs/sub/a.md", "CONTENT_CONFLICT", "a", "b", "fix")
+            c2 = ConflictItem("main", "other/b.md", "CONTENT_CONFLICT", "c", "d", "fix")
+            persist_last_sync_conflicts(ctx, "rf_bound_1", (c1, c2))
+            persist_last_sync_conflicts(ctx, "rf_bound_1", (), target_paths=("docs",))
+            rem = build_diagnostics_response(ctx)
+            self.assertEqual(len(rem.items), 1)
+            self.assertTrue(str(rem.items[0].file_uri).endswith("other/b.md"))
+            persist_last_sync_conflicts(ctx, "rf_bound_1", (), target_paths=(".",))
+            self.assertEqual(build_diagnostics_response(ctx).items, ())
         finally:
             db2.close()
 

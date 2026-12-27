@@ -129,12 +129,13 @@ def persist_last_sync_conflicts(
 ) -> None:
     """Persist latest unresolved conflicts for zero-network VS Code view, status bar, and Problems panel."""
     clean_root = root_folder_id.strip()
-    if target_paths:
+    norm_targets = tuple(p for p in (normalize_rel_path(r) for r in target_paths) if p)
+    if norm_targets:
         prior = load_last_sync_conflicts(ctx, clean_root)
-        target_set = {normalize_rel_path(p) for p in target_paths if normalize_rel_path(p)}
         by_key: dict[tuple[str, str, str], ConflictItem] = {}
         for item in prior:
-            if item.rel_path not in target_set:
+            norm_rel = normalize_rel_path(item.rel_path)
+            if not any(norm_rel == t or norm_rel.startswith(f"{t}/") for t in norm_targets):
                 by_key[(item.branch_key, item.rel_path, item.kind)] = item
         for item in conflicts:
             by_key[(item.branch_key, item.rel_path, item.kind)] = item
