@@ -46,11 +46,12 @@ from gdrive_workspace.config import (
 )
 from gdrive_workspace.drive_client import DriveClient
 from gdrive_workspace.quarantine import clean_local_quarantine
-from gdrive_workspace.reconciler import compute_status, run_reconcile
+from gdrive_workspace.reconciler import compute_status, load_cached_remote_folders, run_reconcile
 from gdrive_workspace.remote_guide import ensure_remote_repo_scaffold
 from gdrive_workspace.state_store import (
     STATE_DB_MIGRATIONS,
     clean_expired_upload_sessions,
+    enforce_rebind_fence,
     initialize_watermarks,
     load_tracked_remote_file_ids,
     open_state_db,
@@ -285,6 +286,8 @@ class GdriveWorkspaceModule(Module):
                 raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid watch mode {req.mode!r}; use 'on' or 'off'.")
             _unwrap_core_config_set(ctx, key="watch_enabled", value="true" if m == "on" else "false", local=True)
             enabled = m == "on"
+            if enabled:
+                self._watch_auth_paused = False
         else:
             enabled = ctx.load_config(GdriveWorkspaceConfig).watch_enabled
         owned_db = self._db is None
@@ -373,6 +376,7 @@ class GdriveWorkspaceModule(Module):
                     db.close()
 
             _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
+            self._watch_auth_paused = False
             return InitOutput(
                 root_folder_id=folder_id,
                 drive_id=meta.drive_id,
@@ -396,20 +400,24 @@ class GdriveWorkspaceModule(Module):
     def clean(self, req: CleanInput, ctx: TaskContext) -> CleanOutput:
         """Remove quarantine entries older than req.days and upload_sessions older than 7 days."""
         with prof_scope(ctx, "Gdws/Clean"):
-            local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days)
-            remote_removed = 0
             cfg = ctx.load_config(GdriveWorkspaceConfig)
+            root_id = cfg.root_folder_id.strip()
             owned_db = self._db is None
             db = self._get_db(ctx)
+            remote_removed = 0
             try:
+                wm = read_watermarks_snapshot(db)
+                wm_init = enforce_rebind_fence(cfg.root_folder_id, wm) if root_id else False
+                local_removed, reclaimed = clean_local_quarantine(ctx, older_than_days=req.days)
                 now_sec = time.time()
                 cutoff_ms = int((now_sec - UPLOAD_SESSION_EXPIRY_DAYS * 86400.0) * 1000)
                 expired_sessions = clean_expired_upload_sessions(db, cutoff_ms=cutoff_ms)
-                wm = read_watermarks_snapshot(db)
-                if cfg.root_folder_id.strip():
+                if root_id:
                     drive = self._make_drive(wm.drive_id)
+                    if not wm_init:
+                        drive.set_drive_id(drive.get_file(ctx, root_id).drive_id)
                     q_dirs = drive.list_children(
-                        ctx, cfg.root_folder_id.strip(), name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME
+                        ctx, root_id, name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME
                     )
                     if q_dirs:
                         cutoff_epoch = now_sec - max(0, req.days) * 86400.0
@@ -491,6 +499,14 @@ class GdriveWorkspaceModule(Module):
             watch_root_id = wm.repo_folder_id or cfg.root_folder_id.strip()
             if self._ancestry is None or self._ancestry.root_folder_id != watch_root_id:
                 self._ancestry = AncestryNoiseFilter(watch_root_id)
+                if wm.repo_folder_id and wm.base_folder_id and watch_root_id == wm.repo_folder_id:
+                    cached_folders = load_cached_remote_folders(
+                        ctx,
+                        root_folder_id=cfg.root_folder_id.strip(),
+                        repo_folder_id=wm.repo_folder_id,
+                        base_folder_id=wm.base_folder_id,
+                    )
+                    self._ancestry.seed_managed_folders([wm.base_folder_id, *cached_folders.values()])
             drive = self._make_drive(wm.drive_id)
             tracked_ids = load_tracked_remote_file_ids(db)
             poll = poll_drive_changes(

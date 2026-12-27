@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import time
-from typing import Mapping, Optional, Sequence
+from typing import Literal, Mapping, Optional, Sequence
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 
@@ -36,7 +36,7 @@ class SeqEntry:
 
 @dataclass(slots=True)
 class RemoteWorkspaceState:
-    """In-memory representation of _workspace_state.json (v=1)."""
+    """In-memory representation of .yscb_workspace_state.json (v=1)."""
 
     v: int
     next_seq: int
@@ -169,7 +169,7 @@ def merge_workspace_states(base: RemoteWorkspaceState, other: RemoteWorkspaceSta
 class StateMutation:
     """Single pushed or tombstone entry mutation awaiting monotonic commit."""
 
-    kind: str  # "pushed" | "tombstone"
+    kind: Literal["pushed", "tombstone"]
     branch: str
     rel_path: str
     sha256: Optional[str]
@@ -377,18 +377,14 @@ def commit_state_mutations_with_verify(
     max_retries: int = STATE_WRITE_RETRY_MAX,
 ) -> tuple[RemoteWorkspaceState, dict[tuple[str, str, str], int]]:
     """3-phase no-If-Match monotonic merge, PATCH, best-effort revision rescue, and authoritative post-write verify."""
-    if not mutations and prune_live_slugs is None:
-        _, existing, _ = load_canonical_remote_state_with_dups(
-            ctx, drive, root_folder_id, allow_cache_write=True
-        )
-        return existing, {}
-
     base_branch = normalize_nfc(default_branch)
     for _attempt in range(max_retries):
         with prof_scope(ctx, "Load"):
             canonical, remote_state, dup_entries = load_canonical_remote_state_with_dups(
                 ctx, drive, root_folder_id, allow_cache_write=True
             )
+        if not mutations and prune_live_slugs is None and not dup_entries:
+            return remote_state, {}
         base_rev = canonical.head_revision_id if canonical is not None else None
         next_q = max(remote_state.next_seq, remote_state.max_existing_q() + 1)
         assigned: dict[tuple[str, str, str], int] = {}
@@ -435,17 +431,19 @@ def commit_state_mutations_with_verify(
             rescued = _best_effort_rescue_revisions(
                 ctx, drive, written.file_id, base_rev=base_rev, my_rev=written.head_revision_id, current=remote_state
             )
-        if rescued.to_json_bytes() != payload_bytes:
-            payload_bytes = rescued.to_json_bytes()
-            expected_sha = hashlib.sha256(payload_bytes).hexdigest()
-            with prof_scope(ctx, "Upload"):
-                written = drive.upload_raw_bytes(
-                    ctx,
-                    payload=payload_bytes,
-                    parent_id=root_folder_id,
-                    name=REMOTE_STATE_FILENAME,
-                    existing_file_id=written.file_id,
-                )
+        if rescued is not remote_state:
+            rescued_bytes = rescued.to_json_bytes()
+            if rescued_bytes != payload_bytes:
+                payload_bytes = rescued_bytes
+                expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+                with prof_scope(ctx, "Upload"):
+                    written = drive.upload_raw_bytes(
+                        ctx,
+                        payload=payload_bytes,
+                        parent_id=root_folder_id,
+                        name=REMOTE_STATE_FILENAME,
+                        existing_file_id=written.file_id,
+                    )
 
         if settle_sec > 0.0:
             with prof_scope(ctx, "Settle"):
@@ -481,7 +479,7 @@ def commit_state_mutations_with_verify(
         latest = parse_workspace_state(latest_raw)
         if verified.sha256 is not None and hashlib.sha256(latest_raw).hexdigest() == verified.sha256:
             _write_cached_state_bytes(ctx, written.file_id, verified.sha256, latest_raw)
-        all_present = True
+        all_present = bool(mutations) and not dup_entries
         for mut in mutations:
             tbl = latest.pushed if mut.kind == "pushed" else latest.tombstones
             cur_entry = tbl.get(mut.branch, {}).get(mut.rel_path)

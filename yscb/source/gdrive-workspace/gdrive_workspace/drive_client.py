@@ -107,7 +107,7 @@ class DriveClient:
         wait = self._min_write_interval - (now - self._last_write_mono)
         if wait > 0.0:
             ctx.cancel_token.raise_if_cancelled()
-            with prof_scope(ctx, "Gdws/Drive/PaceWrite"):
+            with prof_scope(ctx, "Drive/PaceWrite"):
                 time.sleep(wait)
         self._last_write_mono = time.monotonic()
 
@@ -132,16 +132,17 @@ class DriveClient:
     ) -> DriveEntry:
         """Fetch Drive file/folder metadata with supportsAllDrives=true."""
         params = {"supportsAllDrives": "true", "fields": fields}
-        resp = self._transport.request_json(
-            ctx,
-            GcpRestRequest(
-                method="GET",
-                url=f"{DRIVE_API_BASE}/files/{file_id}",
-                params=params,
-                include_quota_project=False,
-                required_scopes=(DRIVE_SCOPE,),
-            ),
-        )
+        with prof_scope(ctx, "Drive/GetFile"):
+            resp = self._transport.request_json(
+                ctx,
+                GcpRestRequest(
+                    method="GET",
+                    url=f"{DRIVE_API_BASE}/files/{file_id}",
+                    params=params,
+                    include_quota_project=False,
+                    required_scopes=(DRIVE_SCOPE,),
+                ),
+            )
         if not isinstance(resp.body, Mapping):
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Unexpected Drive files.get payload for {file_id}.")
         return _parse_drive_entry(resp.body)
@@ -167,7 +168,7 @@ class DriveClient:
         )
         entries: list[DriveEntry] = []
         page_token: Optional[str] = None
-        with prof_scope(ctx, "Gdws/Drive/ListChildren"):
+        with prof_scope(ctx, "Drive/ListChildren"):
             while True:
                 ctx.cancel_token.raise_if_cancelled()
                 params = self._base_params(is_list=True)
@@ -240,7 +241,7 @@ class DriveClient:
             batch_set = set(batch)
             query = f"({' or '.join(clauses)}) and trashed = false"
             page_token: Optional[str] = None
-            with prof_scope(ctx, "Gdws/Drive/ListChildrenBatch"):
+            with prof_scope(ctx, "Drive/ListChildrenBatch"):
                 while True:
                     ctx.cancel_token.raise_if_cancelled()
                     params = self._base_params(is_list=True)
@@ -418,7 +419,7 @@ class DriveClient:
     def download_small_bytes(self, ctx: TaskContext, file_id: str) -> bytes:
         """Download small JSON file bytes via staging VFS."""
         tmp_uri = f"storage.local://@/staging/dl_{file_id}_{uuid.uuid4().hex}.tmp"
-        with prof_scope(ctx, "Gdws/Drive/DownloadSmall"):
+        with prof_scope(ctx, "Drive/DownloadSmall"):
             try:
                 self.download_file_to_vfs(ctx, file_id, tmp_uri)
                 return ctx.vfs.read_bytes(tmp_uri)
@@ -467,6 +468,7 @@ class DriveClient:
         revs: list[tuple[str, str]] = []
         page_token: Optional[str] = None
         while True:
+            ctx.cancel_token.raise_if_cancelled()
             params: dict[str, str] = {
                 "pageSize": "1000",
                 "fields": "nextPageToken,revisions(id,md5Checksum)",
@@ -519,7 +521,7 @@ class DriveClient:
 
     def get_start_page_token(self, ctx: TaskContext) -> str:
         """Obtain current Google Drive changes.getStartPageToken (Shared Drive aware)."""
-        with prof_scope(ctx, "Gdws/Drive/StartPageToken"):
+        with prof_scope(ctx, "Drive/StartPageToken"):
             params = self._base_params(is_list=False)
             resp = self._transport.request_json(
                 ctx,
@@ -540,38 +542,39 @@ class DriveClient:
         changes: list[Mapping[str, object]] = []
         cur_token = page_token
         new_start_token = page_token
-        while True:
-            ctx.cancel_token.raise_if_cancelled()
-            params = self._base_params(is_list=True, include_corpora=False)
-            params["pageToken"] = cur_token
-            params["pageSize"] = "1000"
-            params["fields"] = (
-                "nextPageToken,newStartPageToken,"
-                "changes(fileId,removed,file(id,name,mimeType,parents,trashed))"
-            )
-            resp = self._transport.request_json(
-                ctx,
-                GcpRestRequest(
-                    method="GET",
-                    url=f"{DRIVE_API_BASE}/changes",
-                    params=params,
-                    include_quota_project=False,
-                    required_scopes=(DRIVE_SCOPE,),
-                ),
-            )
-            if not isinstance(resp.body, Mapping):
-                raise YscbError(ErrorCode.BUSINESS_FAILURE, "Unexpected Drive changes.list payload.")
-            raw_changes = resp.body.get("changes")
-            if isinstance(raw_changes, list):
-                for ch in raw_changes:
-                    if isinstance(ch, Mapping):
-                        changes.append(ch)
-            nxt = resp.body.get("nextPageToken")
-            if isinstance(nxt, str) and nxt:
-                cur_token = nxt
-                continue
-            nst = resp.body.get("newStartPageToken")
-            if isinstance(nst, str) and nst:
-                new_start_token = nst
-            break
+        with prof_scope(ctx, "Drive/ListChanges"):
+            while True:
+                ctx.cancel_token.raise_if_cancelled()
+                params = self._base_params(is_list=True, include_corpora=False)
+                params["pageToken"] = cur_token
+                params["pageSize"] = "1000"
+                params["fields"] = (
+                    "nextPageToken,newStartPageToken,"
+                    "changes(fileId,removed,file(id,name,mimeType,parents,trashed))"
+                )
+                resp = self._transport.request_json(
+                    ctx,
+                    GcpRestRequest(
+                        method="GET",
+                        url=f"{DRIVE_API_BASE}/changes",
+                        params=params,
+                        include_quota_project=False,
+                        required_scopes=(DRIVE_SCOPE,),
+                    ),
+                )
+                if not isinstance(resp.body, Mapping):
+                    raise YscbError(ErrorCode.BUSINESS_FAILURE, "Unexpected Drive changes.list payload.")
+                raw_changes = resp.body.get("changes")
+                if isinstance(raw_changes, list):
+                    for ch in raw_changes:
+                        if isinstance(ch, Mapping):
+                            changes.append(ch)
+                nxt = resp.body.get("nextPageToken")
+                if isinstance(nxt, str) and nxt:
+                    cur_token = nxt
+                    continue
+                nst = resp.body.get("newStartPageToken")
+                if isinstance(nst, str) and nst:
+                    new_start_token = nst
+                break
         return changes, new_start_token

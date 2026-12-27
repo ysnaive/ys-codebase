@@ -558,3 +558,127 @@ class TestRemoteStateAndReconciler(WorkspaceTestFixture):
             self.assertEqual(out_dot.pushed_count, 1)
             self.assertEqual(out_dot.pulled_count, 1)
             self.assertTrue(vfs.exists("project://dupdir/inside.txt"))
+
+    def test_sibling_file_folder_collision_dry_run_tombstone_offline_status_and_folder_cache(self) -> None:
+        """Verify file+folder sibling collision blocking, dry-run tombstone counts, offline status git short-circuit, folder cache, and dup-only state commit."""
+        from types import SimpleNamespace
+        from core.surface.sdk import ProcessResult
+        from gdrive_workspace.drive_client import DriveClient
+        from gdrive_workspace.reconciler import compute_status, load_cached_remote_folders, scan_remote_tree
+        from gdrive_workspace.remote_state import commit_state_mutations_with_verify
+        from sdk import StatusInput
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        self._clear_project_files(vfs)
+        git_dir = self.sandbox.project_dir / ".git"
+        git_dir.mkdir(parents=True, exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1", default_branch="main")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
+        # Same-name Drive folder 'data/' AND file 'data'
+        data_dir = drive.add_folder(main_id, "data")
+        drive.add_file(data_dir, "inside.txt", b"INSIDE")
+        drive.add_file(main_id, "data", b"COLLIDING_FILE")
+        drive.add_file(main_id, "ok.txt", b"OK")
+
+        ctx = FakeSyncTaskContext(vfs, cfg)
+        with open_state_db(vfs, "storage.local://@/state_w4.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="", new_repo_folder_id=repo_id, new_base_folder_id=main_id)
+
+            # 1. Full pull + path-scoped pull both flag REMOTE_DUPLICATE for 'data' and block 'data/inside.txt' without crashing
+            out_pull, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(direction="pull"))
+            self.assertEqual(out_pull.pulled_count, 1)
+            self.assertTrue(vfs.exists("project://ok.txt"))
+            self.assertFalse(vfs.exists("project://data"))
+            self.assertFalse(vfs.exists("project://data/inside.txt"))
+            self.assertTrue(any(c.kind == "REMOTE_DUPLICATE" and c.rel_path == "data" for c in out_pull.conflicts))
+
+            out_scoped, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(paths=("data/inside.txt",), direction="pull"))
+            self.assertEqual(out_scoped.pulled_count, 0)
+            self.assertTrue(any(c.kind == "REMOTE_DUPLICATE" and c.rel_path == "data" for c in out_scoped.conflicts))
+
+            # 2. Dry-run tombstone-only delete on feature branch reports 0 quarantined/deleted (no remote file moved)
+            (git_dir / "HEAD").write_text("ref: refs/heads/feat/dry\n", encoding="utf-8")
+            # Trash colliding file 'data' so workspace is clean
+            coll_file = next(n for n in drive.nodes.values() if n.name == "data" and n.mime_type != "application/vnd.google-apps.folder")
+            coll_file.trashed = True
+            run_reconcile(ctx, db, drive, cfg, SyncInput(paths=("ok.txt",)))
+            vfs.delete("project://ok.txt")
+            out_dry_del, _ = run_reconcile(ctx, db, drive, cfg, SyncInput(paths=("ok.txt",), dry_run=True))
+            self.assertEqual(out_dry_del.quarantined_count, 0)
+            self.assertEqual(out_dry_del.deleted_count, 0)
+
+            # 3. Offline compute_status skips git check-ignore when dirty_base == dirty_active
+            git_calls: list[tuple[str, ...]] = []
+
+            def _counting_git(argv: tuple[str, ...], _cwd: object, _inp: object) -> ProcessResult:
+                git_calls.append(tuple(argv))
+                return ProcessResult(0, "", "", 1, False, False, b"", b"")
+
+            ctx_git = FakeSyncTaskContext(vfs, cfg, run_process_fn=_counting_git)
+            vfs.write_bytes("project://brand_new.txt", b"BRAND_NEW")
+            vfs.write_bytes("project://ok.txt", b"OK")
+            # Make both main and feat/dry have identical baseline for ok.txt -> dirty_base==False==dirty_active; brand_new.txt -> dirty_base==True==dirty_active
+            st_off = compute_status(ctx_git, db, cfg, StatusInput(remote=False))
+            self.assertEqual(st_off.pending_push_count, 1)
+            self.assertEqual(len(git_calls), 0)
+
+            # 4. Dup-only state commit (mutations=[], prune_live_slugs=None) merges and quarantines duplicate state files
+            st_a = RemoteWorkspaceState.empty()
+            st_a.pushed.setdefault("main", {})["a.txt"] = SeqEntry(s="sha_a", q=1)
+            st_b = RemoteWorkspaceState.empty()
+            st_b.pushed.setdefault("main", {})["b.txt"] = SeqEntry(s="sha_b", q=2)
+            for n in list(drive.nodes.values()):
+                if n.name == REMOTE_STATE_FILENAME:
+                    n.trashed = True
+            s1 = drive.add_file("root_folder_1", REMOTE_STATE_FILENAME, st_a.to_json_bytes(), created_time="2026-12-27T00:01:00Z")
+            s2 = drive.add_file("root_folder_1", REMOTE_STATE_FILENAME, st_b.to_json_bytes(), created_time="2026-12-27T00:02:00Z")
+            merged_st, _ = commit_state_mutations_with_verify(
+                ctx, drive, root_folder_id="root_folder_1", mutations=[], active_branch="main", default_branch="main", prune_live_slugs=None, settle_sec=0.0
+            )
+            self.assertIsNotNone(merged_st.get_pushed("main", "b.txt"))
+            self.assertNotIn("root_folder_1", drive.nodes[s2].parents)
+            self.assertIn("root_folder_1", drive.nodes[s1].parents)
+
+            # 5. Folder topology cache: allow_cache_write=True populates, DriveClient flat batch prefetches all in 1 HTTP call
+            batch_queries: list[str] = []
+
+            class _FlatBatchTransport:
+                def request_json(self, _ctx: object, req: object) -> object:
+                    q = req.params.get("q", "")
+                    batch_queries.append(q)
+                    files = []
+                    for pid in ("root_folder_1", repo_id, main_id, data_dir):
+                        if f"'{pid}' in parents" in q:
+                            for e in drive.list_children(ctx, pid):
+                                files.append({
+                                    "id": e.file_id, "name": e.name, "mimeType": e.mime_type,
+                                    "sha256Checksum": e.sha256, "size": str(e.size_bytes),
+                                    "parents": list(e.parents), "trashed": e.trashed,
+                                    "createdTime": e.created_time, "modifiedTime": e.modified_time,
+                                    "headRevisionId": e.head_revision_id, "driveId": e.drive_id,
+                                    "capabilities": {"canTrash": e.can_trash},
+                                })
+                    return SimpleNamespace(body={"files": files})
+
+            dc = DriveClient(_FlatBatchTransport())
+            scan_remote_tree(
+                ctx, dc, cfg, root_folder_id="root_folder_1", active_branch="main",
+                allow_dedupe_write=False, batch_stamp="t1",
+                cached_repo_folder_id=repo_id, cached_base_folder_id=main_id, allow_cache_write=True,
+            )
+            cached_map = load_cached_remote_folders(
+                ctx, root_folder_id="root_folder_1", repo_folder_id=repo_id, base_folder_id=main_id
+            )
+            self.assertEqual(cached_map, {"data": data_dir})
+            batch_queries.clear()
+            snap_flat = scan_remote_tree(
+                ctx, dc, cfg, root_folder_id="root_folder_1", active_branch="main",
+                allow_dedupe_write=False, batch_stamp="t2",
+                cached_repo_folder_id=repo_id, cached_base_folder_id=main_id, allow_cache_write=False,
+            )
+            self.assertEqual(len(batch_queries), 1)
+            self.assertIn("data/inside.txt", snap_flat.main_files)

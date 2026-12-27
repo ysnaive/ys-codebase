@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 import time
@@ -99,7 +100,7 @@ def backup_local_file_to_quarantine(
     if str(parent) not in ("", "."):
         ctx.vfs.mkdir(SemanticUri(parsed.scheme, parent.as_posix()), parents=True)
     with ctx.vfs.open_read(src_uri) as fh:
-        def _chunks():
+        def _chunks() -> Iterator[bytes]:
             while True:
                 blk = fh.read(256 * 1024)
                 if not blk:

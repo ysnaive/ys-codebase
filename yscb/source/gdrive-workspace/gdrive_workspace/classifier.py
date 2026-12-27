@@ -91,13 +91,15 @@ def extract_folder_id(folder_id_or_url: str) -> str:
 def _compile_glob_group(patterns: tuple[str, ...]) -> tuple[
     tuple[str, ...],
     frozenset[str],
+    frozenset[str],
     tuple[str, ...],
     Optional[re.Pattern[str]],
 ]:
-    """Precompile a glob pattern tuple into exact prefixes, segment set, exact literals, and combined regex."""
+    """Precompile a glob pattern tuple into slashed prefixes, segment set, exact literals, suffixes, and combined regex."""
     dir_prefixes: list[str] = []
     any_segments: set[str] = set()
-    exact_literals: list[str] = []
+    exact_literals: set[str] = set()
+    suffixes: list[str] = []
     regex_parts: list[str] = []
 
     for raw_pat in patterns:
@@ -106,43 +108,47 @@ def _compile_glob_group(patterns: tuple[str, ...]) -> tuple[
             continue
         has_wild = any(ch in pat for ch in ("*", "?", "["))
         if not has_wild:
-            exact_literals.append(pat)
+            exact_literals.add(pat)
             continue
         if pat.endswith("/**") and not any(ch in pat[:-3] for ch in ("*", "?", "[")):
-            dir_prefixes.append(pat[:-3])
+            pfx = pat[:-3]
+            exact_literals.add(pfx)
+            dir_prefixes.append(f"{pfx}/")
             continue
         if pat.startswith("**/") and pat.endswith("/**"):
             seg = pat[3:-3]
             if seg and "/" not in seg and not any(ch in seg for ch in ("*", "?", "[")):
                 any_segments.add(seg)
                 continue
-        # General glob fallback: faithfully reproduce all 3 branches of _match_glob
+        tail = pat[3:] if pat.startswith("**/") else pat
+        if tail.startswith("*") and len(tail) > 1 and not any(ch in tail[1:] for ch in ("*", "?", "[", "/")):
+            suffixes.append(tail[1:])
+            continue
+        # General wildcard glob fallback (handles patterns containing wildcards inside prefix/subpath)
         regex_parts.append(fnmatch.translate(pat))
         if pat.endswith("/**"):
-            pfx = re.escape(pat[:-3])
-            regex_parts.append(rf"\A{pfx}(?:/.*)?\Z")
+            regex_parts.append(fnmatch.translate(pat[:-3]))
         if pat.startswith("**/"):
             sub = pat[3:]
             regex_parts.append(fnmatch.translate(sub))
             if sub.endswith("/**"):
-                seg = sub[:-3]
-                if seg and "/" not in seg:
-                    any_segments.add(seg)
+                regex_parts.append(fnmatch.translate(sub[:-3]))
 
     combined = re.compile("|".join(f"(?:{p})" for p in regex_parts)) if regex_parts else None
-    return tuple(dir_prefixes), frozenset(any_segments), tuple(exact_literals), combined
+    return tuple(dir_prefixes), frozenset(any_segments), frozenset(exact_literals), tuple(suffixes), combined
 
 
 def _matches_compiled(
     norm: str,
-    compiled: tuple[tuple[str, ...], frozenset[str], tuple[str, ...], Optional[re.Pattern[str]]],
+    compiled: tuple[tuple[str, ...], frozenset[str], frozenset[str], tuple[str, ...], Optional[re.Pattern[str]]],
 ) -> bool:
-    dir_prefixes, any_segments, exact_literals, combined = compiled
+    dir_prefixes, any_segments, exact_literals, suffixes, combined = compiled
     if exact_literals and norm in exact_literals:
         return True
-    for pfx in dir_prefixes:
-        if norm == pfx or norm.startswith(pfx + "/"):
-            return True
+    if dir_prefixes and norm.startswith(dir_prefixes):
+        return True
+    if suffixes and norm.endswith(suffixes):
+        return True
     if any_segments:
         if "/" in norm:
             for seg in norm.split("/"):
@@ -157,7 +163,7 @@ def _matches_compiled(
 
 _COMPILED_HARD_SECURITY: Final = _compile_glob_group(HARD_SECURITY_EXCLUDES)
 _COMPILED_DEFAULT_BUILD: Final = _compile_glob_group(DEFAULT_BUILD_EXCLUDES)
-_EMPTY_COMPILED_RULES: Final = ((), frozenset(), (), None)
+_EMPTY_COMPILED_RULES: Final = ((), frozenset(), frozenset(), (), None)
 
 
 class CompiledEligibilityClassifier:

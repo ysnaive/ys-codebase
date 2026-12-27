@@ -159,7 +159,6 @@ def poll_drive_changes(
             name = str(f_obj.get("name") or "")
             parents = f_obj.get("parents")
             parent_ids = [str(p) for p in parents] if isinstance(parents, list) else []
-            in_scope = any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
             is_tracked_moved_out = bool(fid and fid in tracked_file_ids)
             is_known_managed_folder = bool(
                 fid and (fid in ancestry.known_managed_folders or fid == ancestry.root_folder_id)
@@ -167,7 +166,13 @@ def poll_drive_changes(
             is_root_state_update = bool(
                 root_folder_id and name == REMOTE_STATE_FILENAME and root_folder_id in parent_ids
             )
-            if in_scope or is_tracked_moved_out or is_root_state_update or is_known_managed_folder:
+            in_scope = (
+                is_tracked_moved_out
+                or is_known_managed_folder
+                or is_root_state_update
+                or any(ancestry.is_under_root(ctx, drive, pid) for pid in parent_ids)
+            )
+            if in_scope:
                 if fid:
                     matched.append(fid)
                 if (

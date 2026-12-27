@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import PurePosixPath
 import time
-from typing import Literal, Optional
+from typing import Final, Literal, Optional
 import uuid
 
 from core.surface.sdk import (
@@ -20,13 +21,12 @@ from core.surface.sdk import (
 )
 from yscb.gcp_support.sdk import GcpResumableSessionExpiredError
 
-from sdk import ConflictItem, StatusOutput, SyncInput, SyncOutput
+from sdk import ConflictItem, StatusInput, StatusOutput, SyncInput, SyncOutput
 
 from ._prof import prof_scope
 
 from .classifier import (
     CompiledEligibilityClassifier,
-    classify_eligibility,
     detect_case_collisions,
     encode_base_branch_dir,
     encode_branch_slug,
@@ -148,12 +148,88 @@ def probe_case_sensitive_fs(ctx: TaskContext) -> bool:
             ctx.vfs.delete(probe_a)
 
 
+_REMOTE_FOLDERS_CACHE_URI: Final[str] = "storage.local://@/cache/remote_folders.cache"
+_REMOTE_FOLDERS_CACHE_MAX_ENTRIES: Final[int] = 2000
+
+
+def load_cached_remote_folders(
+    ctx: TaskContext,
+    *,
+    root_folder_id: str,
+    repo_folder_id: str,
+    base_folder_id: str,
+) -> dict[str, str]:
+    """Load cached base-branch subfolder IDs (rel_path -> folder_id) iff all 3 top folder IDs match."""
+    if not (root_folder_id and repo_folder_id and base_folder_id):
+        return {}
+    try:
+        if not ctx.vfs.exists(_REMOTE_FOLDERS_CACHE_URI):
+            return {}
+        raw = ctx.vfs.read_bytes(_REMOTE_FOLDERS_CACHE_URI)
+        obj = json.loads(raw.decode("utf-8"))
+    except (YscbError, ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(obj, dict) or obj.get("v") != 1:
+        return {}
+    if (
+        obj.get("root_folder_id") != root_folder_id
+        or obj.get("repo_folder_id") != repo_folder_id
+        or obj.get("base_folder_id") != base_folder_id
+    ):
+        return {}
+    raw_folders = obj.get("folders")
+    if not isinstance(raw_folders, dict):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in raw_folders.items()
+        if isinstance(k, str) and isinstance(v, str) and k and v
+    }
+
+
+def _save_cached_remote_folders(
+    ctx: TaskContext,
+    *,
+    root_folder_id: str,
+    repo_folder_id: str,
+    base_folder_id: str,
+    folders: dict[str, str],
+    prev_folders: Optional[dict[str, str]] = None,
+) -> None:
+    """Persist bounded base-branch subfolder topology cache when changed (skips disk write on steady-state)."""
+    if not (root_folder_id and repo_folder_id and base_folder_id):
+        return
+    capped: dict[str, str] = {}
+    for rel_p, fid in folders.items():
+        if len(capped) >= _REMOTE_FOLDERS_CACHE_MAX_ENTRIES:
+            break
+        if rel_p and fid:
+            capped[rel_p] = fid
+    try:
+        if prev_folders is not None and capped == prev_folders and ctx.vfs.exists(_REMOTE_FOLDERS_CACHE_URI):
+            return
+        payload = json.dumps(
+            {
+                "v": 1,
+                "root_folder_id": root_folder_id,
+                "repo_folder_id": repo_folder_id,
+                "base_folder_id": base_folder_id,
+                "folders": capped,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        ctx.vfs.write_bytes(_REMOTE_FOLDERS_CACHE_URI, payload)
+    except YscbError:
+        return
+
+
 def _is_path_in_sync_space(
     ctx: TaskContext,
     rel_path: str,
     *,
     known_local_paths: frozenset[str],
     match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]],
+    workspace_roots: Optional[tuple[str, str, str]] = None,
 ) -> Literal["in_space", "out_of_space", "security_denied"]:
     """Symmetric space boundary check: verify rel_path belongs to /gdws_sync (with O(1) local fast-path)."""
     if rel_path in known_local_paths:
@@ -162,7 +238,16 @@ def _is_path_in_sync_space(
     if cached is not None:
         return cached
     try:
-        uri = resolve_workspace_uri(ctx, rel_path)
+        if workspace_roots is not None:
+            uri = resolve_workspace_uri(
+                ctx,
+                rel_path,
+                host_root=workspace_roots[0],
+                project_root=workspace_roots[1],
+                yscb_prefix=workspace_roots[2],
+            )
+        else:
+            uri = resolve_workspace_uri(ctx, rel_path)
         matched = ctx.spaces.match_spaces(uri)
     except YscbError as exc:
         if exc.detail.code in (ErrorCode.ACCESS_DENIED, ErrorCode.SECURITY_GATED):
@@ -302,25 +387,31 @@ def _scan_remote_subtree(
     quarantine_folder_cache: dict[tuple[str, str], str],
     duplicate_dir_prefixes: list[str],
     path_filters: tuple[str, ...] = (),
-    prelisted_root_children: Optional[list[DriveEntry]] = None,
+    prefetched_children: Optional[dict[str, list[DriveEntry]]] = None,
+    workspace_roots: Optional[tuple[str, str, str]] = None,
 ) -> dict[str, DriveEntry]:
-    """BFS-scan a Drive folder tree with batched level listing, duplicate folder/file convergence, and path pruning."""
+    """BFS-scan a Drive folder tree with prefetched/batched level listing, duplicate folder/file convergence, and path pruning."""
     result: dict[str, DriveEntry] = {}
     current_level: list[tuple[str, str]] = [(subtree_folder_id, "")]
     folders_scanned = 0
     supports_batch = isinstance(drive, DriveClient)
     classifier = CompiledEligibilityClassifier(cfg)
-    first_level = True
 
     while current_level:
         next_level: list[tuple[str, str]] = []
-        if first_level and prelisted_root_children is not None:
-            children_by_parent = {subtree_folder_id: prelisted_root_children}
-        elif supports_batch and len(current_level) > 1:
-            children_by_parent = drive.list_children_batch(ctx, [fid for fid, _ in current_level])
-        else:
-            children_by_parent = {fid: drive.list_children(ctx, fid) for fid, _ in current_level}
-        first_level = False
+        children_by_parent: dict[str, list[DriveEntry]] = {}
+        missing_ids: list[str] = []
+        for fid, _ in current_level:
+            if prefetched_children is not None and fid in prefetched_children:
+                children_by_parent[fid] = prefetched_children[fid]
+            else:
+                missing_ids.append(fid)
+        if missing_ids:
+            if supports_batch and len(missing_ids) > 1:
+                children_by_parent.update(drive.list_children_batch(ctx, missing_ids))
+            else:
+                for fid in missing_ids:
+                    children_by_parent[fid] = drive.list_children(ctx, fid)
 
         for folder_id, prefix in current_level:
             managed_folder_ids.append(folder_id)
@@ -391,6 +482,8 @@ def _scan_remote_subtree(
                                         rel_path=rel_path, batch_stamp=batch_stamp, delete=False,
                                         folder_cache=quarantine_folder_cache,
                                     )
+                            if prefetched_children is not None:
+                                prefetched_children.pop(canonical_dir.file_id, None)
                         else:
                             duplicate_dir_prefixes.append(rel_path)
                             duplicate_conflicts.append(
@@ -407,18 +500,21 @@ def _scan_remote_subtree(
 
                 if not files:
                     continue
-                if path_filters and not _matches_path_filter(rel_path, path_filters):
+                matches_filter = (not path_filters) or _matches_path_filter(rel_path, path_filters)
+                has_folder_collision_scope = bool(folders) and _dir_intersects_filters(rel_path, path_filters)
+                if not matches_filter and not has_folder_collision_scope:
                     continue
 
                 non_native = [f for f in files if not f.mime_type.startswith(GOOGLE_APPS_MIME_PREFIX)]
-                if len(non_native) < len(files):
+                if len(non_native) < len(files) and matches_filter:
                     skipped_native_docs.append(rel_path)
                 if not non_native:
                     continue
 
                 cls = classifier.classify(rel_path)
                 if cls == "hard_security":
-                    skipped_security_excluded.append(rel_path)
+                    if matches_filter:
+                        skipped_security_excluded.append(rel_path)
                     continue
                 if cls == "soft_excluded":
                     continue
@@ -428,11 +524,27 @@ def _scan_remote_subtree(
                     rel_path,
                     known_local_paths=known_local_paths,
                     match_cache=space_match_cache,
+                    workspace_roots=workspace_roots,
                 )
                 if space_verdict == "security_denied":
-                    skipped_security_excluded.append(rel_path)
+                    if matches_filter:
+                        skipped_security_excluded.append(rel_path)
                     continue
                 if space_verdict != "in_space":
+                    continue
+
+                if folders:
+                    duplicate_dir_prefixes.append(rel_path)
+                    duplicate_conflicts.append(
+                        ConflictItem(
+                            branch_key=branch_label,
+                            rel_path=rel_path,
+                            kind="REMOTE_DUPLICATE",
+                            local_sha256=None,
+                            remote_sha256=non_native[0].sha256,
+                            remediation=f"Both a Drive folder and file named '{rel_path}' exist; rename or remove one in Drive.",
+                        )
+                    )
                     continue
 
                 if len(non_native) == 1:
@@ -477,18 +589,35 @@ def scan_remote_tree(
     path_filters: tuple[str, ...] = (),
     cached_repo_folder_id: str = "",
     cached_base_folder_id: str = "",
+    allow_cache_write: bool = False,
+    workspace_roots: Optional[tuple[str, str, str]] = None,
 ) -> RemoteTreeSnapshot:
     """Scan <root>/<repo_dir>/<base_dir>/ and active <root>/<repo_dir>/<slug>/ on Google Drive."""
     with prof_scope(ctx, "Gdws/ScanRemote"):
         base_branch = normalize_nfc(cfg.default_branch)
         base_dir_name = encode_base_branch_dir(base_branch)
         eff_cache = space_match_cache if space_match_cache is not None else {}
+        eff_roots = workspace_roots if workspace_roots is not None else _hoist_workspace_roots(ctx)
 
         prefetched: dict[str, list[DriveEntry]] = {}
+        cached_subfolders: dict[str, str] = {}
         if isinstance(drive, DriveClient) and cached_repo_folder_id:
             prefetch_ids = [root_folder_id, cached_repo_folder_id]
             if cached_base_folder_id and cached_base_folder_id not in prefetch_ids:
                 prefetch_ids.append(cached_base_folder_id)
+                cached_subfolders = load_cached_remote_folders(
+                    ctx,
+                    root_folder_id=root_folder_id,
+                    repo_folder_id=cached_repo_folder_id,
+                    base_folder_id=cached_base_folder_id,
+                )
+                if cached_subfolders:
+                    if path_filters:
+                        for d_rel, fid in cached_subfolders.items():
+                            if _dir_intersects_filters(d_rel, path_filters):
+                                prefetch_ids.append(fid)
+                    else:
+                        prefetch_ids.extend(cached_subfolders.values())
             with prof_scope(ctx, "PrefetchTopLevels"):
                 prefetched = drive.list_children_batch(ctx, prefetch_ids)
             root_top = prefetched.get(root_folder_id, [])
@@ -537,9 +666,15 @@ def scan_remote_tree(
 
         main_files: dict[str, DriveEntry] = {}
         if main_dir is not None:
-            prelisted_main = (
-                prefetched.get(main_dir.file_id)
-                if (cached_base_folder_id and main_dir.file_id == cached_base_folder_id and main_dir.file_id in prefetched)
+            base_prefetched = (
+                prefetched
+                if (
+                    cached_repo_folder_id
+                    and repo_id == cached_repo_folder_id
+                    and cached_base_folder_id
+                    and main_dir.file_id == cached_base_folder_id
+                    and main_dir.file_id in prefetched
+                )
                 else None
             )
             with prof_scope(ctx, "BaseSubtree"):
@@ -553,7 +688,18 @@ def scan_remote_tree(
                     known_folders=known_folders, quarantine_folder_cache=quarantine_folder_cache,
                     duplicate_dir_prefixes=dup_dir_prefixes,
                     path_filters=path_filters,
-                    prelisted_root_children=prelisted_main,
+                    prefetched_children=base_prefetched,
+                    workspace_roots=eff_roots,
+                )
+            if allow_cache_write and not path_filters:
+                base_folders = {rel_p: fid for (b_lbl, rel_p), fid in known_folders.items() if b_lbl == base_branch}
+                _save_cached_remote_folders(
+                    ctx,
+                    root_folder_id=root_folder_id,
+                    repo_folder_id=repo_id,
+                    base_folder_id=main_dir.file_id,
+                    folders=base_folders,
+                    prev_folders=cached_subfolders if (repo_id == cached_repo_folder_id and main_dir.file_id == cached_base_folder_id) else None,
                 )
 
         live_slugs: set[str] = set()
@@ -578,6 +724,8 @@ def scan_remote_tree(
                     known_folders=known_folders, quarantine_folder_cache=quarantine_folder_cache,
                     duplicate_dir_prefixes=dup_dir_prefixes,
                     path_filters=path_filters,
+                    prefetched_children=None,
+                    workspace_roots=eff_roots,
                 )
 
         return RemoteTreeSnapshot(
@@ -1054,7 +1202,8 @@ def run_reconcile(
     root_id = cfg.root_folder_id.strip()
 
     if not wm_init:
-        root_meta = drive.get_file(ctx, root_id)
+        with prof_scope(ctx, "Gdws/Reconcile/InitDriveId"):
+            root_meta = drive.get_file(ctx, root_id)
         drive.set_drive_id(root_meta.drive_id)
         if not req.dry_run:
             initialize_watermarks(db, root_folder_id=root_id, drive_id=root_meta.drive_id)
@@ -1084,8 +1233,13 @@ def run_reconcile(
     )
     known_local_paths = frozenset(local_sizes.keys())
     space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]] = {}
+    ws_roots = _hoist_workspace_roots(ctx)
 
-    pre_scan_token = drive.get_start_page_token(ctx) if is_full_both else ""
+    if is_full_both:
+        with prof_scope(ctx, "Gdws/Reconcile/StartPageToken"):
+            pre_scan_token = drive.get_start_page_token(ctx)
+    else:
+        pre_scan_token = ""
     tree = scan_remote_tree(
         ctx, drive, cfg,
         root_folder_id=root_id, active_branch=branch_state.active_branch,
@@ -1094,9 +1248,12 @@ def run_reconcile(
         path_filters=eff_scan_filters,
         cached_repo_folder_id=wm.repo_folder_id,
         cached_base_folder_id=wm.base_folder_id,
+        allow_cache_write=(not req.dry_run),
+        workspace_roots=ws_roots,
     )
     if tree.repo_folder_id is None and can_write_remote:
-        tree.repo_folder_id = drive.ensure_folder(ctx, root_id, cfg.repo_dir)
+        with prof_scope(ctx, "Gdws/Reconcile/EnsureRepoDir"):
+            tree.repo_folder_id = drive.ensure_folder(ctx, root_id, cfg.repo_dir)
         tree.managed_folder_ids.append(tree.repo_folder_id)
 
     with prof_scope(ctx, "Gdws/RemoteState/Load"):
@@ -1129,6 +1286,7 @@ def run_reconcile(
 
     all_paths: set[str] = set(local_files.keys()) | set(tree.main_files.keys()) | set(tree.overlay_files.keys())
     with prof_scope(ctx, "Gdws/Reconcile/BaselineUnion"):
+        classifier = CompiledEligibilityClassifier(cfg)
         for (bk, rp) in list(all_baselines.keys()):
             if bk not in (base_branch, branch_state.active_branch):
                 continue
@@ -1138,9 +1296,11 @@ def run_reconcile(
                 if not norm_path_filters or _matches_path_filter(rp, norm_path_filters):
                     all_paths.add(rp)
                 continue
-            if classify_eligibility(rp, cfg) != "eligible":
+            if classifier.classify(rp) != "eligible":
                 continue
-            if _is_path_in_sync_space(ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache) == "in_space":
+            if _is_path_in_sync_space(
+                ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache, workspace_roots=ws_roots
+            ) == "in_space":
                 all_paths.add(rp)
             elif not req.dry_run:
                 row_out = all_baselines.get((bk, rp))
@@ -1461,7 +1621,7 @@ def run_reconcile(
                     if needs_tombstone:
                         state_mutations.append(StateMutation("tombstone", bk, p, orig_b))
                     pending_to_commit.append((bk, p, True))
-                else:
+                elif r_entry is not None and (bk == base_branch or r_is_ov):
                     if req.delete:
                         deleted_count += 1
                     else:
@@ -1678,13 +1838,13 @@ def run_reconcile(
             evaporated_count += 1
         # Evaporate active branch overlay folder ONLY when truly empty on Drive and trashable
         if can_advance_cursor and branch_state.active_branch != base_branch and tree.active_overlay_folder_id and not tree.overlay_files:
-            remaining = drive.list_children(ctx, tree.active_overlay_folder_id)
-            if not remaining:
-                ov_meta = drive.get_file(ctx, tree.active_overlay_folder_id)
-                if ov_meta.can_trash and not ov_meta.trashed:
-                    with prof_scope(ctx, "Gdws/Reconcile/Evaporate"):
+            with prof_scope(ctx, "Gdws/Reconcile/Evaporate"):
+                remaining = drive.list_children(ctx, tree.active_overlay_folder_id)
+                if not remaining:
+                    ov_meta = drive.get_file(ctx, tree.active_overlay_folder_id)
+                    if ov_meta.can_trash and not ov_meta.trashed:
                         drive.trash_file(ctx, tree.active_overlay_folder_id)
-                    evaporated_count += 1
+                        evaporated_count += 1
 
     if can_advance_cursor:
         update_sync_watermarks(
@@ -1746,7 +1906,9 @@ def compute_status(
     base_branch = normalize_nfc(cfg.default_branch)
     known_local_paths = frozenset(local_files.keys())
     space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]] = {}
+    ws_roots = _hoist_workspace_roots(ctx)
     with prof_scope(ctx, "Gdws/Status/BaselineUnion"):
+        classifier = CompiledEligibilityClassifier(cfg)
         local_path_set: set[str] = set(local_files.keys())
         for bk, rp in baselines:
             if bk not in (base_branch, branch_state.active_branch):
@@ -1754,8 +1916,10 @@ def compute_status(
             if rp in local_path_set:
                 continue
             if (
-                classify_eligibility(rp, cfg) == "eligible"
-                and _is_path_in_sync_space(ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache) == "in_space"
+                classifier.classify(rp) == "eligible"
+                and _is_path_in_sync_space(
+                    ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache, workspace_roots=ws_roots
+                ) == "in_space"
             ):
                 local_path_set.add(rp)
         all_local_paths = sorted(local_path_set)
@@ -1764,19 +1928,30 @@ def compute_status(
     pending_pull = 0
     conflicts: list[ConflictItem] = []
     skipped_sec: tuple[str, ...] = ()
+    resolved_drive_id = wm.drive_id
 
     if req.remote and drive is not None:
+        root_id = cfg.root_folder_id.strip()
+        if not wm_init:
+            with prof_scope(ctx, "Gdws/Status/InitDriveId"):
+                root_meta = drive.get_file(ctx, root_id)
+            resolved_drive_id = root_meta.drive_id
+            drive.set_drive_id(resolved_drive_id)
+        elif wm.drive_id:
+            drive.set_drive_id(wm.drive_id)
         tree = scan_remote_tree(
             ctx, drive, cfg,
-            root_folder_id=cfg.root_folder_id.strip(), active_branch=branch_state.active_branch,
+            root_folder_id=root_id, active_branch=branch_state.active_branch,
             allow_dedupe_write=False, batch_stamp="status",
             known_local_paths=known_local_paths, space_match_cache=space_match_cache,
             cached_repo_folder_id=wm.repo_folder_id,
             cached_base_folder_id=wm.base_folder_id,
+            allow_cache_write=False,
+            workspace_roots=ws_roots,
         )
         with prof_scope(ctx, "Gdws/RemoteState/Load"):
             _, remote_state, _ = load_canonical_remote_state_with_dups(
-                ctx, drive, cfg.root_folder_id.strip(), prelisted_entries=tree.state_entries, allow_cache_write=False
+                ctx, drive, root_id, prelisted_entries=tree.state_entries, allow_cache_write=False
             )
         skipped_sec = tuple(tree.skipped_security_excluded)
         conflicts.extend(tree.duplicate_conflicts)
@@ -1822,19 +1997,41 @@ def compute_status(
                         ConflictItem(bk, p, "CONTENT_CONFLICT", l_sha, r_sha, f'Resolve with "yscb gdrive-workspace sync \\"{p}\\" --prefer local|remote".')
                     )
     else:
-        with prof_scope(ctx, "Gdws/GitProbe/BranchKeys"):
-            path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths, default_branch=base_branch)
-        for p in all_local_paths:
-            bk = path_to_branch.get(p, base_branch)
-            b_row = baselines.get((bk, p))
+        def _is_offline_dirty(bk: str, rel_p: str, l_sha: Optional[str]) -> bool:
+            b_row = baselines.get((bk, rel_p))
             eff_b = None if (b_row is None or b_row.is_pending_delete) else b_row.baseline_sha256
-            l_sha = local_files[p].sha256 if p in local_files else None
-            if l_sha != eff_b or (b_row is not None and b_row.pending_pushed_sha is not None):
-                pending_push += 1
+            return l_sha != eff_b or (b_row is not None and b_row.pending_pushed_sha is not None)
+
+        if branch_state.has_git and branch_state.active_branch != base_branch:
+            ambiguous_paths: list[str] = []
+            for p in all_local_paths:
+                l_sha = local_files[p].sha256 if p in local_files else None
+                dirty_base = _is_offline_dirty(base_branch, p, l_sha)
+                dirty_active = _is_offline_dirty(branch_state.active_branch, p, l_sha)
+                if dirty_base == dirty_active:
+                    if dirty_base:
+                        pending_push += 1
+                else:
+                    ambiguous_paths.append(p)
+            if ambiguous_paths:
+                with prof_scope(ctx, "Gdws/GitProbe/BranchKeys"):
+                    path_to_branch, _ = resolve_branch_keys(
+                        ctx, branch_state, ambiguous_paths, default_branch=base_branch
+                    )
+                for p in ambiguous_paths:
+                    bk = path_to_branch.get(p, base_branch)
+                    l_sha = local_files[p].sha256 if p in local_files else None
+                    if _is_offline_dirty(bk, p, l_sha):
+                        pending_push += 1
+        else:
+            for p in all_local_paths:
+                l_sha = local_files[p].sha256 if p in local_files else None
+                if _is_offline_dirty(base_branch, p, l_sha):
+                    pending_push += 1
 
     return StatusOutput(
         root_folder_id=cfg.root_folder_id.strip(),
-        drive_id=wm.drive_id,
+        drive_id=resolved_drive_id,
         watermark_initialized=wm_init,
         active_branch=branch_state.active_branch,
         detached_head=branch_state.detached_head,

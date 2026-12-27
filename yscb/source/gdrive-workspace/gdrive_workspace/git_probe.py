@@ -197,27 +197,34 @@ def _run_ls_files_batched(ctx: TaskContext, paths: Sequence[str]) -> Optional[fr
             continue
         # Legacy Git (< 2.25) fallback: bounded argv chunks <= 4096 chars
         if "pathspec-from-file" in res.stderr.lower() or res.returncode == 129:
+            def _run_legacy_chunk(args: list[str]) -> bool:
+                try:
+                    sub = ctx.run_process(
+                        ("git", "ls-files", "-z", "--", *args),
+                        cwd=SemanticUri.parse("project://"),
+                        max_output_bytes=GIT_MAX_OUTPUT_BYTES,
+                    )
+                except YscbError:
+                    return False
+                if sub.returncode != 0 or sub.timed_out or sub.truncated:
+                    return False
+                for item in sub.stdout_bytes.split(b"\x00"):
+                    if item:
+                        tracked.add(normalize_rel_path(item.decode("utf-8", errors="replace")))
+                return True
+
             chunk: list[str] = []
             chars = 0
             for p in batch_paths:
                 if chunk and chars + len(p) + 1 > GIT_LEGACY_ARGV_MAX_CHARS:
-                    sub = ctx.run_process(("git", "ls-files", "-z", "--", *chunk), cwd=SemanticUri.parse("project://"))
-                    if sub.returncode != 0 or sub.timed_out or sub.truncated:
+                    if not _run_legacy_chunk(chunk):
                         return None
-                    for item in sub.stdout_bytes.split(b"\x00"):
-                        if item:
-                            tracked.add(normalize_rel_path(item.decode("utf-8", errors="replace")))
                     chunk = []
                     chars = 0
                 chunk.append(p)
                 chars += len(p) + 1
-            if chunk:
-                sub = ctx.run_process(("git", "ls-files", "-z", "--", *chunk), cwd=SemanticUri.parse("project://"))
-                if sub.returncode != 0 or sub.timed_out or sub.truncated:
-                    return None
-                for item in sub.stdout_bytes.split(b"\x00"):
-                    if item:
-                        tracked.add(normalize_rel_path(item.decode("utf-8", errors="replace")))
+            if chunk and not _run_legacy_chunk(chunk):
+                return None
         else:
             return None
     return frozenset(tracked)

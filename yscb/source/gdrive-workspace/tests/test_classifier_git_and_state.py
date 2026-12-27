@@ -204,3 +204,15 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
             with self.assertRaises(YscbError) as err:
                 GdriveWorkspaceConfig(default_branch=bad_branch)
             self.assertEqual(err.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+    def test_classifier_wildcard_glob_fallback_and_suffix_fast_path(self) -> None:
+        """Verify wildcard prefix/subpath globs and suffix fast-paths match identically without regex escaping bugs."""
+        cfg = GdriveWorkspaceConfig(exclude=("foo/*/bar/**", "**/build*/**", "*.bak", "**/*.log"))
+        self.assertEqual(classify_eligibility("foo/x/bar/a.txt", cfg), "soft_excluded")
+        self.assertEqual(classify_eligibility("foo/x/bar", cfg), "soft_excluded")
+        self.assertEqual(classify_eligibility("foo/x/baz/a.txt", cfg), "eligible")
+        self.assertEqual(classify_eligibility("pkg/build_win/out.bin", cfg), "soft_excluded")
+        self.assertEqual(classify_eligibility("build_linux/out.bin", cfg), "soft_excluded")
+        self.assertEqual(classify_eligibility("notes.bak", cfg), "soft_excluded")
+        self.assertEqual(classify_eligibility("deep/dir/app.log", cfg), "soft_excluded")
+        self.assertEqual(classify_eligibility("deep/dir/app.py", cfg), "eligible")
