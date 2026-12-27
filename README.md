@@ -93,10 +93,11 @@ graph TD
 # 1. 新專案單檔自舉（拉取 core 並建立 ./yscb 與 yscb.config.json）
 python3 yscb.py init
 
-# 2. Clone 既有專案後一鍵還原 yscb.config.json 宣告之所有模組
+# 2. Clone 既有專案後一鍵還原 yscb.config.json 宣告之所有模組（常規還原已由內建規則放行，或於首次指令透過懶核驗自動補齊）
 python3 yscb.py restore
 
-# 3. 檢查工作區、Daemon、模組與虛擬環境健康狀態
+# 3. 單一指令統一診斷核心與全體已安裝下游模組健康狀態（純本地零網路，附修復指令）
+python3 yscb.py doctor
 python3 yscb.py status
 python3 yscb.py uri check
 ```

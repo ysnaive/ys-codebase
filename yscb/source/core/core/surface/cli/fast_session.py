@@ -189,6 +189,7 @@ def invoke_ephemeral_daemon_rpc_for_entry(
                 error=ErrorDetail(
                     ErrorCode.TRANSPORT_LOST,
                     raw_out.error_message or "Daemon connection lost after CALL_ACCEPTED; refusing automatic re-run.",
+                    remediation="Check daemon health with 'python yscb.py daemon status', verify whether the operation already completed, or retry with '--cold'.",
                     source_task=fallback_task,
                 ),
                 executed_hot=True,
@@ -209,6 +210,7 @@ def invoke_ephemeral_daemon_rpc_for_entry(
                 error=ErrorDetail(
                     ErrorCode.TRANSPORT_LOST,
                     "Daemon returned empty payload after CALL_ACCEPTED; refusing automatic re-run.",
+                    remediation="Check daemon health with 'python yscb.py daemon status' or retry with '--cold'.",
                     source_task=fallback_task,
                 ),
                 executed_hot=True,

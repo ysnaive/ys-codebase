@@ -809,9 +809,10 @@ class TestDevChecker(WorkspaceTestFixture):
                 "MODULE_README_MISSING",
                 "DOCS_INTERNAL_TAG_POLLUTION",
                 "LAUNCHER_STATIC_VIOLATION",
+                "INVALID_ONBOARDING_COMMAND",
             }.issubset(KNOWN_RULE_IDS)
         )
-        self.assertEqual(len(KNOWN_RULE_IDS), 46)
+        self.assertEqual(len(KNOWN_RULE_IDS), 47)
 
         bad_mod = self.create_mock_source_module("fstr_bad")
         _write_lines(
@@ -1042,3 +1043,33 @@ class TestDevChecker(WorkspaceTestFixture):
         self.assertTrue(len(sig_plain) == 32)
         self.assertEqual(sig_plain, sig_frozen)
         self.assertEqual(_schema_content_sig(None, "t_none", {}), "")
+
+    def test_invalid_onboarding_command_rule(self) -> None:
+        from dev.checker import _validate_onboarding_commands
+
+        tasks_idx = {
+            "module_id": "gcp-support",
+            "module_aliases": ["gcp"],
+            "tasks": [
+                {"command_path": ["auth", "status"], "aliases": ["st"]},
+                {"command_path": ["auth", "login"], "aliases": []},
+            ],
+        }
+        good = _validate_onboarding_commands(
+            "gcp-support",
+            (
+                "yscb gcp auth status",
+                "python yscb.py gcp-support auth st --json",
+                "yscb gcp auth login --no-browser",
+                "yscb other-mod setup",
+            ),
+            tasks_idx,
+        )
+        self.assertEqual(good, ())
+        bad = _validate_onboarding_commands(
+            "gcp-support",
+            ("yscb gcp-support status", "yscb gcp unknown <arg>"),
+            tasks_idx,
+        )
+        self.assertEqual(len(bad), 2)
+        self.assertTrue(all(f.rule_id == "INVALID_ONBOARDING_COMMAND" for f in bad))

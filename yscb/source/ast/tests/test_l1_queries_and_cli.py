@@ -468,7 +468,18 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertGreaterEqual(q_stale.value.pending_dirty_files, 7)
             self.assertEqual(q_stale.value.ast_generation, 0)
             self.assertEqual(q_stale.value.total_matched, 0)
-            self.assertIn("[STALE SNAPSHOT:", q_stale.value.render_text())
+            self.assertIn("[INDEX NOT BUILT:", q_stale.value.render_text())
+            self.assertFalse((self.sandbox.yscb_root / "storage.local" / "ast" / "index.db").exists())
+
+            # Pure read-only ast.health_check reports db_missing without creating index.db
+            from core.surface.sdk import HealthCheckInput, HealthCheckResult, TaskRef
+            from core.surface.sdk.advanced import TaskId
+
+            hc_ref = TaskRef(TaskId("ast.health_check"), HealthCheckInput, HealthCheckResult)
+            hc_missing = cli.call(hc_ref, HealthCheckInput())
+            self.assertTrue(hc_missing.ok and hc_missing.value is not None)
+            self.assertEqual(hc_missing.value.status, "warn")
+            self.assertEqual(hc_missing.value.items[0].code, "ast.db_missing")
             self.assertFalse((self.sandbox.yscb_root / "storage.local" / "ast" / "index.db").exists())
 
             # Explicit --sync catches up and resolves all 7 files
@@ -477,6 +488,11 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertFalse(q_fresh.value.is_stale)
             self.assertEqual(q_fresh.value.total_matched, 1)
             self.assertGreaterEqual(q_fresh.value.ast_generation, 1)
+
+            # After sync, ast.health_check reports ok
+            hc_ok = cli.call(hc_ref, HealthCheckInput())
+            self.assertTrue(hc_ok.ok and hc_ok.value is not None)
+            self.assertEqual(hc_ok.value.status, "ok")
 
             # Comma-separated kinds filter (-k function,class) splits cleanly
             q_csv = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(query="bulk_fn_0", kinds=("function,class",)))

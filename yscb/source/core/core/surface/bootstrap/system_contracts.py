@@ -676,6 +676,13 @@ class PackagePurgeInput:
 
 
 @dataclass(frozen=True, slots=True)
+class DoctorInput:
+    """doctor統一健康檢查唯讀DTO"""
+    remote: Annotated[bool, Option(summary="Include optional remote provider and module health checks")] = False
+    strict: Annotated[bool, Option(summary="Return exit code 1 when any warning or action_required item is reported")] = False
+
+
+@dataclass(frozen=True, slots=True)
 class PackageRollbackInput:
     """rollback快照唯讀DTO"""
     snapshot_id: Annotated[Optional[str], Arg(name="snapshot-id", summary="Optional snapshot ID (defaults to latest)")] = None

@@ -8,5 +8,12 @@
         ".vscode/extensions/yscb-vscode/"
       ]
     }
+  },
+  "health_checks": {
+    "workspace_projection": {
+      "task_id": "vscode-support.health_check",
+      "label": "VS Code Workspace Projection",
+      "timeout_sec": 5.0
+    }
   }
 }

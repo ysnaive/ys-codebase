@@ -1856,6 +1856,12 @@ def run_reconcile(
             base_folder_id=tree.main_folder_id,
         )
 
+    sync_notes: list[str] = []
+    if not local_files and not all_paths:
+        sync_notes.append(
+            "No files are opted into /gdws_sync yet; declare a 'gdws_sync' space in "
+            "config://core/contribute.json (or a module's contributes/core.json) to include files."
+        )
     return (
         SyncOutput(
             active_branch=branch_state.active_branch,
@@ -1873,6 +1879,7 @@ def run_reconcile(
             skipped_native_docs=tuple(tree.skipped_native_docs),
             conflicts=tuple(conflicts),
             large_git_file_warnings=large_warnings,
+            notes=tuple(sync_notes),
         ),
         tree.managed_folder_ids,
     )
@@ -2044,4 +2051,6 @@ def compute_status(
         skipped_security_excluded=skipped_sec,
         conflicts=tuple(conflicts),
         large_git_file_warnings=large_warnings,
+        remote_checked=bool(req.remote and drive is not None),
+        opted_in_files=len(local_files),
     )

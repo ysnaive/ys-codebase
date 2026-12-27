@@ -498,6 +498,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
     ("core.foundation.__init__", ("core.foundation",)),
     ("core.foundation.primitives", ("core.foundation.primitives",)),
     ("core.foundation.dag", ("core.foundation.dag", "core.foundation.primitives")),
+    ("core.foundation.health", ("core.foundation.health", "core.foundation.primitives")),
     ("core.foundation.errors", ("core.foundation.errors", "core.foundation.primitives")),
     ("core.foundation.codec", ("core.foundation.codec", "core.foundation.primitives", "core.foundation.errors")),
     ("core.foundation.observability", ("core.foundation.observability", "core.foundation.primitives", "core.foundation.errors")),

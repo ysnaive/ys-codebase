@@ -77,3 +77,45 @@ class TestRuntimeDaemonPartA(_IsolatedVenvE2EFixture):
     @test_timeout(180_000)
     def test_loader_autodiscovery(self) -> None:
         _verify_loader_autodiscovery(self.temp_dir)
+
+    def test_inspect_spawn_probe_readonly_and_offline_boot_catchup(self) -> None:
+        import json
+        from core.execution.daemon import REAP_THRESHOLD, WorkspaceDaemon, DaemonWatcherConfig, inspect_spawn_probe, record_spawn
+        from core.execution.daemon.spawn_probe import is_reaping_env
+        from core.foundation import HostPath
+
+        cache_dir = self.temp_dir / "probe_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_hp = HostPath(cache_dir)
+        self.assertEqual(inspect_spawn_probe(cache_hp), (False, 0))
+        record_spawn(cache_hp, 999999)
+        # inspect_spawn_probe must be pure read-only (must not consume/increment dead PID)
+        self.assertEqual(inspect_spawn_probe(cache_hp), (False, 0))
+        for _ in range(REAP_THRESHOLD):
+            record_spawn(cache_hp, 999999)
+            _ = is_reaping_env(cache_hp, daemon_active=False)
+        paused, cnt = inspect_spawn_probe(cache_hp)
+        self.assertTrue(paused)
+        self.assertGreaterEqual(cnt, REAP_THRESHOLD)
+
+        # Offline sync fingerprint boot catchup: first boot True -> steady False -> offline edit True
+        ws_root = self.temp_dir / "fp_ws"
+        cfg_dir = ws_root / "config" / "demo"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = cfg_dir / "config.project.json"
+        cfg_file.write_text(json.dumps({"k": 1}), encoding="utf-8")
+        fp_cache = ws_root / ".cache"
+        fp_cache.mkdir(parents=True, exist_ok=True)
+        wcfg = DaemonWatcherConfig(
+            config_watch_roots=(HostPath(ws_root / "config"),),
+            enable_offline_boot_catchup=True,
+        )
+        dummy = object.__new__(WorkspaceDaemon)
+        dummy._workspace_root = HostPath(ws_root)
+        dummy._cache_dir = HostPath(fp_cache)
+        dummy._watch_cfg = wcfg
+        self.assertTrue(dummy._check_and_update_offline_sync_fp())
+        self.assertFalse(dummy._check_and_update_offline_sync_fp())
+        cfg_file.write_text(json.dumps({"k": 2}), encoding="utf-8")
+        self.assertTrue(dummy._check_and_update_offline_sync_fp())
+        self.assertFalse(dummy._check_and_update_offline_sync_fp())

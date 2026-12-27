@@ -27,5 +27,13 @@
       "pattern": "^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$",
       "description": "Allow zero-mutation dev release --dry-run preview without GATED approval token."
     }
+  },
+  "health_checks": {
+    "source_hygiene": {
+      "task_id": "dev.health_check",
+      "label": "Dev Source Hygiene",
+      "supports_remote": false,
+      "timeout_sec": 5.0
+    }
   }
 }

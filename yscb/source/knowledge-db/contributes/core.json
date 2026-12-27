@@ -13,5 +13,12 @@
       "exclude": [".git"],
       "watch": true
     }
+  },
+  "health_checks": {
+    "knowledge_db": {
+      "task_id": "knowledge-db.health_check",
+      "label": "Knowledge DB Docs & Sync",
+      "timeout_sec": 5.0
+    }
   }
 }

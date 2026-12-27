@@ -13,7 +13,7 @@ related_docs:
   - "./filesystem.md"
   - "./packaging.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `core.metadata`：強型別組態矩陣、智能快照與 Contributes 2.0 擴充引擎
@@ -132,12 +132,13 @@ flowchart TD
 
 ## 5. Core 內建擴充點驗證管線與雙重模式
 
-`core_builtin_extension_points()` 註冊 `uri_schemes`、`spaces`、`locales` 與 `gated_allow_rules` 四項內建擴充點（完整 Payload 與合併策略查表見 [reference.md](./reference.md)），各點於聚合期掛接專屬守門：
+`core_builtin_extension_points()` 註冊 `uri_schemes`、`spaces`、`locales`、`gated_allow_rules` 與 `health_checks` 五項內建擴充點（完整 Payload 與合併策略查表見 [reference.md](./reference.md)），各點於聚合期掛接專屬守門：
 
 - **`uri_schemes`**：由 `extract_validated_uri_schemes` 驗證專案外 `config_binding` 必須來自 `config.local` 並經 `is_permitted_contributed_mount_root` 守門，禁覆寫 14 組標準協議與控制面保留路徑。
 - **`spaces`**：由 `extract_parsed_space_contributions` 轉為 `ParsedSpaceContribution`，禁止專案覆寫 `core/*` 空間或經由 `spaces`/`readonly` 越權鎖定受保護子樹。
 - **`locales`**：經 `validate_locale_bundle` 驗證無符號連結圍欄、孤兒鍵與 `{placeholder}` 一致性，由 `load_workspace_locale_catalog` 組裝為 `LocaleCatalog`。
 - **`gated_allow_rules`（`CoreGatedAllowRule`）**：新建規則必填非空純字串 `pattern`（專案覆寫既有 `rule_key` 可省略 `pattern` 僅設 `enabled: false`）；所有非空 `pattern` 皆以 `re.compile` 預檢，非法正則或非布林 `enabled` 產出 `ValidationIssue` 並過濾剔除。
+- **`health_checks`（`CoreHealthCheckContribution`，`BUCKET_BY_DONOR`）**：各模組宣告指向自身純唯讀 `SAFE` 探針之 `task_id`（驗證 `TaskId.module_id == donor_module`、`timeout_sec` 介於 `0.1..60.0`、布林 `supports_remote` / `enabled`），供 `yscb doctor` 兩階段安全聚合。
 
 ### 5.1 雙重驗證模式與工作區內建輔助
 - **Strict Egress（`strict=True`）**：供 `yscb contributes check` 與 `dev check` 使用；未知擴充點、未知欄位、型別錯誤、`UNIQUE` 跨模組衝突、`gated_allow_rules` 非法正則與 `locales` 契約違規皆產出 `ValidationSeverity.ERROR`，並透過近似匹配提供 `Did you mean` 修正建議。

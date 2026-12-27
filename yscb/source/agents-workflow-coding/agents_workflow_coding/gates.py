@@ -328,6 +328,22 @@ def run_gate_p01(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     return PlanGateResult(status="PASS", summary="需求規格轉譯", files=(car.filename,), issues=md_out.warnings)
 
 
+def _format_template_ref(ctx: TaskContext, filename: str) -> str:
+    """Resolve aw.template://<filename> to a project-relative display path when possible."""
+    uri = SemanticUri("aw.template", filename)
+    try:
+        proj = ctx.vfs.try_get_physical_path(SemanticUri("project", ""))
+        tpl = ctx.vfs.try_get_physical_path(uri)
+        if proj is not None and tpl is not None:
+            proj_s = str(proj).replace("\\", "/").rstrip("/")
+            tpl_s = str(tpl).replace("\\", "/")
+            if tpl_s.startswith(proj_s + "/"):
+                return tpl_s[len(proj_s) + 1 :]
+    except (YscbError, ValueError):
+        pass
+    return str(uri)
+
+
 def run_gate_p02(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify P02 architecture plan; split mode enforces companion P06_test_plan.md draft."""
     car, md_out, early = _verify_phase_carrier(ctx, req, 2)
@@ -336,6 +352,7 @@ def run_gate_p02(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     if not car.is_auto:
         p06_u = req.plan_dir.join("P06_test_plan.md")
         if not ctx.vfs.exists(p06_u):
+            tpl_ref = _format_template_ref(ctx, "P06_test_plan.tmpl.md")
             return PlanGateResult(
                 status="FAIL",
                 files=(car.filename,),
@@ -344,7 +361,7 @@ def run_gate_p02(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                         file="P06_test_plan.md",
                         category="COMPANION",
                         message="Split-mode P02 requires companion 'P06_test_plan.md' test draft.",
-                        fix_hint="Initialize 'P06_test_plan.md' from aw.template://P06_test_plan.tmpl.md alongside P02.",
+                        fix_hint=f"Initialize 'P06_test_plan.md' from {tpl_ref} alongside P02.",
                     ),
                 ),
             )
@@ -1056,7 +1073,7 @@ def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateR
         any_box_re=_PERF_ANY_LAUNCH_BOX_RE,
         positive_checked=launch_checked,
         missing_message="§4 launch sign-off checkboxes ('[授權啟動]' / '[自檢未過／中止]') are missing.",
-        missing_fix_hint="Restore the §4 sign-off checkboxes from aw.template://perf_charter.tmpl.md.",
+        missing_fix_hint=f"Restore the §4 sign-off checkboxes from {_format_template_ref(ctx, 'perf_charter.tmpl.md')}.",
         wait_summary="前置自檢與契約備妥，待開發者 §4 啟動簽核",
         wait_message="Pre-flight readiness audit and charter passed; awaiting developer §4 launch sign-off.",
         wait_fix_hint="Review §1-§3 with developer and check '[授權啟動]' or '[自檢未過／中止]' in §4.",
@@ -1107,7 +1124,7 @@ def run_gate_perf_run(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                     file="deferred_audit.md",
                     category="COMPANION",
                     message="Missing required companion 'deferred_audit.md' alongside 'experiment_log.md'.",
-                    fix_hint="Create 'deferred_audit.md' from aw.template://perf_deferred_audit.tmpl.md (record Exit B items or explicit '無待審計項目').",
+                    fix_hint=f"Create 'deferred_audit.md' from {_format_template_ref(ctx, 'perf_deferred_audit.tmpl.md')} (record Exit B items or explicit '無待審計項目').",
                 ),
             ),
         )
@@ -1120,7 +1137,7 @@ def run_gate_perf_run(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                     file="experiment_log.md",
                     category="COMPANION",
                     message="Missing required 'experiment_log.md' alongside 'deferred_audit.md'.",
-                    fix_hint="Create 'experiment_log.md' from aw.template://perf_experiment_log.tmpl.md with Step 0 baseline and iteration rows.",
+                    fix_hint=f"Create 'experiment_log.md' from {_format_template_ref(ctx, 'perf_experiment_log.tmpl.md')} with Step 0 baseline and iteration rows.",
                 ),
             ),
         )
@@ -1384,7 +1401,7 @@ def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
         any_box_re=_PERF_ANY_REVIEW_BOX_RE,
         positive_checked=approved_checked,
         missing_message="§4 acceptance sign-off checkboxes ('[驗收通過]' / '[退回重修]') are missing.",
-        missing_fix_hint="Restore the §4 sign-off checkboxes from aw.template://perf_summary.tmpl.md.",
+        missing_fix_hint=f"Restore the §4 sign-off checkboxes from {_format_template_ref(ctx, 'perf_summary.tmpl.md')}.",
         wait_summary="最終全量回歸與成果總結備妥，待開發者 §4 驗收簽核",
         wait_message="Final regression verification and summary passed; awaiting developer §4 acceptance sign-off.",
         wait_fix_hint="Confirm regression results and Exit B disposition with developer, then check '[驗收通過]' or '[退回重修]' in §4.",

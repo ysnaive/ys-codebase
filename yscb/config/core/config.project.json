@@ -23,5 +23,7 @@
     "readonly_tunnel_modules": [
       "dev"
     ]
-  }
+  },
+  "env_verify_interval_sec": 21600,
+  "auto_restore_on_drift": true
 }

@@ -16,7 +16,7 @@ related_docs:
   - "./spec.md"
   - "./governance.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `knowledge-db` CLI、組態、擴充點與 SDK 參考 (`reference`)
@@ -39,6 +39,7 @@ last_updated: "2026-12-26"
 | `knowledge-db.bg_sync` | *(內部事件訂閱：`AST_INDEX_UPDATED_EVENT`)* | `SAFE` | `DAEMON_ONLY` | 無鎖 / `PARALLEL` | N/A |
 | `knowledge-db.bg_sync_exec` | *(內部背景序列化同步)* | `SAFE` | `DAEMON_ONLY` | `kdb:db` / `SERIALIZE` | N/A |
 | `knowledge-db.gate_sync_docs` | *(工作流門禁：`kdb.sync-docs`)* | `SAFE` | `HYBRID` | `kdb:db` / `SERIALIZE` | `AwPlanGateResult` |
+| `knowledge-db.health_check` | *(內部探針：`core` `health_checks`)* | `SAFE` | `HYBRID` | 無鎖 / `PARALLEL` | `HealthCheckResult`（純唯讀不建庫） |
 
 ## 2. 執行期組態與原生 URI / 空間 Schema
 
@@ -53,7 +54,7 @@ last_updated: "2026-12-26"
 
 | 目標模組 | 貢獻內容 | 關鍵規格 |
 | :--- | :--- | :--- |
-| `core` | `uri_schemes.kdb.docs`、`spaces.docs` | `kdb.docs://` 綁定 `knowledge-db.paths.docs`；`docs` 空間預設 `entries: ["kdb.docs://"]`、`include: ["*.md", "*.txt", "*.json", "*.yaml", "*.yml"]`、`exclude: [".git"]`、`watch: true` |
+| `core` | `uri_schemes.kdb.docs`、`spaces.docs`、`health_checks.knowledge_db` | `kdb.docs://` 綁定 `knowledge-db.paths.docs`；`docs` 空間預設 `entries: ["kdb.docs://"]`、`include: ["*.md", "*.txt", "*.json", "*.yaml", "*.yml"]`、`exclude: [".git"]`、`watch: true`；註冊 `knowledge-db.health_check` 供 `yscb doctor` 檢測 |
 | `ast` | `spaces` | 宣告 `["/docs"]`，確保知識庫文檔納入 AST 索引 |
 | `agents-workflow` | `skills`、`tokens`、`steps`、`wires`、`inserts` | 貢獻 `manual-kdb`、`standards-docs`、插槽 `STANDARDS_DOCS_DOMAIN_GUIDES`、步驟 `kdb.sync-docs`（`standalone: true`，織入 `code.p06` → `code.p07` 涵蓋 `code.full`/`code.iterate`）與 11 條指引／手冊插槽注入 |
 

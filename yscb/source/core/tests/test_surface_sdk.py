@@ -648,6 +648,9 @@ def _verify_facade_and_zero_leak() -> None:
             "EventMetadata",
             "ExitCodeProvider",
             "ExtensionPointSpec",
+            "HealthCheckInput",
+            "HealthCheckItem",
+            "HealthCheckResult",
             "HostPath",
             "HumanRenderable",
             "MODULE_INSTALLED_EVENT",
@@ -740,7 +743,7 @@ def _verify_facade_and_zero_leak() -> None:
             "render_profiler_tree",
         }
     )
-    check(len(sdk.__all__) == 60 and len(set(sdk.__all__)) == 60)
+    check(len(sdk.__all__) == 63 and len(set(sdk.__all__)) == 63)
     check(frozenset(sdk.__all__) == expected_primary)
     check(len(sdk_adv.__all__) == 45 and len(set(sdk_adv.__all__)) == 45)
     check(frozenset(sdk_adv.__all__) == expected_advanced)

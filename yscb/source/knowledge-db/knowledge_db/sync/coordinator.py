@@ -51,6 +51,7 @@ class SyncResult:
     ast_relink_mode: str = ""
     ast_total_symbols: int = 0
     ast_total_edges: int = 0
+    ast_sync_warning: str = ""
 
 
 def compute_config_hash(effective_spaces: Sequence[ResolvedDocSpace]) -> str:
@@ -79,6 +80,7 @@ def sync_docs_workspace(
     ast_relink_mode = ""
     ast_total_symbols = 0
     ast_total_edges = 0
+    ast_sync_warning = ""
     ast_scanned_spaces: frozenset[str] = frozenset()
     with prof_scope(ctx, "Kdb/SyncAst"):
         if sync_ast:
@@ -93,6 +95,11 @@ def sync_docs_workspace(
             else:
                 ast_st = ctx.call(AST_STATUS_REF, StatusInput())
                 ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
+                err_msg = sync_out.error.message if sync_out.error is not None else "AST catch-up sync returned error"
+                ast_sync_warning = (
+                    f"AST catch-up sync failed ({err_msg}); doc checks ran against existing AST gen={ast_gen}. "
+                    "Run 'python yscb.py ast sync' to refresh symbol graph."
+                )
         else:
             ast_st = ctx.call(AST_STATUS_REF, StatusInput())
             ast_gen = int(ast_st.value.ast_generation) if (ast_st.ok and ast_st.value is not None) else 0
@@ -109,6 +116,7 @@ def sync_docs_workspace(
             ast_relink_mode=ast_relink_mode,
             ast_total_symbols=ast_total_symbols,
             ast_total_edges=ast_total_edges,
+            ast_sync_warning=ast_sync_warning,
         )
 
     wms = repo.read_watermarks()
@@ -151,6 +159,7 @@ def sync_docs_workspace(
             ast_relink_mode=ast_relink_mode,
             ast_total_symbols=ast_total_symbols,
             ast_total_edges=ast_total_edges,
+            ast_sync_warning=ast_sync_warning,
         )
 
     live_md_by_space: dict[str, dict[str, str]] = {}
@@ -191,6 +200,7 @@ def sync_docs_workspace(
         live_gens=live_gens, space_merkles=space_merkles, full_rebuild=full_rebuild, t0=t0,
         ast_sync_ok=ast_sync_ok, ast_relink_mode=ast_relink_mode,
         ast_total_symbols=ast_total_symbols, ast_total_edges=ast_total_edges,
+        ast_sync_warning=ast_sync_warning,
     )
 
 
@@ -228,6 +238,7 @@ def _ingest_dirty_markdown(
     ast_relink_mode: str = "",
     ast_total_symbols: int = 0,
     ast_total_edges: int = 0,
+    ast_sync_warning: str = "",
 ) -> SyncResult:
     prev_hashes = {} if full_rebuild else _load_existing_content_hashes(repo)
     prev_by_space = {} if full_rebuild else repo.list_indexed_files_by_space()
@@ -335,4 +346,5 @@ def _ingest_dirty_markdown(
         ast_relink_mode=ast_relink_mode,
         ast_total_symbols=ast_total_symbols,
         ast_total_edges=ast_total_edges,
+        ast_sync_warning=ast_sync_warning,
     )

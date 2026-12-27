@@ -1837,7 +1837,26 @@ def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_
                     except ValueError:
                         return _boot_err(json_mode, f"Existing {HOST_CONFIG_FILENAME} is missing a valid pinned SemVer4 version for 'core'. Pass '--fix' to repair.", "config_invalid", remediation="Run 'python yscb.py init --fix'.")
                     if _is_installed_core_healthy(yscb_root / ".modules" / "core", pinned_core_ver):
-                        return _emit_bootstrap_result(json_mode=json_mode, ok=True, human_msg=f"Workspace already initialized at {yscb_root} (pass --fix to repair).", value={"yscb_root": str(yscb_root), "already_initialized": True}, exit_code=0)
+                        im_raw = latest_existing.get("installed_modules")
+                        pending_mods = [
+                            str(k)
+                            for k in (im_raw.keys() if isinstance(im_raw, dict) else ())
+                            if isinstance(k, str)
+                            and k != "core"
+                            and not (yscb_root / ".modules" / k / "manifest.json").is_file()
+                        ]
+                        pending_hint = (
+                            f" Pending modules ({', '.join(sorted(pending_mods)[:4])}): run 'python yscb.py restore' to materialize."
+                            if pending_mods
+                            else ""
+                        )
+                        return _emit_bootstrap_result(
+                            json_mode=json_mode,
+                            ok=True,
+                            human_msg=f"Workspace already initialized at {yscb_root} (pass --fix to repair).{pending_hint}",
+                            value={"yscb_root": str(yscb_root), "already_initialized": True, "pending_modules": sorted(pending_mods)},
+                            exit_code=0,
+                        )
 
             mirror_root = yscb_root / ".mirror"
             deploy_provider = eff_provider
@@ -2133,6 +2152,11 @@ def _ensure_deterministic_core_present(
                     return (None, _boot_err(json_mode, f"Error: Offline mode is active and '.mirror/core/index.json' is missing; refusing remote provider '{eff_provider}'.", "transport_lost", remediation="Disable offline mode or populate '.mirror/core/'."))
             if not pinned_ver or not eff_provider:
                 return (None, _boot_err(json_mode, "Error: Missing deterministic 'version' or 'provider' for 'core' in yscb.config.json. Run 'python yscb.py init --fix --provider=<url_or_path>' to repair.", "config_invalid", remediation="Run 'python yscb.py init --fix --provider=<url_or_path>'."))
+            try:
+                sys.stderr.write(f"[yscb] Core runtime missing or outdated; restoring core@{pinned_ver}...\n")
+                sys.stderr.flush()
+            except OSError:
+                pass
             restored_ver = _deploy_with_mirror_fallback(
                 host_dir, yscb_root, eff_provider,
                 pinned_version=pinned_ver, ignore_sha256=False, allow_mirror_fallback=True,
@@ -2414,6 +2438,253 @@ def main(argv: Optional[Sequence[str]] = None, *, host_dir_override: Optional[Pa
         return _boot_err(json_mode, "Interrupted.", "task_cancelled", exit_code=130)
 
 
+_DEFAULT_ENV_VERIFY_INTERVAL_SEC: Final[int] = 21600
+_LAZY_VERIFY_BYPASS_CMDS: Final[frozenset[str]] = frozenset(
+    {
+        "init",
+        "self-update",
+        "restore",
+        "install",
+        "update",
+        "remove",
+        "rm",
+        "purge",
+        "rollback",
+        "reload",
+        "doctor",
+        "status",
+        "env",
+        "daemon",
+    }
+)
+
+
+def _safe_stat_mtime_size(path: Path) -> tuple[int, int]:
+    """入路徑->非連結lstat取(mtime_ns,size)，缺失或異常回(0,0)->回二元組"""
+    try:
+        if not os.path.lexists(path) or _is_reparse_or_symlink(path):
+            return (0, 0)
+        st = os.lstat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+
+def _capture_env_verify_stats(host_dir: Path, yscb_root: Path) -> dict[str, object]:
+    """入雙根路徑->O(1)抓取宿主組態/.modules/core組態stat與py_tag->回dict"""
+    h_mt, h_sz = _safe_stat_mtime_size(host_dir / HOST_CONFIG_FILENAME)
+    hl_mt, hl_sz = _safe_stat_mtime_size(host_dir / HOST_LOCAL_CONFIG_FILENAME)
+    m_mt, _ = _safe_stat_mtime_size(yscb_root / ".modules")
+    cp_mt, _ = _safe_stat_mtime_size(yscb_root / "config" / "core" / "config.project.json")
+    cl_mt, _ = _safe_stat_mtime_size(yscb_root / "config.local" / "core" / "config.local.json")
+    return {
+        "schema_version": 1,
+        "host_mtime_ns": h_mt,
+        "host_size": h_sz,
+        "host_local_mtime_ns": hl_mt,
+        "host_local_size": hl_sz,
+        "modules_mtime_ns": m_mt,
+        "core_proj_mtime_ns": cp_mt,
+        "core_loc_mtime_ns": cl_mt,
+        "py_tag": f"py{sys.version_info.major}{sys.version_info.minor}",
+    }
+
+
+def _read_lazy_verify_core_policy(yscb_root: Path) -> tuple[int, bool]:
+    """入yscb_root->讀取core雙層組態之env_verify_interval_sec與auto_restore_on_drift（損毀時Fail-Closed關閉自動還原）->回(interval,auto_restore)"""
+    interval_sec = _DEFAULT_ENV_VERIFY_INTERVAL_SEC
+    auto_restore = True
+    for rel in (("config", "core", "config.project.json"), ("config.local", "core", "config.local.json")):
+        p = yscb_root.joinpath(*rel)
+        if not os.path.lexists(p):
+            continue
+        if _is_reparse_or_symlink(p) or not p.is_file():
+            return (_DEFAULT_ENV_VERIFY_INTERVAL_SEC, False)
+        try:
+            doc = _read_json_file(p)
+        except (OSError, ValueError, RuntimeError):
+            return (_DEFAULT_ENV_VERIFY_INTERVAL_SEC, False)
+        if not isinstance(doc, dict):
+            return (_DEFAULT_ENV_VERIFY_INTERVAL_SEC, False)
+        raw_iv = doc.get("env_verify_interval_sec")
+        if raw_iv is not None:
+            if type(raw_iv) is int:
+                interval_sec = raw_iv
+            else:
+                return (_DEFAULT_ENV_VERIFY_INTERVAL_SEC, False)
+        raw_ar = doc.get("auto_restore_on_drift")
+        if raw_ar is not None:
+            if type(raw_ar) is bool:
+                auto_restore = raw_ar
+            else:
+                return (_DEFAULT_ENV_VERIFY_INTERVAL_SEC, False)
+    return (interval_sec, auto_restore)
+
+
+def _detect_local_env_drift_stdlib(
+    base_cfg: Mapping[str, object],
+    local_cfg: Optional[Mapping[str, object]],
+    yscb_root: Path,
+    py_tag: str,
+) -> list[str]:
+    """入雙組態與yscb_root->純標準庫本地核驗installed_modules與Tier1 .venv就緒度->回異常摘要清單"""
+    raw_im = base_cfg.get("installed_modules")
+    if isinstance(local_cfg, Mapping) and isinstance(local_cfg.get("installed_modules"), Mapping):
+        merged_im: dict[str, object] = dict(raw_im) if isinstance(raw_im, Mapping) else {}
+        merged_im.update(local_cfg["installed_modules"])
+    elif isinstance(raw_im, Mapping):
+        merged_im = dict(raw_im)
+    else:
+        return []
+    expected: dict[str, str] = {}
+    for mid, rec in merged_im.items():
+        if type(mid) is str and isinstance(rec, Mapping) and type(rec.get("version")) is str and rec["version"]:
+            expected[mid] = str(rec["version"])
+    mod_root = yscb_root / ".modules"
+    drifts: list[str] = []
+    required_venv_groups: set[str] = set()
+    for mid, exp_ver in sorted(expected.items()):
+        mf_path = mod_root / mid / "manifest.json"
+        if not os.path.lexists(mf_path) or _is_reparse_or_symlink(mf_path) or not mf_path.is_file():
+            drifts.append(f"{mid}:missing")
+            continue
+        try:
+            mf_doc = _read_json_file(mf_path)
+        except (OSError, ValueError, RuntimeError):
+            drifts.append(f"{mid}:corrupt_manifest")
+            continue
+        if not isinstance(mf_doc, dict) or type(mf_doc.get("version")) is not str:
+            drifts.append(f"{mid}:corrupt_manifest")
+            continue
+        disk_ver = str(mf_doc["version"])
+        try:
+            exp_t = _parse_semver4(exp_ver)
+            disk_t = _parse_semver4(disk_ver)
+            ver_ok = (exp_t.triple == disk_t.triple) if exp_t.is_build else (exp_t == disk_t)
+        except ValueError:
+            ver_ok = disk_ver == exp_ver
+        if not ver_ok:
+            drifts.append(f"{mid}:{disk_ver}!={exp_ver}")
+            continue
+        pip_deps = mf_doc.get("pip_dependencies")
+        if isinstance(pip_deps, dict) and pip_deps:
+            raw_grp = mf_doc.get("venv_group")
+            grp = str(raw_grp) if type(raw_grp) is str and raw_grp else f"mod_{mid}"
+            required_venv_groups.add(grp)
+    if required_venv_groups:
+        ready_groups: set[str] = set()
+        venv_root = yscb_root / ".venv"
+        if venv_root.is_dir() and not _is_reparse_or_symlink(venv_root):
+            try:
+                with os.scandir(venv_root) as it:
+                    for ent in it:
+                        if ent.name.startswith(".") or ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                            continue
+                        env_p = Path(ent.path)
+                        meta_p = env_p / ".yscb_env_meta.json"
+                        if not (env_p / "pyvenv.cfg").is_file() or not meta_p.is_file() or _is_reparse_or_symlink(meta_p):
+                            continue
+                        try:
+                            meta_doc = _read_json_file(meta_p)
+                        except (OSError, ValueError, RuntimeError):
+                            continue
+                        if (
+                            isinstance(meta_doc, dict)
+                            and meta_doc.get("complete") is True
+                            and meta_doc.get("py_tag") == py_tag
+                            and type(meta_doc.get("group")) is str
+                        ):
+                            ready_groups.add(str(meta_doc["group"]))
+            except OSError:
+                pass
+        for grp in sorted(required_venv_groups - ready_groups):
+            drifts.append(f"{grp}:venv_missing")
+    return drifts
+
+
+def _write_env_verify_stamp(yscb_root: Path, stats: Mapping[str, object], interval_sec: int) -> None:
+    """入yscb_root、stat與週期->原子落盤懶驗證印記檔（唯讀環境靜默略過）->回None"""
+    stamp_path = yscb_root / ".cache" / "core" / "env_verify_stamp.json"
+    try:
+        stamp_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(stats)
+        payload["interval_sec"] = interval_sec
+        payload["verified_at"] = time.time()
+        _atomic_write_json(stamp_path, payload)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def _maybe_lazy_verify_and_auto_restore(
+    args: Sequence[str],
+    host_dir: Path,
+    base_cfg: Mapping[str, object],
+    local_cfg: Optional[Mapping[str, object]],
+    yscb_root: Path,
+    caller_cwd: Path,
+    script_path: Path,
+    *,
+    cli_offline: bool,
+    json_mode: bool,
+    boot_start_ns: int,
+) -> Optional[int]:
+    """入參數與工作區->執行3-stat+TTL雙觸發懶驗證，必要時委派core restore自癒->失敗回非零退出碼否則回None"""
+    pre_dd = list(args[: args.index("--")]) if "--" in args else list(args)
+    if not pre_dd or any(tok in ("-h", "--help", "--version") for tok in pre_dd):
+        return None
+    first_cmd = next((tok for tok in pre_dd if tok and not tok.startswith("-")), None)
+    if first_cmd is None or first_cmd in _LAZY_VERIFY_BYPASS_CMDS:
+        return None
+
+    stats = _capture_env_verify_stats(host_dir, yscb_root)
+    stamp_path = yscb_root / ".cache" / "core" / "env_verify_stamp.json"
+    if os.path.lexists(stamp_path) and not _is_reparse_or_symlink(stamp_path) and stamp_path.is_file():
+        try:
+            prev = _read_json_file(stamp_path)
+        except (OSError, ValueError, RuntimeError):
+            prev = None
+        if isinstance(prev, dict) and all(prev.get(k) == v for k, v in stats.items()):
+            raw_iv = prev.get("interval_sec", _DEFAULT_ENV_VERIFY_INTERVAL_SEC)
+            raw_at = prev.get("verified_at", 0.0)
+            if type(raw_iv) is int and isinstance(raw_at, (int, float)):
+                if raw_iv < 0 or (time.time() - float(raw_at)) < raw_iv:
+                    return None
+
+    interval_sec, auto_restore = _read_lazy_verify_core_policy(yscb_root)
+    drifts = _detect_local_env_drift_stdlib(base_cfg, local_cfg, yscb_root, str(stats["py_tag"]))
+    if not drifts:
+        _write_env_verify_stamp(yscb_root, stats, interval_sec)
+        return None
+    if not auto_restore:
+        return None
+
+    summary = ", ".join(drifts[:4]) + (f" (+{len(drifts) - 4} more)" if len(drifts) > 4 else "")
+    try:
+        sys.stderr.write(f"[yscb] Environment drift detected ({summary}); running automatic 'restore'...\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+    restore_argv = ["restore", *(["--offline"] if cli_offline else [])]
+    saved_stdout = sys.stdout
+    try:
+        sys.stdout = sys.stderr
+        restore_rc = _delegate_to_microkernel(
+            restore_argv,
+            host_dir,
+            yscb_root,
+            caller_cwd,
+            script_path,
+            json_mode=False,
+            boot_start_ns=boot_start_ns,
+        )
+    finally:
+        sys.stdout = saved_stdout
+    if restore_rc != 0:
+        return restore_rc
+    _write_env_verify_stamp(yscb_root, _capture_env_verify_stats(host_dir, yscb_root), interval_sec)
+    return None
+
+
 def _main_body(
     raw_args: list[str],
     *,
@@ -2489,6 +2760,20 @@ def _main_body(
     verified_root, restore_rc = _ensure_deterministic_core_present(host_dir, base_cfg, local_cfg, yscb_root, cli_offline=cli_offline, json_mode=json_mode)
     if verified_root is None:
         return restore_rc
+    lazy_rc = _maybe_lazy_verify_and_auto_restore(
+        args,
+        host_dir,
+        base_cfg,
+        local_cfg,
+        verified_root,
+        caller_cwd,
+        script_path,
+        cli_offline=cli_offline,
+        json_mode=json_mode,
+        boot_start_ns=boot_start_ns,
+    )
+    if lazy_rc is not None:
+        return lazy_rc
     return _delegate_to_microkernel(args, host_dir, verified_root, caller_cwd, script_path, json_mode=json_mode, boot_start_ns=boot_start_ns)
 
 

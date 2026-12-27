@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import hashlib
 import json
 import re
@@ -10,6 +11,7 @@ import time
 from typing import Final, Optional
 
 from core.surface.sdk import (
+    ErrorCode,
     SemanticUri,
     SpaceId,
     SpaceSpec,
@@ -55,6 +57,14 @@ def _inject_managed_block(existing: Optional[str], block_body: str, marker: str)
     managed = f"{b_tag}\n{clean_body}\n{e_tag}"
     if existing is None or not existing.strip():
         return f"{managed}\n"
+    b_idx = existing.find(b_tag)
+    e_idx = existing.find(e_tag)
+    if (b_idx >= 0) != (e_idx >= 0) or (b_idx >= 0 and e_idx < b_idx):
+        raise YscbError(
+            ErrorCode.BUSINESS_FAILURE,
+            f"Corrupted managed block markers for '{marker}': mismatched BEGIN/END tags.",
+            remediation=f"Restore or remove the incomplete '{marker}' BEGIN/END marker pair in the entry file, then re-run 'python yscb.py aw release --force'.",
+        )
     pat = re.compile(rf"{re.escape(b_tag)}.*?{re.escape(e_tag)}", re.DOTALL)
     if pat.search(existing) is not None:
         return pat.sub(lambda _m: managed, existing, count=1)
@@ -143,6 +153,8 @@ def _collect_source_uris(
         if ins.uri is not None:
             uris.add(str(ins.uri))
     uris.add("module://agents-workflow/locales/definition.json")
+    if aw_cfg.language:
+        uris.add(f"module://agents-workflow/locales/{aw_cfg.language}.json")
     for tid in aw_cfg.release_targets:
         tspec = state.targets.get(tid)
         if tspec is None:
@@ -460,6 +472,74 @@ def _try_short_circuit_release(
     )
 
 
+LAST_RELEASE_STATUS_URI: Final[SemanticUri] = SemanticUri("cache", "@/last_release_status.json")
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseFreshnessReport:
+    """Pure read-only release freshness inspection DTO."""
+
+    status: str  # "fresh" | "stale" | "missing" | "error_last_release"
+    reasons: tuple[str, ...] = ()
+    active_targets: tuple[str, ...] = ()
+
+
+def _record_last_release_status(ctx: TaskContext, report: ReleaseReport) -> None:
+    """Persist structured last release outcome to cache:// for doctor/status visibility."""
+    try:
+        payload: dict[str, JsonValue] = {
+            "ok": report.ok,
+            "active_targets": list(report.active_targets),
+            "errors": list(report.errors),
+            "warnings": list(report.warnings),
+            "recorded_at_ns": time.time_ns(),
+        }
+        ctx.vfs.write_text(LAST_RELEASE_STATUS_URI, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    except (OSError, ValueError, YscbError):
+        pass
+
+
+def check_release_freshness(ctx: TaskContext) -> ReleaseFreshnessReport:
+    """Pure read-only freshness probe (zero disk writes, zero lock contention)."""
+    aw_cfg = ctx.load_config(AwConfig)
+    state = _load_packaging_state(ctx)
+    orphans = tuple(tid for tid in aw_cfg.release_targets if tid not in state.targets)
+    if orphans:
+        return ReleaseFreshnessReport(
+            status="stale",
+            reasons=(f"Orphan release target(s): {', '.join(orphans)}. Run 'python yscb.py aw target remove <id>'.",),
+            active_targets=aw_cfg.release_targets,
+        )
+    if ctx.vfs.exists(LAST_RELEASE_STATUS_URI):
+        try:
+            last_doc = json.loads(ctx.vfs.read_text(LAST_RELEASE_STATUS_URI))
+            if isinstance(last_doc, Mapping) and last_doc.get("ok") is False:
+                errs = last_doc.get("errors")
+                err_msgs = tuple(str(e) for e in errs if type(e) is str and e) if isinstance(errs, list) else ("Last auto-release failed.",)
+                return ReleaseFreshnessReport(
+                    status="error_last_release",
+                    reasons=err_msgs,
+                    active_targets=aw_cfg.release_targets,
+                )
+        except (OSError, ValueError, YscbError):
+            pass
+    prev_doc = _load_manifest_doc(ctx)
+    if not prev_doc:
+        return ReleaseFreshnessReport(
+            status="missing",
+            reasons=("Workflow release manifest is missing; run 'python yscb.py aw release'.",),
+            active_targets=aw_cfg.release_targets,
+        )
+    cached = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
+    if cached is None:
+        return ReleaseFreshnessReport(
+            status="stale",
+            reasons=("Workflow sources, config, or materialized outputs changed since last release; run 'python yscb.py aw release'.",),
+            active_targets=aw_cfg.release_targets,
+        )
+    return ReleaseFreshnessReport(status="fresh", reasons=(), active_targets=cached.active_targets)
+
+
 def materialize_workspace_bundle(
     ctx: TaskContext,
     *,
@@ -474,6 +554,7 @@ def materialize_workspace_bundle(
         if not force and not dry_run and prev_doc:
             cached_report = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
             if cached_report is not None:
+                _record_last_release_status(ctx, cached_report)
                 return cached_report
 
     with prof_scope(ctx, "Aw/ReleaseCompile"):
@@ -481,7 +562,7 @@ def materialize_workspace_bundle(
     errors = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "ERROR"))
     warnings = tuple(dict.fromkeys(d.message for d in bundle.diagnostics if d.severity == "WARN"))
     if errors:
-        return ReleaseReport(
+        fail_rep = ReleaseReport(
             ok=False,
             dry_run=dry_run,
             active_targets=bundle.active_targets,
@@ -492,6 +573,9 @@ def materialize_workspace_bundle(
             warnings=warnings,
             errors=errors,
         )
+        if not dry_run:
+            _record_last_release_status(ctx, fail_rep)
+        return fail_rep
 
     prev_manifest = _load_manifest(ctx)
     next_manifest: dict[str, dict[str, JsonValue]] = {}
@@ -646,7 +730,7 @@ def materialize_workspace_bundle(
         }
         ctx.vfs.write_json(MANIFEST_URI, payload)
 
-    return ReleaseReport(
+    final_report = ReleaseReport(
         ok=True,
         dry_run=dry_run,
         active_targets=bundle.active_targets,
@@ -657,6 +741,9 @@ def materialize_workspace_bundle(
         warnings=warnings,
         errors=(),
     )
+    if not dry_run:
+        _record_last_release_status(ctx, final_report)
+    return final_report
 
 
 def cleanup_on_self_uninstall(ctx: TaskContext) -> None:

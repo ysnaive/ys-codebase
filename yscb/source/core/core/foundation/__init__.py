@@ -45,6 +45,11 @@ if TYPE_CHECKING:
         safe_exception_summary,
         sanitize_utf8_text,
     )
+    from core.foundation.health import (
+        HealthCheckInput,
+        HealthCheckItem,
+        HealthCheckResult,
+    )
     from core.foundation.observability import (
         MAX_LOCALE_INTERPOLATION_DEPTH,
         MAX_TIMEOUT_MS,
@@ -181,6 +186,9 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "FlightLogConfig": "core.foundation.profiler",
         "FlightLogRouter": "core.foundation.profiler",
         "HOST_DIR_ENV_KEY": "core.foundation.primitives",
+        "HealthCheckInput": "core.foundation.health",
+        "HealthCheckItem": "core.foundation.health",
+        "HealthCheckResult": "core.foundation.health",
         "HostMemorySnapshot": "core.foundation.proc",
         "HostPath": "core.foundation.primitives",
         "INT64_MAX": "core.foundation.primitives",
@@ -326,6 +334,9 @@ __all__ = (
     "FlightLogConfig",
     "FlightLogRouter",
     "HOST_DIR_ENV_KEY",
+    "HealthCheckInput",
+    "HealthCheckItem",
+    "HealthCheckResult",
     "HostMemorySnapshot",
     "HostPath",
     "INT64_MAX",

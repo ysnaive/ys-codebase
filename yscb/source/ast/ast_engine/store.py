@@ -10,7 +10,7 @@ import time
 from typing import Final, Optional
 from urllib.parse import unquote
 
-from core.surface.sdk import ModuleDatabase, SchemaMigration, ScopedVfs
+from core.surface.sdk import ErrorCode, ModuleDatabase, SchemaMigration, ScopedVfs, YscbError
 from core.surface.sdk.advanced import SnapshotReader, WriteTransaction
 
 from .grammar_registry import normalize_space_id
@@ -793,7 +793,16 @@ class AstStore:
     def get_or_open(self) -> ModuleDatabase:
         """Lazily open and cache ModuleDatabase with AST_SCHEMA_MIGRATIONS (v1-v4)."""
         if self._db is None or self._db.is_closed:
-            self._db = self._opener()
+            try:
+                self._db = self._opener()
+            except YscbError as exc:
+                if exc.detail.code == ErrorCode.STORAGE_CORRUPT and not exc.detail.remediation:
+                    raise YscbError(
+                        ErrorCode.STORAGE_CORRUPT,
+                        exc.detail.message,
+                        remediation="Run 'python yscb.py ast clean' to purge the corrupted AST index, then 'python yscb.py ast sync'.",
+                    ) from exc
+                raise
         return self._db
 
     def close(self) -> None:

@@ -34,8 +34,9 @@ last_updated: "2026-12-27"
 | CLI 指令 | `TaskId` | 安全分級 / 鎖 | 行為摘要 |
 | :--- | :--- | :--- | :--- |
 | `yscb gdrive-workspace sync [paths...] [--pull\|--push] [--prefer local\|remote] [--delete] [--dry-run] [--confirm-large]` | `gdrive-workspace.sync_cli` | `CONDITIONAL` / `gdws:sync` | 五階純雜湊對帳（支援單路徑遠端樹剪枝與 `ProgressEvent` 回報）；`>500` 檔或 `>500 MiB` 未帶 `--confirm-large` 拋 `SECURITY_GATED`；僅全量無衝突雙向同步推進 `changes_page_token` 與執行死分支／墓碑 GC |
-| `yscb gdrive-workspace status [--remote]` | `gdrive-workspace.status` | `SAFE` / 無鎖 MVCC | 100% 唯讀 `read_snapshot()`（零 DB 寫入、預設離線零網路；`--remote` 支援共享預檢與遠端衝突預覽） |
-| `yscb gdrive-workspace watch [on\|off]` | `gdrive-workspace.watch` | `CONDITIONAL` | 檢視或透過 `CORE_CONFIG_SET_REF` 切換 `config.local.json` 之 `watch_enabled`（`watch on` 同步重置認證暫停鎖存） |
+| `yscb gdrive-workspace status [--remote]` | `gdrive-workspace.status` | `SAFE` / 無鎖 MVCC | 100% 唯讀 `read_snapshot()`（零 DB 寫入、預設離線標註 `pending_pull=offline`，揭露 `watch_paused_reason`、0 opt-in 提示與衝突修復建議） |
+| `yscb gdrive-workspace watch [on\|off]` | `gdrive-workspace.watch` | `CONDITIONAL` | 檢視或切換 `config.local.json` 之 `watch_enabled`（`watch on` 前置健檢綁定、憑證與 Daemon 在線狀態；透過 `CONFIG_CHANGED_EVENT` 與輪詢於重新登入後自動解除認證暫停） |
+| *(內部探針：`core` `health_checks`)* | `gdrive-workspace.health_check` | `SAFE` / 純本地（支援 `--remote`） | 核驗 `root_folder_id`、`/gdws_sync` 檔案數、`watch_paused_reason` 與本機衝突數，供 `yscb doctor` 彙總 |
 | `yscb gdrive-workspace init <folder_id_or_url> [--local] [--rebind]` | `gdrive-workspace.init` | `CONDITIONAL` / `gdws:sync` | 先檢本機 `--rebind` 柵欄再驗證根夾與 `driveId`，預建 `<repo_dir>/<default_branch>/`、`<root>/.trash/` 與統一 `<root>/README.md` |
 | `yscb gdrive-workspace clean [--days 30] [--dry-run]` | `gdrive-workspace.clean` | `CONDITIONAL` / `gdws:sync` | 檢核重綁柵欄後清理（或 `--dry-run` 零副作用預覽）逾期本地／雲端 `.trash/` 隔離批次與超過 7 天之過期 `upload_sessions` |
 

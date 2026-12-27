@@ -87,7 +87,10 @@ class TestAstConstitutionalAudit(LogicalTestFixture):
 
         self.assertEqual(AstConfig().default_spaces, ())
         self.assertEqual(AstContributesSpec().spaces, ())
-        self.assertFalse((ast_mod_root / "contributes" / "core.json").exists())
+        core_contrib_path = ast_mod_root / "contributes" / "core.json"
+        if core_contrib_path.exists():
+            core_contrib = json.loads(core_contrib_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(core_contrib.keys()) - {"health_checks"}, set())
         self.assertIsNone(QueryNodesInput().since_gen)
         self.assertEqual(AstIndexUpdatedPayload(action="cleaned", ast_generation=0, space_generations={}).spaces_cleaned, ())
         self.assertEqual(

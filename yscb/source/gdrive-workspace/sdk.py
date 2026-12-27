@@ -61,6 +61,7 @@ class SyncOutput(HumanRenderable, ExitCodeProvider):
     skipped_native_docs: tuple[str, ...]
     conflicts: tuple[ConflictItem, ...]
     large_git_file_warnings: tuple[LargeFileWarning, ...]
+    notes: tuple[str, ...] = ()
 
     def exit_code(self) -> int:
         return 1 if self.conflicts else 0
@@ -72,6 +73,8 @@ class SyncOutput(HumanRenderable, ExitCodeProvider):
             f"  pushed={self.pushed_count} pulled={self.pulled_count} quarantined={self.quarantined_count} "
             f"deleted={self.deleted_count} evaporated={self.evaporated_count} skipped_dir={self.skipped_direction_count}",
         ]
+        for note in self.notes:
+            lines.append(f"  [INFO] {note}")
         if self.conflicts:
             lines.append(f"  [CONFLICTS] ({len(self.conflicts)}):")
             for c in self.conflicts:
@@ -109,22 +112,33 @@ class StatusOutput(HumanRenderable, ExitCodeProvider):
     skipped_security_excluded: tuple[str, ...]
     conflicts: tuple[ConflictItem, ...]
     large_git_file_warnings: tuple[LargeFileWarning, ...]
+    watch_paused_reason: str = ""
+    remote_checked: bool = False
+    opted_in_files: int = -1
 
     def exit_code(self) -> int:
         return 0
 
     def render_text(self) -> str:
+        watch_lbl = f"{self.watch_enabled} (PAUSED: {self.watch_paused_reason})" if self.watch_paused_reason else str(self.watch_enabled)
+        pull_lbl = str(self.pending_pull_count) if self.remote_checked else "offline (pass --remote to check)"
         lines = [
             f"[gdrive-workspace status] root={self.root_folder_id or '(unset)'} branch={self.active_branch}"
             f"{' (DETACHED)' if self.detached_head else ''}",
-            f"  watermark_initialized={self.watermark_initialized} watch={self.watch_enabled} "
-            f"pending_push={self.pending_push_count} pending_pull={self.pending_pull_count}",
+            f"  watermark_initialized={self.watermark_initialized} watch={watch_lbl} "
+            f"pending_push={self.pending_push_count} pending_pull={pull_lbl}",
             f"  local_quarantine={self.local_quarantine_files} file(s) ({self.local_quarantine_bytes} bytes)",
         ]
+        if self.opted_in_files == 0:
+            lines.append(
+                "  [INFO] No local files are opted into /gdws_sync yet; declare a 'gdws_sync' space in "
+                "config://core/contribute.json (or a module's contributes/core.json) to sync files."
+            )
         if self.conflicts:
             lines.append(f"  [CONFLICTS] ({len(self.conflicts)}):")
             for c in self.conflicts:
-                lines.append(f"    - [{c.kind}] {c.branch_key}:{c.rel_path}")
+                rem_part = f" -> {c.remediation}" if c.remediation else ""
+                lines.append(f"    - [{c.kind}] {c.branch_key}:{c.rel_path}{rem_part}")
         if self.large_git_file_warnings:
             lines.append(f"  [WARN] Large files outside .gitignore ({len(self.large_git_file_warnings)}):")
             for w in self.large_git_file_warnings:

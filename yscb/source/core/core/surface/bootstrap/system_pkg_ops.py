@@ -30,7 +30,9 @@ from core.execution.runtime import (
     MODULE_REMOVING_EVENT,
     ModuleLifecycleEventPayload,
     SecurityTier,
+    SelfMutationScope,
     TaskContext,
+    TaskRef,
     WORKSPACE_RELOADED_EVENT,
     is_active_cross_workspace_call,
     resolve_active_call_tree_id,
@@ -40,13 +42,17 @@ from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
     assert_no_symlink_raw_path,
     is_symlink_or_reparse,
+    read_json_dict,
     read_nofollow_regular_bytes,
+    silent_unlink_contained,
     try_resolve_contained_subpath,
 )
 from core.foundation import (
     CancellationToken,
     DataclassCodec,
     ErrorCode,
+    HealthCheckInput,
+    HealthCheckResult,
     HostPath,
     IS_WINDOWS,
     JsonValue,
@@ -54,6 +60,7 @@ from core.foundation import (
     MutableJsonObject,
     ProgressEvent,
     SemVer4,
+    SemanticUri,
     TaskId,
     YscbError,
     build_isolated_python_env,
@@ -79,6 +86,7 @@ from core.surface.bootstrap.system_contracts import (
     SystemKernelPort,
     resolve_bound_kernel,
     SystemResultView,
+    DoctorInput,
     DaemonStartInput,
     DaemonStopInput,
     DaemonReloadInput,
@@ -399,6 +407,11 @@ def _capture_core_install_fingerprint(kernel: SystemKernelPort) -> str:
     return h.hexdigest()
 
 
+def _invalidate_env_verify_stamp(cache_dir: HostPath) -> None:
+    """入cache_dir->套件或環境交易後清除懶驗證印記促使下次校驗重簽->回None"""
+    silent_unlink_contained(cache_dir, "core", "env_verify_stamp.json")
+
+
 def quiesce_online_daemon(kernel: SystemKernelPort) -> tuple[bool, Optional[int]]:
     """入k->發QUIESCE排空->回元組/拋錯"""
     ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
@@ -419,6 +432,7 @@ def quiesce_online_daemon(kernel: SystemKernelPort) -> tuple[bool, Optional[int]
     raise YscbError(
         ErrorCode.DAEMON_UNAVAILABLE,
         f"Online workspace daemon (pid={ep_after.pid}) failed to enter quiesced state ({reason}); aborting package mutation.",
+        remediation="Wait for in-flight tasks to finish or stop the daemon with 'python yscb.py daemon stop --force' before retrying.",
     )
 
 
@@ -521,7 +535,17 @@ def _execute_package_transaction_locked(
                 ProgressEvent(phase="solve", completed=0, total=0, message="Solving dependencies and staging packages...")
             )
             try:
-                report = operation_fn()
+                with kernel.package_engine.env_progress_scope(
+                    lambda grp, cur, tot: ctx.report_progress(
+                        ProgressEvent(
+                            phase="venv",
+                            completed=cur,
+                            total=tot,
+                            message=f"Preparing Tier 1 virtual environment '{grp}' ({cur}/{tot})...",
+                        )
+                    )
+                ):
+                    report = operation_fn()
             except BaseException:
                 if validated_removing:
                     kernel.reload_workspace_metadata()
@@ -615,6 +639,7 @@ def _execute_package_transaction_locked(
         _ = kernel.sync_gitignore_and_readonly()
         active_specs = kernel.collect_active_env_specs()
         _ = kernel.env_gc.collect(active_specs, force_all=False)
+        _invalidate_env_verify_stamp(kernel.cache_dir)
 
         extra_removed = tuple(str(m) for m in report.removed if m not in validated_removing and m != CORE_MODULE_ID)
         if extra_removed:
@@ -647,12 +672,24 @@ class DaemonTaskGroup(TaskGroup):
     def daemon_status(self, ctx: TaskContext) -> SystemResultView:
         """入ctx->查STATUS遮敏->回View/拋錯"""
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        reaping_paused, reaped_count = _daemon.inspect_spawn_probe(kernel.cache_dir)
         reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_STATUS, {}, timeout_ms=2000)
         if reply is None:
-            return SystemResultView("Daemon is offline.", {"online": False})
+            return SystemResultView(
+                "Daemon is offline.",
+                {
+                    "online": False,
+                    "spawn_reaping_paused": reaping_paused,
+                    "spawn_reaped_count": reaped_count,
+                },
+            )
         if reply.get("ok") is not True:
             err_msg = str(reply.get("message") or reply.get("error") or "CONTROL_STATUS rejected")
-            raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Daemon status query failed: {err_msg}")
+            raise YscbError(
+                ErrorCode.DAEMON_UNAVAILABLE,
+                f"Daemon status query failed: {err_msg}",
+                remediation="Retry 'python yscb.py daemon status' or restart the daemon with 'python yscb.py daemon stop --force && python yscb.py daemon start'.",
+            )
         caller_mod = resolve_active_caller_module()
         if is_active_cross_workspace_call() or (caller_mod is not None and caller_mod != CORE_MODULE_ID):
             hidden_keys = (
@@ -678,8 +715,24 @@ class DaemonTaskGroup(TaskGroup):
                     if k not in hidden_keys
                 }
                 redacted_status["status"] = redacted_inner
-            return SystemResultView("Daemon is online.", {"online": True, "status": redacted_status})
-        return SystemResultView("Daemon is online.", {"online": True, "status": reply})
+            return SystemResultView(
+                "Daemon is online.",
+                {
+                    "online": True,
+                    "status": redacted_status,
+                    "spawn_reaping_paused": reaping_paused,
+                    "spawn_reaped_count": reaped_count,
+                },
+            )
+        return SystemResultView(
+            "Daemon is online.",
+            {
+                "online": True,
+                "status": reply,
+                "spawn_reaping_paused": reaping_paused,
+                "spawn_reaped_count": reaped_count,
+            },
+        )
 
     @task(
         cli=("daemon", "start"),
@@ -754,6 +807,7 @@ class DaemonTaskGroup(TaskGroup):
                 raise YscbError(
                     ErrorCode.DAEMON_UNAVAILABLE,
                     f"Workspace daemon (pid={live_pid}) did not finish stopping within {stop_timeout_ms}ms; retry with --force.",
+                    remediation="Run 'python yscb.py daemon stop --force' to forcefully terminate the daemon.",
                 )
             if ep_before is not None:
                 return SystemResultView(
@@ -763,7 +817,11 @@ class DaemonTaskGroup(TaskGroup):
             return SystemResultView("Daemon was already stopped.", {"stopped": False})
         if reply.get("ok") is not True:
             err_msg = str(reply.get("message") or reply.get("error") or "CONTROL_STOP rejected")
-            raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, f"Daemon stop failed: {err_msg}")
+            raise YscbError(
+                ErrorCode.DAEMON_UNAVAILABLE,
+                f"Daemon stop failed: {err_msg}",
+                remediation="Run 'python yscb.py daemon stop --force' to forcefully stop the daemon.",
+            )
         return SystemResultView("Daemon stop acknowledged.", {"stopped": True, "reply": reply})
 
     @task(
@@ -937,6 +995,33 @@ class PackageTaskGroup(TaskGroup):
             for s in recent_snaps
         ]
         drift_out: list[JsonValue] = list(kernel.config_store.detect_installed_module_drift())
+        reaping_paused, reaped_count = _daemon.inspect_spawn_probe(kernel.cache_dir)
+        broken_venvs: list[JsonValue] = []
+        healthy_venv_mods = 0
+        try:
+            active_env_specs = _env.ImmutableVenvPool.resolve_group_specs(
+                tuple(kernel.discover_installed_manifests().values())
+            )
+            for mod_id in sorted(active_env_specs.keys(), key=lambda m: m.value):
+                if kernel.env_probe.check_quick(active_env_specs[mod_id]).quick_ok:
+                    healthy_venv_mods += 1
+                else:
+                    broken_venvs.append(mod_id.value)
+        except (OSError, ValueError, YscbError):
+            pass
+        degraded_mods: list[JsonValue] = []
+        bg_error_count = 0
+        if ep is not None:
+            d_reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_STATUS, {}, timeout_ms=500)
+            if isinstance(d_reply, Mapping) and d_reply.get("ok") is True:
+                raw_inner = d_reply.get("status")
+                d_st = raw_inner if isinstance(raw_inner, Mapping) else d_reply
+                raw_deg = d_st.get("degraded_modules")
+                if isinstance(raw_deg, list):
+                    degraded_mods = [str(m) for m in raw_deg if type(m) is str and m]
+                raw_bg = d_st.get("background_error_count")
+                if type(raw_bg) is int and raw_bg > 0:
+                    bg_error_count = raw_bg
         return SystemResultView(
             "Workspace status:",
             {
@@ -944,12 +1029,228 @@ class PackageTaskGroup(TaskGroup):
                 "yscb_root": str(kernel.yscb_root) if expose_physical else None,
                 "daemon_online": ep is not None,
                 "daemon_enabled": bool(conn_cfg.enabled),
+                "spawn_reaping_paused": reaping_paused,
+                "spawn_reaped_count": reaped_count,
                 "installed_module_count": len(host_cfg.installed_modules),
                 "registered_space_count": len(spaces),
                 "venv_count": len(envs),
+                "venv_healthy_modules": healthy_venv_mods,
+                "broken_venvs": broken_venvs,
+                "degraded_modules": degraded_mods,
+                "background_error_count": bg_error_count,
                 "snapshots": snapshots_out,
                 "module_drift": drift_out,
             },
+        )
+
+    @task(
+        cli="doctor",
+        name="doctor",
+        summary="Run two-phase workspace and module health diagnostics with actionable fixes",
+        usage_pros=("單一指令彙整核心靜態體檢與所有已安裝模組之 health_checks 唯讀探針",),
+        usage_cons=("預設純本地零網路；加 --remote 才會執行遠端更新與遠端探針",),
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def doctor(self, req: DoctorInput, ctx: TaskContext) -> SystemResultView:
+        """入req,ctx->執行兩階段靜態體檢與受控模組health_checks探針聚合->回SystemResultView"""
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        sev_rank: dict[str, int] = {"ok": 0, "warn": 1, "action_required": 2, "error": 3}
+        overall = "ok"
+        fixes: list[str] = []
+        seen_fixes: set[str] = set()
+        core_checks: list[JsonValue] = []
+
+        def _bump(sev: str) -> None:
+            nonlocal overall
+            if sev_rank.get(sev, 0) > sev_rank.get(overall, 0):
+                overall = sev
+
+        def _add_fix(cmd: Optional[str]) -> None:
+            if type(cmd) is str and cmd.strip() and cmd.strip() not in seen_fixes:
+                seen_fixes.add(cmd.strip())
+                fixes.append(cmd.strip())
+
+        def _add_core(code: str, sev: str, msg: str, fix: Optional[str] = None) -> None:
+            _bump(sev)
+            _add_fix(fix)
+            core_checks.append({"code": code, "severity": sev, "message": msg, "remediation_cmd": fix})
+
+        # Phase 1: Zero-Worker Static Checks
+        drifted_unhealthy: set[str] = set()
+        for d_item in kernel.config_store.detect_installed_module_drift():
+            mid_s = str(d_item.get("module_id", ""))
+            kind_s = str(d_item.get("kind", ""))
+            if kind_s in ("missing", "version_mismatch"):
+                drifted_unhealthy.add(mid_s)
+                _add_core(f"DRIFT_{mid_s.upper()}", "error", f"Module '{mid_s}' drift ({kind_s}).", "python yscb.py restore")
+            elif kind_s:
+                _add_core(f"DRIFT_{mid_s.upper()}", "warn", f"Module '{mid_s}' ({kind_s}).", "python yscb.py restore")
+
+        broken_venvs: set[str] = set()
+        try:
+            active_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(kernel.discover_installed_manifests().values()))
+            for mod_id in sorted(active_specs.keys(), key=lambda m: m.value):
+                rep = kernel.env_probe.check_quick(active_specs[mod_id])
+                if not rep.quick_ok:
+                    broken_venvs.add(mod_id.value)
+                    _add_core(
+                        f"VENV_{mod_id.value.upper()}",
+                        "error",
+                        f"Tier 1 venv for '{mod_id.value}' is not ready: {'; '.join(rep.issues[:2])}",
+                        f"python yscb.py env repair {mod_id.value}",
+                    )
+        except (OSError, ValueError, YscbError) as exc:
+            _add_core("VENV_PROBE", "error", f"Tier 1 env inspection failed: {safe_exception_summary(exc)}", "python yscb.py env check")
+
+        try:
+            _ = ctx.vfs.stat(SemanticUri.parse("project://"))
+        except YscbError as exc:
+            if exc.detail.code == ErrorCode.URI_UNDEFINED:
+                _add_core("URI_PROJECT_ROOT", "action_required", "project:// is undefined.", 'python yscb.py config set core project_root "./"')
+            else:
+                _add_core("URI_PROJECT_ROOT", "error", exc.detail.message, "python yscb.py uri check")
+
+        core_agg = kernel.contributes_aggregator.aggregate(CORE_MODULE_ID, strict=False)
+        for iss in core_agg.warnings:
+            iss_sev = "error" if str(iss.severity).lower() == "error" else "warn"
+            _add_core("CONTRIBUTES_CORE", iss_sev, f"{iss.source_label}: {iss.message}", "python yscb.py contributes check")
+
+        reaping_paused, reaped_n = _daemon.inspect_spawn_probe(kernel.cache_dir)
+        if reaping_paused:
+            _add_core(
+                "DAEMON_SPAWN_PAUSED",
+                "warn",
+                f"Background daemon auto-spawn paused (sandbox reaped {reaped_n}x).",
+                "python yscb.py daemon start",
+            )
+        degraded_mods: set[str] = set()
+        ep = probe_daemon_endpoint(kernel.cache_dir, kernel.yscb_root)
+        if ep is not None:
+            d_reply = query_daemon_control(kernel.cache_dir, kernel.yscb_root, FrameKind.CONTROL_STATUS, {}, timeout_ms=500)
+            if isinstance(d_reply, Mapping) and d_reply.get("ok") is True:
+                inner = d_reply.get("status")
+                d_st = inner if isinstance(inner, Mapping) else d_reply
+                raw_deg = d_st.get("degraded_modules")
+                if isinstance(raw_deg, list):
+                    for dm in raw_deg:
+                        if type(dm) is str and dm:
+                            degraded_mods.add(dm)
+                            _add_core(f"DEGRADED_{dm.upper()}", "error", f"Daemon module '{dm}' is degraded.", "python yscb.py daemon reload")
+                raw_bg = d_st.get("background_error_count", 0)
+                if type(raw_bg) is int and raw_bg > 0:
+                    _add_core("DAEMON_BG_ERRORS", "warn", f"Daemon recorded {raw_bg} background error(s).", "python yscb.py daemon status")
+
+        upd_cache_hp = try_resolve_contained_subpath(kernel.cache_dir, "core", "update_check.json")
+        if upd_cache_hp is not None and not is_symlink_or_reparse(str(upd_cache_hp)):
+            upd_doc = read_json_dict(upd_cache_hp)
+            if isinstance(upd_doc, Mapping) and upd_doc.get("yscb_host_drift") is True:
+                _add_core("HOST_LAUNCHER_DRIFT", "warn", "Cached check indicates yscb.py launcher drift.", "python yscb.py self-update")
+
+        # Phase 2: Controlled Module Health Probes (zero domain bias)
+        module_checks: list[JsonValue] = []
+        raw_hc_buckets = core_agg.raw_merged.get("health_checks")
+        if isinstance(raw_hc_buckets, Mapping):
+            route_meta: dict[str, tuple[SecurityTier, bool, SelfMutationScope]] = {
+                r.task_id.value: (r.security_tier, r.interactive_tty, r.mutation_scope)
+                for r in kernel.list_route_specs()
+            }
+            for idx_mod in WorkspaceTasksIndexCache(kernel.yscb_root, host_dir=kernel.host_dir).load_all():
+                for t_ent in idx_mod.tasks:
+                    route_meta.setdefault(t_ent.task_id.value, (t_ent.security_tier, t_ent.interactive_tty, t_ent.mutation_scope))
+
+            for donor_id in sorted(raw_hc_buckets.keys()):
+                bucket = raw_hc_buckets[donor_id]
+                if type(donor_id) is not str or not isinstance(bucket, Mapping):
+                    continue
+                for check_key in sorted(bucket.keys()):
+                    entry = bucket[check_key]
+                    if not isinstance(entry, Mapping) or entry.get("enabled", True) is False:
+                        continue
+                    tid_str = str(entry.get("task_id", "")).strip()
+                    lbl = str(entry.get("label") or check_key)
+                    if donor_id in broken_venvs or donor_id in degraded_mods or donor_id in drifted_unhealthy:
+                        _bump("warn")
+                        module_checks.append({
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "warn",
+                            "summary": "Skipped probe (module or environment unhealthy in Phase 1).",
+                            "skipped": True, "items": [],
+                        })
+                        continue
+                    try:
+                        parsed_tid = TaskId(tid_str)
+                    except ValueError:
+                        _bump("error")
+                        module_checks.append({
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                            "summary": f"Rejected invalid health_checks task_id: {tid_str!r}", "items": [],
+                        })
+                        continue
+                    meta_tup = route_meta.get(parsed_tid.value)
+                    if (
+                        parsed_tid.module_id.value != donor_id
+                        or meta_tup is None
+                        or meta_tup[0] != SecurityTier.SAFE
+                        or meta_tup[1] is not False
+                        or meta_tup[2] != SelfMutationScope.NONE
+                    ):
+                        _bump("error")
+                        module_checks.append({
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                            "summary": f"Rejected unsafe or cross-module health probe '{parsed_tid.value}'.", "items": [],
+                        })
+                        continue
+                    probe_in = HealthCheckInput(remote=bool(req.remote and entry.get("supports_remote") is True))
+                    probe_ref: TaskRef[HealthCheckInput, HealthCheckResult] = TaskRef(parsed_tid, HealthCheckInput, HealthCheckResult)
+                    try:
+                        p_out = ctx.call(probe_ref, probe_in)
+                    except (YscbError, OSError, ValueError) as exc:
+                        _bump("error")
+                        module_checks.append({
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                            "summary": f"Probe raised error: {safe_exception_summary(exc)}", "items": [],
+                        })
+                        continue
+                    if not p_out.ok or p_out.value is None:
+                        e_msg = p_out.error.message if p_out.error is not None else "Probe failed."
+                        e_fix = p_out.error.remediation if p_out.error is not None else None
+                        _bump("error")
+                        _add_fix(e_fix)
+                        module_checks.append({
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                            "summary": e_msg, "items": [],
+                        })
+                        continue
+                    hc_res = p_out.value
+                    _bump(hc_res.status)
+                    enc_items: list[JsonValue] = []
+                    for it in hc_res.items:
+                        _bump(it.severity)
+                        _add_fix(it.remediation_cmd)
+                        enc_items.append({
+                            "code": it.code, "severity": it.severity, "message": it.message,
+                            "remediation_cmd": it.remediation_cmd,
+                        })
+                    module_checks.append({
+                        "module": donor_id, "check": check_key, "label": lbl, "status": hc_res.status,
+                        "summary": hc_res.summary, "items": enc_items,
+                    })
+
+        exit_rc = 1 if (overall == "error" or (req.strict and overall != "ok")) else 0
+        cross_ws = is_active_cross_workspace_call()
+        return SystemResultView(
+            "Workspace doctor report:",
+            {
+                "host_dir": None if cross_ws else str(kernel.host_dir),
+                "yscb_root": None if cross_ws else str(kernel.yscb_root),
+                "overall_status": overall,
+                "remote": req.remote,
+                "strict": req.strict,
+                "core_checks": core_checks,
+                "module_checks": module_checks,
+                "recommended_fixes": fixes,
+            },
+            code=exit_rc,
         )
 
     @task(

@@ -6,10 +6,14 @@ from types import MappingProxyType
 
 from core.surface.sdk import (
     DispatchMode,
+    HealthCheckInput,
+    HealthCheckItem,
+    HealthCheckResult,
     Module,
     SecurityTier,
     TaskContext,
     TaskGroup,
+    YscbError,
     task,
 )
 
@@ -325,3 +329,47 @@ class DevModule(Module):
         super().__init__()
         self._py_audit_cache: dict[tuple[object, ...], tuple[CheckFinding, ...]] = {}
         self._py_stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+
+    @task(
+        name="dev.health_check",
+        summary="Read-only health probe checking module.source:// for stale auto-generated contract artifacts",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def health_check(self, req: HealthCheckInput, ctx: TaskContext) -> HealthCheckResult:
+        """檢查 module.source:// 是否殘留編譯期自動生成之契約檔。"""
+        _ = req
+        try:
+            root_st = ctx.vfs.stat("module.source://")
+        except (YscbError, ValueError):
+            return HealthCheckResult(status="ok", summary="module.source:// not configured in this workspace.")
+        if not root_st.exists or not root_st.is_dir:
+            return HealthCheckResult(status="ok", summary="module.source:// not present.")
+        stale_hits: list[str] = []
+        for mod_uri in ctx.vfs.iter_entries("module.source://", recursive=False):
+            st = ctx.vfs.stat(mod_uri)
+            if not st.exists or not st.is_dir:
+                continue
+            mod_name = mod_uri.rel_path.strip("/")
+            if not mod_name or mod_name.startswith("."):
+                continue
+            for rel_c in ("tasks.index.json", "config.schema.json", "contributes/_schema.json"):
+                c_st = ctx.vfs.stat(f"module.source://{mod_name}/{rel_c}")
+                if c_st.exists:
+                    stale_hits.append(f"{mod_name}/{rel_c}")
+        if not stale_hits:
+            return HealthCheckResult(status="ok", summary="No stale contract artifacts in module.source://.")
+        items = tuple(
+            HealthCheckItem(
+                code="STALE_CONTRACT_ARTIFACT",
+                severity="warn",
+                message=f"Stale auto-generated contract file found in source: {hit}",
+                remediation_cmd="python yscb.py dev check --all --strict",
+            )
+            for hit in sorted(stale_hits)
+        )
+        return HealthCheckResult(
+            status="warn",
+            summary=f"Found {len(stale_hits)} stale contract artifact(s) in module.source://.",
+            items=items,
+        )

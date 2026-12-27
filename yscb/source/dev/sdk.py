@@ -570,6 +570,7 @@ class ManifestSetInput:
     venv_group: Annotated[Optional[str], Option(summary="Set optional shared venv_group")] = None
     clear_venv_group: Annotated[bool, Option(summary="Remove venv_group from manifest.json")] = False
     eager_warmup: Annotated[Optional[bool], Option(summary="Set eager_warmup (--eager-warmup / --no-eager-warmup)")] = None
+    onboarding: Annotated[Optional[tuple[str, ...]], Option(summary="Replace manifest.json onboarding command list (repeatable)")] = None
 
 
 @dataclass(frozen=True, slots=True)

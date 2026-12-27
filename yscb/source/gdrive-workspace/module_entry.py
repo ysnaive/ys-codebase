@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import re
 import time
 from typing import Annotated, Final, Optional, Sequence
 
 from core.surface.sdk import (
+    CONFIG_CHANGED_EVENT,
     CORE_CONFIG_SET_REF,
     SPACE_UPDATED_EVENT,
     Arg,
@@ -17,6 +19,9 @@ from core.surface.sdk import (
     DispatchMode,
     Empty,
     ErrorCode,
+    HealthCheckInput,
+    HealthCheckItem,
+    HealthCheckResult,
     HumanRenderable,
     Module,
     ModuleDatabase,
@@ -97,12 +102,18 @@ class WatchOutput(HumanRenderable):
     watch_enabled: bool
     last_full_sync_ms: int
     changes_page_token_set: bool
+    watch_paused_reason: str = ""
+    warnings: tuple[str, ...] = ()
 
     def render_text(self) -> str:
-        return (
-            f"[gdrive-workspace watch] enabled={self.watch_enabled} "
+        paused_part = f" paused_reason={self.watch_paused_reason!r}" if self.watch_paused_reason else ""
+        lines = [
+            f"[gdrive-workspace watch] enabled={self.watch_enabled}{paused_part} "
             f"last_full_sync_ms={self.last_full_sync_ms} cursor_ready={self.changes_page_token_set}"
-        )
+        ]
+        for w in self.warnings:
+            lines.append(f"  [WARN] {w}")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,16 +137,20 @@ class InitOutput(HumanRenderable):
     repo_dir: str
     default_branch: str
     rebound: bool
+    notes: tuple[str, ...] = ()
 
     def render_text(self) -> str:
         tag = " (REBOUND)" if self.rebound else ""
-        return (
+        lines = [
             f"[gdrive-workspace init{tag}] Bound root_folder_id={self.root_folder_id} "
             f"drive_id={self.drive_id or '(my-drive)'} "
             f"repo={self.repo_dir}({self.repo_folder_id}) "
             f"base={self.default_branch}({self.main_folder_id}) "
             f"quarantine={self.quarantine_folder_id}"
-        )
+        ]
+        for note in self.notes:
+            lines.append(f"  [INFO] {note}")
+        return "\n".join(lines)
 
 
 _BATCH_STAMP_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{8}_\d{6})(?:_|$)")
@@ -183,6 +198,30 @@ def _unwrap_core_config_set(ctx: TaskContext, *, key: str, value: str, local: bo
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Failed to update gdrive-workspace.{key}.")
 
 
+def _probe_gcp_auth_readiness(ctx: TaskContext) -> tuple[bool, int, str]:
+    """Pure local read-only probe of gcp-support.auth.status (zero network calls)."""
+    try:
+        out = ctx.call("gcp-support.auth.status", {})
+    except YscbError:
+        return (False, 0, "gcp-support.auth.status unavailable")
+    if not out.ok or not isinstance(out.value, Mapping):
+        return (False, 0, "gcp-support credentials not ready")
+    val = out.value
+    client_ok = bool(val.get("client_configured"))
+    creds_ok = bool(val.get("credentials_present"))
+    missing = val.get("missing_scopes")
+    has_missing = isinstance(missing, (list, tuple)) and len(missing) > 0
+    exp_raw = val.get("expires_at_ms")
+    expires_at_ms = int(exp_raw) if isinstance(exp_raw, int) else 0
+    if client_ok and creds_ok and not has_missing:
+        return (True, expires_at_ms, "")
+    if not client_ok:
+        return (False, expires_at_ms, "GCP OAuth client_secret.json not configured")
+    if not creds_ok:
+        return (False, expires_at_ms, "GCP OAuth credentials missing")
+    return (False, expires_at_ms, "GCP OAuth credentials missing required scopes")
+
+
 class GdriveWorkspaceModule(Module):
     """Declarative Core 2.0 module for gdrive-workspace 2.0."""
 
@@ -196,6 +235,30 @@ class GdriveWorkspaceModule(Module):
         self._ancestry: Optional[AncestryNoiseFilter] = None
         self._seen_large_warnings: set[tuple[str, int]] = set()
         self._watch_auth_paused = False
+        self._watch_paused_reason = ""
+        self._paused_auth_expires_ms = 0
+
+    def _pause_watch_on_auth(self, ctx: TaskContext, reason: str) -> None:
+        _, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
+        self._watch_auth_paused = True
+        self._watch_paused_reason = reason
+        self._paused_auth_expires_ms = exp_ms
+
+    def _clear_watch_auth_pause(self) -> None:
+        self._watch_auth_paused = False
+        self._watch_paused_reason = ""
+        self._paused_auth_expires_ms = 0
+
+    def _maybe_resume_watch_auth(self, ctx: TaskContext) -> bool:
+        if not self._watch_auth_paused:
+            return True
+        ready, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
+        now_ms = int(time.time() * 1000)
+        if ready and (exp_ms != self._paused_auth_expires_ms or exp_ms > now_ms):
+            self._clear_watch_auth_pause()
+            ctx.logger.info("gdrive-workspace background watch resumed after GCP credential refresh.")
+            return True
+        return False
 
     def on_init(self, env: ModuleEnv) -> None:
         self._db = env.open_database("state.db", migrations=STATE_DB_MIGRATIONS)
@@ -258,7 +321,7 @@ class GdriveWorkspaceModule(Module):
             out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req, initial_wm=wm)
             if self._ancestry is not None and managed_folders:
                 self._ancestry.seed_managed_folders(managed_folders)
-            self._watch_auth_paused = False
+            self._clear_watch_auth_pause()
             return out
         finally:
             if owned_db:
@@ -279,7 +342,10 @@ class GdriveWorkspaceModule(Module):
         try:
             wm = read_watermarks_snapshot(db)
             drive = self._make_drive(wm.drive_id) if req.remote else None
-            return compute_status(ctx, db, cfg, req, drive=drive, initial_wm=wm)
+            st_out = compute_status(ctx, db, cfg, req, drive=drive, initial_wm=wm)
+            if self._watch_paused_reason:
+                st_out = replace(st_out, watch_paused_reason=self._watch_paused_reason)
+            return st_out
         finally:
             if owned_db:
                 db.close()
@@ -293,6 +359,7 @@ class GdriveWorkspaceModule(Module):
     )
     def watch(self, req: WatchCliInput, ctx: TaskContext) -> WatchOutput:
         """Toggle watch_enabled in config.local.json via CORE_CONFIG_SET_REF or display status."""
+        warnings: list[str] = []
         if req.mode is not None:
             m = req.mode.strip().lower()
             if m not in ("on", "off"):
@@ -300,7 +367,23 @@ class GdriveWorkspaceModule(Module):
             _unwrap_core_config_set(ctx, key="watch_enabled", value="true" if m == "on" else "false", local=True)
             enabled = m == "on"
             if enabled:
-                self._watch_auth_paused = False
+                self._clear_watch_auth_pause()
+                cfg_now = ctx.load_config(GdriveWorkspaceConfig)
+                if not cfg_now.root_folder_id.strip():
+                    warnings.append(
+                        "root_folder_id is not bound yet; run 'python yscb.py gdrive-workspace init <folder_id_or_url>'."
+                    )
+                auth_ok, _, auth_reason = _probe_gcp_auth_readiness(ctx)
+                if not auth_ok:
+                    warnings.append(f"{auth_reason}; run 'python yscb.py gcp auth login'.")
+                try:
+                    d_out = ctx.call("core.daemon.status", {})
+                    if d_out.ok and isinstance(d_out.value, Mapping) and not bool(d_out.value.get("online")):
+                        warnings.append(
+                            "YSCB Daemon is offline; start it with 'python yscb.py daemon start' for background watch."
+                        )
+                except YscbError:
+                    pass
         else:
             enabled = ctx.load_config(GdriveWorkspaceConfig).watch_enabled
         owned_db = self._db is None
@@ -311,6 +394,8 @@ class GdriveWorkspaceModule(Module):
                 watch_enabled=enabled,
                 last_full_sync_ms=wm.last_full_sync_ms,
                 changes_page_token_set=bool(wm.changes_page_token),
+                watch_paused_reason=self._watch_paused_reason,
+                warnings=tuple(warnings),
             )
         finally:
             if owned_db:
@@ -389,7 +474,16 @@ class GdriveWorkspaceModule(Module):
                     db.close()
 
             _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
-            self._watch_auth_paused = False
+            self._clear_watch_auth_pause()
+            init_notes: list[str] = []
+            try:
+                if not ctx.spaces.list_files(SYNC_SPACE_ID):
+                    init_notes.append(
+                        "No files are opted into /gdws_sync yet; declare a 'gdws_sync' space in "
+                        "config://core/contribute.json (or a module's contributes/core.json) before running sync."
+                    )
+            except YscbError:
+                pass
             return InitOutput(
                 root_folder_id=folder_id,
                 drive_id=meta.drive_id,
@@ -399,6 +493,7 @@ class GdriveWorkspaceModule(Module):
                 repo_dir=cfg.repo_dir,
                 default_branch=cfg.default_branch,
                 rebound=rebound,
+                notes=tuple(init_notes),
             )
 
     @task(
@@ -485,10 +580,89 @@ class GdriveWorkspaceModule(Module):
                     ctx.logger.warning(f"[gdrive-workspace] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
         except YscbError as exc:
             if exc.detail.code == ErrorCode.ACCESS_DENIED:
-                self._watch_auth_paused = True
+                self._pause_watch_on_auth(ctx, "GCP OAuth ACCESS_DENIED; run 'python yscb.py gcp auth login'")
                 ctx.logger.warning("gdrive-workspace background watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
             else:
                 ctx.logger.warning(f"[gdrive-workspace] Background space-sync error ({exc.detail.code.value}): {exc.detail.message}")
+
+    @task(
+        cli=None,
+        name="gdrive-workspace.on_config_changed",
+        summary="Auto-resume paused background watch when GCP credentials are refreshed",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.DAEMON_ONLY,
+    )
+    @on_event(CONFIG_CHANGED_EVENT, background_only=True)
+    def on_config_changed(self, ctx: TaskContext) -> None:
+        """Clear _watch_auth_paused when credentials refresh triggers CONFIG_CHANGED_EVENT."""
+        self._maybe_resume_watch_auth(ctx)
+
+    @task(
+        cli=None,
+        name="gdrive-workspace.health_check",
+        summary="Check Google Drive workspace binding, opt-in files, watch state, and conflicts",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def health_check(self, req: HealthCheckInput, ctx: TaskContext) -> HealthCheckResult:
+        """Pure local health probe by default (optional remote check when req.remote=True)."""
+        cfg = ctx.load_config(GdriveWorkspaceConfig)
+        if not cfg.root_folder_id.strip():
+            msg = "Google Drive root_folder_id is not bound yet."
+            return HealthCheckResult(
+                status="action_required",
+                summary=msg,
+                items=(
+                    HealthCheckItem(
+                        code="gdws.not_bound",
+                        severity="action_required",
+                        message=msg,
+                        remediation_cmd="python yscb.py gdrive-workspace init <folder_id_or_url>",
+                    ),
+                ),
+            )
+        st = self.status(StatusInput(remote=req.remote), ctx)
+        items: list[HealthCheckItem] = []
+        if st.watch_paused_reason:
+            items.append(
+                HealthCheckItem(
+                    code="gdws.watch_auth_paused",
+                    severity="action_required",
+                    message=f"Background watch paused: {st.watch_paused_reason}",
+                    remediation_cmd="python yscb.py gcp auth login",
+                )
+            )
+        if st.conflicts:
+            items.append(
+                HealthCheckItem(
+                    code="gdws.conflicts",
+                    severity="warn",
+                    message=f"{len(st.conflicts)} unresolved Google Drive sync conflict(s).",
+                    remediation_cmd="python yscb.py gdrive-workspace status",
+                )
+            )
+        if st.opted_in_files == 0:
+            items.append(
+                HealthCheckItem(
+                    code="gdws.no_optin_files",
+                    severity="warn",
+                    message="No local files are opted into /gdws_sync yet.",
+                    remediation_cmd="python yscb.py gdrive-workspace status",
+                )
+            )
+        if items:
+            worst = "action_required" if any(i.severity == "action_required" for i in items) else "warn"
+            return HealthCheckResult(
+                status=worst,
+                summary=f"{len(items)} Google Drive workspace health item(s)",
+                items=tuple(items),
+            )
+        msg = f"Bound to {st.root_folder_id} (branch={st.active_branch}, opted_in={st.opted_in_files}, pending_push={st.pending_push_count})."
+        return HealthCheckResult(
+            status="ok",
+            summary=msg,
+            items=(HealthCheckItem(code="gdws.ok", severity="ok", message=msg),),
+        )
 
     @task(
         cli=None,
@@ -503,7 +677,9 @@ class GdriveWorkspaceModule(Module):
     def poll_remote_periodic(self, ctx: TaskContext) -> None:
         """Periodic Drive changes.list polling with dynamic ancestry_cache invalidation."""
         cfg = ctx.load_config(GdriveWorkspaceConfig)
-        if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_paused:
+        if not cfg.watch_enabled or not cfg.root_folder_id.strip():
+            return
+        if self._watch_auth_paused and not self._maybe_resume_watch_auth(ctx):
             return
         if ctx.has_foreground_waiters():
             return
@@ -538,7 +714,7 @@ class GdriveWorkspaceModule(Module):
                 update_sync_watermarks(db, changes_page_token=poll.new_page_token)
         except YscbError as exc:
             if exc.detail.code == ErrorCode.ACCESS_DENIED:
-                self._watch_auth_paused = True
+                self._pause_watch_on_auth(ctx, "GCP OAuth ACCESS_DENIED; run 'python yscb.py gcp auth login'")
                 ctx.logger.warning("gdrive-workspace periodic watch paused due to ACCESS_DENIED; re-login with 'yscb gcp auth login'.")
             else:
                 ctx.logger.warning(f"[gdrive-workspace] Periodic Drive poll error ({exc.detail.code.value}): {exc.detail.message}")

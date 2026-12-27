@@ -28,6 +28,7 @@ from core.filesystem.fs import (
     has_symlink_raw_path,
     is_contained_nonsymlink_path,
     is_symlink_or_reparse,
+    silent_unlink_contained,
     try_resolve_contained_subpath,
 )
 from core.filesystem.space import (
@@ -1217,6 +1218,7 @@ class EnvTaskGroup(TaskGroup):
                 kernel.ensure_installed_tasks_indices(affected_mods)
                 kernel.reload_workspace_metadata()
                 kernel.rebuild_tasks_index_cache()
+                silent_unlink_contained(kernel.cache_dir, "core", "env_verify_stamp.json")
                 ctx.emit(WORKSPACE_RELOADED_EVENT, Empty())
             finally:
                 resume_or_shutdown_online_daemon(kernel, quiesced, q_epoch, core_mutated=False)

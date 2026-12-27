@@ -47,8 +47,8 @@ python yscb.py fs status
 # 1. 靜態紅線與契約檢查（嚴格模式須 0 fails / 0 warns）
 python yscb.py dev check <mod> --strict --cold
 
-# 2. 執行模組兩層隔離測試沙盒（於 Windows 宿主掛載之 Linux virtiofs 建議加 -j 2）
-python yscb.py dev test <mod> --all-scopes -j 2 --cold
+# 2. 執行模組兩層隔離測試沙盒（預設 Logical + Contract；於 virtiofs 建議加 -j 2；日常禁 --all-scopes，僅大幅跨模組核心變動時靶向定點使用）
+python yscb.py dev test <mod> -j 2 --cold
 
 # 3. 確定性打包至 module.build:// 並熱部署至本機運行態
 python yscb.py dev build <mod> --cold

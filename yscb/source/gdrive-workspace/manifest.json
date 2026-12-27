@@ -21,6 +21,8 @@
   "pip_dependencies": {},
   "eager_warmup": false,
   "onboarding": [
-    "yscb gdrive-workspace status"
+    "yscb gdrive-workspace status",
+    "yscb gdrive-workspace init <folder_id_or_url>",
+    "yscb gdrive-workspace sync --dry-run"
   ]
 }

@@ -20,6 +20,7 @@
   "pip_dependencies": {},
   "eager_warmup": false,
   "onboarding": [
-    "yscb gcp-support status"
+    "yscb gcp auth status",
+    "yscb gcp auth login"
   ]
 }

@@ -258,20 +258,24 @@ class VscodeProjectionReport(HumanRenderable):
 
     ok: bool
     dry_run: bool = False
+    status_mode: bool = False
     settings_updated: bool = False
     extension_synced: bool = False
     bridged_sdk_modules: tuple[str, ...] = ()
     projected_schemas: int = 0
     synthesized_views: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
 
     def render_text(self) -> str:
-        mode = "DRY-RUN" if self.dry_run else "OK"
+        mode = "STATUS" if self.status_mode else ("DRY-RUN" if self.dry_run else "OK")
         lines = [
             f"[{mode}] vscode-support: settings_updated={self.settings_updated}, "
             f"extension_synced={self.extension_synced}, sdks={len(self.bridged_sdk_modules)}, "
             f"schemas={self.projected_schemas}, views={len(self.synthesized_views)}"
         ]
+        for n in self.notes:
+            lines.append(f"  [INFO] {n}")
         for w in self.warnings:
             lines.append(f"  [WARN] {w}")
         return "\n".join(lines)

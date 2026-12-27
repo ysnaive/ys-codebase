@@ -12,6 +12,9 @@ from core.surface.sdk import (
     ConcurrencyMode,
     DispatchMode,
     ErrorCode,
+    HealthCheckInput,
+    HealthCheckItem,
+    HealthCheckResult,
     Module,
     ModuleEnv,
     Option,
@@ -640,6 +643,48 @@ class AstModule(Module):
             req,
             skip_scan=True,
             report_progress=ctx.report_progress,
+        )
+
+    @task(
+        cli=None,
+        name="ast.health_check",
+        summary="Read-only check of AST index spaces, DB presence, and staleness (never builds index)",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=None,
+        concurrency=ConcurrencyMode.PARALLEL,
+    )
+    def health_check(self, req: HealthCheckInput, ctx: TaskContext) -> HealthCheckResult:
+        """Report AST index readiness without opening or creating index.db when absent."""
+        _ = req
+        st = self.status(StatusInput(), ctx)
+        if not st.spaces:
+            msg = "No AST spaces configured (configure via config://ast/contribute.json)."
+            return HealthCheckResult(
+                status="warn",
+                summary=msg,
+                items=(HealthCheckItem(code="ast.no_spaces", severity="warn", message=msg, remediation_cmd="python yscb.py ast status"),),
+            )
+        total_dirty = sum(sp.pending_dirty_files for sp in st.spaces)
+        if not st.db_exists:
+            msg = f"AST index DB is not built yet ({total_dirty} file(s) pending across {len(st.spaces)} space(s))."
+            return HealthCheckResult(
+                status="warn",
+                summary=msg,
+                items=(HealthCheckItem(code="ast.db_missing", severity="warn", message=msg, remediation_cmd="python yscb.py ast sync"),),
+            )
+        if st.is_stale:
+            msg = f"AST index is stale ({total_dirty} dirty file(s) pending, gen={st.ast_generation})."
+            return HealthCheckResult(
+                status="warn",
+                summary=msg,
+                items=(HealthCheckItem(code="ast.index_stale", severity="warn", message=msg, remediation_cmd="python yscb.py ast sync"),),
+            )
+        msg = f"AST index up to date (gen={st.ast_generation}, files={st.total_files}, symbols={st.total_symbols}, edges={st.total_edges})."
+        return HealthCheckResult(
+            status="ok",
+            summary=msg,
+            items=(HealthCheckItem(code="ast.index_ok", severity="ok", message=msg),),
         )
 
     @task(

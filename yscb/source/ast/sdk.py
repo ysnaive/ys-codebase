@@ -993,6 +993,10 @@ class StatusOutput(HumanRenderable):
         lines.append(f"  grammars available ({len(self.available_grammars)}): {', '.join(self.available_grammars)}")
         if self.missing_grammars:
             lines.append(f"  grammars missing ({len(self.missing_grammars)}): {', '.join(self.missing_grammars)}")
+        if self.spaces and not self.db_exists:
+            lines.append("  Hint: L1 index is not built yet; run 'python yscb.py ast sync'.")
+        elif self.is_stale:
+            lines.append("  Hint: L1 index is stale; run 'python yscb.py ast sync'.")
         return "\n".join(lines)
 
 
@@ -1142,9 +1146,14 @@ class QueryNodesOutput(HumanRenderable):
     def render_text(self) -> str:
         lines: list[str] = list(self.warnings)
         if self.is_stale:
-            lines.append(
-                f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
-            )
+            if self.ast_generation == 0:
+                lines.append(
+                    f"[INDEX NOT BUILT: {self.pending_dirty_files} files; run 'python yscb.py ast sync' or pass --sync]"
+                )
+            else:
+                lines.append(
+                    f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
+                )
         plural = "symbol" if self.total_matched == 1 else "symbols"
         lines.append(f"Matched {self.total_matched} {plural} (gen={self.ast_generation}):")
         collapse_map = dict(self.collapsed_notes)
@@ -1283,9 +1292,14 @@ class TraverseEdgesOutput(HumanRenderable, ExitCodeProvider):
     def render_text(self) -> str:
         lines: list[str] = list(self.warnings)
         if self.is_stale:
-            lines.append(
-                f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
-            )
+            if self.ast_generation == 0:
+                lines.append(
+                    f"[INDEX NOT BUILT: {self.pending_dirty_files} files; run 'python yscb.py ast sync' or pass --sync]"
+                )
+            else:
+                lines.append(
+                    f"[STALE SNAPSHOT: gen={self.ast_generation}, {self.pending_dirty_files} dirty files pending; pass --sync to catch up]"
+                )
         if self.resolution_status == ResolutionStatus.AMBIGUOUS:
             lines.append(
                 f"[AMBIGUOUS] Matched {len(self.ambiguous_candidates)} unrelated symbols across types/files (exit_code=1):"

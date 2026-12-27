@@ -14,7 +14,7 @@ related_docs:
   - "./spec.md"
   - "./design.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `vscode-support` 2.0 精確查表規格 (`reference`)
@@ -27,11 +27,12 @@ last_updated: "2026-12-26"
 
 | 入口 | `TaskId` | 安全等級 | 鎖與併發 | 核心行為 |
 | :--- | :--- | :---: | :---: | :--- |
-| `yscb vscode status [--json]` | `vscode-support.status` | `SAFE` | 無鎖唯讀 | 檢查 `.vscode/settings.json` 6 鍵、Schema 數、`typings/yscb/` 模組與本地擴充雜湊 |
-| `yscb vscode sync [--dry-run] [--json]` | `vscode-support.sync` | `CONDITIONAL` | `vscode:sync` (`SERIALIZE`) | 同步 SDK 橋接、Schema、JSONC 設定與路線 A 本地擴充（含停用反向清理） |
+| `yscb vscode status [--json]` | `vscode-support.status` | `SAFE` | 無鎖唯讀 | 輸出 `[STATUS]` 模式，比對 `.vscode/settings.json` 託管鍵、Schema、`typings/yscb/` 與本地／模組擴充雜湊漂移 |
+| `yscb vscode sync [--dry-run] [--json]` | `vscode-support.sync` | `CONDITIONAL` | `vscode:sync` (`SERIALIZE`) | 同步 SDK 橋接、Schema、JSONC 設定與路線 A 本地擴充（首次物化附擴充安裝提示，停用時反向清理） |
 | `yscb vscode revert [--json]` | `vscode-support.revert` | `CONDITIONAL` | `vscode:sync` (`SERIALIZE`) | 移除 2.0 託管設定並刪除 `.vscode/schemas/`、本地擴充與 `cache://@/typings/` |
-| `@on_event(WORKSPACE_RELOADED_EVENT)` | `vscode-support.on_reloaded` | `SAFE` | `vscode:sync` (`SERIALIZE`) | `auto_sync=True` 時執行同步對帳 |
-| `@on_event(CONFIG_CHANGED_EVENT)` | `vscode-support.on_config_changed` | `SAFE` | `vscode:sync` (`SERIALIZE`) | `auto_sync=True` 時執行同步對帳 |
+| `@on_event(WORKSPACE_RELOADED_EVENT)` | `vscode-support.on_reloaded` | `SAFE` | `vscode:sync` (`SERIALIZE`) | `auto_sync=True` 時執行同步對帳（失敗顯式記日誌並拋錯） |
+| `@on_event(CONFIG_CHANGED_EVENT)` | `vscode-support.on_config_changed` | `SAFE` | `vscode:sync` (`SERIALIZE`) | `auto_sync=True` 時執行同步對帳（失敗顯式記日誌並拋錯） |
+| `contributes/core.json` `health_checks` | `vscode-support.health_check` | `SAFE` | 無鎖唯讀 | 註冊至 `core` `health_checks` 擴充點，供 `yscb doctor` 檢測投影漂移 |
 | `@on_event(MODULE_REMOVING_EVENT)` | `vscode-support.on_self_removing` | `SAFE` | `vscode:sync` (`SERIALIZE`) | 僅當 `"vscode-support" in payload.modules` 時觸發完整 `revert` |
 | `contributes/dev.json` `check_validators` | `vscode-support.validate_contributes_and_bundle` | `SAFE` | 無鎖唯讀 | 校驗 `CONTRIB_ID_PATTERN`、動作 ID 唯一性與 `bundle_manifest.json` 源文件 SHA-256 |
 

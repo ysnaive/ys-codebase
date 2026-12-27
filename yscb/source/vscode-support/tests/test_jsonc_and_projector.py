@@ -178,7 +178,10 @@ class TestWorkspaceProjectorAndBridge(WorkspaceTestFixture):
 
         # Status read-only inspection
         st = self.assert_outcome_ok(c.call(VSCODE_STATUS_REF, Empty()))
-        self.assertTrue(st.ok and st.dry_run and st.extension_synced)
+        self.assertTrue(st.ok and st.status_mode and (not st.dry_run) and st.extension_synced)
+        self.assertIn("[STATUS]", st.render_text())
+        self.assertTrue(any("Install Workspace Extension" in n for n in rep1.notes))
+        self.assertEqual(rep2.notes, ())
 
         # Revert strips all 2.0 managed settings & removes schemas, extension, and typings
         rev = self.assert_outcome_ok(c.call(VSCODE_REVERT_REF, Empty()))
@@ -262,6 +265,18 @@ class TestWorkspaceProjectorAndBridge(WorkspaceTestFixture):
             self.assertTrue(any("dist/extension.js" in w for w in st.warnings))
         finally:
             dist_path.write_bytes(orig)
+
+        # 3. health_check returns ok when synced, warn when local extension is removed
+        from core.surface.sdk import HealthCheckInput, HealthCheckResult, TaskRef
+        from core.surface.sdk.advanced import TaskId
+
+        hc_ref = TaskRef(TaskId("vscode-support.health_check"), HealthCheckInput, HealthCheckResult)
+        hc_ok = self.assert_outcome_ok(c.call(hc_ref, HealthCheckInput()))
+        self.assertEqual(hc_ok.status, "ok")
+        self.assert_outcome_ok(c.call(VSCODE_REVERT_REF, Empty()))
+        hc_warn = self.assert_outcome_ok(c.call(hc_ref, HealthCheckInput()))
+        self.assertEqual(hc_warn.status, "warn")
+        self.assertIn("vscode sync", hc_warn.items[0].remediation_cmd or "")
 
 
 if __name__ == "__main__":

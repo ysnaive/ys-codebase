@@ -1,0 +1,9 @@
+{
+  "health_checks": {
+    "ast_index": {
+      "task_id": "ast.health_check",
+      "label": "AST Index Status",
+      "timeout_sec": 5.0
+    }
+  }
+}

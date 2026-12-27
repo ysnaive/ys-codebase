@@ -13,7 +13,7 @@ description: 載入專案核心規範、CLI 權限守門與進行中計畫大綱
 context-init 四步熱啟動檢核表：
 - [ ] 步驟 1：讀取專案行為準則，提取角色邊界、三大核心原則與技能分流規則
 - [ ] 步驟 2：掌握 CLI 四級權限守門並快速掃描選配之專案總覽
-- [ ] 步驟 3：透過 `@{task}("core.status")`、`@{task}("core.list")` 與 `@{task}("agents-workflow.plan_status")` 取得工作區健康、已安裝模組與計畫大綱
+- [ ] 步驟 3：透過 `@{task}("core.doctor")` 與 `@{task}("agents-workflow.plan_status")` 取得工作區健康診斷與計畫大綱（需要版本清單時選配 `@{task}("core.list")`）
 - [ ] 步驟 4：輸出極簡熱啟動狀態卡並立即 End Turn
 ```
 
@@ -29,10 +29,10 @@ context-init 四步熱啟動檢核表：
 ### 步驟 3：檢視已安裝模組與進行中計畫大綱（僅看大綱）
 
 - **預設方式（CLI）**：透過 `@{locale}("agent_tool.run_command")` 執行（僅有 `python3` 時替換開頭 `python`）：
-  - `@{task}("core.status")`（確認工作區狀態與模組計數）
-  - `@{task}("core.list")`（取得已安裝模組清單與版本）
+  - `@{task}("core.doctor")`（單指令彙整核心靜態體檢與全部已安裝模組之健康探針與修復建議）
   - `@{task}("agents-workflow.plan_status")`（取得活躍計畫清單與前沿狀態大綱）
-- **無 Daemon 按需就緒提醒**：若 `@{task}("core.status")` 顯示 `Daemon: offline (on-demand CLI ready)`（或 `cold CLI only`），代表無需啟動背景常駐進程，**所有已安裝模組之 CLI 指令皆可直接按需執行**。
+  - *（選配）* `@{task}("core.list")`（需查已安裝模組精確版號時執行）
+- **無 Daemon 按需就緒提醒**：若 `@{task}("core.doctor")` 或 `@{task}("core.status")` 顯示 Daemon 離線（on-demand CLI ready），代表無需啟動背景常駐進程，**所有已安裝模組之 CLI 指令皆可直接按需執行**。
 - **唯讀降級備援**：僅當工作區不存在啟動檔或無終端執行權限時，改以宿主唯讀檢視工具列出 `@{path}("aw.plans://")` 子目錄名掌握大綱；嚴禁因裸指令 `yscb` 不在 PATH 未試上述入口即宣告 CLI 未就緒。
 - **[!] 防膨脹紅線**：本階段**嚴禁讀取任何 `plan.md` 全文、階段規格檔或 `handoff.md`**；待開發者指定接續時再由 @{skill}("continue") 精準載入。
 
@@ -45,7 +45,7 @@ context-init 四步熱啟動檢核表：
 ```markdown
 ### 專案上下文已熱啟動 (Context Initialized)
 - **核心紀律**：零臆測 / SSOT 節流 / 條件技能分流 / CLI 四級守門已載入
-- **已啟用模組**：[由 `@{task}("core.list")` 彙整之模組清單]
+- **工作區健康態**：[由 `@{task}("core.doctor")` 彙整之健康狀態與待修復項]
 - **進行中計畫大綱**：[活躍計畫名稱與前沿狀態 / 目前無進行中計畫]
 - **待命就緒**：請問今天準備進行什麼任務？（接續計畫用 @{skill}("continue")、規劃／立項用 @{skill}("plan")、工具教學用 @{skill}("how-to-yscb")、組態健檢用 @{skill}("how-to-config-yscb")）
 ```

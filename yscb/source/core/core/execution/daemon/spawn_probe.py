@@ -218,6 +218,18 @@ def _is_daemon_active(cache_dir: HostPath, workspace_root: Optional[HostPath]) -
     return _is_daemon_lock_held(cache_dir)
 
 
+def inspect_spawn_probe(cache_dir: HostPath) -> tuple[bool, int]:
+    """入cache_dir->純唯讀檢視當前主機指紋之背景回收熔斷態與次數（零寫入）->回(reaping_paused, reaped_count)"""
+    if not isinstance(cache_dir, HostPath):
+        raise ValueError(f"inspect_spawn_probe.cache_dir must be HostPath, got {cache_dir!r}")
+    fp = env_fingerprint()
+    data = _load_probe_map(cache_dir)
+    if fp not in data:
+        return (False, 0)
+    entry = _parse_probe_entry(data, fp)
+    return (entry.reaped_count >= REAP_THRESHOLD, entry.reaped_count)
+
+
 def is_reaping_env(
     cache_dir: HostPath,
     *,

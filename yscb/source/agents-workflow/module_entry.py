@@ -11,6 +11,10 @@ from core.surface.sdk import (
     ConcurrencyMode,
     DispatchMode,
     Empty,
+    ErrorCode,
+    HealthCheckInput,
+    HealthCheckItem,
+    HealthCheckResult,
     MODULE_REMOVING_EVENT,
     Module,
     ModuleEnv,
@@ -18,6 +22,7 @@ from core.surface.sdk import (
     TaskContext,
     TaskGroup,
     WORKSPACE_RELOADED_EVENT,
+    YscbError,
     on_event,
     task,
 )
@@ -178,8 +183,68 @@ class AgentsWorkflowModule(Module):
         from agents_workflow.releaser import materialize_workspace_bundle
 
         self._clear_caches()
+        cfg = ctx.load_config(AwConfig)
+        if not cfg.auto_sync:
+            return
         with self._compile_cache_scope(ctx):
-            materialize_workspace_bundle(ctx, force=False, dry_run=False)
+            rep = materialize_workspace_bundle(ctx, force=False, dry_run=False)
+        if not rep.ok:
+            detail = "; ".join(rep.errors) or "workflow compilation or release failed"
+            ctx.logger.error("agents-workflow auto_sync failed: %s", detail)
+            raise YscbError(
+                ErrorCode.BUSINESS_FAILURE,
+                f"agents-workflow auto_sync failed: {detail}",
+                remediation="Run 'python yscb.py aw compile' to inspect errors, then 'python yscb.py aw release'.",
+            )
+
+    @task(
+        cli=None,
+        name="health_check",
+        summary="Check workflow release freshness and last auto-sync health",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def health_check(self, req: HealthCheckInput, ctx: TaskContext) -> HealthCheckResult:
+        from agents_workflow.releaser import check_release_freshness
+
+        _ = req
+        rep = check_release_freshness(ctx)
+        if rep.status == "fresh":
+            targets_lbl = ", ".join(rep.active_targets) or "none"
+            msg = f"Materialized assets are up to date (targets: {targets_lbl})."
+            return HealthCheckResult(
+                status="ok",
+                summary=msg,
+                items=(HealthCheckItem(code="aw.release_fresh", severity="ok", message=msg),),
+            )
+        detail = "; ".join(rep.reasons) or rep.status
+        if rep.status == "error_last_release":
+            msg = f"Last workflow release failed: {detail}"
+            return HealthCheckResult(
+                status="error",
+                summary=msg,
+                items=(
+                    HealthCheckItem(
+                        code="aw.release_error",
+                        severity="error",
+                        message=msg,
+                        remediation_cmd="python yscb.py aw compile",
+                    ),
+                ),
+            )
+        msg = f"Workflow assets need release ({rep.status}): {detail}"
+        return HealthCheckResult(
+            status="warn",
+            summary=msg,
+            items=(
+                HealthCheckItem(
+                    code=f"aw.release_{rep.status}",
+                    severity="warn",
+                    message=msg,
+                    remediation_cmd="python yscb.py aw release",
+                ),
+            ),
+        )
 
     @task(cli=("compile",), summary="Dry-run compile all workflow assets and run 9 static gates", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def compile_cmd(self, req: CompileCliInput, ctx: TaskContext) -> CompileCliOutput:

@@ -11,7 +11,7 @@ Read-only polyglot code search, structural outlining, lossless symbol slicing, a
 - **Deterministic Symbol Graph (L1 SQLite WAL at `storage.local://ast/index.db`)**:
   - `yscb ast find`: Relevance-ranked symbol lookup with parent-container folding, line-count filtering (`--min-lines`), and zero-incoming-edge dead-code auditing (`--orphans-only`).
   - `yscb ast callers` / `callees` / `impact` / `hierarchy` / `refs` / `traverse`: Multi-hop call graphs, polymorphic override expansion, inheritance trees, pre-deletion reference audits (including explicit imports and field `type_expr` references), and unresolved-call checks.
-  - Automatic catch-up sync for small edits (`<= auto_sync_max_dirty_files`, default `5`) and zero-wait stale snapshot reads with a `[STALE SNAPSHOT]` banner for larger edits.
+  - Automatic catch-up sync for small edits (`<= auto_sync_max_dirty_files`, default `5`) and zero-wait reads with explicit `[INDEX NOT BUILT]` (when unbuilt) or `[STALE SNAPSHOT]` (when outdated) banners, plus a read-only `ast.health_check` probe for `yscb doctor`.
 - **10 Built-in Formats**: Python, C#, C++, C, TypeScript (`.ts`/`.tsx`), JavaScript, Markdown (block + inline regions + link/backtick references), HTML, CSS/SCSS/Sass/Less, and SPICE netlists.
 
 ## Quick Start

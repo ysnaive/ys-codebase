@@ -197,6 +197,8 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
         existing = parse_jsonc_object(existing_text)
         prev = _read_prev_managed(existing)
         prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
+        if not prev:
+            warnings.append("VS Code workspace settings are not synced yet; run 'python yscb.py vscode sync'.")
 
     with ctx.profiler.scope_relative("Vscode/StubBridgeStatus"):
         bridged_modules, stub_warnings = inspect_pylance_stub_status(
@@ -216,18 +218,28 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
         ext_dist_uri = SemanticUri("project", f"{EXT_ROOT_REL}/dist/extension.js")
         ext_synced = ctx.vfs.exists(ext_ws_uri) and ctx.vfs.exists(ext_pkg_uri) and ctx.vfs.exists(ext_dist_uri)
         synthesized_views: tuple[str, ...] = ()
-        if ext_synced:
+        if cfg.sync_local_extension and not ext_synced:
+            warnings.append("Local workspace extension is missing; run 'python yscb.py vscode sync'.")
+        elif ext_synced:
             try:
                 ws_doc = json.loads(ctx.vfs.read_bytes(ext_ws_uri).decode("utf-8"))
                 pkg_bytes = ctx.vfs.read_bytes(ext_pkg_uri)
                 dist_bytes = ctx.vfs.read_bytes(ext_dist_uri)
+                dist_sha = sha256_hex(dist_bytes)
                 if isinstance(ws_doc, Mapping):
                     exp_pkg_sha = ws_doc.get("package_json_sha256")
                     if isinstance(exp_pkg_sha, str) and exp_pkg_sha != sha256_hex(pkg_bytes):
-                        warnings.append("Local extension package.json hash differs from yscb-workspace.json; run sync.")
+                        warnings.append("Local extension package.json hash differs from yscb-workspace.json; run 'python yscb.py vscode sync'.")
                     exp_dist_sha = ws_doc.get("extension_bundle_sha256")
-                    if isinstance(exp_dist_sha, str) and exp_dist_sha != sha256_hex(dist_bytes):
-                        warnings.append("Local extension dist/extension.js hash differs from yscb-workspace.json; run sync.")
+                    if isinstance(exp_dist_sha, str) and exp_dist_sha != dist_sha:
+                        warnings.append("Local extension dist/extension.js hash differs from yscb-workspace.json; run 'python yscb.py vscode sync'.")
+                    mod_dist_uri = SemanticUri("module", "vscode-support/assets/extension/dist/extension.js")
+                    if ctx.vfs.exists(mod_dist_uri):
+                        mod_dist_sha = sha256_hex(ctx.vfs.read_bytes(mod_dist_uri))
+                        if mod_dist_sha != dist_sha:
+                            warnings.append(
+                                "Local extension dist/extension.js is outdated vs installed vscode-support module; run 'python yscb.py vscode sync'."
+                            )
                     ctb = ws_doc.get("contributes")
                     raw_v = ctb.get("views") if isinstance(ctb, Mapping) else None
                     if isinstance(raw_v, list):
@@ -239,7 +251,8 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
 
     return VscodeProjectionReport(
         ok=True,
-        dry_run=True,
+        dry_run=False,
+        status_mode=True,
         settings_updated=False,
         extension_synced=ext_synced,
         bridged_sdk_modules=bridged_modules,
@@ -257,6 +270,9 @@ def run_sync(
 ) -> VscodeProjectionReport:
     """Reconcile SDK stubs, JSON schemas, .vscode/settings.json, and Route A local extension."""
     warnings: list[str] = []
+    notes: list[str] = []
+    ext_pkg_uri = SemanticUri("project", f"{EXT_ROOT_REL}/package.json")
+    ext_existed_before = ctx.vfs.exists(ext_pkg_uri)
     with ctx.profiler.scope_relative("Vscode/CoordsAndSettings"):
         eff_cfg = cfg if cfg is not None else ctx.load_config(VscodeSupportConfig)
         cfg = eff_cfg
@@ -266,6 +282,8 @@ def run_sync(
         existing = parse_jsonc_object(existing_text)
         prev = _read_prev_managed(existing)
         prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
+        if not prev:
+            warnings.append("VS Code workspace settings are not synced yet; run 'python yscb.py vscode sync'.")
         agg = ctx.load_contributes()
 
     with ctx.profiler.scope_relative("Vscode/StubBridge"):
@@ -295,6 +313,11 @@ def run_sync(
             agg=agg,
         )
         warnings.extend(ext_res.warnings)
+        if not dry_run and not ext_existed_before and ext_res.extension_synced:
+            notes.append(
+                "Local VS Code extension materialized at .vscode/extensions/yscb-vscode/. "
+                "Open the workspace in VS Code and click 'Install Workspace Extension' (or run 'Extensions: Install Workspace Extension') once to activate the sidebar."
+            )
 
     with ctx.profiler.scope_relative("Vscode/PatchSettings"):
         updates: dict[str, JsonValue] = {}
@@ -367,6 +390,7 @@ def run_sync(
         projected_schemas=schema_res.projected_count,
         synthesized_views=ext_res.synthesized_views,
         warnings=tuple(warnings),
+        notes=tuple(notes),
     )
 
 

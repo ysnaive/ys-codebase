@@ -1,0 +1,8 @@
+{
+  "gated_allow_rules": {
+    "core.restore_default": {
+      "pattern": "^restore(?: --offline)?$",
+      "description": "Allow restoring local runtime to match project-level yscb.config.json (SHA-256 enforced; excludes --ignore-sha256, --provider, --force)."
+    }
+  }
+}

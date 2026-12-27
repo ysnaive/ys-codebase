@@ -99,7 +99,7 @@ CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://raw.githubusercontent.com/ysn
 CORE_BOOTSTRAP_PROTOCOL_VERSION: Final[int] = 2
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _DRIFT_NOTICE_SUPPRESSED_TASKS: Final[frozenset[str]] = frozenset(
-    {"core.restore", "core.reload", "core.rollback", "core.status"}
+    {"core.restore", "core.reload", "core.rollback", "core.status", "core.doctor"}
 )
 _UPDATE_CHECK_THROTTLE_SEC: Final[float] = 12 * 3600.0
 _CLI_CANCEL_SIGNALS: Final[tuple[int, ...]] = (
@@ -673,6 +673,70 @@ def _fallback_decode_output(
     return (None, None)
 
 
+def _emit_human_outcome_diagnostics(
+    outcome: TaskOutcome[JsonValue],
+    stderr_stream: CliOutputStream,
+) -> None:
+    """入TaskOutcome與stderr->精簡輸出事件與清理診斷告警至stderr防靜默失敗->回None"""
+    diag_lines: list[str] = []
+    for ev in outcome.event_diagnostics:
+        if ev.code == ErrorCode.DAEMON_UNAVAILABLE and ev.message.startswith("Deferred background_only subscriber "):
+            continue
+        src = f"{ev.source_task}: " if ev.source_task else ""
+        diag_lines.append(f"[Event Diagnostic] [{ev.code.value}] {src}{ev.message}\n")
+        if ev.remediation:
+            diag_lines.append(f"  Hint: {ev.remediation}\n")
+    for td in outcome.teardown_diagnostics:
+        src = f"{td.source_task}: " if td.source_task else ""
+        diag_lines.append(f"[Teardown Diagnostic] [{td.code.value}] {src}{td.message}\n")
+        if td.remediation:
+            diag_lines.append(f"  Hint: {td.remediation}\n")
+    if diag_lines:
+        for line in diag_lines:
+            _safe_write_cli_stream(stderr_stream, line)
+
+
+def _enrich_unknown_command_remediation(
+    err_det: ErrorDetail,
+    argv_tup: tuple[str, ...],
+    host_dir: HostPath,
+    yscb_root: HostPath,
+) -> ErrorDetail:
+    """入未知指令錯誤與雙根路徑->按需比對installed_modules缺失模組並補齊remediation->回ErrorDetail"""
+    if err_det.code != ErrorCode.TASK_NOT_FOUND:
+        return err_det
+    host_err, host_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.json")
+    hloc_err, hloc_doc = _read_optional_core_layer_doc(host_dir, "yscb.config.local.json")
+    drift = _detect_module_drift_fast(
+        yscb_root,
+        host_doc,
+        hloc_doc,
+        host_corrupt=bool(host_err or hloc_err),
+    )
+    missing = [item for item in drift if item.get("kind") == "missing" and type(item.get("module_id")) is str]
+    if not missing:
+        return err_det
+    dd_idx = argv_tup.index("--") if "--" in argv_tup else len(argv_tup)
+    first_cmd = next((tok for tok in argv_tup[:dd_idx] if tok and not tok.startswith("-")), None)
+    matched = next((item for item in missing if item.get("module_id") == first_cmd), None)
+    if matched is not None:
+        mid = str(matched["module_id"])
+        exp_v = str(matched.get("expected_version") or "")
+        ver_note = f" ({exp_v})" if exp_v else ""
+        remed = f"Module '{mid}' is declared in yscb.config.json{ver_note} but not materialized locally. Run 'python yscb.py restore' to sync."
+    else:
+        names = ", ".join(str(item["module_id"]) for item in missing[:4])
+        extra = f" (+{len(missing) - 4} more)" if len(missing) > 4 else ""
+        prefix = f"Missing module(s) declared in yscb.config.json: {names}{extra}. Run 'python yscb.py restore' to sync."
+        remed = f"{prefix} {err_det.remediation}" if err_det.remediation else prefix
+    return ErrorDetail(
+        err_det.code,
+        err_det.message,
+        remediation=remed,
+        source_task=err_det.source_task,
+    )
+
+
 def _render_human_outcome(
     outcome: TaskOutcome[JsonValue],
     task_entry: IndexedTaskEntry,
@@ -681,6 +745,7 @@ def _render_human_outcome(
     stderr_stream: CliOutputStream,
 ) -> int:
     """入TaskOutcome、任務項、會話與標準輸出錯誤流 -> 失敗印錯誤與補救建議至stderr，成功格式化人類文本至stdout -> 回最終退出碼int。"""
+    _emit_human_outcome_diagnostics(outcome, stderr_stream)
     if not outcome.ok:
         err = outcome.error or ErrorDetail(ErrorCode.BUSINESS_FAILURE, "Task execution failed.")
         stderr_stream.write(f"Error [{err.code.value}]: {err.message}\n")
@@ -1357,7 +1422,12 @@ def main(
             cli_entry_ns=cli_entry_ns, err_det=pre_cancel_err, human_text="Interrupted.\n",
         )
     except YscbError as exc:
-        err_det = exc.detail
+        err_det = _enrich_unknown_command_remediation(
+            exc.detail,
+            argv_tup,
+            host_dir,
+            yscb_root,
+        )
         err_msg = f"Error [{err_det.code.value}]: {err_det.message}\n"
         if err_det.remediation:
             err_msg += f"Hint: {err_det.remediation}\n"

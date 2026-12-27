@@ -1576,3 +1576,38 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             # 6. Verify cleared active plan returns O(1) empty diagnostics
             assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
             self.assertEqual(assert_outcome_ok(self, cli.call(diag_ref, Empty())).items, ())
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_sole_open_plan_auto_resolve_and_anti_tamper_guidance(self) -> None:
+        """Verify resolve_plan_selector auto-resolves sole open plan and ANTI_TAMPER populates guidance."""
+        new_ref = TaskRef(TaskId("agents-workflow.plan_new"), PlanNewInput, PlanMutationOutput)
+        act_ref = TaskRef(TaskId("agents-workflow.plan_set_active"), PlanSetActiveInput, PlanMutationOutput)
+        chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
+        with self.client() as cli:
+            p1 = assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="sole_plan", steps=("aw.discuss", "aw.research@r1"))))
+            # Clear active_plan -> sole open plan without sub-plans still auto-resolves cleanly
+            assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
+            c_auto = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_auto.plan_rel, p1.plan_rel)
+
+            # Pass discuss, then tamper with discuss_init.md -> ANTI_TAMPER includes frontier guidance
+            plan_dir = self.sandbox.project_dir / "plans" / p1.plan_rel
+            (plan_dir / "discuss_init.md").write_text(
+                "# 討論紀錄\n\n## 1. 背景與問題\nValid content.\n\n## 2. 決策結論\n- [x] Locked.\n",
+                encoding="utf-8",
+            )
+            c_pass = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_pass.passed_steps, ("aw.discuss@init",))
+            (plan_dir / "discuss_init.md").write_text(
+                "# 討論紀錄\n\n## 1. 背景與問題\nTampered.\n\n## 2. 決策結論\n- [ ] Unchecked.\n",
+                encoding="utf-8",
+            )
+            c_tamper = assert_outcome_ok(self, cli.call(chk_ref, PlanSelectorInput()))
+            self.assertEqual(c_tamper.verdict, "FAIL")
+            self.assertEqual(c_tamper.frontier_step, "aw.discuss@init")
+            self.assertTrue(bool(c_tamper.frontier_outputs) or bool(c_tamper.frontier_skills))
+
+            # Second open plan -> unset active_plan must fail without guessing
+            assert_outcome_ok(self, cli.call(new_ref, PlanNewInput(slug="second_plan", steps=("aw.discuss",))))
+            assert_outcome_ok(self, cli.call(act_ref, PlanSetActiveInput(selector="none")))
+            assert_outcome_error(self, cli.call(chk_ref, PlanSelectorInput()), ErrorCode.BUSINESS_FAILURE)

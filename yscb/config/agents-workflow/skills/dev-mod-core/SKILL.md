@@ -15,10 +15,10 @@ description: 修改 yscb/source/core/ 前必讀：涵蓋核心微內核與 yscb.
 
 ## 2. 協同演進與隱蔽耦合點
 
-- **兩層 SDK 嚴格互斥**：`core.surface.sdk.__all__`（57）與 `core.surface.sdk.advanced.__all__`（44）交集必為空；`sdk/__init__.py` 與 `foundation/__init__.py` 之 `_LAZY_EXPORTS` 鍵必須與排序 `__all__` 100% 一致。
-- **`yscb.py` ↔ `core` 協定同步**：`yscb.py` 之 `BOOTSTRAP_PROTOCOL_VERSION` 須對齊 `core/surface/cli/entrypoint.py` 之 `CORE_BOOTSTRAP_PROTOCOL_VERSION`；啟動器全域旗標（`_GLOBAL_LAUNCHER_FLAGS`）須對齊 `cli/parser.py` 之 `_GLOBAL_RESERVED_FLAGS`；`DEFAULT_SELF_UPDATE_URL` 與 `DEFAULT_PROVIDER_URL` 必須物理分離（`DN-02`）。
-- **正規 CLI 字串化耦合**：`format_canonical_cli_command` 輸出格式直接受下游 `gated_allow_rules`（如 `dev` 的 `dev.install_local_build`/`dev.release_dry_run`）正則匹配，改動會靜默破壞白名單。
-- **雙層文檔同步**：異動 CLI、組態、`ErrorCode`（`_map_error_exit_code`）、14 協議、4 內建擴充點或公開 SDK 時，必同步更新 `docs/core/{spec,reference}.md` 與隨包 `yscb/source/core/README.md`。
+- **兩層 SDK 嚴格互斥**：`core.surface.sdk.__all__`（63，含 `HealthCheck*`）與 `core.surface.sdk.advanced.__all__`（45）交集必為空；`sdk/__init__.py` 與 `foundation/__init__.py` 之 `_LAZY_EXPORTS` 鍵必須與排序 `__all__` 100% 一致。
+- **`yscb.py` ↔ `core` 協定同步**：`yscb.py` 之 `BOOTSTRAP_PROTOCOL_VERSION` 須對齊 `core/surface/cli/entrypoint.py` 之 `CORE_BOOTSTRAP_PROTOCOL_VERSION`；啟動器全域旗標（`_GLOBAL_LAUNCHER_FLAGS`）須對齊 `cli/parser.py` 之 `_GLOBAL_RESERVED_FLAGS`；`yscb.py` 雙觸發懶核驗印記（`env_verify_stamp.json`）與 Fail-Closed 自動還原必於 `--json` 保持 `stdout -> stderr` 純淨；`DEFAULT_SELF_UPDATE_URL` 與 `DEFAULT_PROVIDER_URL` 必須物理分離（`DN-02`）。
+- **正規 CLI 字串化耦合**：`format_canonical_cli_command` 輸出格式直接受內建 `core.restore_default` 與下游 `gated_allow_rules`（如 `dev` 的 `dev.install_local_build`/`dev.release_dry_run`）正則匹配，改動會靜默破壞白名單。
+- **雙層文檔同步**：異動 CLI、組態、`ErrorCode`（`_map_error_exit_code`）、14 協議、5 內建擴充點（含 `health_checks`）或公開 SDK 時，必同步更新 `docs/core/{spec,reference}.md` 與隨包 `yscb/source/core/README.md`。
 
 ## 3. 六域單向 DAG 與隔離紅線
 

@@ -37,5 +37,13 @@
     "nouns-claude": "locales/nouns-claude.json",
     "nouns-opencode": "locales/nouns-opencode.json",
     "nouns-codex": "locales/nouns-codex.json"
+  },
+  "health_checks": {
+    "release_freshness": {
+      "task_id": "agents-workflow.health_check",
+      "label": "Agents Workflow Release",
+      "supports_remote": false,
+      "timeout_sec": 5.0
+    }
   }
 }

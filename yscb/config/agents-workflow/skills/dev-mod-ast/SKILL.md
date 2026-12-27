@@ -22,7 +22,7 @@ description: 修改 yscb/source/ast/ 前必讀：把關 AST 2.0 組態模式開�
 
 ## 3. 隔離與選配依賴邊界
 
-- **零遮蔽與零空間侵入**：`yscb/source/ast/` 根目錄嚴禁 `__init__.py` 與 `ast/` 子目錄（防劫持標準庫 `import ast`），且嚴禁新增 `contributes/core.json`。
+- **零遮蔽與零空間侵入**：`yscb/source/ast/` 根目錄嚴禁 `__init__.py` 與 `ast/` 子目錄（防劫持標準庫 `import ast`）；`contributes/core.json` 僅允註冊純唯讀 `health_checks`（嚴禁宣告 `spaces`、`uri_schemes` 或 `gated_allow_rules`）。
 - **Tier 1 `venv_group: "ast"` 與純淨門禁**：`manifest.json` 固定隔離 Tree-sitter `>=0.23.0` 與 7 套 Grammar wheels；嚴禁 `networkx`/`pickle`；`sdk.py` 禁 `typing.Any`/`print(`/`getattr(`；`ast_engine/` 嚴禁 `if language == ...` / `elif lang == ...` 硬編碼分支（全由 `TestAstConstitutionalAudit` 與 `dev check ast --strict` 靜態攔截）。
 - **零啟動原生載入**：`on_init` 與 `GrammarRegistry.probe_grammars` 僅得以 `importlib.util.find_spec` 探測，嚴禁匯入期載入 `.so`/`.dll`。
 

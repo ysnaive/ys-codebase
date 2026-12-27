@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -953,6 +954,9 @@ class OfflinePackageEngine:
         self._tx_lock = threading.Lock()
         self._tx_seq = 0
         self._op_lock = threading.RLock()
+        self._env_progress_var: contextvars.ContextVar[Optional[Callable[[str, int, int], None]]] = (
+            contextvars.ContextVar("yscb_env_progress_cb", default=None)
+        )
         self._op_lock_depth = 0
         self._active_scope_mirror_journal: Optional[_InsMirrorTxJournal] = None
 
@@ -1485,6 +1489,18 @@ class OfflinePackageEngine:
             "Exceeded maximum transitive dependency reconciliation rounds.",
         )
 
+    @contextlib.contextmanager
+    def env_progress_scope(
+        self,
+        callback: Optional[Callable[[str, int, int], None]],
+    ) -> Iterator[None]:
+        """入進度回調->於當前上下文暫時綁定Tier1建置進度回報->yield後還原"""
+        tok = self._env_progress_var.set(callback)
+        try:
+            yield
+        finally:
+            self._env_progress_var.reset(tok)
+
     def _ensure_tier1_envs(
         self,
         all_manifests: Sequence[ModuleManifest],
@@ -1495,6 +1511,7 @@ class OfflinePackageEngine:
         """入mfs->建venv->回map"""
         env_specs = ImmutableVenvPool.resolve_group_specs(all_manifests)
         wheel_dir = _resolve_wheel_cache_dir(self._yscb_root)
+        unique_specs: list[EnvSpec] = []
         seen_dirs: set[str] = set()
         for mod_id in sorted(env_specs.keys(), key=_core_first_key):
             spec = env_specs[mod_id]
@@ -1502,7 +1519,13 @@ class OfflinePackageEngine:
             if d_str in seen_dirs:
                 continue
             seen_dirs.add(d_str)
+            unique_specs.append(spec)
+        cb = self._env_progress_var.get()
+        total_envs = len(unique_specs)
+        for idx, spec in enumerate(unique_specs, 1):
             _check_cancel(cancel_token)
+            if callable(cb):
+                cb(spec.group, idx, total_envs)
             self._env_pool.ensure_env(
                 spec,
                 offline=offline,

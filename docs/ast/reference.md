@@ -5,6 +5,7 @@ source_paths:
   - "yscb/source/ast/sdk.py"
   - "yscb/source/ast/module_entry.py"
   - "yscb/source/ast/contributes/ast.json"
+  - "yscb/source/ast/contributes/core.json"
   - "yscb/source/ast/configurable/config.project.json.tmpl"
   - "yscb/source/ast/manifest.json"
   - "yscb/source/ast/ast_engine/parsers/treesitter_driver.py"
@@ -14,7 +15,7 @@ related_docs:
   - "./spec.md"
   - "./engine.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `ast 2.0` 精確查表手冊 (`reference`)
@@ -41,7 +42,7 @@ last_updated: "2026-12-26"
 | `ast sync` | `ast.sync` | `CONDITIONAL` / `HYBRID` / `ast:db` `PREEMPT` | `-s/--spaces`、`--rebuild`（`False`） |
 | `ast clean` | `ast.clean` | `CONDITIONAL` / `COLD_ONLY` / `ast:db` `PREEMPT` | `-s/--spaces`（空值清全庫） |
 
-> 內部非 CLI 任務：`ast.parse_files`、`ast.query_regions`、`ast.resolve`、`ast.catch_up_sync`（`ast:db` `SERIALIZE`）、`ast.bg_sync`（`DAEMON_ONLY` `PARALLEL`）、`ast.bg_sync_exec`（`DAEMON_ONLY` `ast:db` `SERIALIZE`）、`ast.parse_html`、`ast.parse_css`、`ast.parse_spice`、`ast.refine_markdown`。
+> 內部非 CLI 任務：`ast.parse_files`、`ast.query_regions`、`ast.resolve`、`ast.catch_up_sync`（`ast:db` `SERIALIZE`）、`ast.bg_sync`（`DAEMON_ONLY` `PARALLEL`）、`ast.bg_sync_exec`（`DAEMON_ONLY` `ast:db` `SERIALIZE`）、`ast.health_check`（純唯讀無鎖 `core` `health_checks` 探針）、`ast.parse_html`、`ast.parse_css`、`ast.parse_spice`、`ast.refine_markdown`。
 
 ---
 

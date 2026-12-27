@@ -673,7 +673,7 @@ def _raise_unknown_command_error(unknown: str, node: CliCommandNode) -> NoReturn
     if suggestion is not None:
         remed = f"Did you mean '{suggestion}'? {remed}"
     raise YscbError(
-        ErrorCode.CODEC_VALIDATION_FAILED,
+        ErrorCode.TASK_NOT_FOUND,
         f"Unknown command '{unknown}' under '{ctx_path}'.{hint}",
         remediation=remed,
     )

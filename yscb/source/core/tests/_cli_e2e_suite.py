@@ -469,7 +469,7 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
                 stderr_stream=err_typo,
                 install_signal_guard=False,
             )
-            check(rc_typo == 2, f"Expected exit code 2 on unknown subcommand {bad_args}, got {rc_typo}")
+            check(rc_typo == 3, f"Expected exit code 3 on unknown subcommand {bad_args}, got {rc_typo}")
             check("Did you mean 'verify'?" in err_typo.getvalue(), f"Expected fuzzy suggestion for {bad_args}")
 
         err_dd = _MockTtyOutput(is_tty=True)
@@ -484,7 +484,7 @@ def _verify_zero_import_help_and_parser(tmp_root: Path) -> None:
             stderr_stream=err_dd,
             install_signal_guard=False,
         )
-        check(rc_dd == 2 and out_dd.getvalue() == "" and "Unknown command" in err_dd.getvalue())
+        check(rc_dd == 3 and out_dd.getvalue() == "" and "Unknown command" in err_dd.getvalue())
 
         err_grp = _MockTtyOutput(is_tty=True)
         rc_grp = cli_main(
@@ -2163,7 +2163,7 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
     check(cp_banner_json.returncode == 9 and json.loads(cp_banner_json.stdout)["value"]["headline"] == "v1.0.0.0")
 
     cp_clist = _run_yscb_subproc(host_dir, ["contributes", "list", "core", "--json", "--cold"])
-    check(cp_clist.returncode == 0 and set(json.loads(cp_clist.stdout)["value"]["data"]["core"]) == {"gated_allow_rules", "locales", "spaces", "uri_schemes"})
+    check(cp_clist.returncode == 0 and set(json.loads(cp_clist.stdout)["value"]["data"]["core"]) == {"gated_allow_rules", "health_checks", "locales", "spaces", "uri_schemes"})
     cp_ccheck_ok = _run_yscb_subproc(host_dir, ["contributes", "check", "--json", "--cold"])
     check(cp_ccheck_ok.returncode == 0 and json.loads(cp_ccheck_ok.stdout)["value"]["data"]["ok"] is True)
     cp_cinsp = _run_yscb_subproc(host_dir, ["contributes", "inspect", "core", "--provenance", "--json", "--cold"])
@@ -4374,7 +4374,7 @@ def _verify_surface_convergence_regressions(sec_root: Path) -> None:
     try:
         _ = resolve_cli_invocation(extract_global_flags(("quickplan", "verfy")), (qp_idx,))
     except YscbError as exc_qp_typo:
-        check(exc_qp_typo.detail.code == ErrorCode.CODEC_VALIDATION_FAILED and "Did you mean 'verify'?" in exc_qp_typo.detail.message)
+        check(exc_qp_typo.detail.code == ErrorCode.TASK_NOT_FOUND and "Did you mean 'verify'?" in exc_qp_typo.detail.message)
     else:
         raise AssertionError("Unknown subcommand under cli=() module without positional args must be rejected per DN-13")
 

@@ -1135,3 +1135,18 @@ class TestAwCodingGateUnit(LogicalTestFixture):
         issues = gates._check_backprop_deviations("P05_task.md", real_major)
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].category, "BACKPROP")
+
+        # _format_template_ref resolves aw.template:// to project-relative display path when available
+        class _FakeVfs:
+            def try_get_physical_path(self, uri: SemanticUri) -> object:
+                if uri.scheme == "project":
+                    return "/ws/proj"
+                return f"/ws/proj/yscb/storage.local/agents-workflow/published/templates/{uri.rel_path}"
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+        self.assertEqual(
+            gates._format_template_ref(_FakeCtx(), "P06_test_plan.tmpl.md"),  # type: ignore[arg-type]
+            "yscb/storage.local/agents-workflow/published/templates/P06_test_plan.tmpl.md",
+        )

@@ -1419,3 +1419,94 @@ class TestKdbCompiledContractsAndScenariosE2E(WorkspaceTestFixture):
         real_fields = [f.name for f in dataclasses.fields(RealPlanGateRequest)]
         fb_fields = [f.name for f in dataclasses.fields(fb_mod.AwPlanGateRequest)]
         self.assertEqual(fb_fields, real_fields)
+
+    def test_status_unwatched_hints_docs_check_ast_warning_and_health_check(self) -> None:
+        """Verify DocsCheckOutput.warnings, KdbStatusOutput unwatched/stale hints, and read-only health_check."""
+        import importlib
+        from types import ModuleType
+        from core.surface.sdk import HealthCheckInput, TaskOutcome
+        from core.surface.sdk.advanced import ErrorDetail
+        from yscb.ast.sdk import AST_CATCH_UP_SYNC_REF, AST_STATUS_REF, StatusOutput
+
+        kdb_root = Path(__file__).resolve().parent.parent
+        pkg_name = "_kdb_gov_unit_pkg"
+        if pkg_name not in sys.modules:
+            pkg = ModuleType(pkg_name)
+            pkg.__path__ = [str(kdb_root)]
+            sys.modules[pkg_name] = pkg
+        sdk_mod = importlib.import_module(f"{pkg_name}.sdk")
+        sync_mod = importlib.import_module(f"{pkg_name}.knowledge_db.sync.coordinator")
+        entry_mod = importlib.import_module(f"{pkg_name}.module_entry")
+
+        # 1. DocsCheckOutput renders explicit AST catch-up sync warnings
+        out = sdk_mod.DocsCheckOutput(
+            ast_generation=2,
+            checked_managed_count=1,
+            unmanaged_count=0,
+            error_count=0,
+            warn_count=0,
+            watermark_stamped=False,
+            warnings=("AST catch-up sync failed (busy); checked against existing AST gen=2.",),
+        )
+        self.assertIn("[WARN] AST catch-up sync failed", out.render_text())
+
+        # 2. KdbStatusOutput renders unwatched spaces & stale fix hint
+        st_out = sdk_mod.KdbStatusOutput(
+            db_exists=True,
+            ast_generation=3,
+            acked_ast_generation=2,
+            last_docs_check_gen=2,
+            lexicon_term_count=1,
+            managed_doc_count=2,
+            unmanaged_doc_count=0,
+            spaces=(sdk_mod.SpaceCorpusStats("custom/docs", 3, 2, False, 2, 2, 0),),
+            unwatched_spaces=("custom/docs",),
+        )
+        rendered_st = st_out.render_text()
+        self.assertIn("[STALE]", rendered_st)
+        self.assertIn("not indexed by ast", rendered_st)
+        self.assertIn("python yscb.py kdb docs check", rendered_st)
+
+        # 3. sync_docs_workspace populates ast_sync_warning when AST_CATCH_UP_SYNC_REF fails
+        class _FailAstCtx:
+            def call(self, ref: object, _payload: object) -> TaskOutcome[object]:
+                if ref == AST_CATCH_UP_SYNC_REF:
+                    return TaskOutcome(ok=False, error=ErrorDetail(ErrorCode.TASK_PREEMPTED, "preempted"))
+                if ref == AST_STATUS_REF:
+                    return TaskOutcome(ok=True, value=StatusOutput(7, "h", True, False, 1, 1, 0, (), ()))
+                raise AssertionError(f"Unexpected call: {ref}")
+
+            class profiler:
+                @staticmethod
+                def scope_relative(_name: str) -> object:
+                    from contextlib import nullcontext
+
+                    return nullcontext()
+
+        class _EmptyRepo:
+            def read_summary(self) -> object:
+                class _S:
+                    managed_doc_count = 0
+                    unmanaged_doc_count = 0
+
+                return _S()
+
+        sr = sync_mod.sync_docs_workspace(
+            _FailAstCtx(), _EmptyRepo(), raw_spaces=(), doc_classifier=lambda *_: (None, None), sync_ast=True, pre_resolved_spaces=()
+        )
+        self.assertFalse(sr.ast_sync_ok)
+        self.assertIn("preempted", sr.ast_sync_warning)
+        self.assertEqual(sr.acked_ast_generation, 7)
+
+        # 4. health_check is pure read-only when DB is missing (never calls _require_repo)
+        class _MissingDbVfs:
+            def exists(self, _u: str) -> bool:
+                return False
+
+        class _MissingDbCtx:
+            vfs = _MissingDbVfs()
+
+        mod = entry_mod.KnowledgeDbModule()
+        hc = mod.health_check(HealthCheckInput(), _MissingDbCtx())
+        self.assertEqual(hc.status, "warn")
+        self.assertEqual(hc.items[0].code, "kdb.db_missing")

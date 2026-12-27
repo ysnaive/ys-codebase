@@ -21,10 +21,10 @@
 ## 2. CLI 指令速查
 
 ```bash
-# 唯讀檢視 .vscode/settings.json 託管狀態、SDK 橋接、Schema 數與本地擴充雜湊
+# 唯讀檢視 [STATUS]：比對 .vscode/settings.json 託管狀態、SDK 橋接、Schema 數與本地／模組擴充雜湊漂移
 python yscb.py vscode status [--json]
 
-# 同步 Pylance SDK 橋接、JSON Schema、.vscode/settings.json 與路線 A 本地擴充
+# 同步 Pylance SDK 橋接、JSON Schema、.vscode/settings.json 與路線 A 本地擴充（亦提供 yscb doctor 探針）
 python yscb.py vscode sync [--dry-run] [--json]
 
 # 乾淨移除所有 2.0 託管設定、.vscode/schemas/、本地擴充與 typings 橋接

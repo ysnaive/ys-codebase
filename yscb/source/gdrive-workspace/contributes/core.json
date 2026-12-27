@@ -7,5 +7,12 @@
       "exclude": [],
       "watch": true
     }
+  },
+  "health_checks": {
+    "gdrive_sync": {
+      "task_id": "gdrive-workspace.health_check",
+      "label": "Google Drive Workspace",
+      "timeout_sec": 10.0
+    }
   }
 }

@@ -8,7 +8,7 @@ Zero-dependency Tier 0 Google OAuth 2.0 User authentication, incremental scope a
   - Interactive `COLD_ONLY` login with single-thread `127.0.0.1` S256 PKCE Loopback callback (or `--no-browser` manual code entry).
   - Supports pasting Desktop OAuth JSON directly, configuring `gcp-support.client_id`/`client_secret` via `yscb config set gcp-support <key> <value> --local`, or importing a workspace-managed file via `--client-secret`.
 - `yscb gcp auth status [--json]`
-  - Lock-free read-only diagnostic displaying credential readiness, granted/missing scopes, and quota project (never prints secret values).
+  - Lock-free read-only diagnostic displaying tiered setup guidance, credential readiness, granted/missing scopes, and quota project (never prints secret values; also backs the local `yscb doctor` health probe).
 - `yscb gcp auth revoke [--json]`
   - Best-effort remote token revocation and removal of `config.local://gcp-support/credentials.json` (preserving `client_secret.json`).
 

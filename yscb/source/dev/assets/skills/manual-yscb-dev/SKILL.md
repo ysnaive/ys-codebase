@@ -10,7 +10,7 @@ description: 規範 Core 2.0 生態系模組開發全閉環，涵蓋骨架建立
 ```markdown
 manual-yscb-dev 本地開發閉環檢核表：
 - [ ] Step 1：靜態合規全檢 — @{task}("dev.check") <mod> --strict（或 --all --strict）
-- [ ] Step 2：隔離沙盒測試 — @{task}("dev.test") <mod> [-k <pattern>] [--all-scopes]（內建同步，免先跑 dev build）
+- [ ] Step 2：隔離沙盒測試 — @{task}("dev.test") <mod> [-k <pattern>]（預設 `Logical + Contract`，內建同步免先跑 dev build；日常禁 `--all-scopes`，僅大幅跨模組核心邏輯變動時靶向使用）
 - [ ] Step 3：本地打包與 @build 熱部署 — @{task}("dev.build") <mod> && @{task}("core.install") <mod>@build --force（裝有 `dev` 時由 `gated_allow_rules` 自動直通免 `--approve`；裝後免重跑 dev test）
 - [ ] Step 4：（若異動 agents-workflow 或技能貢獻資產）於 Step 3 裝完 @build 後再跑 @{task}("agents-workflow.compile_cmd") / @{task}("agents-workflow.release_cmd")
 ```
@@ -36,7 +36,7 @@ manual-yscb-dev 本地開發閉環檢核表：
 ### Track A：本地開發與熱部署（Dogfooding）
 
 1. **靜態與契約合規檢查**：執行 `@{task}("dev.check") <mod> --strict` 或 `@{task}("dev.check") --all --strict`，驗證 Manifest v2、SDK 匯入邊界、宿主隔離、Contributes Schema 與契約可編譯性。
-2. **閉包隔離沙盒測試**：執行 `@{task}("dev.test") <mod> [-k <pattern>] [--all-scopes]`（強制 `-W error::ResourceWarning` 零洩漏）。
+2. **閉包隔離沙盒測試**：日常開發執行預設軌道 `@{task}("dev.test") <mod> [-k <pattern>]`（`Logical + Contract`，強制 `-W error::ResourceWarning` 零洩漏）；**日常開發禁止無差別附加 `--all-scopes`**，僅在大幅跨模組變動且牽涉該模組核心邏輯／業務契約改變時，才對該模組靶向定點補跑 `--all-scopes`。
    - **內建沙盒同步鐵律**：`dev test` 預設已自動完成預檢與 `@build` 沙盒打包同步，**嚴禁在跑 `dev test` 前手動多跑一次 `dev build`**（僅需沿用既有構建時才加 `--no-build`）。
 3. **本地打包與 `@build` 熱部署**：測試全綠後單行執行 `@{task}("dev.build") <mod> && @{task}("core.install") <mod>@build --force` 完成本機工作區切換（裝有 `dev` 之工作區已由 `gated_allow_rules` 預放行純本機 `@build` 熱部署與 `dev release --dry-run`；凡混入非 `@build` 規格、`--provider` 或 `--ignore-sha256` 仍退回 `[GATED]` 守門）。
    - **裝後免重測鐵律**：`install <mod>@build --force` 僅將已驗證封包展開至 `.modules/<mod>/`，**安裝完成後嚴禁重複再跑一次 `dev test`**。

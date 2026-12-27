@@ -11,9 +11,9 @@ Zero-dependency Tier 0 Google Drive collaborative workspace, remote backup, and 
 - `yscb gdrive-workspace sync [paths...] [--pull|--push] [--prefer local|remote] [--delete] [--dry-run] [--confirm-large]`
   - Pure 64-hex SHA-256 three-way reconciliation with `<root>/.yscb_workspace_state.json` `{s, q}` monotonic fast-forward bridging, `<root>/<repo_dir>/<branch>/` Sparse Overlay branches, and symmetric `.trash/` quarantine safety net.
 - `yscb gdrive-workspace status [--remote] [--json]`
-  - Lock-free read-only MVCC status snapshot (offline by default; zero SQLite writes).
+  - Lock-free read-only MVCC status snapshot (offline by default with explicit `offline` pending-pull note, `watch_paused_reason`, opt-in guidance, and conflict remediation; also backs the `yscb doctor` health probe).
 - `yscb gdrive-workspace watch [on|off] [--json]`
-  - Inspect or toggle local background automatic sync (`watch_enabled` in `config.local.json`).
+  - Inspect or toggle local background automatic sync (`watch_enabled` in `config.local.json`) with prerequisite checks on `watch on` and automatic recovery after `yscb gcp auth login`.
 
 ## Setup & Maintenance Commands
 

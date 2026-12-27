@@ -33,8 +33,9 @@ last_updated: "2026-12-27"
 | 指令 | `TaskId` | 派發 / 鎖 | 行為摘要 |
 | :--- | :--- | :--- | :--- |
 | `yscb gcp auth login [--client-secret <path>] [--rm-source] [--no-browser]` | `gcp-support.auth.login` | `COLD_ONLY` / `interactive_tty=True` / `gcp:auth` | 支援互動貼入 JSON、本機組態或工作區路徑匯入；單執行緒 `127.0.0.1` S256 PKCE Loopback 或 `--no-browser` |
-| `yscb gcp auth status [--json]` | `gcp-support.auth.status` | `HYBRID` / 無鎖唯讀 | 檢視憑證與 Scope 就緒度（零機密明文） |
+| `yscb gcp auth status [--json]` | `gcp-support.auth.status` | `HYBRID` / 無鎖唯讀 | 依 `(client_configured, credentials_present, missing_scopes, token_valid)` 分級輸出操作指引與自動刷新說明（零機密明文） |
 | `yscb gcp auth revoke [--json]` | `gcp-support.auth.revoke` | `HYBRID` / `gcp:auth` | 最佳努力撤銷雲端權杖並移除本地 `credentials.json`（保留 `client_secret.json`） |
+| *(內部探針：`core` `health_checks`)* | `gcp-support.health_check` | `HYBRID` / 純本地零網路 | 核驗 `client_secret`、`credentials.json` 與貢獻 `oauth_scopes` 覆蓋率，供 `yscb doctor` 彙總 |
 
 ## 3. 公開 SDK 契約（`yscb.gcp_support.sdk`）
 

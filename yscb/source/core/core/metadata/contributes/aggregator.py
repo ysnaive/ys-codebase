@@ -34,6 +34,7 @@ from core.foundation.primitives import (
     MutableJsonObject,
     SemanticUri,
     SpaceId,
+    TaskId,
     clone_strict_json_object,
     is_valid_type_annotation,
     require_pure_bool,
@@ -1701,6 +1702,96 @@ def _ctb_validate_core_builtin_extras(
             filtered_gated_rules[rule_key] = rule_val
         if changed_gated_rules:
             out_points["gated_allow_rules"] = filtered_gated_rules
+
+    raw_health_checks = out_points.get("health_checks")
+    if isinstance(raw_health_checks, Mapping):
+        filtered_hc: dict[str, JsonValue] = {}
+        changed_hc = False
+        for hc_key, hc_val in raw_health_checks.items():
+            if isinstance(hc_val, Mapping):
+                hc_ptr = ctb_join_pointer("/health_checks", hc_key)
+                tid_val = hc_val.get("task_id")
+                if type(tid_val) is not str or not tid_val.strip():
+                    changed_hc = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(hc_ptr, "task_id"),
+                            message=f"health_checks entry '{hc_key}' must specify a non-empty 'task_id'.",
+                        )
+                    )
+                    continue
+                try:
+                    parsed_tid = TaskId(tid_val.strip())
+                except ValueError as exc:
+                    changed_hc = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(hc_ptr, "task_id"),
+                            message=f"Invalid task_id in health_checks '{hc_key}': {exc}",
+                        )
+                    )
+                    continue
+                if donor_module is not None and parsed_tid.module_id != donor_module:
+                    changed_hc = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(hc_ptr, "task_id"),
+                            message=(
+                                f"health_checks entry '{hc_key}' task_id '{parsed_tid.value}' "
+                                f"must belong to donor module '{donor_module.value}'."
+                            ),
+                        )
+                    )
+                    continue
+                sr_val = hc_val.get("supports_remote")
+                if sr_val is not None and type(sr_val) is not bool:
+                    changed_hc = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(hc_ptr, "supports_remote"),
+                            message=f"health_checks entry '{hc_key}' supports_remote must be a boolean.",
+                        )
+                    )
+                    continue
+                en_hc = hc_val.get("enabled")
+                if en_hc is not None and type(en_hc) is not bool:
+                    changed_hc = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(hc_ptr, "enabled"),
+                            message=f"health_checks entry '{hc_key}' enabled must be a boolean.",
+                        )
+                    )
+                    continue
+                to_val = hc_val.get("timeout_sec")
+                if to_val is not None and (
+                    isinstance(to_val, bool)
+                    or not isinstance(to_val, (int, float))
+                    or not (0.1 <= float(to_val) <= 60.0)
+                ):
+                    changed_hc = True
+                    issues.append(
+                        ValidationIssue(
+                            severity=severity,
+                            source_label=source_label,
+                            json_pointer=ctb_join_pointer(hc_ptr, "timeout_sec"),
+                            message=f"health_checks entry '{hc_key}' timeout_sec must be between 0.1 and 60.0.",
+                        )
+                    )
+                    continue
+            filtered_hc[hc_key] = hc_val
+        if changed_hc:
+            out_points["health_checks"] = filtered_hc
 
     if donor_module is not None and "locales" in out_points:
         raw_loc_ptrs = out_points["locales"]

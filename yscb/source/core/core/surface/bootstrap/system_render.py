@@ -81,12 +81,29 @@ def _render_workspace_status(summary: str, data: Mapping[str, JsonValue]) -> str
         daemon_label = "offline (disabled by config, cold CLI only)"
     else:
         daemon_label = "offline (on-demand CLI ready)"
+    if data.get("spawn_reaping_paused") is True:
+        reap_n = data.get("spawn_reaped_count", 0)
+        daemon_label = f"{daemon_label} [auto_spawn paused: sandbox reaped {reap_n}x]"
     lines.append(f"  Daemon   : {daemon_label}")
     lines.append(f"  Modules  : {data.get('installed_module_count', 0)}")
     if "registered_space_count" in data:
         lines.append(f"  Spaces   : {data.get('registered_space_count', 0)}")
     if "venv_count" in data:
-        lines.append(f"  Venvs    : {data.get('venv_count', 0)}")
+        raw_broken = data.get("broken_venvs")
+        broken_list = [str(m) for m in raw_broken if type(m) is str and m] if isinstance(raw_broken, list) else []
+        if broken_list:
+            lines.append(
+                f"  Venvs    : {data.get('venv_count', 0)} (BROKEN: {', '.join(broken_list)} — run 'yscb env repair <mod>' or 'yscb restore')"
+            )
+        else:
+            lines.append(f"  Venvs    : {data.get('venv_count', 0)}")
+    raw_deg = data.get("degraded_modules")
+    deg_list = [str(m) for m in raw_deg if type(m) is str and m] if isinstance(raw_deg, list) else []
+    if deg_list:
+        lines.append(f"  Degraded : {', '.join(deg_list)}")
+    bg_err_n = data.get("background_error_count", 0)
+    if type(bg_err_n) is int and bg_err_n > 0:
+        lines.append(f"  Bg Errors: {bg_err_n}  [run 'yscb daemon status']")
     raw_snaps = data.get("snapshots")
     if isinstance(raw_snaps, list) and raw_snaps:
         snap_parts: list[str] = []
@@ -163,7 +180,14 @@ def _render_deployment_report(summary: str, data: Mapping[str, JsonValue]) -> st
 
 def _render_daemon_status(summary: str, data: Mapping[str, JsonValue]) -> str:
     """入摘要與Daemon狀態->離線僅摘要在線輸出重點欄位->回str"""
+    reaping_paused = data.get("spawn_reaping_paused") is True
+    reaped_count = data.get("spawn_reaped_count", 0)
     if data.get("online") is not True:
+        if reaping_paused:
+            return (
+                f"{summary}\n"
+                f"  Auto-Spawn        : paused (sandbox reaped {reaped_count}x; set YSCB_FORCE_DAEMON=1 or run 'yscb daemon start')"
+            )
         return summary
     raw_st = data.get("status")
     if not isinstance(raw_st, Mapping):
@@ -171,6 +195,8 @@ def _render_daemon_status(summary: str, data: Mapping[str, JsonValue]) -> str:
     inner_st = raw_st.get("status")
     st: Mapping[str, JsonValue] = inner_st if isinstance(inner_st, Mapping) else raw_st
     lines: list[str] = [summary]
+    if reaping_paused:
+        lines.append(f"  Auto-Spawn        : paused (sandbox reaped {reaped_count}x)")
     pid_v = st.get("pid")
     if type(pid_v) is int:
         lines.append(f"  PID               : {pid_v}")
@@ -681,6 +707,54 @@ def _render_config_and_contributes(summary: str, data: Mapping[str, JsonValue]) 
     return None
 
 
+def _render_doctor_report(summary: str, data: Mapping[str, JsonValue]) -> Optional[str]:
+    """入摘要與doctor報表->依嚴重度分級輸出健康總覽與去重修復指令->回str或None"""
+    if "overall_status" not in data or "core_checks" not in data or "module_checks" not in data:
+        return None
+    overall = str(data.get("overall_status", "ok")).upper()
+    lines: list[str] = [f"{summary} [{overall}]"]
+    raw_core = data.get("core_checks")
+    if isinstance(raw_core, list):
+        lines.append("  Core Checks:")
+        if not raw_core:
+            lines.append("    [OK] All core static checks passed.")
+        for item in raw_core:
+            if not isinstance(item, Mapping):
+                continue
+            sev = str(item.get("severity", "ok")).upper()
+            code = str(item.get("code", ""))
+            msg = str(item.get("message", ""))
+            lines.append(f"    [{sev}] {code}: {msg}")
+    raw_mods = data.get("module_checks")
+    if isinstance(raw_mods, list) and raw_mods:
+        lines.append("  Module Health Checks:")
+        for mc in raw_mods:
+            if not isinstance(mc, Mapping):
+                continue
+            m_sev = str(mc.get("status", "ok")).upper()
+            mod_id = str(mc.get("module", ""))
+            lbl = str(mc.get("label") or mc.get("check") or "")
+            m_sum = str(mc.get("summary", ""))
+            title = f"{mod_id}/{lbl}" if lbl and lbl != mod_id else mod_id
+            lines.append(f"    [{m_sev}] {title}: {m_sum}")
+            raw_items = mc.get("items")
+            if isinstance(raw_items, list):
+                for sub in raw_items:
+                    if not isinstance(sub, Mapping):
+                        continue
+                    s_sev = str(sub.get("severity", "ok")).upper()
+                    if s_sev == "OK":
+                        continue
+                    lines.append(f"      - [{s_sev}] {sub.get('code', '')}: {sub.get('message', '')}")
+    raw_fixes = data.get("recommended_fixes")
+    if isinstance(raw_fixes, list) and raw_fixes:
+        lines.append("  Recommended Fixes:")
+        for fix_cmd in raw_fixes:
+            if type(fix_cmd) is str and fix_cmd:
+                lines.append(f"    $ {fix_cmd}")
+    return "\n".join(lines)
+
+
 def format_system_result_text(summary: str, data: JsonObject) -> str:
     """入摘要與資料映射->依結構分派人類可讀格式或回退JSON->回str"""
     if not data:
@@ -697,9 +771,12 @@ def format_system_result_text(summary: str, data: JsonObject) -> str:
         return _render_workspace_status(summary, encoded)
     if "installed" in encoded and "removed" in encoded and "transitions" in encoded:
         return _render_deployment_report(summary, encoded)
-    if "online" in encoded and ("status" in encoded or set(encoded.keys()) == {"online"}):
+    if "online" in encoded and (
+        "status" in encoded or set(encoded.keys()) <= {"online", "spawn_reaping_paused", "spawn_reaped_count"}
+    ):
         return _render_daemon_status(summary, encoded)
     for renderer in (
+        _render_doctor_report,
         _render_daemon_action,
         _render_uri_payload,
         _render_file_lock_or_ls_files,

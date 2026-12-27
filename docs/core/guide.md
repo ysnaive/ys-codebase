@@ -12,7 +12,7 @@ related_docs:
   - "./spec.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `core` 操作與排錯指南 (`guide`)
@@ -82,7 +82,8 @@ python yscb.py self-update
 ### 3.2 設定受控 `GATED` 正則白名單
 針對安全且高頻的受控子模式，可透過以下兩處配置白名單（**永不作用於 `CRITICAL` 指令**）：
 - **工作區組態**：於 `yscb.config.json` 或 `config/core/config.project.json` 設定 `security.gated_allow_patterns`（對正規化後命令字串執行 `re.fullmatch`）。
-- **停用特定模組貢獻規則**：若已安裝模組透過 `gated_allow_rules` 註冊白名單，可在 `config/core/contribute.json` 覆寫對應規則之 `"enabled": false`（或將 `security.allow_contributed_gated_rules` 設為 `false` 全面關閉）。
+- **內建與模組貢獻規則**：`core` 內建 `core.restore_default`（`^restore(?: --offline)?$`）讓對齊團隊 `yscb.config.json` 之常規還原免審批直通（`--ignore-sha256`、`--provider`、`--force` 仍維持 `GATED`）；如需停用特定規則，可在 `config/core/contribute.json` 設 `"enabled": false` 或將 `security.allow_contributed_gated_rules` 設為 `false`。
+- **懶驗證與自動還原開關**：`yscb.py` 預設於指令前採 3-stat 印記快路徑與 6 小時週期核驗（`env_verify_interval_sec: 21600`），遇模組或 `.venv` 漂移自動委派 `restore`；若需關閉自動還原改採純提示，設 `auto_restore_on_drift: false`。
 - **CI 管線**：僅在受控 CI 環境顯式配置 `security.ci_approve_gated: true`（或設 `YSCB_CI_APPROVE_GATED=1`）。
 
 ---

@@ -105,6 +105,7 @@ KNOWN_RULE_IDS: Final[frozenset[str]] = frozenset(
         "FORBIDDEN_GLOBAL_STMT",
         "LAUNCHER_STATIC_VIOLATION",
         "CONTRACT_COMPILE_FAILED",
+        "INVALID_ONBOARDING_COMMAND",
         "EXTERNAL_VALIDATOR_ERROR",
     }
 )
@@ -164,6 +165,7 @@ class _ParsedManifestInfo:
     declared_dep_pkgs: frozenset[str]
     is_tier0: bool
     declared_pip_pkgs: frozenset[str] = frozenset()
+    onboarding: tuple[str, ...] = ()
 
 
 def _has_control_chars(text: str) -> bool:
@@ -529,10 +531,13 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
             findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", f"Invalid manifest.json 'venv_group': {raw_vg!r}.", 0))
     if "eager_warmup" in raw_obj and type(raw_obj["eager_warmup"]) is not bool:
         findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'eager_warmup' must be a boolean.", 0))
+    onboarding_cmds: tuple[str, ...] = ()
     if "onboarding" in raw_obj:
         raw_ob = raw_obj["onboarding"]
         if not isinstance(raw_ob, list) or any(type(item) is not str or not item.strip() or _has_control_chars(item) for item in raw_ob):
             findings.append(CheckFinding("MANIFEST_INVALID", "MANIFEST", "manifest.json 'onboarding' must be a list of non-empty strings.", 0))
+        else:
+            onboarding_cmds = tuple(item.strip() for item in raw_ob)
     if "release" in raw_obj and raw_obj["release"] is not None:
         raw_rel = raw_obj["release"]
         if not isinstance(raw_rel, dict) or any(k not in _RELEASE_ALLOWED_KEYS for k in raw_rel):
@@ -559,9 +564,79 @@ def _validate_manifest_v2(ctx: TaskContext, mod_id: str, src_root: str) -> tuple
             declared_dep_pkgs=frozenset(declared_dep_pkgs),
             is_tier0=is_tier0,
             declared_pip_pkgs=_resolve_declared_pip_pkgs(seen_pip_keys),
+            onboarding=onboarding_cmds,
         ),
         findings,
     )
+
+
+def _validate_onboarding_commands(
+    mod_id: str,
+    onboarding: tuple[str, ...],
+    tasks_index: Mapping[str, JsonValue],
+) -> tuple[CheckFinding, ...]:
+    """入模組ID、onboarding清單與編譯後tasks_index->核驗指向本模組之CLI指令皆真實存在->回CheckFinding元組"""
+    if not onboarding:
+        return ()
+    raw_aliases = tasks_index.get("module_aliases")
+    mod_aliases = (
+        tuple(str(a) for a in raw_aliases if type(a) is str and a)
+        if isinstance(raw_aliases, (list, tuple))
+        else ()
+    )
+    mod_prefixes: frozenset[str] = frozenset({mod_id, *mod_aliases})
+    valid_paths: set[tuple[str, ...]] = set()
+    raw_tasks = tasks_index.get("tasks")
+    if isinstance(raw_tasks, (list, tuple)):
+        for t_obj in raw_tasks:
+            if not isinstance(t_obj, Mapping):
+                continue
+            raw_cp = t_obj.get("command_path")
+            if not isinstance(raw_cp, (list, tuple)) or not raw_cp:
+                continue
+            cp = tuple(str(seg) for seg in raw_cp if type(seg) is str and seg)
+            if not cp:
+                continue
+            valid_paths.add(cp)
+            raw_t_al = t_obj.get("aliases")
+            if isinstance(raw_t_al, (list, tuple)):
+                for al in raw_t_al:
+                    if type(al) is str and al:
+                        valid_paths.add((*cp[:-1], al))
+
+    findings: list[CheckFinding] = []
+    for raw_cmd in onboarding:
+        tokens = raw_cmd.split()
+        if not tokens:
+            continue
+        if len(tokens) >= 2 and tokens[0] in ("python", "python3") and tokens[1].endswith("yscb.py"):
+            tokens = tokens[2:]
+        elif tokens[0] == "yscb":
+            tokens = tokens[1:]
+        else:
+            continue
+        if not tokens or tokens[0] not in mod_prefixes:
+            continue
+        rem = tokens[1:]
+        cmd_toks: list[str] = []
+        for tok in rem:
+            if tok.startswith("-") or tok.startswith("<") or tok.startswith("["):
+                break
+            cmd_toks.append(tok)
+        matched = any(
+            len(cmd_toks) >= len(vp) and tuple(cmd_toks[: len(vp)]) == vp
+            for vp in valid_paths
+        )
+        if not matched:
+            findings.append(
+                CheckFinding(
+                    "INVALID_ONBOARDING_COMMAND",
+                    "CONTRACT",
+                    f"manifest.json onboarding command {raw_cmd!r} does not match any CLI command in module '{mod_id}'.",
+                    0,
+                )
+            )
+    return tuple(findings)
 
 
 def _collect_root_entries(ctx: TaskContext, src_root: str) -> tuple[tuple[SemanticUri, VfsStat], ...]:
@@ -1901,6 +1976,15 @@ def check_single_module(
                 policy=policy,
                 issues=issues,
             )
+        else:
+            for ob_finding in _validate_onboarding_commands(mod_id, manifest_info.onboarding, outcome.value.tasks_index):
+                _emit_finding(
+                    ob_finding,
+                    mod_id=mod_id,
+                    file_path="manifest.json",
+                    policy=policy,
+                    issues=issues,
+                )
     if not static_only:
         with prof_scope(ctx, "Dev/CheckExternalValidators"):
             _run_external_check_validators(

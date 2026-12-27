@@ -16,7 +16,7 @@ related_docs:
   - "./reference.md"
   - "./guide.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `core` 下游使用端規格書 (`spec`)
@@ -31,6 +31,7 @@ last_updated: "2026-12-26"
    - `yscb.py` 僅依賴 Python 3.11+ 標準庫；空目錄首次執行 `yscb init` 免額外授權旗標即可初始化 `yscb.config.json` 並物化 `.modules/core`。
    - 非人類互動環境（`AGENT` / `CI_PIPELINE` / `NON_TTY`）執行 `yscb init --fix` 或 `yscb self-update` 時，**必須**明確附帶 `--allow-bootstrap-mutation`，否則回傳 `security_gated`（退出碼 `4`）。
    - 當 `yscb.config.json` 已存在但 `.modules/core` 缺失或損毀時，啟動器僅依設定檔既定 `provider` 與已安裝 `core` 版本（支援 `pruned` 同三元組最高 `active` 補位）確定性還原，**絕不**靜默回退至硬編碼版本號或官方預設 URL。
+   - 常規業務指令進入微內核前，啟動器以本地印記檔（`.cache/core/env_verify_stamp.json`）執行 3-stat 快路徑核驗；遇 `yscb.config.json`／`.modules/`／Python 版本異動即時觸發、或逾 `env_verify_interval_sec`（預設 `21600` 秒）執行週期純本地深度核驗，若偵測到缺失或版本／`.venv` 漂移且 `auto_restore_on_drift=true`（預設），則向 `stderr` 輸出進度並委派 `core restore` 自癒後接續執行原指令（豁免管理、說明與診斷指令，安全組態損毀時 Fail-Closed 退讓）。
 2. **零匯入說明與參數解析**：
    - 任何 `-h` / `--help` 請求皆零載入業務模組源碼，以退出碼 `0` 輸出對應層級指令說明與 `Security` / `Dispatch` 等級。
    - 全域保留旗標（`--json`、`--cold`、`--approve=<token>`、`--host-dir=<path>`、`--profile`、`--profile-mem`）採語境感知萃取：出現於任務選項值位置（例如 `--pattern --json`）時視為任務值而非全域旗標；出現於參數尾端或命令前時正常生效。
@@ -38,7 +39,8 @@ last_updated: "2026-12-26"
    - 若多支非 `core` 外掛模組共用相同頂層 `module_aliases`，無碰撞子命令自動路由至對應模組；發生子命令名稱碰撞時，惰性報錯並引導改用正式 `ModuleId`。
 3. **輸出流紀律與退出碼**：
    - 啟用 `--json` 時，`stdout` **必須且僅能**輸出單一嚴格 JSON 物件（`TaskOutcome`），嚴禁混入人類排版、更新提示或剖析文字。
-   - 更新漂移通知、`--profile` / `--profile-mem` 瀑布樹與進度提示僅輸出至 `stderr`，絕不污染 `stdout`。
+   - 更新漂移通知、人類模式下之 `event_diagnostics`／`teardown_diagnostics`、`--profile` / `--profile-mem` 瀑布樹與進度提示僅輸出至 `stderr`，絕不污染 `stdout`。
+   - 未知指令統一回報 `TASK_NOT_FOUND`（退出碼 `3`）；若未知頂層指令對應 `yscb.config.json` 中尚未物化之模組，`remediation` 必明確指示執行 `python yscb.py restore`。
    - 錯誤退出碼固定映射：`0` 成功、`1` 一般／業務錯誤、`2` 參數或編解碼驗證失敗、`3` 任務不存在、`4` 安全／權限／TTY 阻斷、`124` 逾時、`130` 取消。
 
 ---
@@ -91,6 +93,9 @@ last_updated: "2026-12-26"
    - 請求在收單確認（`CALL_ACCEPTED`）前若連線失敗，客戶端可透明重連或降級冷跑；**一旦收單確認後連線中斷，必須 Fail-Closed 回報 `TRANSPORT_LOST`，絕不自動重跑非冪等任務**。
    - 查詢狀態（`daemon status` / `CONTROL_STATUS`）與心跳探測（`PING`）不續命 Idle TTL；若存在已啟用且週期大於 Idle TTL 之定時任務，Daemon 自動豁免逾時休眠。
    - 當 `.modules/core` 發生實質異動時，線上 Daemon 不執行原地熱重載，而是安全排空在途請求後乾淨退出，交由下次呼叫自動拉起新版。
+   - Daemon 啟動就緒後比對 `.cache/daemon/offline_sync_fp.json`（涵蓋組態層與 `.modules/*/manifest.json` 雜湊）；僅於首次具實際組態檔開機或偵測到離線漂移時背景發射 `CONFIG_CHANGED_EVENT` 供訂閱模組補追，無離線異動則零事件。
+   - `core` 內建 `gated_allow_rules` 條目 `core.restore_default`（`^restore(?: --offline)?$`），使對齊 `yscb.config.json` 之常規 `restore` / `restore --offline` 在健康工作區視同 `CONDITIONAL` 直通；`--ignore-sha256`、`--provider`、`--force` 與安全組態損毀仍維持 `GATED`。
+   - `yscb doctor`（`SAFE` + `HYBRID`，預設純本地零網路，選配 `--remote` / `--strict`）採兩階段執行：Phase 1 零 Worker 靜態體檢，Phase 2 僅對健康且非降級模組依 `health_checks` 擴充點核驗同模組 `SAFE` + 非互動 + 無突變後並發聚合；退出碼預設僅含 `error` 回 `1`、`--strict` 含任一非 `ok` 回 `1`。
 
 ---
 

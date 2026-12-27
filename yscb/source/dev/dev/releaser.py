@@ -451,6 +451,20 @@ def set_manifest(ctx: TaskContext, req: ManifestSetInput) -> ManifestUpdateOutpu
             mf["eager_warmup"] = req.eager_warmup
             updated.append("eager_warmup")
 
+    if req.onboarding is not None:
+        cleaned_ob: list[str] = []
+        for raw_item in req.onboarding:
+            item_s = raw_item.strip()
+            if not item_s or has_control_chars(item_s):
+                raise YscbError(
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                    "--onboarding entries cannot be empty or contain control characters.",
+                )
+            cleaned_ob.append(item_s)
+        if mf.get("onboarding") != cleaned_ob:
+            mf["onboarding"] = cleaned_ob
+            updated.append("onboarding")
+
     uri = _manifest_uri(mid.value)
     if not updated:
         return ManifestUpdateOutput(module_id=mid.value, manifest_uri=uri, changed=False, updated_fields=())

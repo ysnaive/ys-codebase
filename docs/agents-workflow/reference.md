@@ -21,7 +21,7 @@ related_docs:
   - "./compiler.md"
   - "./plan_engine.md"
   - "./coding_pack.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `agents-workflow` 與 `agents-workflow-coding` 精確參考手冊 (`reference`)
@@ -51,6 +51,7 @@ last_updated: "2026-12-26"
 | `aw queue list\|add <entry>\|insert <entry> [--index N]\|pop\|remove <index>` | `SAFE` | 零足跡選配有序佇列（取空自動刪 `QUEUE.md`） |
 | *(SDK-only)* `agents-workflow.vscode_plans_view` | `SAFE` | 建構唯讀 `Workflow & Plans` 文件結構樹（同步離線快照 `cache://agents-workflow/vscode_plans_view.json`） |
 | *(SDK-only)* `agents-workflow.vscode_plan_diagnostics` | `SAFE` | 純唯讀評測 Active Plan 單一前沿步階並回報 VS Code Problems 診斷 |
+| *(SDK-only)* `agents-workflow.health_check` | `SAFE` | 註冊至 `core` `health_checks` 擴充點之純唯讀發布新鮮度與最近自動同步狀態探針 |
 
 ## 2. 組態契約、原生 URI Scheme 與納管空間
 
@@ -59,6 +60,7 @@ last_updated: "2026-12-26"
 | 模組與鍵名 | 型別 / 合法值 | 預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `agents-workflow.release_targets` | `tuple[str, ...]` | `("antigravity",)` | 活躍投影宿主目標清單（可於 `config.local.json` 覆寫） |
+| `agents-workflow.auto_sync` | `bool` | `true` | 是否於工作區重載或組態變更事件時自動差量重釋出（失敗寫入 `cache://agents-workflow/last_release_status.json` 並拋錯） |
 | `agents-workflow.language` | `str` | `"zh"` | 編譯語系代碼 |
 | `agents-workflow.skill_prefix` / `skill_postfix` | `str` | `""` / `""` | 投影技能名稱前後綴（小寫 kebab-case） |
 | `agents-workflow.enable_entry_projection` | `bool` | `true` | 是否啟用 Tier 1 宿主入口託管區塊投影 |

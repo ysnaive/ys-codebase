@@ -248,7 +248,12 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
         return PlanGateResult(
             status="NOT_STARTED",
             issues=(
-                PlanGateIssue(fname, "MISSING_FILE", f"Missing discuss file '{fname}'.", "Scaffold via aw.discuss prepare."),
+                PlanGateIssue(
+                    fname,
+                    "MISSING_FILE",
+                    f"Missing discuss file '{fname}'.",
+                    "Create the discuss file from template or re-run 'yscb aw plan add aw.discuss'.",
+                ),
             ),
         )
     tpl_u = SemanticUri("aw.template", "discuss.tmpl.md")

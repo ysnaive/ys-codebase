@@ -37,6 +37,6 @@ description: 修改 yscb/source/vscode-support/ 前必讀：涵蓋 Python/TS 雙
 ## 5. 構建、測試與熱部署順序
 
 1. **TS 雙端驗證**：`cd yscb/source/vscode-support/extension_src && npm run typecheck && npm run build && npm test`
-2. **Python 合規與全量沙盒測試**：`@{task}("dev.check") vscode-support --strict` → `@{task}("dev.test") vscode-support --all-scopes -j 2`（`dev test` 內建沙盒同步，免先跑 `dev build`）
+2. **Python 合規與沙盒測試**：`@{task}("dev.check") vscode-support --strict` → `@{task}("dev.test") vscode-support -j 2`（預設 `Logical + Contract` 軌道且內建沙盒同步，免先跑 `dev build`；僅大幅跨模組或核心投影契約改動時才靶向加 `--all-scopes`）
 3. **本機熱部署與同步**：`@{task}("dev.build") vscode-support && @{task}("core.install") vscode-support@build --force`（裝後免重跑 `dev test`；若需刷新母倉投影再執行 `vscode sync`）
 4. **雙層文檔同步**：異動 `sdk.py`、組態或擴充點時，同步對齊 `docs/vscode-support/{spec,design,reference,DESIGN_NOTES}.md` 與隨包 `README.md`、`assets/{usage_guide,config_guide}.md`。

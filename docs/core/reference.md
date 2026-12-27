@@ -71,12 +71,13 @@ last_updated: "2026-12-27"
 | 指令／群組 | 子命令與主要選項 | `SecurityTier` | `DispatchMode` |
 | :--- | :--- | :---: | :---: |
 | **`status`** | `status` | `SAFE` | `COLD_ONLY` |
+| **`doctor`** | `doctor [--remote] [--strict]` | `SAFE` | `HYBRID` |
 | **`list`** | `list [--remote]` | `SAFE` | `HYBRID` |
 | **`reload`** | `reload` | `CONDITIONAL` | `COLD_ONLY` |
 | **`install`** | `install <spec...> [--provider=<p>] [-f\|--force] [--offline] [--ignore-sha256]` | `GATED` | `COLD_ONLY` |
 | **`update`** | `update [module...] [--provider=<p>] [--offline] [--ignore-sha256]` | `GATED` | `COLD_ONLY` |
 | **`remove`** (`rm`) | `remove <module...> [--clean] [-f\|--force]` | `GATED` | `COLD_ONLY` |
-| **`restore`** | `restore [--provider=<p>] [-f\|--force] [--offline] [--ignore-sha256]` | `GATED` | `COLD_ONLY` |
+| **`restore`** | `restore [--provider=<p>] [-f\|--force] [--offline] [--ignore-sha256]` | `GATED`（內建 `core.restore_default` 放行無高危旗標之 `restore` / `restore --offline`） | `COLD_ONLY` |
 | **`purge`** | `purge <module...> [-f\|--force]` | **`CRITICAL`** | `COLD_ONLY` |
 | **`rollback`** | `rollback [snapshot-id]` | **`CRITICAL`** | `COLD_ONLY` |
 | **`daemon`** | `status` | `SAFE` | `COLD_ONLY` |
@@ -114,6 +115,8 @@ last_updated: "2026-12-27"
 | `project_root` | `"./"`（範本） | 對應 `project://` 實體根目錄（相對 `host_dir` 或絕對路徑）；缺席時 `project://` 報 `URI_UNDEFINED` |
 | `locale` | `["zh", "en"]` | 顯式多語系回退鏈（無隱式父語系猜測） |
 | `idle_timeout_sec` | `600.0`（範本與程式預設） | 常駐 Daemon 無外部活動後之自動休眠秒數 |
+| `env_verify_interval_sec` | `21600`（6 小時） | `yscb.py` 雙觸發懶驗證週期重驗秒數（`0` 每次深檢、`-1` 僅保留異動即時檢） |
+| `auto_restore_on_drift` | `true` | `yscb.py` 偵測模組／`.venv` 漂移時是否自動委派 `core restore` 自癒（受 Fail-Closed 約束） |
 | `observability.enabled` | `true` | 是否啟用 3+1 JSONL 飛行日誌 |
 | `observability.max_bytes_per_file` | `5242880`（5 MiB） | 單一飛行日誌輪替大小上限 |
 | `observability.max_history_files` | `3` | 每種日誌保留歷史檔數 |

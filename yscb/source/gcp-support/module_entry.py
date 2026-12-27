@@ -13,6 +13,9 @@ from core.surface.sdk import (
     DispatchMode,
     ErrorCode,
     ExitCodeProvider,
+    HealthCheckInput,
+    HealthCheckItem,
+    HealthCheckResult,
     HumanRenderable,
     Module,
     Option,
@@ -117,7 +120,22 @@ class AuthStatusOutput(HumanRenderable, ExitCodeProvider):
             f"  required_scopes   : {', '.join(self.required_scopes) or '(none)'}",
         ]
         if self.missing_scopes:
-            lines.append(f"  missing_scopes    : {', '.join(self.missing_scopes)} -> run 'yscb gcp auth login'")
+            lines.append(f"  missing_scopes    : {', '.join(self.missing_scopes)} -> run 'python yscb.py gcp auth login'")
+        if not self.client_configured:
+            lines.append(
+                "  next_step         : Download an OAuth Desktop App client_secret.json from Google Cloud Console "
+                "(APIs & Services -> Credentials), then run 'python yscb.py gcp auth login' "
+                "(or pass '--client-secret <path> --rm-source')."
+            )
+        elif not self.credentials_present:
+            lines.append(
+                "  next_step         : Run 'python yscb.py gcp auth login' "
+                "(pass '--no-browser' in SSH, container, or headless environments)."
+            )
+        elif not self.missing_scopes and not self.token_valid:
+            lines.append(
+                "  note              : Access token expired locally; it will auto-refresh transparently using refresh_token on the next API call."
+            )
         return "\n".join(lines)
 
 
@@ -245,7 +263,12 @@ class GcpAuthGroup(TaskGroup["GcpSupportModule"]):
                 state="manual",
                 code_challenge=challenge,
             )
-            ctx.tty_write(f"Open the following URL in a browser and authorize:\n{auth_url}\n")
+            ctx.tty_write(
+                f"Open the following URL in a browser and authorize:\n{auth_url}\n\n"
+                "Note: After granting consent, the browser will redirect to http://127.0.0.1:1/callback "
+                "and show a connection error page — this is EXPECTED.\n"
+                "Copy the full URL from your browser address bar (or the 'code=...' query parameter) and paste it below.\n"
+            )
             raw_code = ctx.tty_read_line("Paste the authorization code (or full redirect URL): ")
             code = _extract_code_from_manual_input(raw_code)
             if not code:
@@ -408,6 +431,77 @@ class GcpSupportModule(Module):
         cfg = ctx.load_config(GcpSupportConfig)
         transport = GcpTransport(opener=self._http_opener, default_timeout_sec=cfg.http_timeout_sec)
         return transport.request_json(ctx, req)
+
+    @task(
+        cli=None,
+        name="health_check",
+        summary="Pure local check of OAuth client_secret, credentials, and required scope coverage",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+    )
+    def health_check(self, req: HealthCheckInput, ctx: TaskContext) -> HealthCheckResult:
+        """Pure local read-only health probe for core doctor (zero network calls)."""
+        _ = req
+        cfg = ctx.load_config(GcpSupportConfig)
+        client_ok = load_client_config(ctx.vfs, cfg) is not None
+        required = compute_required_scopes(ctx)
+        creds = None
+        try:
+            creds = load_credentials(ctx.vfs)
+        except YscbError:
+            creds = None
+        if not client_ok:
+            msg = "OAuth Desktop client_secret.json is not configured yet."
+            return HealthCheckResult(
+                status="action_required",
+                summary=msg,
+                items=(
+                    HealthCheckItem(
+                        code="gcp.client_missing",
+                        severity="action_required",
+                        message=msg,
+                        remediation_cmd="python yscb.py gcp auth login",
+                    ),
+                ),
+            )
+        if creds is None:
+            msg = "OAuth credentials are missing (not logged in yet)."
+            return HealthCheckResult(
+                status="action_required",
+                summary=msg,
+                items=(
+                    HealthCheckItem(
+                        code="gcp.credentials_missing",
+                        severity="action_required",
+                        message=msg,
+                        remediation_cmd="python yscb.py gcp auth login",
+                    ),
+                ),
+            )
+        granted_set = set(creds.granted_scopes)
+        missing = tuple(sorted(s for s in required if s not in granted_set))
+        if missing:
+            msg = f"OAuth credentials are missing {len(missing)} required scope(s): {', '.join(missing)}."
+            return HealthCheckResult(
+                status="action_required",
+                summary=msg,
+                items=(
+                    HealthCheckItem(
+                        code="gcp.missing_scopes",
+                        severity="action_required",
+                        message=msg,
+                        remediation_cmd="python yscb.py gcp auth login",
+                    ),
+                ),
+            )
+        now_ms = int(time.time() * 1000)
+        fresh_note = "fresh" if creds.expires_at_ms > now_ms else "auto-refreshable"
+        msg = f"OAuth ready ({len(creds.granted_scopes)} granted scope(s), token {fresh_note})."
+        return HealthCheckResult(
+            status="ok",
+            summary=msg,
+            items=(HealthCheckItem(code="gcp.auth_ok", severity="ok", message=msg),),
+        )
 
     @task(
         name="poll_operation",

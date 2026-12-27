@@ -449,15 +449,6 @@ def _run_stage_batch(
                 meta = doc_meta[did]
                 if item.call_id in res.per_target_values:
                     pt_vals = res.per_target_values[item.call_id]
-                    if (
-                        diverged_outputs is not None
-                        and meta.shared_target_output
-                        and meta.output_uri is not None
-                        and len(item.active_targets) > 1
-                    ):
-                        distinct_vals = {pt_vals.get(tid, "") for tid in item.active_targets}
-                        if len(distinct_vals) > 1:
-                            diverged_outputs[str(meta.output_uri)] = item.active_targets
                     rep_str = _merge_target_values(item.active_targets, pt_vals, item.enclosing_region)
                     resolved_by_doc.setdefault(did, []).append((inv, rep_str))
                 elif item.call_id in res.values:
@@ -467,7 +458,11 @@ def _run_stage_batch(
                         and meta.shared_target_output
                         and meta.output_uri is not None
                         and len(item.active_targets) > 1
-                        and any(type(br.kwargs.get("target")) is str and br.kwargs["target"] for br in item.branches)
+                        and any(
+                            type(br.kwargs.get("target")) is str
+                            and br.kwargs["target"] in item.active_targets
+                            for br in item.branches
+                        )
                     ):
                         diverged_outputs[str(meta.output_uri)] = item.active_targets
                     rep_val = res.values[item.call_id]
@@ -1445,7 +1440,7 @@ def _compile_workspace_bundle_uncached(
                 MacroDiagnostic(
                     call_id=f"target:{tid}",
                     message=f"Unknown release target '{tid}'.",
-                    fix_hint=f"Registered targets: {', '.join(sorted(state.targets.keys()))}.",
+                    fix_hint=f"Run 'yscb aw target remove {tid}' or register the target. Registered targets: {', '.join(sorted(state.targets.keys()))}.",
                 )
             )
             continue
@@ -1692,7 +1687,17 @@ def _compile_all_tiers(
         region_cache=region_cache,
     )
 
-    _ = (skill_divergences, other_divergences)
+    for div_map in (skill_divergences, other_divergences):
+        for div_key in sorted(div_map.keys()):
+            t_names = div_map[div_key]
+            if len(t_names) > 1:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"multi_target_divergence:{div_key}",
+                        message=f"Shared output '{div_key}' uses target-specific '@{{if}}(target=...)' across shared targets ({', '.join(t_names)}).",
+                        severity="WARN",
+                    )
+                )
 
     seen_art_bytes: dict[str, bytes] = {}
     for art in artifacts:

@@ -471,3 +471,78 @@ class TestWatcherAndCli(WorkspaceTestFixture):
             self.assertFalse(vfs.exists(local_q_file))
             self.assertTrue(drive.nodes[old_batch].trashed)
             self.assertIsNone(load_upload_session(db, "main", "big.bin"))
+
+    def test_watch_pause_disclosure_auto_resume_offline_render_and_health_check(self) -> None:
+        """Verify watch_paused_reason exposure, CONFIG_CHANGED_EVENT auto-resume, offline render, and health_check."""
+        import time
+        from core.surface.sdk import HealthCheckInput, TaskOutcome
+        from module_entry import GdriveWorkspaceModule
+        from sdk import ConflictItem, StatusOutput
+
+        # 1. StatusOutput renders watch_paused_reason, offline pending_pull, conflict remediation, and 0 opt-in info
+        st = StatusOutput(
+            root_folder_id="rf1",
+            drive_id="",
+            watermark_initialized=True,
+            active_branch="main",
+            detached_head=False,
+            watch_enabled=True,
+            last_full_sync_ms=0,
+            local_quarantine_files=0,
+            local_quarantine_bytes=0,
+            pending_push_count=0,
+            pending_pull_count=0,
+            skipped_security_excluded=(),
+            conflicts=(ConflictItem("main", "a.bin", "CONTENT_CONFLICT", "1", "2", 'Resolve with --prefer local|remote'),),
+            large_git_file_warnings=(),
+            watch_paused_reason="GCP OAuth ACCESS_DENIED",
+            remote_checked=False,
+            opted_in_files=0,
+        )
+        rendered = st.render_text()
+        self.assertIn("PAUSED: GCP OAuth ACCESS_DENIED", rendered)
+        self.assertIn("offline (pass --remote to check)", rendered)
+        self.assertIn("Resolve with --prefer local|remote", rendered)
+        self.assertIn("No local files are opted into /gdws_sync", rendered)
+
+        # 2. health_check reports action_required when root_folder_id is unset (0 network calls)
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        unbound_ctx = FakeSyncTaskContext(vfs, GdriveWorkspaceConfig(root_folder_id=""))
+        mod = GdriveWorkspaceModule()
+        hc_unbound = mod.health_check(HealthCheckInput(), unbound_ctx)
+        self.assertEqual(hc_unbound.status, "action_required")
+        self.assertEqual(hc_unbound.items[0].code, "gdws.not_bound")
+
+        # 3. on_config_changed auto-clears _watch_auth_paused when gcp-support.auth.status becomes ready with newer token
+        auth_state = {"ready": False, "exp": 1000}
+
+        class _AuthAwareCtx(FakeSyncTaskContext):
+            class logger:
+                @staticmethod
+                def info(_msg: str) -> None:
+                    pass
+
+            def call(self, ref: object, payload: object) -> TaskOutcome[object]:
+                if str(ref) == "gcp-support.auth.status":
+                    return TaskOutcome(
+                        ok=True,
+                        value={
+                            "client_configured": True,
+                            "credentials_present": auth_state["ready"],
+                            "missing_scopes": (),
+                            "expires_at_ms": auth_state["exp"],
+                        },
+                    )
+                return super().call(ref, payload)
+
+        auth_ctx = _AuthAwareCtx(vfs, GdriveWorkspaceConfig(root_folder_id="rf1", watch_enabled=True))
+        mod._pause_watch_on_auth(auth_ctx, "GCP OAuth ACCESS_DENIED")
+        self.assertTrue(mod._watch_auth_paused)
+        mod.on_config_changed(auth_ctx)
+        self.assertTrue(mod._watch_auth_paused)
+
+        auth_state["ready"] = True
+        auth_state["exp"] = int(time.time() * 1000) + 3_600_000
+        mod.on_config_changed(auth_ctx)
+        self.assertFalse(mod._watch_auth_paused)
+        self.assertEqual(mod._watch_paused_reason, "")

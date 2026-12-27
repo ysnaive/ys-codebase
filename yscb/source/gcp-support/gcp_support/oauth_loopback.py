@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import secrets
 import ssl
+import sys
 import time
 from typing import Callable, Final, Mapping, Optional, Protocol
 import urllib.error
@@ -170,6 +171,18 @@ def run_loopback_authorization(
         if on_listening is not None:
             on_listening(auth_url, expected_state)
         elif open_browser:
+            env = ctx.caller_env
+            is_headless = (
+                sys.platform != "win32"
+                and sys.platform != "darwin"
+                and not env.get("DISPLAY")
+                and not env.get("WAYLAND_DISPLAY")
+            ) or bool(env.get("SSH_CONNECTION") or env.get("SSH_TTY") or env.get("REMOTE_CONTAINERS"))
+            if is_headless:
+                ctx.tty_write(
+                    "Headless/remote environment detected; if browser launch fails, cancel (Ctrl+C) and re-run with "
+                    "'python yscb.py gcp auth login --no-browser'.\n"
+                )
             ctx.tty_write(f"Opening browser for Google OAuth authorization...\nIf it does not open, visit:\n{auth_url}\n")
             webbrowser.open(auth_url)
 

@@ -293,3 +293,45 @@ class TestTransportAndCli(WorkspaceTestFixture):
         )
         self.assertEqual(res_resp.status_code, 200)
         self.assertEqual(json.loads(seen_payloads[2].decode("utf-8")), {"name": "note.txt", "appProperties": {"k": "v"}})
+
+    def test_auth_status_tiered_guidance_and_local_health_check(self) -> None:
+        """Verify AuthStatusOutput tiered guidance and pure local gcp-support.health_check."""
+        from core.surface.sdk import HealthCheckInput
+        from module_entry import AuthStatusOutput
+
+        # Tier 1: client_secret missing
+        s1 = AuthStatusOutput(False, False, False, 0, (), ("scope.a",), ("scope.a",), "")
+        self.assertIn("Google Cloud Console", s1.render_text())
+        # Tier 2: client ok, credentials missing
+        s2 = AuthStatusOutput(True, False, False, 0, (), ("scope.a",), ("scope.a",), "")
+        self.assertIn("--no-browser", s2.render_text())
+        # Tier 3: ready with expired access token -> auto-refresh note
+        s3 = AuthStatusOutput(True, True, False, 1, ("scope.a",), ("scope.a",), (), "proj-1")
+        self.assertIn("auto-refresh", s3.render_text())
+
+        gcp_vfs = self._provision_vfs("gcp-support")
+        mod = GcpSupportModule()
+        ctx = _TransportTaskCtx(gcp_vfs, self._fresh_grant)
+        hc_missing = mod.health_check(HealthCheckInput(), ctx)
+        self.assertEqual(hc_missing.status, "action_required")
+        self.assertEqual(hc_missing.items[0].code, "gcp.client_missing")
+
+        save_client_secret_json(gcp_vfs, json.dumps({"installed": {"client_id": "cid-h", "client_secret": "csec-h"}}))
+        hc_no_creds = mod.health_check(HealthCheckInput(), ctx)
+        self.assertEqual(hc_no_creds.status, "action_required")
+        self.assertEqual(hc_no_creds.items[0].code, "gcp.credentials_missing")
+
+        from gcp_support.token_manager import compute_required_scopes
+
+        req_scopes = compute_required_scopes(ctx)
+        save_credentials_merging_refresh_token(
+            gcp_vfs,
+            access_token="acc-h",
+            new_refresh_token="ref-h",
+            expires_at_ms=int(time.time() * 1000) + 3_600_000,
+            granted_scopes=req_scopes or ("openid",),
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id="cid-h",
+        )
+        hc_ok = mod.health_check(HealthCheckInput(), ctx)
+        self.assertEqual(hc_ok.status, "ok")

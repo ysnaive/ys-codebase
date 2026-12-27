@@ -50,6 +50,7 @@ Supports shared defaults in `config.project.json` and developer overrides in `co
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `release_targets` | `["antigravity"]` | Active host projection target IDs. |
+| `auto_sync` | `true` | Auto re-materialize on workspace reload/config change (failures persist diagnostics and raise). |
 | `language` | `"zh"` | Active locale for compiled standards and skills. |
 | `skill_prefix` / `skill_postfix` | `""` / `""` | Optional kebab-case affixes applied to `apply_affix: true` skills. |
 | `enable_entry_projection` | `true` | Toggle managed block injection into host entry files (`AGENTS.md` / `CLAUDE.md`). |

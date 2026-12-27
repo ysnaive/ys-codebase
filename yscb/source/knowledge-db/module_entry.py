@@ -15,6 +15,9 @@ from core.surface.sdk import (
     DispatchMode,
     ErrorCode,
     ExtensionPointSpec,
+    HealthCheckInput,
+    HealthCheckItem,
+    HealthCheckResult,
     Module,
     ModuleDatabase,
     ModuleEnv,
@@ -367,9 +370,17 @@ class KnowledgeDbModule(Module):
         lex = self._load_merged_lexicon(ctx, agg)
 
         space_counts = repo.read_all_space_counts([sp.space_id for sp in eff_spaces])
+        ast_has_spaces = bool(ast_space_gens)
         space_stats: list[SpaceCorpusStats] = []
+        unwatched_spaces: list[str] = []
         for sp in eff_spaces:
+            union_key = f"/{sp.space_id.split('/', 1)[1]}" if ("/" in sp.space_id and not sp.space_id.startswith("/")) else ""
+            ast_covered = (sp.space_id in ast_space_gens) or (bool(union_key) and union_key in ast_space_gens)
+            if ast_has_spaces and not ast_covered:
+                unwatched_spaces.append(sp.space_id)
             live_gen = ast_space_gens.get(sp.space_id)
+            if live_gen is None and union_key:
+                live_gen = ast_space_gens.get(union_key)
             if live_gen is None:
                 sp_st = ctx.spaces.status(sp.space_id)
                 live_gen = int(sp_st.generation.value)
@@ -396,6 +407,81 @@ class KnowledgeDbModule(Module):
             managed_doc_count=summary.managed_doc_count,
             unmanaged_doc_count=summary.unmanaged_doc_count,
             spaces=tuple(space_stats),
+            unwatched_spaces=tuple(unwatched_spaces),
+        )
+
+    @task(
+        cli=None,
+        name="health_check",
+        summary="Read-only check of knowledge-db index state, doc space watermarks, and AST coverage.",
+        security=SecurityTier.SAFE,
+        dispatch_mode=DispatchMode.HYBRID,
+        lock=None,
+        concurrency=ConcurrencyMode.PARALLEL,
+    )
+    def health_check(self, req: HealthCheckInput, ctx: TaskContext) -> HealthCheckResult:
+        """Pure read-only health probe for core doctor (never creates index.db when absent)."""
+        _ = req
+        if not ctx.vfs.exists(f"storage.local://@/{DB_NAME}.db"):
+            msg = "knowledge-db index DB has not been initialized yet."
+            return HealthCheckResult(
+                status="warn",
+                summary=msg,
+                items=(
+                    HealthCheckItem(
+                        code="kdb.db_missing",
+                        severity="warn",
+                        message=msg,
+                        remediation_cmd="python yscb.py kdb docs check",
+                    ),
+                ),
+            )
+        st = self.status(KdbStatusInput(all_spaces=True), ctx)
+        items: list[HealthCheckItem] = []
+        stale_spaces = [sp.space_id for sp in st.spaces if not sp.in_sync]
+        if stale_spaces:
+            items.append(
+                HealthCheckItem(
+                    code="kdb.spaces_stale",
+                    severity="warn",
+                    message=f"Doc space(s) out of sync: {', '.join(stale_spaces)}.",
+                    remediation_cmd="python yscb.py kdb docs check",
+                )
+            )
+        if st.unwatched_spaces:
+            items.append(
+                HealthCheckItem(
+                    code="kdb.unwatched_doc_spaces",
+                    severity="warn",
+                    message=(
+                        f"Doc space(s) not indexed by ast (bg_sync inactive): {', '.join(st.unwatched_spaces)}."
+                    ),
+                    remediation_cmd="python yscb.py kdb status",
+                )
+            )
+        if st.managed_doc_count > 0 and st.last_docs_check_gen == 0:
+            items.append(
+                HealthCheckItem(
+                    code="kdb.docs_never_checked",
+                    severity="warn",
+                    message=f"{st.managed_doc_count} managed doc(s) have no clean docs check watermark yet.",
+                    remediation_cmd="python yscb.py kdb docs check",
+                )
+            )
+        if items:
+            return HealthCheckResult(
+                status="warn",
+                summary=f"{len(items)} knowledge-db health warning(s)",
+                items=tuple(items),
+            )
+        msg = (
+            f"Docs synced (managed={st.managed_doc_count}, unmanaged={st.unmanaged_doc_count}, "
+            f"checked_gen={st.last_docs_check_gen})."
+        )
+        return HealthCheckResult(
+            status="ok",
+            summary=msg,
+            items=(HealthCheckItem(code="kdb.ok", severity="ok", message=msg),),
         )
 
     @task(
@@ -752,6 +838,8 @@ class KnowledgeDbModule(Module):
                     report = replace(report, watermark_stamped=True)
                 else:
                     repo.stamp_docs_check_gen(0)
+        if sync_res.ast_sync_warning:
+            report = replace(report, warnings=(*report.warnings, sync_res.ast_sync_warning))
         return report
 
     @task(

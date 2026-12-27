@@ -11,5 +11,6 @@
   ],
   "skill_postfix": "",
   "skill_prefix": "",
-  "cli_prefix": "auto"
+  "cli_prefix": "auto",
+  "auto_sync": true
 }

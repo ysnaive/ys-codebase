@@ -1169,3 +1169,38 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
         self.assertEqual(diags, [])
         self.assertIn("new_key", def_k)
         self.assertIn("new_key", dial_k["nouns-a"])
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_auto_sync_freshness_health_check_and_mismatched_markers(self) -> None:
+        """Verify AwConfig.auto_sync, check_release_freshness, health_check probe, and _inject_managed_block mismatch."""
+        from core.surface.sdk import HealthCheckInput, HealthCheckResult, YscbError
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.releaser import _inject_managed_block
+
+        self.assertTrue(AwConfig().auto_sync)
+        with self.assertRaises(YscbError):
+            _inject_managed_block("<!-- === YSCB_AGENTS BEGIN === -->\norphan\n", "body", "YSCB_AGENTS")
+
+        hc_ref = TaskRef(TaskId("agents-workflow.health_check"), HealthCheckInput, HealthCheckResult)
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        with self.client() as cli:
+            # Before first release: health_check is read-only and reports warn (missing)
+            hc1 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
+            self.assertEqual(hc1.status, "warn")
+            self.assertEqual(len(hc1.items), 1)
+            self.assertEqual(hc1.items[0].severity, "warn")
+            self.assertIn("missing", hc1.items[0].message)
+            self.assertFalse((self.sandbox.project_dir / "AGENTS.md").exists())
+
+            # After release: health_check reports ok (fresh)
+            rel_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(rel_out.ok)
+            hc2 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
+            self.assertEqual(hc2.status, "ok")
+
+            # After corrupting last_release_status cache: health_check reports error
+            status_file = self.sandbox.yscb_root / ".cache" / "agents-workflow" / "last_release_status.json"
+            status_file.write_text(json.dumps({"ok": False, "errors": ["synthetic failure"]}), encoding="utf-8")
+            hc3 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
+            self.assertEqual(hc3.status, "error")
+            self.assertIn("synthetic failure", hc3.items[0].message)

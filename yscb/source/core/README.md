@@ -24,12 +24,13 @@ python yscb.py status
 | :--- | :---: | :--- |
 | `yscb init [--provider=...] [--yscb-root=...] [--offline] [--fix]` | Bootstrap | Initialize or repair `yscb.config.json` and materialize `core` (launcher primitive). |
 | `yscb self-update [--url=...] [--sha256=...] [--offline]` | Bootstrap | Verify SHA-256 and AST, then atomically update `yscb.py` (launcher primitive). |
-| `yscb status` | `SAFE` | Inspect workspace, daemon, module drift, snapshot, and virtual environment health. |
+| `yscb status` | `SAFE` | Inspect workspace, daemon (including sandbox auto-spawn pause & degraded modules), module drift, snapshot, and Tier 1 `.venv` health. |
+| `yscb doctor [--remote] [--strict]` | `SAFE` | Run two-phase workspace static checks and module `health_checks` probes with deduplicated recommended fixes (`0` ok/warn, `1` on error or any non-ok with `--strict`). |
 | `yscb list [--remote]` | `SAFE` | List installed modules, versions, execution tiers, and optional remote availability. |
 | `yscb install <spec>...` | `GATED` | Transactionally install or upgrade modules with dependency solving and `@on_migrate`. |
 | `yscb update [mod...]` | `GATED` | Upgrade installed modules within major-version bounds (core-first ordering). |
 | `yscb remove <mod>...` (`rm`) | `GATED` | Uninstall module(s) while preserving `config/` and `storage/` data (`--clean` clears local cache/storage). |
-| `yscb restore` | `GATED` | Re-materialize all modules declared in `yscb.config.json` from provider/mirror. |
+| `yscb restore` | `GATED` (`CONDITIONAL` default) | Re-materialize all modules declared in `yscb.config.json` from provider/mirror (`core.restore_default` allowlists `restore` / `restore --offline`; `--ignore-sha256`/`--provider`/`--force` stay `GATED`). |
 | `yscb reload` | `CONDITIONAL` | Re-materialize installed modules from local mirror and resynchronize workspace state. |
 | `yscb rollback [snapshot_id]` | `CRITICAL` | Restore a `SnapshotVault` backup and re-materialize modules (human TTY only). |
 | `yscb purge <mod>...` | `CRITICAL` | Uninstall module(s) and permanently erase all config, cache, and storage data (human TTY only). |
@@ -97,7 +98,8 @@ Every task declares a `SecurityTier` enforced against the detected `CallerMode` 
 | **`GATED`** | Interactive `[y/N]` prompt (unless allowlisted) | Two-step single-use `--approve=<token>` bound to task & arguments (unless allowlisted) | Blocked unless allowlisted, `--approve=<token>`, or `security.ci_approve_gated=true` |
 | **`CRITICAL`** | Interactive explicit confirmation word; `--approve` forbidden | **Always hard-blocked** (human terminal required) | **Always hard-blocked** |
 
-- **Allowlists (`GATED` only — never `CRITICAL`)**: Configure `security.gated_allow_patterns` (Python regexes matched with `re.fullmatch()` against the canonical CLI string) or rely on installed module `gated_allow_rules` (`security.allow_contributed_gated_rules`, default `true`; disable specific rules in `config/core/contribute.json` with `"enabled": false`).
+- **Allowlists (`GATED` only — never `CRITICAL`)**: Configure `security.gated_allow_patterns` (Python regexes matched with `re.fullmatch()` against the canonical CLI string) or rely on built-in/module `gated_allow_rules` (`core` includes `core.restore_default` for `^restore(?: --offline)?$`; control via `security.allow_contributed_gated_rules`, default `true`, or disable specific rules in `config/core/contribute.json` with `"enabled": false`).
+- **Lazy pre-command verification**: `yscb.py` maintains a fast 3-stat stamp (`.cache/core/env_verify_stamp.json`) and re-verifies immediately on `yscb.config.json`/`.modules/`/Python changes or every `env_verify_interval_sec` (default `21600`s / 6h). When `auto_restore_on_drift` is `true` (default), non-diagnostic commands automatically delegate `restore` (progress on `stderr`, `--json` `stdout` untouched, Fail-Closed under security config corruption) before running.
 - **Additional switches**: `security.allow_noninteractive_approve` (default `true`), `security.ci_approve_gated` (default `false`; falls back to `YSCB_CI_APPROVE_GATED=1`), and `security.agent_env_prefixes`.
 - **Fail-closed guarantee**: Any malformed or symlinked security config clears all allowlists and disables non-interactive approvals. Single-use approval tokens expire after 300 seconds and burn on first use or mismatch. Non-interactive launcher mutations (`yscb init --fix`, `yscb self-update`) require `--allow-bootstrap-mutation`.
 
@@ -107,9 +109,9 @@ Every task declares a `SecurityTier` enforced against the detected `CallerMode` 
 
 Core exposes two strictly disjoint public SDK facades with zero reflection overhead:
 
-- **`core.surface.sdk`** (60 symbols — primary module authoring surface):
+- **`core.surface.sdk`** (63 symbols — primary module authoring surface):
   - Declarative module & task DSL: `Module`, `TaskGroup`, `ModuleEnv`, `@task`, `@on_event`, `@periodic`, `@on_migrate`, `Arg`, `Option`, `define_event`, `MigrationRequest`.
-  - Execution & runtime primitives: `TaskContext` (including controlled TTY I/O `tty_write`/`tty_read_line`/`tty_read_secret`), `TaskOutcome`, `TaskRef`, `CORE_CONFIG_SET_REF`, `ConfigSetInput`, `ConfigSetOutput`, `SpaceClient`, `SecurityTier`, `DispatchMode`, `ConcurrencyMode`, `ProcessResult`, `CancellationToken`, `ProgressEvent`, `HumanRenderable`, `ExitCodeProvider`, `Empty`.
+  - Execution & runtime primitives: `TaskContext` (including controlled TTY I/O `tty_write`/`tty_read_line`/`tty_read_secret`), `TaskOutcome`, `TaskRef`, `CORE_CONFIG_SET_REF`, `ConfigSetInput`, `ConfigSetOutput`, `HealthCheckInput`, `HealthCheckItem`, `HealthCheckResult`, `SpaceClient`, `SecurityTier`, `DispatchMode`, `ConcurrencyMode`, `ProcessResult`, `CancellationToken`, `ProgressEvent`, `HumanRenderable`, `ExitCodeProvider`, `Empty`.
   - Storage, VFS, spaces, contributes & errors: `ScopedVfs` (including atomic `write_stream` and `owner_only` `0o600` file mode), `ModuleDatabase`, `BlobVault`, `SchemaMigration`, `SpaceSpec`, `SpaceDiffBatch`, `SpaceFileEntry`, `SpaceStatusSnapshot`, `ExtensionPointSpec`, `ContribField`, `MergeStrategy`, `HostPath`, `SemanticUri`, `SpaceId`, `SpacePath`, `compile_dag`, `secret_field`, `YscbError`, `ErrorCode`.
   - Standard system events: `CONFIG_CHANGED_EVENT`, `MODULE_INSTALLED_EVENT`, `MODULE_REMOVING_EVENT`, `SPACE_REGISTRY_CHANGED_EVENT`, `SPACE_UPDATED_EVENT`, `WORKSPACE_RELOADED_EVENT`.
 - **`core.surface.sdk.advanced`** (45 symbols — host integration, embedding & diagnostics):

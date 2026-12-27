@@ -850,6 +850,9 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                     f"前置步階 `{st.instance_id}` 重驗未通過（{verdict}），前沿已退回",
                 )
                 _write_plan_ledger(ctx, plan_u, rev_ledger)
+                out_hints, guide_hints, skill_hints = _resolve_frontier_guidance(
+                    ctx, aw_cfg, spec, step_files=st.files, auto=req.auto
+                )
                 return PlanCheckOutput(
                     plan_rel=rel,
                     verdict="FAIL",
@@ -859,6 +862,9 @@ def _run_plan_check_scoped(ctx: TaskContext, req: PlanSelectorInput) -> PlanChec
                     frontier_step=st.instance_id,
                     issues=issues,
                     message=f"Anti-tamper re-verification failed on previously passed step '{st.instance_id}'; frontier rolled back.",
+                    frontier_outputs=out_hints,
+                    frontier_guides=guide_hints,
+                    frontier_skills=skill_hints,
                     plan_state="ACTIVE",
                 )
 
@@ -1187,10 +1193,19 @@ def run_plan_resume(ctx: TaskContext, req: PlanSelectorInput) -> PlanResumeOutpu
                 ctx, plan_u, st, spec, tuple(steps), auto=req.auto
             )
             if verdict != "PASS":
-                detail = "; ".join(i.message for i in issues) or f"verdict={verdict}"
+                parts: list[str] = []
+                first_hint: Optional[str] = None
+                for i in issues:
+                    loc = f"{i.file}:{i.line}" if i.file and i.line is not None else (i.file or "")
+                    prefix = f"[{loc}] " if loc else ""
+                    parts.append(f"{prefix}{i.message}")
+                    if first_hint is None and i.fix_hint:
+                        first_hint = i.fix_hint
+                detail = "; ".join(parts) or f"verdict={verdict}"
                 raise YscbError(
                     ErrorCode.BUSINESS_FAILURE,
                     f"Cannot resume '{st.instance_id}' because its gate did not pass: {detail}",
+                    remediation=first_hint,
                 )
             res = _invoke_on_resume(
                 ctx,

@@ -273,6 +273,7 @@ class DocsCheckOutput(HumanRenderable, ExitCodeProvider):
     watermark_stamped: bool
     issues: tuple[DocValidationIssue, ...] = ()
     max_rendered_issues: int = _DOCS_CHECK_DEFAULT_CAP
+    warnings: tuple[str, ...] = ()
 
     def exit_code(self) -> int:
         return 1 if self.error_count > 0 else 0
@@ -283,6 +284,8 @@ class DocsCheckOutput(HumanRenderable, ExitCodeProvider):
             f"[knowledge-db] 文檔一致性檢核 (gen={self.ast_generation}, 已檢核託管文檔={self.checked_managed_count}, "
             f"未託管略過={self.unmanaged_count}, errors={self.error_count}, warns={self.warn_count}){stamp_note}"
         ]
+        for w in self.warnings:
+            lines.append(f"  [WARN] {w}")
         ordered = sorted(
             self.issues,
             key=lambda i: (0 if i.severity == DocIssueSeverity.ERROR else 1, i.file_path, i.line),
@@ -347,6 +350,7 @@ class KdbStatusOutput(HumanRenderable):
     managed_doc_count: int
     unmanaged_doc_count: int
     spaces: tuple[SpaceCorpusStats, ...]
+    unwatched_spaces: tuple[str, ...] = ()
 
     def render_text(self) -> str:
         lines = [
@@ -356,11 +360,22 @@ class KdbStatusOutput(HumanRenderable):
             f"  governance: lexicon={self.lexicon_term_count} managed_docs={self.managed_doc_count} "
             f"unmanaged_docs={self.unmanaged_doc_count}",
         ]
+        any_stale = False
         for sp in self.spaces:
+            sync_tag = "" if sp.in_sync else " [STALE]"
+            if not sp.in_sync:
+                any_stale = True
             lines.append(
-                f"  space {sp.space_id}: gen={sp.acked_space_generation}/{sp.space_generation} "
+                f"  space {sp.space_id}: gen={sp.acked_space_generation}/{sp.space_generation}{sync_tag} "
                 f"files={sp.indexed_files} docs(managed={sp.managed_doc_count}, unmanaged={sp.unmanaged_doc_count})"
             )
+        if self.unwatched_spaces:
+            lines.append(
+                "  [WARN] Doc space(s) not indexed by ast (auto bg_sync inactive): "
+                f"{', '.join(self.unwatched_spaces)}; add them to config://ast/contribute.json."
+            )
+        if (not self.db_exists) or any_stale:
+            lines.append("  Hint: run 'python yscb.py kdb docs check' to sync and verify managed docs.")
         return "\n".join(lines)
 
 

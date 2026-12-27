@@ -29,7 +29,7 @@ Pure-stdlib Tier 0 header-driven Markdown documentation governance and bidirecti
 | `kdb lexicon add <term> [-d "<def>"] [--synonyms "..."] [--aliases "..."] [--related "..."]` | `[CONDITIONAL]` | Add a new domain term to `storage://knowledge-db/lexicon.json` (rejects duplicates and `DN-XX`/`DR-XX` IDs). |
 | `kdb lexicon set <term> [-d "..."] [--synonyms "..."] [--aliases "..."] [--related "..."]` | `[CONDITIONAL]` | Create or partially update a project lexicon entry. |
 | `kdb lexicon remove <term>` | `[CONDITIONAL]` | Remove a project-defined term from `storage://knowledge-db/lexicon.json` (read-only contributed terms are protected). |
-| `kdb status [space] [-a\|--all]` | `[SAFE]` | Lock-free $O(1)$ snapshot of doc space watermarks, counts, and lexicon totals. |
+| `kdb status [space] [-a\|--all]` | `[SAFE]` | Lock-free $O(1)$ snapshot of doc space watermarks, counts, unwatched-space warnings, and lexicon totals (also powers the read-only `yscb doctor` probe). |
 | `kdb clean [space \| -a\|--all]` | `[CONDITIONAL]` | `COLD_ONLY` safe purge of `index.db` or a single doc space (with ref-counted row pruning). |
 
 ## Quickstart

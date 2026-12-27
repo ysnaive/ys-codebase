@@ -339,6 +339,23 @@ def resolve_plan_selector(
 
     target = selector.strip("/") if selector else read_active_plan_rel(ctx)
     if not target:
+        open_top: list[tuple[str, SemanticUri]] = []
+        for rel, u, is_top in flat_candidates:
+            if not is_top:
+                continue
+            cl_u = u.join(PLAN_LEDGER_FILENAME)
+            if ctx.vfs.exists(cl_u):
+                try:
+                    ld = parse_plan_ledger(ctx.vfs.read_text(cl_u), fallback_name=rel)
+                    if classify_plan_state(ld.steps) != "CLOSED":
+                        open_top.append((rel, u))
+                except (ValueError, YscbError):
+                    open_top.append((rel, u))
+        if len(open_top) == 1:
+            sole_rel, sole_u = open_top[0]
+            has_subs = any(not is_top and r.startswith(f"{sole_rel}/") for r, _u, is_top in flat_candidates)
+            if top_level_only or not has_subs:
+                return (sole_rel, sole_u)
         avail = ", ".join(rel for rel, _u, _top in flat_candidates) or "(none)"
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,

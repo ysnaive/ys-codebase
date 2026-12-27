@@ -18,7 +18,7 @@ description: 修改 yscb/source/dev/ 前必讀：守護 dev 2.0 工具鏈六大�
 
 - **SDK 單一類別身分 (`sdk.py` → `dev/models.py`)**：所有公開 DTO、`DevConfig`、`TaskRef`、`DEV_EXTENSION_POINTS` 與 `DEV_MODULE_RELEASED_EVENT` 僅定義於 `sdk.py`，`dev/models.py` 統一由 `yscb.dev.sdk` 轉匯出；**嚴禁**在內部重複定義同名 dataclass，防跨模組 `_yscb_v2_sdk_*` 身分分裂。
 - **橋接檔清單三處同步**：增刪 `dev/testing/` 或 `dev/tester.py` 受豁免檔案時，須同步核對 `sdk.py`（`_default_check_rule_overrides`）、`configurable/config.project.json.tmpl` 與母倉 `yscb/config/dev/config.project.json`。
-- **雙層文檔與 UX 規則對齊**：異動 CLI 旗標、46 條規則或 `DevConfig` 後須同步更新 `docs/dev/{spec,reference,toolchain}.md` 與隨包 `README.md` / `assets/*_guide.md`（下游文檔受 `DOCS_PATH_POLLUTION` 與 `DOCS_INTERNAL_TAG_POLLUTION` 硬檢核，禁殘留內部標籤與源碼路徑）。
+- **雙層文檔與 UX 規則對齊**：異動 CLI 旗標、47 條規則（含 `INVALID_ONBOARDING_COMMAND`）或 `DevConfig` 後須同步更新 `docs/dev/{spec,reference,toolchain}.md` 與隨包 `README.md` / `assets/*_guide.md`（下游文檔受 `DOCS_PATH_POLLUTION` 與 `DOCS_INTERNAL_TAG_POLLUTION` 硬檢核，禁殘留內部標籤與源碼路徑）。
 
 ## 3. 隔離邊界與選配依賴守門
 
@@ -50,7 +50,7 @@ description: 修改 yscb/source/dev/ 前必讀：守護 dev 2.0 工具鏈六大�
 
 ## 7. 系統知識庫導航 (`docs/dev/`)
 
-- [README.md](@{path}("kdb.docs://dev/README.md"))（總覽）｜[spec.md](@{path}("kdb.docs://dev/spec.md"))（下游行為 SSOT）｜[toolchain.md](@{path}("kdb.docs://dev/toolchain.md"))（內部架構）｜[reference.md](@{path}("kdb.docs://dev/reference.md"))（CLI / 46 規則 / `dev.testing` 查表）｜[DESIGN_NOTES.md](@{path}("kdb.docs://dev/DESIGN_NOTES.md"))（防坑備忘）
+- [README.md](@{path}("kdb.docs://dev/README.md"))（總覽）｜[spec.md](@{path}("kdb.docs://dev/spec.md"))（下游行為 SSOT）｜[toolchain.md](@{path}("kdb.docs://dev/toolchain.md"))（內部架構）｜[reference.md](@{path}("kdb.docs://dev/reference.md"))（CLI / 47 規則 / `dev.testing` 查表）｜[DESIGN_NOTES.md](@{path}("kdb.docs://dev/DESIGN_NOTES.md"))（防坑備忘）
 
 ## 常見踩坑指南 (Gotchas)
 

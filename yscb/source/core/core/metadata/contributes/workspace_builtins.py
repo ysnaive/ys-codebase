@@ -324,8 +324,19 @@ class CoreGatedAllowRule:
     enabled: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class CoreHealthCheckContribution:
+    """health_checks 項目契約。Post-init Invariants：frozen/slots 不可變。"""
+
+    task_id: Optional[str] = None
+    label: str = ""
+    supports_remote: bool = False
+    timeout_sec: float = 5.0
+    enabled: bool = True
+
+
 def core_builtin_extension_points() -> tuple[ExtensionPointSpec[object], ...]:
-    """無參數 -> 組裝 uri_schemes、spaces、locales、gated_allow_rules 四項 ExtensionPointSpec（無I/O） -> 回傳元組。"""
+    """無參數 -> 組裝 uri_schemes、spaces、locales、gated_allow_rules、health_checks 五項 ExtensionPointSpec（無I/O） -> 回傳元組。"""
     return (
         ExtensionPointSpec(
             name="uri_schemes",
@@ -350,6 +361,12 @@ def core_builtin_extension_points() -> tuple[ExtensionPointSpec[object], ...]:
             payload_type=dict[str, CoreGatedAllowRule],
             description="Canonical CLI regex allowlist rules downgrading matching GATED invocations to CONDITIONAL.",
             merge_strategy=MergeStrategy.UNIQUE,
+        ),
+        ExtensionPointSpec(
+            name="health_checks",
+            payload_type=dict[str, CoreHealthCheckContribution],
+            description="Read-only SAFE diagnostic probe tasks contributed by modules for 'yscb doctor'.",
+            merge_strategy=MergeStrategy.BUCKET_BY_DONOR,
         ),
     )
 

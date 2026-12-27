@@ -664,6 +664,7 @@ def build_daemon_impl(
         watcher_debounce_sec=watcher_debounce_sec,
         space_ignored_dir_names=frozenset(),
         space_dir_pruner=space_registry.is_watch_dir_pruned,
+        enable_offline_boot_catchup=True,
     )
     use_kernel_router = bool(daemon_boot_id)
     return _daemon.WorkspaceDaemon(

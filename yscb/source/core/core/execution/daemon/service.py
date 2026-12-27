@@ -64,6 +64,8 @@ from core.foundation.profiler import (
 DaemonRunState = ContainerState
 _DAEMON_LOCK_FILENAME: str = "daemon.lock"
 _PERIODIC_STATE_FILENAME: Final[str] = "periodic_state.json"
+_OFFLINE_SYNC_FP_FILENAME: Final[str] = "offline_sync_fp.json"
+_MAX_OFFLINE_FP_FILE_BYTES: Final[int] = 262144
 _RECENT_BG_ERRORS_MAXLEN: Final[int] = 16
 _MAX_IN_FLIGHT_TASKS_SNAPSHOT: Final[int] = 64
 _WATCHER_FG_YIELD_MAX_SEC: Final[float] = 5.0
@@ -90,6 +92,7 @@ def _in_flight_sort_key(row: JsonObject) -> tuple[int, str]:
 _READONLY_CORE_RPC_TASKS: Final[frozenset[str]] = frozenset(
     {
         "core.status",
+        "core.doctor",
         "core.tasks.list",
         "core.config.list",
         "core.config.get",
@@ -272,6 +275,7 @@ class DaemonWatcherConfig:
     poll_interval_sec: Optional[float] = None
     space_ignored_dir_names: frozenset[str] = frozenset()
     space_dir_pruner: Optional[Callable[[str], bool]] = None
+    enable_offline_boot_catchup: bool = False
 
     def __post_init__(self) -> None:
         """入self->驗HostPath元組/TaskId/正float/忽略目錄集->回None/拋錯"""
@@ -290,6 +294,7 @@ class DaemonWatcherConfig:
         )
         if self.space_dir_pruner is not None and not callable(self.space_dir_pruner):
             raise ValueError("space_dir_pruner must be callable or None.")
+        require_pure_bool(self.enable_offline_boot_catchup, "enable_offline_boot_catchup")
 
     def effective_poll_interval_sec(self) -> float:
         """入self->取覆寫或預設防抖夾限[1.0,2.0]->回float"""
@@ -1613,6 +1618,97 @@ class WorkspaceDaemon(InboundCallHandler):
                 error_detail=boot_err,
             )
 
+    def _compute_offline_sync_fingerprint(self) -> tuple[str, bool]:
+        """無參->雜湊config_watch_roots與.modules/*/manifest.json供開機離線漂移比對->回(sha256 hex, has_any_files)"""
+        h = hashlib.sha256()
+        file_count = 0
+
+        def _feed_file(label: str, path_str: str) -> None:
+            nonlocal file_count
+            if is_symlink_or_reparse(path_str):
+                return
+            try:
+                st = os.lstat(path_str)
+            except OSError:
+                return
+            file_count += 1
+            h.update(f"F:{label}:{st.st_size}:".encode("utf-8"))
+            if st.st_size <= _MAX_OFFLINE_FP_FILE_BYTES:
+                try:
+                    raw = read_nofollow_regular_bytes(path_str, max_bytes=_MAX_OFFLINE_FP_FILE_BYTES)
+                except OSError:
+                    raw = None
+                if raw is not None:
+                    h.update(hashlib.sha256(raw).digest())
+                    return
+            h.update(f"MT:{st.st_mtime_ns}".encode("utf-8"))
+
+        for root in sorted(self._watch_cfg.config_watch_roots, key=str):
+            raw_root = str(root)
+            if not os.path.lexists(raw_root) or is_symlink_or_reparse(raw_root):
+                h.update(f"M:{raw_root}\n".encode("utf-8"))
+                continue
+            if os.path.isfile(raw_root):
+                _feed_file(raw_root, raw_root)
+            elif os.path.isdir(raw_root):
+                collected: list[tuple[str, str]] = []
+                for _dir_p, dir_ents in walk_nonsymlink_dir_tree(raw_root):
+                    for d_ent in dir_ents:
+                        if d_ent.name.startswith(IGNORED_FS_PREFIXES) or is_atomic_staging_filename(d_ent.name):
+                            continue
+                        if d_ent.is_symlink() or not d_ent.is_file(follow_symlinks=False):
+                            continue
+                        rel_p = os.path.relpath(d_ent.path, raw_root).replace("\\", "/")
+                        collected.append((rel_p, d_ent.path))
+                for rel_p, full_p in sorted(collected, key=lambda pair: pair[0]):
+                    _feed_file(f"{raw_root}/{rel_p}", full_p)
+
+        mod_root = try_resolve_contained_subpath(self._workspace_root, MODULES_DIRNAME)
+        if mod_root is not None and os.path.isdir(str(mod_root)) and not is_symlink_or_reparse(str(mod_root)):
+            try:
+                with os.scandir(str(mod_root)) as it:
+                    ents = sorted(it, key=lambda e: e.name)
+            except OSError:
+                ents = []
+            for ent in ents:
+                if ent.name.startswith(".") or ent.is_symlink() or is_symlink_or_reparse(ent.path) or not ent.is_dir(follow_symlinks=False):
+                    continue
+                mf_hp = try_resolve_contained_subpath(mod_root, ent.name, "manifest.json")
+                if mf_hp is not None and os.path.isfile(str(mf_hp)):
+                    _feed_file(f"mod:{ent.name}/manifest.json", str(mf_hp))
+        return (h.hexdigest(), file_count > 0)
+
+    def _check_and_update_offline_sync_fp(self) -> bool:
+        """無參->比對並更新開機離線同步雜湊快取（啟用補追且首次含檔案或離線漂移回True）->回bool"""
+        if not self._watch_cfg.enable_offline_boot_catchup or not self._watch_cfg.config_watch_roots:
+            return False
+        fp_hp = try_resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, _OFFLINE_SYNC_FP_FILENAME)
+        if fp_hp is None:
+            return False
+        cur_fp, has_any = self._compute_offline_sync_fingerprint()
+        prev_doc = read_json_dict(fp_hp)
+        prev_fp = prev_doc.get("fingerprint") if isinstance(prev_doc, Mapping) else None
+        try:
+            atomic_write_json(fp_hp, {"schema_version": 1, "fingerprint": cur_fp})
+        except (OSError, YscbError):
+            pass
+        if prev_fp is None:
+            return has_any
+        return prev_fp != cur_fp
+
+    def _refresh_offline_sync_fp(self) -> None:
+        """無參->於在線重載完成後更新離線同步雜湊快取防重啟誤觸->回None"""
+        if not self._watch_cfg.enable_offline_boot_catchup or not self._watch_cfg.config_watch_roots:
+            return
+        fp_hp = try_resolve_contained_subpath(self._cache_dir, DAEMON_SUBDIR, _OFFLINE_SYNC_FP_FILENAME)
+        if fp_hp is None:
+            return
+        try:
+            cur_fp, _ = self._compute_offline_sync_fingerprint()
+            atomic_write_json(fp_hp, {"schema_version": 1, "fingerprint": cur_fp})
+        except (OSError, YscbError):
+            pass
+
     def _consume_and_fire_post_boot_hooks(self) -> None:
         """入self -> 容器達READY時啟動週期觸發器、觸發ready_callback並沖刷延遲組態通知 -> 回None。"""
         with self._cond:
@@ -1645,6 +1741,8 @@ class WorkspaceDaemon(InboundCallHandler):
                     self._pending_startup_catchup = True
             else:
                 self._dispatch_bg_task(catchup_task, {"changed_paths": [], "startup_catchup": True}, detached=True)
+        if self._check_and_update_offline_sync_fp():
+            self._run_async_config_notifications(frozenset(self._watch_cfg.config_watch_roots))
 
     def _acquire_cancellable_shared_installer_lock(self, *, timeout_sec: float) -> tuple[Optional[FileLock], bool]:
         """入逾時秒數 -> 註冊可取消權杖嘗試取得installer.lock共享鎖 -> 回(FileLock或None, 是否取消)。"""
@@ -2539,6 +2637,8 @@ class WorkspaceDaemon(InboundCallHandler):
                 self._sync_space_watcher(resync_existing=False)
                 self._periodic_loop.refresh_schedules()
                 self._sync_long_period_ttl_exemption()
+            if pending_notify or batch.reload_all or non_core_mods:
+                self._refresh_offline_sync_fp()
             sp_tid = self._watch_cfg.on_space_changed_task
             if batch.space_paths and sp_tid is not None:
                 if self._dispatcher.reload_gate.is_call_gated_for_quiesce(sp_tid.module_id):

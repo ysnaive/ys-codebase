@@ -16,7 +16,7 @@ related_docs:
   - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "../core/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-27"
 ---
 
 # `dev 2.0` 下游模組作者行為規格書 (`spec`)
@@ -35,13 +35,13 @@ last_updated: "2026-12-26"
 - **`dev manifest show|set|dep|pip`**：
   - `module.source://*/manifest.json` 受 `contributes/core.json` 宣告之 `spaces.readonly` 保護；非版號編輯一律由 `dev manifest` 穿隧原子寫入並自動恢復唯讀鎖。
   - `dev manifest show <mod>`（`SAFE`）：唯讀顯示版本、入口、依賴、`venv_group` 與 `eager_warmup`。
-  - `dev manifest set <mod>`（`CONDITIONAL`）：支援 `--description`、`--entry`（強制存在於源碼內且禁路徑穿越）、`--venv-group`（須符 `^[A-Za-z0-9_-]+$` 且不得以 `mod_` 開頭，與 `--clear-venv-group` 互斥）、`--eager-warmup` / `--no-eager-warmup`。**刻意不提供 `version` 旗標**，杜絕手改版號破壞單調性。
+  - `dev manifest set <mod>`（`CONDITIONAL`）：支援 `--description`、`--entry`（強制存在於源碼內且禁路徑穿越）、`--venv-group`（須符 `^[A-Za-z0-9_-]+$` 且不得以 `mod_` 開頭，與 `--clear-venv-group` 互斥）、`--eager-warmup` / `--no-eager-warmup` 與可重複之 `--onboarding`。**刻意不提供 `version` 旗標**，杜絕手改版號破壞單調性。
   - `dev manifest dep <mod> <dep> [constraint]`（`CONDITIONAL`）：維護 `dependencies` 或 `--optional`（可附 `--hint`）；禁止自依賴，未帶 `--remove` 時強制檢核合法 `VersionConstraint`。
   - `dev manifest pip <mod> <pkg> [constraint]`（`CONDITIONAL`）：維護 `pip_dependencies`，強制執行 PEP 503 套件名正規化與 PEP 440 版本規範驗證（允許空字串表不限版本）。
 
 ### 1.2 靜態憲法與 UX 合規守門 (`dev check`)
 
-- **無特例統一檢查**：`dev check [name | --all/-a] [--static-only] [--strict]`（`SAFE`）對所有源碼模組套用同一組 **46 條六大類別規則**（`MANIFEST` / `STRUCTURE` / `IMPORT` / `QUALITY` / `ISOLATION` / `CONTRACT`），預設全部嚴重度為 `FAIL`。
+- **無特例統一檢查**：`dev check [name | --all/-a] [--static-only] [--strict]`（`SAFE`）對所有源碼模組套用同一組 **47 條六大類別規則**（`MANIFEST` / `STRUCTURE` / `IMPORT` / `QUALITY` / `ISOLATION` / `CONTRACT`，含驗證 `manifest.json:onboarding` 指令真實性之 `INVALID_ONBOARDING_COMMAND`），預設全部嚴重度為 `FAIL`。
 - **退出碼裁決**：預設僅 `fail_count == 0` 即回傳退出碼 `0`；加 `--strict` 時須同時滿足 `fail_count == 0` 且 `warn_count == 0`。
 - **目錄與檔案範圍分流**：
   - 一般源碼 `.py`：執行全量語法、Python 3.11 f-string 反斜線、`symtable`、品質、匯入邊界（Tier 0 禁第三方、`sdk.py` 禁相對匯入與內部依賴）與長駐 Daemon 隔離規則。

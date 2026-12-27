@@ -1,0 +1,9 @@
+{
+  "health_checks": {
+    "gcp_auth": {
+      "task_id": "gcp-support.health_check",
+      "label": "GCP OAuth Credentials",
+      "timeout_sec": 5.0
+    }
+  }
+}
