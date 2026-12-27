@@ -145,19 +145,19 @@ def enforce_rebind_fence(config_root_folder_id: str, wm: WatermarkSnapshot) -> b
     if not cfg_root:
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
-            "gdrive-workspace.root_folder_id is not configured. Run 'yscb gdws init <folder_id_or_url>'.",
+            "gdrive-workspace.root_folder_id is not configured. Run 'yscb gdrive-workspace init <folder_id_or_url>'.",
         )
     if wm.root_folder_id and wm.root_folder_id != cfg_root:
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,
             f"root_folder_id mismatch (config={cfg_root}, state.db={wm.root_folder_id}). "
-            f"Run 'yscb gdws init {cfg_root} --rebind' to safely reset baselines before syncing.",
+            f"Run 'yscb gdrive-workspace init {cfg_root} --rebind' to safely reset baselines before syncing.",
         )
     if not wm.root_folder_id and wm.baseline_count > 0:
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,
             f"Orphaned baselines ({wm.baseline_count} rows) found with empty root_folder_id watermark. "
-            f"Run 'yscb gdws init {cfg_root} --rebind' to safely reset baselines.",
+            f"Run 'yscb gdrive-workspace init {cfg_root} --rebind' to safely reset baselines.",
         )
     return bool(wm.root_folder_id)
 

@@ -56,9 +56,8 @@ __pycache__/
 .vscode/schemas/
 # === YSCB MANAGED GITIGNORE END ===
 
-# Mother-repo local release & transitional mount exclusions
+# Mother-repo local release exclusions
 **/*.config.local.json
 /yscb/release/**/*.zip
 /yscb/release/yscb.py
 /yscb/release/yscb.py.sha256
-/ys_codebase/

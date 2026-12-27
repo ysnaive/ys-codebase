@@ -36,6 +36,7 @@ from .config import (
     REMOTE_QUARANTINE_DIR,
     RESUMABLE_THRESHOLD_BYTES,
     SYNC_SPACE_ID,
+    SYNC_SPACE_NAME,
     GdriveWorkspaceConfig,
 )
 from .drive_client import DriveClient, DriveEntry
@@ -51,6 +52,7 @@ from .quarantine import (
     make_batch_stamp,
     quarantine_local_file,
     quarantine_or_delete_remote_entry,
+    resolve_workspace_uri,
 )
 from .remote_state import (
     RemoteWorkspaceState,
@@ -128,6 +130,34 @@ def probe_case_sensitive_fs(ctx: TaskContext) -> bool:
             ctx.vfs.delete(probe_a)
 
 
+def _is_path_in_sync_space(
+    ctx: TaskContext,
+    rel_path: str,
+    *,
+    known_local_paths: frozenset[str],
+    match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]],
+) -> Literal["in_space", "out_of_space", "security_denied"]:
+    """Symmetric space boundary check: verify rel_path belongs to /gdws_sync (with O(1) local fast-path)."""
+    if rel_path in known_local_paths:
+        return "in_space"
+    cached = match_cache.get(rel_path)
+    if cached is not None:
+        return cached
+    try:
+        uri = resolve_workspace_uri(ctx, rel_path)
+        matched = ctx.spaces.match_spaces(uri)
+    except YscbError as exc:
+        if exc.detail.code in (ErrorCode.ACCESS_DENIED, ErrorCode.SECURITY_GATED):
+            match_cache[rel_path] = "security_denied"
+            return "security_denied"
+        match_cache[rel_path] = "out_of_space"
+        return "out_of_space"
+    in_sync = any(sid.name == SYNC_SPACE_NAME for sid in matched)
+    verdict: Literal["in_space", "out_of_space", "security_denied"] = "in_space" if in_sync else "out_of_space"
+    match_cache[rel_path] = verdict
+    return verdict
+
+
 def scan_local_workspace(
     ctx: TaskContext,
     db: ModuleDatabase,
@@ -135,21 +165,19 @@ def scan_local_workspace(
     *,
     allow_cache_write: bool,
 ) -> tuple[dict[str, LocalFileInfo], dict[str, int], list[str]]:
-    """Scan local project:// files via SpaceClient (or VFS fallback) with 2-stage SHA-256 hash cache."""
+    """Scan local files opted into /gdws_sync via SpaceClient with 2-stage SHA-256 hash cache (zero-default fail-safe)."""
     raw_entries: list[tuple[str, int, int, str]] = []
     try:
         space_entries: tuple[SpaceFileEntry, ...] = ctx.spaces.list_files(SYNC_SPACE_ID)
-        for se in space_entries:
-            norm = normalize_rel_path(str(se.rel_path))
-            if norm:
-                raw_entries.append((norm, int(se.size_bytes), int(se.mtime_ns), str(se.content_hash)))
-    except YscbError:
-        for uri in ctx.vfs.iter_entries("project://", recursive=True):
-            st = ctx.vfs.stat(uri)
-            if st.exists and not st.is_dir:
-                norm = normalize_rel_path(uri.rel_path)
-                if norm:
-                    raw_entries.append((norm, int(st.size_bytes), int(st.mtime_ns or 0), ""))
+    except YscbError as exc:
+        if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
+            space_entries = ()
+        else:
+            raise
+    for se in space_entries:
+        norm = normalize_rel_path(str(se.rel_path))
+        if norm:
+            raw_entries.append((norm, int(se.size_bytes), int(se.mtime_ns), str(se.content_hash)))
 
     hash_cache = load_hash_cache_snapshot(db)
     local_files: dict[str, LocalFileInfo] = {}
@@ -171,7 +199,8 @@ def scan_local_workspace(
         elif cached is not None and cached[0] == size_b and cached[1] == mtime_ns and blake == "":
             sha = cached[3]
         else:
-            sha = _sha256_vfs_file(ctx, f"project://{norm}")
+            file_uri = resolve_workspace_uri(ctx, norm)
+            sha = _sha256_vfs_file(ctx, str(file_uri))
             cache_updates.append((norm, size_b, mtime_ns, blake, sha))
         local_files[norm] = LocalFileInfo(rel_path=norm, sha256=sha, size_bytes=size_b)
 
@@ -194,6 +223,8 @@ def _scan_remote_subtree(
     duplicate_conflicts: list[ConflictItem],
     skipped_native_docs: list[str],
     skipped_security_excluded: list[str],
+    known_local_paths: frozenset[str],
+    space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]],
 ) -> dict[str, DriveEntry]:
     """Recursively scan a Drive folder tree with duplicate folder/file convergence and symmetric eligibility mask."""
     result: dict[str, DriveEntry] = {}
@@ -264,6 +295,18 @@ def _scan_remote_subtree(
             if cls == "soft_excluded":
                 continue
 
+            space_verdict = _is_path_in_sync_space(
+                ctx,
+                rel_path,
+                known_local_paths=known_local_paths,
+                match_cache=space_match_cache,
+            )
+            if space_verdict == "security_denied":
+                skipped_security_excluded.append(rel_path)
+                continue
+            if space_verdict != "in_space":
+                continue
+
             if len(non_native) == 1:
                 result[rel_path] = non_native[0]
             else:
@@ -299,10 +342,13 @@ def scan_remote_tree(
     active_branch: str,
     allow_dedupe_write: bool,
     batch_stamp: str,
+    known_local_paths: frozenset[str] = frozenset(),
+    space_match_cache: Optional[dict[str, Literal["in_space", "out_of_space", "security_denied"]]] = None,
 ) -> RemoteTreeSnapshot:
     """Scan <root>/<repo_dir>/<base_dir>/ and active <root>/<repo_dir>/<slug>/ on Google Drive."""
     base_branch = normalize_nfc(cfg.default_branch)
     base_dir_name = encode_base_branch_dir(base_branch)
+    eff_cache = space_match_cache if space_match_cache is not None else {}
     root_top = drive.list_children(ctx, root_folder_id)
     repo_dir_entry = next((e for e in root_top if e.is_folder and e.name == cfg.repo_dir), None)
     if repo_dir_entry is None:
@@ -336,6 +382,7 @@ def scan_remote_tree(
             branch_label=base_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
             managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
             skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+            known_local_paths=known_local_paths, space_match_cache=eff_cache,
         )
 
     live_slugs: set[str] = set()
@@ -355,6 +402,7 @@ def scan_remote_tree(
             branch_label=active_branch, allow_dedupe_write=allow_dedupe_write, batch_stamp=batch_stamp,
             managed_folder_ids=managed, duplicate_conflicts=dup_conflicts,
             skipped_native_docs=skipped_native, skipped_security_excluded=skipped_sec,
+            known_local_paths=known_local_paths, space_match_cache=eff_cache,
         )
 
     return RemoteTreeSnapshot(
@@ -547,7 +595,7 @@ def _upload_with_resumable_session(
 ) -> DriveEntry:
     """Upload file with resumable session validation (local hash drift + remote drift + 404/410 recovery)."""
     name = PurePosixPath(rel_path).name
-    src_uri = f"project://{rel_path}"
+    src_uri = str(resolve_workspace_uri(ctx, rel_path))
     existing_id = existing_entry.file_id if existing_entry is not None else None
     resume_uri: Optional[str] = None
 
@@ -633,7 +681,7 @@ def _check_mass_push_brake(
     raise YscbError(
         ErrorCode.SECURITY_GATED,
         f"Mass upload brake triggered: {total_files} file(s), {total_bytes / (1024 * 1024):.1f} MiB planned. "
-        f"Top folders: {summary}. Review with 'yscb gdws sync --dry-run' or re-run with '--confirm-large'.",
+        f"Top folders: {summary}. Review with 'yscb gdrive-workspace sync --dry-run' or re-run with '--confirm-large'.",
     )
 
 
@@ -679,16 +727,33 @@ def _download_with_protection(
     entry: DriveEntry,
     rel_path: str,
 ) -> tuple[bool, Optional[str]]:
-    """Download remote file to project://<rel_path>; returns (ok, actual_sha256). Protected files return (False, None)."""
-    dst_uri = f"project://{rel_path}"
+    """Download remote file to its resolved workspace URI; returns (ok, actual_sha256). Protected files return (False, None)."""
     if rel_path == ".gitignore":
         return False, None
     try:
+        dst_uri = str(resolve_workspace_uri(ctx, rel_path))
         sha = drive.download_file_to_vfs(ctx, entry.file_id, dst_uri, expected_sha256=entry.sha256)
         return True, sha
     except YscbError as exc:
         if exc.detail.code in (ErrorCode.READONLY_VIOLATION, ErrorCode.ACCESS_DENIED):
             return False, None
+        raise
+
+
+def _quarantine_local_with_protection(
+    ctx: TaskContext,
+    rel_path: str,
+    *,
+    batch_stamp: str,
+    delete: bool = False,
+) -> Literal["moved", "absent", "protected"]:
+    """Quarantine or unlink a workspace file while treating READONLY/ACCESS_DENIED as protected skip."""
+    try:
+        moved = quarantine_local_file(ctx, rel_path, batch_stamp=batch_stamp, delete=delete)
+        return "moved" if moved else "absent"
+    except YscbError as exc:
+        if exc.detail.code in (ErrorCode.READONLY_VIOLATION, ErrorCode.ACCESS_DENIED):
+            return "protected"
         raise
 
 
@@ -724,7 +789,7 @@ def run_reconcile(
     if branch_state.detached_head and req.direction != "pull":
         raise YscbError(
             ErrorCode.BUSINESS_FAILURE,
-            "Git repository is in Detached HEAD state; only read-only 'yscb gdws sync --pull' is allowed. "
+            "Git repository is in Detached HEAD state; only read-only 'yscb gdrive-workspace sync --pull' is allowed. "
             "Switch to a named branch with 'git switch <branch>' first.",
         )
 
@@ -734,11 +799,18 @@ def run_reconcile(
     batch_stamp = make_batch_stamp("sync")
 
     base_branch = normalize_nfc(cfg.default_branch)
+    local_files, local_sizes, soft_excluded_local = scan_local_workspace(
+        ctx, db, cfg, allow_cache_write=(not req.dry_run)
+    )
+    known_local_paths = frozenset(local_files.keys())
+    space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]] = {}
+
     pre_scan_token = drive.get_start_page_token(ctx) if is_full_both else ""
     tree = scan_remote_tree(
         ctx, drive, cfg,
         root_folder_id=root_id, active_branch=branch_state.active_branch,
         allow_dedupe_write=can_write_remote, batch_stamp=batch_stamp,
+        known_local_paths=known_local_paths, space_match_cache=space_match_cache,
     )
     if tree.repo_folder_id is None and can_write_remote:
         tree.repo_folder_id = drive.ensure_folder(ctx, root_id, cfg.repo_dir)
@@ -757,9 +829,6 @@ def run_reconcile(
             tree=tree, remote_state=remote_state,
         )
 
-    local_files, local_sizes, soft_excluded_local = scan_local_workspace(
-        ctx, db, cfg, allow_cache_write=(not req.dry_run)
-    )
     large_warnings = detect_large_git_file_warnings(
         ctx, branch_state, local_sizes, warn_threshold_mb=cfg.git_large_file_warn_mb
     )
@@ -775,9 +844,18 @@ def run_reconcile(
                     all_baselines.pop((bk, norm_ex), None)
 
     all_paths: set[str] = set(local_files.keys()) | set(tree.main_files.keys()) | set(tree.overlay_files.keys())
-    for (bk, rp) in all_baselines:
-        if bk in (base_branch, branch_state.active_branch) and classify_eligibility(rp, cfg) == "eligible":
+    for (bk, rp) in list(all_baselines.keys()):
+        if bk not in (base_branch, branch_state.active_branch):
+            continue
+        if classify_eligibility(rp, cfg) != "eligible":
+            continue
+        if _is_path_in_sync_space(ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache) == "in_space":
             all_paths.add(rp)
+        elif not req.dry_run:
+            row_out = all_baselines.get((bk, rp))
+            if row_out is not None and not row_out.is_pending_delete:
+                delete_baseline(db, bk, rp)
+                all_baselines.pop((bk, rp), None)
 
     path_to_branch, gitignored_set = resolve_branch_keys(
         ctx, branch_state, sorted(all_paths), default_branch=base_branch
@@ -937,8 +1015,11 @@ def run_reconcile(
                 pulled_count += 1
             else:
                 if can_write_local:
-                    moved = quarantine_local_file(ctx, p, batch_stamp=batch_stamp, delete=req.delete)
-                    if moved:
+                    q_status = _quarantine_local_with_protection(ctx, p, batch_stamp=batch_stamp, delete=req.delete)
+                    if q_status == "protected":
+                        skipped_protected.append(p)
+                        continue
+                    if q_status == "moved":
                         if req.delete:
                             deleted_count += 1
                         else:
@@ -1028,7 +1109,7 @@ def run_reconcile(
                     kind="CONTENT_CONFLICT",
                     local_sha256=l_sha,
                     remote_sha256=r_sha,
-                    remediation=f'Run "yscb gdws sync \\"{p}\\" --prefer local" or "--prefer remote".',
+                    remediation=f'Run "yscb gdrive-workspace sync \\"{p}\\" --prefer local" or "--prefer remote".',
                 )
             )
             continue
@@ -1083,8 +1164,11 @@ def run_reconcile(
         elif req.prefer == "remote":
             if can_write_local:
                 if l_info is not None:
-                    moved = quarantine_local_file(ctx, p, batch_stamp=batch_stamp, delete=req.delete)
-                    if moved:
+                    q_status = _quarantine_local_with_protection(ctx, p, batch_stamp=batch_stamp, delete=req.delete)
+                    if q_status == "protected":
+                        skipped_protected.append(p)
+                        continue
+                    if q_status == "moved":
                         if req.delete:
                             deleted_count += 1
                         else:
@@ -1180,8 +1264,17 @@ def compute_status(
     q_stats = inspect_local_quarantine(ctx)
 
     base_branch = normalize_nfc(cfg.default_branch)
+    known_local_paths = frozenset(local_files.keys())
+    space_match_cache: dict[str, Literal["in_space", "out_of_space", "security_denied"]] = {}
     all_local_paths = sorted(
-        set(local_files.keys()) | {rp for bk, rp in baselines if bk in (base_branch, branch_state.active_branch)}
+        set(local_files.keys())
+        | {
+            rp
+            for bk, rp in baselines
+            if bk in (base_branch, branch_state.active_branch)
+            and classify_eligibility(rp, cfg) == "eligible"
+            and _is_path_in_sync_space(ctx, rp, known_local_paths=known_local_paths, match_cache=space_match_cache) == "in_space"
+        }
     )
     path_to_branch, _ = resolve_branch_keys(ctx, branch_state, all_local_paths, default_branch=base_branch)
 
@@ -1195,6 +1288,7 @@ def compute_status(
             ctx, drive, cfg,
             root_folder_id=cfg.root_folder_id.strip(), active_branch=branch_state.active_branch,
             allow_dedupe_write=False, batch_stamp="status",
+            known_local_paths=known_local_paths, space_match_cache=space_match_cache,
         )
         _, remote_state = load_canonical_remote_state(
             ctx, drive, cfg.root_folder_id.strip(), consolidate_duplicates=False
@@ -1223,7 +1317,7 @@ def compute_status(
                 pending_pull += 1
             elif rule == "conflict":
                 conflicts.append(
-                    ConflictItem(bk, p, "CONTENT_CONFLICT", l_sha, r_sha, f'Resolve with "yscb gdws sync \\"{p}\\" --prefer local|remote".')
+                    ConflictItem(bk, p, "CONTENT_CONFLICT", l_sha, r_sha, f'Resolve with "yscb gdrive-workspace sync \\"{p}\\" --prefer local|remote".')
                 )
     else:
         for p in all_local_paths:

@@ -26,7 +26,8 @@ REMOTE_RESERVED_REPO_NAMES: Final[frozenset[str]] = frozenset(
     {REMOTE_QUARANTINE_DIR, REMOTE_STATE_FILENAME, REMOTE_README_FILENAME}
 )
 PENDING_DELETED_SENTINEL: Final[str] = "__DELETED__"
-SYNC_SPACE_ID: Final[str] = "gdrive-workspace/sync"
+SYNC_SPACE_NAME: Final[str] = "gdws_sync"
+SYNC_SPACE_ID: Final[str] = "/gdws_sync"
 
 WATCH_INTERVAL_SEC: Final[float] = 60.0
 WRITE_RATE_LIMIT_RPS: Final[float] = 2.5
@@ -67,7 +68,14 @@ HARD_SECURITY_EXCLUDES: Final[tuple[str, ...]] = (
     "**/.DS_Store",
     "Thumbs.db",
     "**/Thumbs.db",
-    ".yscb/**",
+    ".yscb/.venv/**",
+    ".yscb/.cache/**",
+    ".yscb/.modules/**",
+    ".yscb/.build/**",
+    ".yscb/.snapshots/**",
+    ".yscb/.temp/**",
+    ".yscb/config.local/**",
+    ".yscb/storage.local/**",
     "yscb/.venv/**",
     "yscb/.cache/**",
     "yscb/.modules/**",

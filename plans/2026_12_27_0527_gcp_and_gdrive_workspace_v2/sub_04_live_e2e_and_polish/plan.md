@@ -7,7 +7,10 @@
 ## 1. Timeline
 
 - [x] `aw.revision@gcp_json_thaw#01` — [revision_log.md](./revision_log.md)
-- [/] `aw.handoff#01` — [handoff.md](./handoff.md)
+- [x] `aw.handoff#01`
+- [/] `code.perf-preflight`
+- [ ] `code.perf-run`
+- [ ] `code.perf-review`
 - [ ] `code.iterate-dev`
 - [ ] `code.p06`
 - [ ] `kdb.sync-docs`
@@ -17,6 +20,8 @@
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-27 11:16 | PLAN_INSERT | Unknown | 前沿插隊：code.perf-preflight, code.perf-run, code.perf-review |
+| 2026-12-27 10:17 | RESUME aw.handoff#01 | Unknown | 中斷現場凍結交接（已消費清除） |
 | 2026-12-27 08:25 | PLAN_INSERT | Gemini Neon (High) | 前沿插隊：aw.handoff#01 |
 | 2026-12-27 07:42 | PLAN_ADD | Gemini Neon (High) | 追加步階：code.iterate-dev, code.p06, kdb.sync-docs, code.p07 |
 | 2026-12-27 07:15 | PASS aw.revision@gcp_json_thaw#01 | Gemini Neon (High) | 快速迭代推進：gcp_json_thaw |

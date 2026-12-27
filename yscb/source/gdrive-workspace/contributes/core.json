@@ -1,10 +1,10 @@
 {
   "spaces": {
-    "sync": {
-      "description": "Project workspace files eligible for gdrive-workspace Model B+ synchronization (intentionally does NOT compose !gitignore so gitignored large binary assets remain visible).",
-      "entries": ["project://"],
-      "include": ["*"],
-      "exclude": [".git", ".yscb", "node_modules", ".venv", "__pycache__"],
+    "gdws_sync": {
+      "description": "Zero-entry union anchor space for gdrive-workspace synchronization (/gdws_sync). Projects or opt-in modules declare their own 'gdws_sync' space in config://core/contribute.json or contributes/core.json to opt files in.",
+      "entries": [],
+      "include": [],
+      "exclude": [],
       "watch": true
     }
   }

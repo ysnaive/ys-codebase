@@ -38,6 +38,18 @@
   3. 本倉 `yscb/config/gdrive-workspace/config.project.json` 設定 `default_branch="core_v2"` 與 `exclude=["plans/archived/**", ".agents/**", ".vscode/**"]`。
 - **實機驗證結果**：`python yscb.py dev check gdrive-workspace --strict` PASS（18 files, 0 fails/warns）；`python yscb.py dev test gdrive-workspace --all-scopes` PASS（15/15, 0 ResourceWarning）；`dev build` + `install gdrive-workspace@build --force` 熱部署成功；實機 `gdws init 1MeDEInAzn11JobNbfA_6uQ2OPpRTGAhF` 建立 `<root>/.trash/`、`repo/core_v2/` 與統一 `<root>/README.md`；`gdws status` 與 `gdws sync --dry-run` 均精準收斂為 `pending_push=104`（0 衝突）。
 
+### [REV-04] zero_default_gdws_sync_space_remove_alias_and_live_e2e
+- **異動檔案**：`yscb/source/gdrive-workspace/contributes/{core,knowledge-db}.json`、`yscb/source/gdrive-workspace/gdrive_workspace/{config,quarantine,reconciler,remote_guide,state_store}.py`、`yscb/source/gdrive-workspace/{module_entry,sdk}.py`、`yscb/source/gdrive-workspace/{README.md,assets/usage_guide.md,assets/config_guide.md,assets/skills/gdrive-workspace/SKILL.md}`、`yscb/source/gdrive-workspace/tests/{_fake_drive,test_watcher_and_cli}.py`、`yscb/config/core/contribute.json`
+- **變更摘要**：
+  1. **零預設顯式 Opt-in 空間模型（`/gdws_sync`）**：`contributes/core.json` 改宣告零入口聯集錨點 `gdrive-workspace/gdws_sync`（`entries: []`、`watch: true`，由 Core 自動合成 `/gdws_sync`），移除 `scan_local_workspace` 舊 `project://` 靜默回退，開箱 0 檔 Fail-Safe；專案與相依模組透過 `config://core/contribute.json` 顯式宣告 `gdws_sync` 納入同步。
+  2. **跨空間 VFS 解析與對稱保護**：新增 `resolve_workspace_uri`（以 `yscb.host://`/`project://` 解析正確 `SemanticUri`）取代硬編碼 `project://`；Pull 端透過 `_is_path_in_sync_space`（`SpaceClient.match_spaces` + O(1) 本地快路徑）攔截越界遠端檔；新增 `_quarantine_local_with_protection` 使未授權寫入之 `module.source://` 等空間於遠端改刪拉回時優雅歸類 `skipped_protected`；細化 `HARD_SECURITY_EXCLUDES` 中 `.yscb/` 條目，不阻擋 `.yscb/source/` 與 `.yscb/config/`。
+  3. **移除 `gdws` CLI 別名與修復事件監聽**：移除 `GdriveWorkspaceModule.aliases = ("gdws",)` 並統一 CLI／錯誤提示／隨包文檔／遠端 `README.md` 為 `yscb gdrive-workspace`；修復 `_map_sync_space_updated` 誤讀 `p.space_id` 改讀 `SpaceUpdatedEventPayload.spaces` 比對 `/gdws_sync` 與 `*/gdws_sync`。
+  4. **本母倉顯式 Opt-in**：於 `yscb/config/core/contribute.json` 宣告 `project/gdws_sync`（`entries: ["project://"]`、`compose: ["project/module_source"]`，排除 `.agents`/`.vscode`/`plans/archived`/`node_modules` 與防禦性 `yscb/{.venv,.modules,.cache,.build,.snapshots,.temp,config.local,storage.local,release}`），策略 A 不開 `extra_writable_schemes` 維持 `module.source://` 單向推流保護。
+- **實機驗證結果**：
+  - `python yscb.py dev check gdrive-workspace --strict` PASS（18 files, 0 fails/warns）；`python yscb.py dev test gdrive-workspace --all-scopes -j 2` PASS（16/16, 0 ResourceWarning）；`dev build` + `install gdrive-workspace@build --force` + `aw release` 成功。
+  - 實機確認 `yscb gdws status` 已回報 `Unknown command 'gdws'`；`yscb gdrive-workspace init` 更新雲端 `<root>/README.md`；`sync --dry-run` 與 Mass-Push Brake 精準攔截 `611 files / 10.9 MiB`；`sync --confirm-large` 首輪完整推送 **611 / 611** 檔零錯完成並落盤 `<root>/.yscb_workspace_state.json`。
+  - 實機完整 6 階段 E2E 閉環（暫時探針 `docs/_e2e_probe_tmp.md`）：① 遠端 HTTP 200 改檔 → `sync --pull`（`pulled=1` 內容一致）→ ② 雙向改檔衝突偵測（`exit_code=1`、`CONTENT_CONFLICT`、零 `.bak`）→ ③ `--prefer local` 裁決（`pushed=1 quarantined=1` 敗方進 `.trash/`）→ ④ 本地刪除同步隔離（`quarantined=1`）→ ⑤ `clean --days 0`（`remote_removed=2` 清空 `.trash/`）→ ⑥ `watch on/off` 與最終 `status` 歸零（`pending_push=0, pending_pull=0, local_quarantine=0`）。
+
 ---
 
 ## 2. 迭代結束與進入驗收確認 (Iteration Handoff Gate)

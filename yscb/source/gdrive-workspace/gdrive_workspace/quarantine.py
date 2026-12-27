@@ -27,6 +27,25 @@ def make_batch_stamp(tag: str = "sync") -> str:
     return f"{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{tag}"
 
 
+def resolve_workspace_uri(ctx: TaskContext, rel_path: str) -> SemanticUri:
+    """Resolve a workspace-root-relative POSIX path to its exact Core SemanticUri."""
+    norm = normalize_rel_path(rel_path)
+    if not norm:
+        raise YscbError(ErrorCode.ACCESS_DENIED, "Empty workspace relative path.")
+    trim_chars = "/\\"
+    host_hp = ctx.vfs.try_get_physical_path("yscb.host://")
+    proj_hp = ctx.vfs.try_get_physical_path("project://")
+    if host_hp is not None and proj_hp is not None and str(host_hp) != str(proj_hp):
+        proj_root = str(proj_hp).rstrip(trim_chars)
+        try:
+            return ctx.resolve_uri(f"{proj_root}/{norm}")
+        except YscbError:
+            pass
+    base_hp = host_hp or proj_hp or ctx.workspace_root
+    base_root = str(base_hp).rstrip(trim_chars)
+    return ctx.resolve_uri(f"{base_root}/{norm}")
+
+
 def quarantine_local_file(
     ctx: TaskContext,
     rel_path: str,
@@ -34,9 +53,9 @@ def quarantine_local_file(
     batch_stamp: str,
     delete: bool = False,
 ) -> bool:
-    """Move project://<rel_path> to local quarantine (or unlink when delete=True)."""
+    """Move workspace file to local quarantine (or unlink when delete=True)."""
     norm = normalize_rel_path(rel_path)
-    src_uri = f"project://{norm}"
+    src_uri = resolve_workspace_uri(ctx, norm)
     if not ctx.vfs.exists(src_uri):
         return False
     if delete:
@@ -58,7 +77,7 @@ def backup_local_file_to_quarantine(
 ) -> bool:
     """Copy local file bytes into local quarantine (for non-Git large file fast-forward overwrite backup)."""
     norm = normalize_rel_path(rel_path)
-    src_uri = f"project://{norm}"
+    src_uri = resolve_workspace_uri(ctx, norm)
     if not ctx.vfs.exists(src_uri):
         return False
     dst_uri = f"{LOCAL_QUARANTINE_PREFIX}/{batch_stamp}/{norm}"

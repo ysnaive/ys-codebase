@@ -36,6 +36,7 @@ from gdrive_workspace.config import (
     REMOTE_QUARANTINE_DIR,
     STATE_DB_URI,
     SYNC_SPACE_ID,
+    SYNC_SPACE_NAME,
     UPLOAD_SESSION_EXPIRY_DAYS,
     WATCH_INTERVAL_SEC,
     GdriveWorkspaceConfig,
@@ -66,7 +67,7 @@ from sdk import (
 
 @dataclass(frozen=True, slots=True)
 class SyncCliInput:
-    """CLI input for 'yscb gdws sync'."""
+    """CLI input for 'yscb gdrive-workspace sync'."""
 
     paths: Annotated[tuple[str, ...], Arg(summary="Optional relative paths to sync")] = ()
     pull: Annotated[bool, Option(summary="Read-only remote pull (never modifies Google Drive)")] = False
@@ -79,14 +80,14 @@ class SyncCliInput:
 
 @dataclass(frozen=True, slots=True)
 class WatchCliInput:
-    """CLI input for 'yscb gdws watch [on|off]'."""
+    """CLI input for 'yscb gdrive-workspace watch [on|off]'."""
 
     mode: Annotated[Optional[str], Arg(summary="Optional mode: 'on' or 'off'")] = None
 
 
 @dataclass(frozen=True, slots=True)
 class WatchOutput(HumanRenderable):
-    """Structured output for 'yscb gdws watch'."""
+    """Structured output for 'yscb gdrive-workspace watch'."""
 
     watch_enabled: bool
     last_full_sync_ms: int
@@ -94,14 +95,14 @@ class WatchOutput(HumanRenderable):
 
     def render_text(self) -> str:
         return (
-            f"[gdws watch] enabled={self.watch_enabled} "
+            f"[gdrive-workspace watch] enabled={self.watch_enabled} "
             f"last_full_sync_ms={self.last_full_sync_ms} cursor_ready={self.changes_page_token_set}"
         )
 
 
 @dataclass(frozen=True, slots=True)
 class InitCliInput:
-    """CLI input for 'yscb gdws init <folder_id_or_url>'."""
+    """CLI input for 'yscb gdrive-workspace init <folder_id_or_url>'."""
 
     folder: Annotated[str, Arg(summary="Google Drive root folder ID or URL")]
     local: Annotated[bool, Option(summary="Write root_folder_id to machine-local config.local.json")] = False
@@ -110,7 +111,7 @@ class InitCliInput:
 
 @dataclass(frozen=True, slots=True)
 class InitOutput(HumanRenderable):
-    """Structured output for 'yscb gdws init'."""
+    """Structured output for 'yscb gdrive-workspace init'."""
 
     root_folder_id: str
     drive_id: str
@@ -124,7 +125,7 @@ class InitOutput(HumanRenderable):
     def render_text(self) -> str:
         tag = " (REBOUND)" if self.rebound else ""
         return (
-            f"[gdws init{tag}] Bound root_folder_id={self.root_folder_id} "
+            f"[gdrive-workspace init{tag}] Bound root_folder_id={self.root_folder_id} "
             f"drive_id={self.drive_id or '(my-drive)'} "
             f"repo={self.repo_dir}({self.repo_folder_id}) "
             f"base={self.default_branch}({self.main_folder_id}) "
@@ -133,9 +134,13 @@ class InitOutput(HumanRenderable):
 
 
 def _map_sync_space_updated(payloads: Sequence[SpaceUpdatedEventPayload]) -> Optional[Empty]:
-    """Only wake background sync when gdrive-workspace/sync space changed."""
-    if any(str(p.space_id) == SYNC_SPACE_ID for p in payloads):
-        return Empty()
+    """Wake background sync when the /gdws_sync union space or any <owner>/gdws_sync member changes."""
+    suffix = f"/{SYNC_SPACE_NAME}"
+    for payload in payloads:
+        for sid in payload.spaces:
+            sid_s = str(sid)
+            if sid_s == SYNC_SPACE_ID or sid_s.endswith(suffix):
+                return Empty()
     return None
 
 
@@ -154,7 +159,6 @@ class GdriveWorkspaceModule(Module):
     """Declarative Core 2.0 module for gdrive-workspace 2.0."""
 
     id = "gdrive-workspace"
-    aliases = ("gdws",)
     description = "Low-friction Google Drive collaborative workspace with Model B+ large-file routing, monotonic fast-forward reconciliation, and symmetric quarantine"
     config_type = GdriveWorkspaceConfig
 
@@ -186,7 +190,7 @@ class GdriveWorkspaceModule(Module):
         concurrency=ConcurrencyMode.SERIALIZE,
     )
     def sync_cli(self, req: SyncCliInput, ctx: TaskContext) -> SyncOutput:
-        """CLI entrypoint for 'yscb gdws sync'."""
+        """CLI entrypoint for 'yscb gdrive-workspace sync'."""
         if req.pull and req.push:
             raise YscbError(ErrorCode.CONFIG_INVALID, "Cannot specify both --pull and --push.")
         direction = "pull" if req.pull else ("push" if req.push else "both")
@@ -407,7 +411,7 @@ class GdriveWorkspaceModule(Module):
                 key = (w.rel_path, w.size_bytes)
                 if key not in self._seen_large_warnings:
                     self._seen_large_warnings.add(key)
-                    ctx.logger.warning(f"[gdws] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
+                    ctx.logger.warning(f"[gdrive-workspace] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
         except YscbError as exc:
             if exc.detail.code == ErrorCode.ACCESS_DENIED:
                 self._watch_auth_paused = True

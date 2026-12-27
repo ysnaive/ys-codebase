@@ -281,19 +281,70 @@ class FakeDriveClient:
 
 
 class _DummySpaces:
+    """In-memory /gdws_sync space double backed by ScopedVfs (configurable for opt-in vs zero-default tests)."""
+
+    def __init__(self, vfs: ScopedVfs, workspace_root: HostPath, *, schemes: tuple[str, ...] = ("project",)) -> None:
+        self._vfs = vfs
+        self._workspace_root = workspace_root
+        self._schemes = schemes
+
     def list_files(self, _space_id: str) -> tuple[object, ...]:
-        raise YscbError(ErrorCode.SPACE_NOT_FOUND, "fallback to vfs walk in unit tests")
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        root_p = Path(str(self._workspace_root))
+        out: list[object] = []
+        for sch in self._schemes:
+            base_hp = self._vfs.try_get_physical_path(f"{sch}://")
+            if base_hp is None:
+                continue
+            base_p = Path(str(base_hp))
+            rel_prefix = ""
+            if base_p != root_p:
+                rel_prefix = base_p.relative_to(root_p).as_posix().rstrip("/") + "/"
+            for uri in self._vfs.iter_entries(f"{sch}://", recursive=True):
+                st = self._vfs.stat(uri)
+                if st.exists and not st.is_dir and uri.rel_path:
+                    out.append(
+                        SimpleNamespace(
+                            rel_path=f"{rel_prefix}{uri.rel_path}",
+                            size_bytes=int(st.size_bytes),
+                            mtime_ns=int(st.mtime_ns or 0),
+                            content_hash="",
+                        )
+                    )
+        return tuple(out)
+
+    def match_spaces(self, target: SemanticUri | str) -> tuple[object, ...]:
+        from core.surface.sdk import SpaceId
+
+        uri = target if isinstance(target, SemanticUri) else SemanticUri.parse(str(target))
+        if uri.scheme in self._schemes:
+            return (SpaceId(owner="project", name="gdws_sync"),)
+        return ()
 
 
 class FakeSyncTaskContext:
     """Lightweight TaskContext double backed by a real ScopedVfs for reconciler/status tests."""
 
-    def __init__(self, vfs: ScopedVfs, cfg: object, *, run_process_fn: object = None) -> None:
+    def __init__(
+        self,
+        vfs: ScopedVfs,
+        cfg: object,
+        *,
+        run_process_fn: object = None,
+        sync_schemes: tuple[str, ...] = ("project",),
+    ) -> None:
         self.vfs = vfs
         self._cfg = cfg
-        self.spaces = _DummySpaces()
         self.cancel_token = CancellationToken()
         self._run_process_fn = run_process_fn
+        self.workspace_root = vfs.try_get_physical_path("project://")
+        assert self.workspace_root is not None
+        self.spaces = _DummySpaces(vfs, self.workspace_root, schemes=sync_schemes)
+
+    def resolve_uri(self, raw_path: str) -> SemanticUri:
+        return self.vfs.resolve_caller_uri(raw_path, self.workspace_root)
 
     def load_config(self, _cls: object) -> object:
         return self._cfg
@@ -319,12 +370,12 @@ class FakeSyncTaskContext:
         return ProcessResult(1, "", "", 1, False, False, b"", b"")
 
 
-def make_sandbox_vfs(sandbox: object, mod_id: str) -> ScopedVfs:
+def make_sandbox_vfs(sandbox: object, mod_id: str, *, colocated: bool = False) -> ScopedVfs:
     """Build real ScopedVfs bound to the test sandbox workspace."""
     rules = build_standard_mount_rules(
         host_dir=HostPath(sandbox.host_dir),
         yscb_root=HostPath(sandbox.yscb_root),
-        project_root=HostPath(sandbox.project_dir),
+        project_root=HostPath(sandbox.host_dir if colocated else sandbox.project_dir),
     )
     hub = VfsHub(UriMountTable(rules), readonly_policy=ReadonlyPolicy(), echo_guard=VfsEchoGuard())
     return hub.for_module(ModuleId(mod_id))

@@ -68,7 +68,7 @@ class SyncOutput(HumanRenderable, ExitCodeProvider):
     def render_text(self) -> str:
         mode_tag = " [DRY-RUN]" if self.dry_run else ""
         lines = [
-            f"[gdws sync{mode_tag}] branch={self.active_branch} direction={self.direction}",
+            f"[gdrive-workspace sync{mode_tag}] branch={self.active_branch} direction={self.direction}",
             f"  pushed={self.pushed_count} pulled={self.pulled_count} quarantined={self.quarantined_count} "
             f"deleted={self.deleted_count} evaporated={self.evaporated_count} skipped_dir={self.skipped_direction_count}",
         ]
@@ -115,7 +115,7 @@ class StatusOutput(HumanRenderable, ExitCodeProvider):
 
     def render_text(self) -> str:
         lines = [
-            f"[gdws status] root={self.root_folder_id or '(unset)'} branch={self.active_branch}"
+            f"[gdrive-workspace status] root={self.root_folder_id or '(unset)'} branch={self.active_branch}"
             f"{' (DETACHED)' if self.detached_head else ''}",
             f"  watermark_initialized={self.watermark_initialized} watch={self.watch_enabled} "
             f"pending_push={self.pending_push_count} pending_pull={self.pending_pull_count}",
@@ -151,7 +151,7 @@ class CleanOutput(HumanRenderable):
 
     def render_text(self) -> str:
         return (
-            f"[gdws clean] local_removed={self.local_removed_count} remote_removed={self.remote_removed_count} "
+            f"[gdrive-workspace clean] local_removed={self.local_removed_count} remote_removed={self.remote_removed_count} "
             f"expired_sessions={self.expired_sessions_removed} reclaimed_bytes={self.reclaimed_bytes}"
         )
 

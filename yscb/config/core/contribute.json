@@ -21,6 +21,38 @@
       "compose": [],
       "watch": true,
       "description": "Mother-repo module source code under module.source:// for AST and dev dogfooding."
+    },
+    "gdws_sync": {
+      "entries": [
+        "project://"
+      ],
+      "include": [
+        "*"
+      ],
+      "exclude": [
+        ".git",
+        ".yscb",
+        ".agents",
+        ".vscode",
+        "plans/archived",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "yscb/.venv",
+        "yscb/.modules",
+        "yscb/.cache",
+        "yscb/.build",
+        "yscb/.snapshots",
+        "yscb/.temp",
+        "yscb/config.local",
+        "yscb/storage.local",
+        "yscb/release"
+      ],
+      "compose": [
+        "project/module_source"
+      ],
+      "watch": true,
+      "description": "Mother-repo non-volatile workspace files opted in for gdrive-workspace (/gdws_sync) synchronization."
     }
   }
 }

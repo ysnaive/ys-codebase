@@ -128,3 +128,56 @@ class TestWatcherAndCli(WorkspaceTestFixture):
         repo_id2, base_id2, q_id2 = ensure_remote_repo_scaffold(ctx, drive, root_folder_id="root_folder_1", cfg=cfg)
         self.assertEqual((repo_id2, base_id2, q_id2), (repo_id, base_id, q_id))
         self.assertGreaterEqual(drive.network_calls, calls_before)
+
+    def test_zero_default_space_boundary_readonly_module_source_and_no_gdws_alias(self) -> None:
+        """Verify zero-opt-in fail-safe, symmetric remote space boundary, read-only module.source protection, event mapper, and removed gdws alias."""
+        from core.surface.sdk import SpaceUpdatedEventPayload
+        from gdrive_workspace.config import SYNC_SPACE_ID
+        from gdrive_workspace.reconciler import run_reconcile
+        from gdrive_workspace.state_store import open_state_db, rebind_watermarks
+        from module_entry import GdriveWorkspaceModule, _map_sync_space_updated
+        from sdk import SyncInput
+
+        # 1. No 'gdws' CLI alias on GdriveWorkspaceModule
+        self.assertEqual(tuple(GdriveWorkspaceModule.aliases), ())
+        self.assertEqual(SYNC_SPACE_ID, "/gdws_sync")
+
+        # 2. SPACE_UPDATED_EVENT mapper matches /gdws_sync and <owner>/gdws_sync via payload.spaces
+        self.assertIsNotNone(_map_sync_space_updated([SpaceUpdatedEventPayload(spaces=("/gdws_sync",))]))
+        self.assertIsNotNone(_map_sync_space_updated([SpaceUpdatedEventPayload(spaces=("project/gdws_sync",))]))
+        self.assertIsNone(_map_sync_space_updated([SpaceUpdatedEventPayload(spaces=("knowledge-db/docs",))]))
+
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace", colocated=True)
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
+        drive.add_file(main_id, "remote_only.txt", b"REMOTE_PAYLOAD")
+
+        # 3. Zero-opt-in (/gdws_sync empty) -> 0 push and 0 pull (remote_only.txt NOT downloaded!)
+        vfs.write_bytes("project://local_only.txt", b"LOCAL_PAYLOAD")
+        ctx_empty = FakeSyncTaskContext(vfs, cfg, sync_schemes=())
+        with open_state_db(vfs, "storage.local://@/state_zero.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            out_empty, _ = run_reconcile(ctx_empty, db, drive, cfg, SyncInput())
+            self.assertEqual(out_empty.pushed_count, 0)
+            self.assertEqual(out_empty.pulled_count, 0)
+            self.assertFalse(vfs.exists("project://remote_only.txt"))
+
+        # 4. Opted into module.source:// (read-only for gdrive-workspace): pushes cleanly, remote edit yields skipped_protected
+        src_mod_dir = self.sandbox.yscb_root / "source" / "demo_mod"
+        src_mod_dir.mkdir(parents=True, exist_ok=True)
+        (src_mod_dir / "hello.py").write_bytes(b"VALUE = 1\n")
+        rel_hello = f"{self.sandbox.yscb_root.name}/source/demo_mod/hello.py"
+        ctx_src = FakeSyncTaskContext(vfs, cfg, sync_schemes=("module.source",))
+        with open_state_db(vfs, "storage.local://@/state_src.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            out_push, _ = run_reconcile(ctx_src, db, drive, cfg, SyncInput())
+            self.assertGreaterEqual(out_push.pushed_count, 1)
+            self.assertEqual(out_push.pulled_count, 0)
+            # Remote modifies module.source hello.py -> Core VFS blocks write -> skipped_protected
+            hello_node = next(n for n in drive.nodes.values() if n.name == "hello.py" and not n.trashed)
+            drive.update_file_bytes(hello_node.file_id, b"VALUE = 2\n")
+            out_pull, _ = run_reconcile(ctx_src, db, drive, cfg, SyncInput())
+            self.assertIn(rel_hello, out_pull.skipped_protected)
+            self.assertEqual((src_mod_dir / "hello.py").read_bytes(), b"VALUE = 1\n")
