@@ -547,7 +547,7 @@ export function activate(context: vscode.ExtensionContext): void {
   ): Promise<void> => {
     if (!targetUri) return;
     try {
-      const r = resolveSandboxedUri(targetUri, sandboxCtx, false);
+      const r = resolveSandboxedUri(targetUri, sandboxCtx);
       if (!r.exists) {
         void vscode.window.showInformationMessage(`File does not exist yet: ${r.relPath}`);
         return;
@@ -593,7 +593,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (cmd.kind === "open_file" && cmd.target_uri) {
         await executeLocalResourceCommand(cmd.preview === true ? "open_preview" : "open_file", cmd.target_uri, cmd.line);
       } else if (cmd.kind === "open_git_diff" && cmd.target_uri) {
-        const r = resolveSandboxedUri(cmd.target_uri, sandboxCtx, true);
+        const r = resolveSandboxedUri(cmd.target_uri, sandboxCtx);
         const fileUri = vscode.Uri.file(r.realPath);
         try {
           await vscode.commands.executeCommand("git.openChange", fileUri);
@@ -606,8 +606,8 @@ export function activate(context: vscode.ExtensionContext): void {
           await vscode.window.showTextDocument(doc);
         }
       } else if (cmd.kind === "open_diff" && cmd.left_uri && cmd.right_uri) {
-        const l = resolveSandboxedUri(cmd.left_uri, sandboxCtx, false);
-        const r = resolveSandboxedUri(cmd.right_uri, sandboxCtx, false);
+        const l = resolveSandboxedUri(cmd.left_uri, sandboxCtx);
+        const r = resolveSandboxedUri(cmd.right_uri, sandboxCtx);
         if (!l.exists || !r.exists) {
           void vscode.window.showInformationMessage(`File does not exist yet: ${!l.exists ? l.relPath : r.relPath}`);
           return;
@@ -872,7 +872,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const out: string[] = [];
     for (const u of uris ?? []) {
       try {
-        const res = resolveSandboxedUri(u, sandboxCtx, true);
+        const res = resolveSandboxedUri(u, sandboxCtx);
         const rel = path.relative(realProjectRoot, res.realPath).replace(/\\/g, "/");
         if (rel && !rel.startsWith("..")) out.push(rel);
       } catch {
@@ -1154,7 +1154,7 @@ export function activate(context: vscode.ExtensionContext): void {
           let realPath = resolvedPaths.get(it.file_uri);
           if (realPath === undefined) {
             try {
-              realPath = resolveSandboxedUri(it.file_uri, sandboxCtx, true).realPath;
+              realPath = resolveSandboxedUri(it.file_uri, sandboxCtx).realPath;
             } catch (err: unknown) {
               output.appendLine(
                 `[diag:${dSpec.id}] Skipped invalid URI '${it.file_uri}': ${err instanceof Error ? err.message : String(err)}`,
@@ -1708,7 +1708,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!uri) return;
     let realPath: string | null = null;
     try {
-      realPath = resolveSandboxedUri(uri, sandboxCtx, true).realPath;
+      realPath = resolveSandboxedUri(uri, sandboxCtx).realPath;
     } catch {
       realPath = null;
     }

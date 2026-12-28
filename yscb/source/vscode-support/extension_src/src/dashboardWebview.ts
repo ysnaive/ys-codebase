@@ -9,12 +9,9 @@ export interface DaemonDashboardPayload {
   badgeText: string;
   badgeTone: "green" | "blue" | "yellow" | "red" | "muted";
   pidPort: string;
-  ttlText: string;
-  ttlPercent: number | null;
   memoryValue: string;
   memorySub: string;
   uptimeValue: string;
-  uptimeSub: string;
   tasksValue: string;
   healthValue: string;
   healthSub: string;
@@ -67,12 +64,9 @@ export function buildDaemonDashboardPayload(
       badgeText: label,
       badgeTone: label === "OFFLINE" ? "muted" : "yellow",
       pidPort: "-",
-      ttlText: "-",
-      ttlPercent: 0,
       memoryValue: "-",
       memorySub: "-",
       uptimeValue: "-",
-      uptimeSub: "-",
       tasksValue: "0",
       healthValue: "-",
       healthSub: "0L · 0E",
@@ -122,10 +116,6 @@ export function buildDaemonDashboardPayload(
   } else if (isReloading || quiesce) {
     badgeTone = "yellow";
   }
-
-  const ttlSec = snap.idle_ttl_remaining_sec;
-  const ttlText = ttlSec === null ? "exempt" : formatDurationSec(safeNum(ttlSec));
-  const ttlPercent = ttlSec === null ? 100 : Math.max(0, Math.min(100, Math.round((safeNum(ttlSec) / 600) * 100)));
 
   const workerRssTotal = workersRaw.reduce((acc, w) => acc + safeNum((w as JsonObject).rss_mb), 0);
   const memorySub = workersRaw.length > 0 ? `+${workerRssTotal.toFixed(0)}M · ${workersRaw.length}w` : "daemon";
@@ -211,12 +201,9 @@ export function buildDaemonDashboardPayload(
     badgeText,
     badgeTone,
     pidPort: `${snap.pid}:${snap.port}`,
-    ttlText,
-    ttlPercent,
     memoryValue: `${safeNum(snap.daemon_rss_mb).toFixed(1)} MiB`,
     memorySub,
     uptimeValue: formatDurationSec(safeNum(snap.uptime_sec)),
-    uptimeSub: String(snap.boot_id || "").slice(0, 8),
     tasksValue: String(safeNum(snap.tasks_handled)),
     healthValue: degraded.length > 0 ? "DEGRADED" : bgErrCount > 0 ? "ERROR" : quiesce ? "QUIESCED" : "OK",
     healthSub: `${locks.length}L · ${bgErrCount}E`,

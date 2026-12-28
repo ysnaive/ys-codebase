@@ -164,7 +164,6 @@ function resolveExistingAncestorRealpath(
 export function resolveSandboxedUri(
   uriStr: string,
   ctx: SandboxContext,
-  _allowNonExistent = false,
 ): ResolvedSandboxPath {
   const plat = ctx.platform ?? process.platform;
   const pathMod = getPathPlatform(plat);

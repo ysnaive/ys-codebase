@@ -117,13 +117,13 @@ test("Sandbox: separated yscb_root, Windows norm, sibling prefix, symlinks, secr
       uriMounts: { project: ".", config: "../yscb_sep/config" },
     };
 
-    const ok1 = safety.resolveSandboxedUri("project://docs/ok.md", ctx, false);
+    const ok1 = safety.resolveSandboxedUri("project://docs/ok.md", ctx);
     assert.equal(ok1.exists, true);
-    const ok2 = safety.resolveSandboxedUri("config://core/config.project.json", ctx, false);
+    const ok2 = safety.resolveSandboxedUri("config://core/config.project.json", ctx);
     assert.equal(ok2.exists, true);
 
     // Non-existent file returns exists=false without ENOENT throw
-    const miss = safety.resolveSandboxedUri("project://docs/missing.md", ctx, false);
+    const miss = safety.resolveSandboxedUri("project://docs/missing.md", ctx);
     assert.equal(miss.exists, false);
 
     // Malicious inputs rejected
@@ -138,7 +138,7 @@ test("Sandbox: separated yscb_root, Windows norm, sibling prefix, symlinks, secr
       "project://.git/config",
       "project://keys/priv.key",
     ]) {
-      assert.throws(() => safety.resolveSandboxedUri(bad, ctx, true), /ACCESS_DENIED/, `Should reject ${bad}`);
+      assert.throws(() => safety.resolveSandboxedUri(bad, ctx), /ACCESS_DENIED/, `Should reject ${bad}`);
     }
 
     // Escaping symlink & dangling symlink rejected (on tmpfs / POSIX)
@@ -146,8 +146,8 @@ test("Sandbox: separated yscb_root, Windows norm, sibling prefix, symlinks, secr
     const dangLink = path.join(proj, "docs", "dangling.md");
     fs.symlinkSync(path.join(outside, "leak.txt"), escLink);
     fs.symlinkSync(path.join(proj, "docs", "does_not_exist.md"), dangLink);
-    assert.throws(() => safety.resolveSandboxedUri("project://docs/esc.md", ctx, true), /ACCESS_DENIED/);
-    assert.throws(() => safety.resolveSandboxedUri("project://docs/dangling.md", ctx, true), /ACCESS_DENIED/);
+    assert.throws(() => safety.resolveSandboxedUri("project://docs/esc.md", ctx), /ACCESS_DENIED/);
+    assert.throws(() => safety.resolveSandboxedUri("project://docs/dangling.md", ctx), /ACCESS_DENIED/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -498,14 +498,16 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
   assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "stopping").collapsedTitle, "Daemon · STOPPING");
   assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").text, "$(sync~spin) YSCB");
   assert.equal(views.buildDaemonStatusBarState("ONLINE", null, "reloading").collapsedTitle, "Daemon · RELOADING");
-  const sleepNodes = views.buildDaemonRuntimeNodes(
+  const sleepPayload = dashWeb.buildDaemonDashboardPayload(
     "SLEEPING",
     null,
+    null,
+    [],
     { latestDaemonLogUri: "cache://logs/daemon/daemon_001.jsonl", latestPerfLogUri: null },
     { project: ".", cache: "yscb/.cache" },
   );
-  assert.equal(sleepNodes.some((n) => n.id === "daemon:logs"), true);
-  assert.equal(sleepNodes.some((n) => n.id === "daemon:spaces" && n.expanded === false), true);
+  assert.equal(sleepPayload.logs.latestDaemonLogUri, "cache://logs/daemon/daemon_001.jsonl");
+  assert.equal(sleepPayload.uriSpaces.length, 2);
 
   // 2. Online rich snapshot with real lowercase ContainerState ("ready")
   const richSnap = {
@@ -592,39 +594,39 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
   assert.equal(exemptSb.tooltip.includes("TTL**: `exempt`"), true);
   const bgWarnSb = views.buildDaemonStatusBarState("ONLINE", { ...healthySnap, background_error_count: 1 });
   assert.equal(bgWarnSb.severity, "warning");
-  const healthyNodes = views.buildDaemonRuntimeNodes("ONLINE", {
-    ...healthySnap,
-    total_in_flight_tasks: 0,
-    in_flight_tasks: [],
-    active_tier1_workers: [],
-    periodic_schedules: [],
-  });
-  assert.equal(healthyNodes[0].icon, "pass-filled");
-  assert.equal(healthyNodes[0].icon_color, "green");
-  assert.equal(healthyNodes[0].description, "64.3 MiB · TTL 295s");
-  assert.equal(healthyNodes.some((n) => n.id === "daemon:inflight"), false);
-  assert.equal(healthyNodes.some((n) => n.id === "daemon:workers"), false);
-  assert.equal(healthyNodes.some((n) => n.id === "daemon:periodic"), false);
+  const healthyPayload = dashWeb.buildDaemonDashboardPayload(
+    "ONLINE",
+    { ...healthySnap, total_in_flight_tasks: 0, queued_background_events: 0, in_flight_tasks: [], active_tier1_workers: [], periodic_schedules: [] },
+    null,
+    [],
+    { latestDaemonLogUri: null, latestPerfLogUri: null },
+    {},
+  );
+  assert.equal(healthyPayload.badgeText, "READY");
+  assert.equal(healthyPayload.badgeTone, "green");
+  assert.equal(healthyPayload.memoryValue, "64.3 MiB");
+  assert.equal(healthyPayload.inFlightCount, 0);
+  assert.equal(healthyPayload.workers.length, 0);
+  assert.equal(healthyPayload.schedules.length, 0);
 
-  const nodes = views.buildDaemonRuntimeNodes(
+  const richPayload = dashWeb.buildDaemonDashboardPayload(
     "ONLINE",
     richSnap,
+    null,
+    [],
     { latestDaemonLogUri: "cache://logs/daemon/daemon_002.jsonl", latestPerfLogUri: "cache://logs/perf/perf_002.jsonl" },
     { project: ".", config: "yscb/config" },
   );
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  assert.equal(byId.get("daemon:state").description, "64.3 MiB · TTL 295s");
-  assert.equal(byId.get("daemon:state").children.some((c) => c.label === "Uptime: 1h 2m"), true);
-  assert.equal(byId.get("daemon:degraded").children[0].label, "broken-mod");
-  assert.equal(byId.get("daemon:quiesce").description.includes("reloading=[dev]"), true);
-  assert.equal(byId.get("daemon:locks").children[0].label, "kdb:db [EXCLUSIVE]");
-  assert.equal(byId.get("daemon:bg_errors").children[0].label, "INTERNAL_ERROR / kdb.bg_sync");
-  assert.equal(byId.get("daemon:inflight").icon, "loading~spin");
-  assert.equal(byId.get("daemon:inflight").children[0].description, "[bg/running] 42ms");
-  assert.equal(byId.get("daemon:workers").children[0].label, "ast");
-  assert.equal(byId.get("daemon:workers").children[0].description.includes("peak 60.5 MiB"), true);
-  assert.equal(byId.get("daemon:workers").children[0].description.includes("recycled=1"), true);
-  assert.equal(byId.get("daemon:spaces").children.length, 2);
+  assert.equal(richPayload.memoryValue, "64.3 MiB");
+  assert.equal(richPayload.uptimeValue, "1h 2m");
+  assert.equal(richPayload.alerts.some((a) => a.text.includes("broken-mod")), true);
+  assert.equal(richPayload.alerts.some((a) => a.text.includes("reloading=[dev]")), true);
+  assert.equal(richPayload.alerts.some((a) => a.text.includes("kdb:db [EXCLUSIVE]")), true);
+  assert.equal(richPayload.alerts.some((a) => a.text.includes("kdb.bg_sync")), true);
+  assert.equal(richPayload.inFlightTask, "ast.sync");
+  assert.equal(richPayload.workers[0].group, "ast");
+  assert.equal(richPayload.workers[0].meta.includes("51.2M/61M"), true);
+  assert.equal(richPayload.uriSpaces.length, 2);
 
   // 3. findLatestLogUri picks newest regular .jsonl and skips symlinks
   const tmp = mkTmpDir("yscb-logs-");
@@ -644,7 +646,7 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
     assert.equal(offline.findLatestLogUri(tmp, "perf"), null);
 
     fs.writeFileSync(path.join(pDir, "perf_01.jsonl"), JSON.stringify({ trace_id: "t-1", task_id: "core.status", duration_ms: 4.5 }) + "\n");
-    const perfRows = offline.mergePerfTimings({}, offline.readRecentPerfLogs(tmp));
+    const perfRows = offline.mergePerfTimings({}, new offline.PerfLogCache(tmp).scan().entries);
     assert.equal(perfRows[0].source_uri, "cache://logs/perf/perf_01.jsonl");
     const realTmp = fs.realpathSync.native(tmp);
     const sbCtx = {
@@ -653,8 +655,8 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
       realYscbRoot: realTmp,
       uriMounts: { project: ".", cache: ".cache" },
     };
-    assert.equal(safety.resolveSandboxedUri("cache://logs/daemon/daemon_2026_02.jsonl", sbCtx, false).exists, true);
-    assert.throws(() => safety.resolveSandboxedUri("cache://daemon/daemon.json", sbCtx, true), /ACCESS_DENIED/);
+    assert.equal(safety.resolveSandboxedUri("cache://logs/daemon/daemon_2026_02.jsonl", sbCtx).exists, true);
+    assert.throws(() => safety.resolveSandboxedUri("cache://daemon/daemon.json", sbCtx), /ACCESS_DENIED/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1212,7 +1214,6 @@ test("DaemonRefreshTracker prevents self-feedback loops, webview context & git c
   );
   assert.equal(daemonPayload.badgeText, "READY");
   assert.equal(daemonPayload.badgeTone, "green");
-  assert.equal(daemonPayload.ttlPercent, 50);
   assert.equal(daemonPayload.healthTone, "");
   assert.equal(daemonPayload.inFlightTask, "");
   assert.equal(daemonPayload.inFlightCount, 0);

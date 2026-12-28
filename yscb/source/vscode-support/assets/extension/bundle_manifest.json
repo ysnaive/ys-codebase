@@ -1,16 +1,16 @@
 {
-  "dist_bytes": 134459,
-  "dist_sha256": "4596815d132631497bb653bd27127c3c80f5cffa11a3380bb4db1ec0cc9cd858",
+  "dist_bytes": 134190,
+  "dist_sha256": "e5515e530dc48e22e7308334ef0dc1604aa0d5ab1ac037d90e46c13e815dde59",
   "protocol_version": 1,
   "sources": {
     "activityConsole.ts": "5b703789337f4a366c9703826745e11d19149ce43466797ebdb05832bf0bca82",
     "configWebview.ts": "43a9ac4811f57cedae6e22fee31395d9b2d1fb86347ec897222fd72a9d32afb6",
-    "dashboardWebview.ts": "cb8d3394ad74df6ae29d34a5c60d5bcbadfde920d58e80fbef0012ed5ec2fcff",
-    "extension.ts": "3b1658405bc6b422d0326ddfb3bca6855e58a4b81294c12013af185a13c98dcb",
-    "offlineStore.ts": "d40174f7f9ea284556bdd4056773877190a86f3c65739141dcda1e87cec2802a",
+    "dashboardWebview.ts": "5bd64c5c1ecb649c0be68b0d3564543e89d9cd5848253100b90d7334e134caf7",
+    "extension.ts": "769125bb155660d8140fe562622ee7b5941678dc14204e55807477aa39209c33",
+    "offlineStore.ts": "47e43027ae9b0cbfb91b2cd11f82886dde143e9e5327c92f525342653b3c94fe",
     "rpcClient.ts": "2e336f072e682e37d2f63856f71013cf7eb2f202085f8c5bfd5d52908c6901dd",
-    "safetyRouter.ts": "162e222dc33a5764829eec03f75417445023793de13e901d0ab0240c4285cf44",
+    "safetyRouter.ts": "c988faf64750a7af225741de9750b3d55b7e3cd9e3261702768cf4bd3b8533ef",
     "types.ts": "3ac86d7c2883381e0e96ba44a0c39254311cfec357d4c1df37ecd7523ffa4075",
-    "viewCoordinator.ts": "9d7f390074a4765260614dab33ae1d61c918661bcaadec7b4ee33324c4e77eeb"
+    "viewCoordinator.ts": "bf12ba4a40dfa1a81528f91bb9770f85a398513ce27f78002ad6170df5e0a4d6"
   }
 }

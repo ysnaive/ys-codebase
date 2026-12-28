@@ -107,7 +107,7 @@ export function readOfflineSnapshotUri<T>(
   onError?: (err: unknown) => void,
 ): T | null {
   try {
-    const resolved = resolveSandboxedUri(uriStr, sandboxCtx, false);
+    const resolved = resolveSandboxedUri(uriStr, sandboxCtx);
     if (!resolved.exists) {
       return null;
     }
@@ -123,7 +123,7 @@ export function statOfflineSnapshotKey(
   sandboxCtx: SandboxContext,
 ): string | null {
   try {
-    const resolved = resolveSandboxedUri(uriStr, sandboxCtx, false);
+    const resolved = resolveSandboxedUri(uriStr, sandboxCtx);
     if (!resolved.exists) {
       return null;
     }
@@ -243,37 +243,6 @@ export function findLatestLogUri(realYscbRoot: string, subdir: "daemon" | "perf"
     return bestName ? `cache://logs/${subdir}/${bestName}` : null;
   } catch {
     return null;
-  }
-}
-
-export function readRecentPerfLogs(realYscbRoot: string): JsonObject[] {
-  const perfDir = path.join(realYscbRoot, ".cache", "logs", "perf");
-  try {
-    const files = fs
-      .readdirSync(perfDir)
-      .filter((f) => f.endsWith(".jsonl"))
-      .sort()
-      .slice(-3);
-    const out: JsonObject[] = [];
-    for (const f of files) {
-      const fullPath = path.join(perfDir, f);
-      try {
-        const st = fs.lstatSync(fullPath);
-        if (!st.isFile() || st.isSymbolicLink()) {
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      const res = readJsonlChunkSafe(fullPath, 0, 65536);
-      const srcUri = `cache://logs/perf/${f}`;
-      for (const entry of res.entries) {
-        out.push({ ...entry, _source_uri: srcUri });
-      }
-    }
-    return out;
-  } catch {
-    return [];
   }
 }
 
