@@ -297,6 +297,57 @@ def run_check_discuss(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     return PlanGateResult(status="PASS", summary=f"完成討論對齊（{param}）", files=(fname,))
 
 
+_REV_H3_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"^###\s+\[REV-(\d+)\]")
+_H2_SEC1_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+1(?:\.|\s|$)")
+_H2_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+\S")
+
+
+def _scan_max_rev_in_text(text: str) -> int:
+    """Scan revision_log.md outside fenced code blocks for the highest ### [REV-NN] index."""
+    max_n = 0
+    fence: Optional[tuple[str, int]] = None
+    for raw_ln in text.splitlines():
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
+        m = _REV_H3_SCAN_RE.match(raw_ln.strip())
+        if m is not None:
+            max_n = max(max_n, int(m.group(1)))
+    return max_n
+
+
+def _insert_rev_section_in_sec1(existing: str, section_block: str) -> str:
+    """Insert a new ### [REV-NN] block at the end of §1 (before any subsequent ## H2 section)."""
+    lines = existing.splitlines(keepends=True)
+    fence: Optional[tuple[str, int]] = None
+    in_sec1 = False
+    insert_idx: Optional[int] = None
+    for idx, raw_ln in enumerate(lines):
+        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
+        stripped = raw_ln.strip()
+        if not in_sec1:
+            if _H2_SEC1_RE.match(stripped) is not None:
+                in_sec1 = True
+        elif _H2_ANY_RE.match(stripped) is not None:
+            insert_idx = idx
+            break
+    if insert_idx is None:
+        return existing.rstrip("\n") + "\n" + section_block
+    # Keep any preceding horizontal rule (---) visually attached to the following H2 section.
+    cut = insert_idx
+    while cut > 0 and not lines[cut - 1].strip():
+        cut -= 1
+    if cut > 0 and lines[cut - 1].strip() in ("---", "***", "___"):
+        cut -= 1
+        while cut > 0 and not lines[cut - 1].strip():
+            cut -= 1
+    before = "".join(lines[:cut]).rstrip("\n")
+    after = "".join(lines[cut:]).lstrip("\n")
+    return before + "\n" + section_block + "\n" + after
+
+
 def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
     """Prepare aw.revision: always assign monotonic #01/#02 and append ### [REV-NN] to revision_log.md."""
     max_n = 0
@@ -312,11 +363,14 @@ def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
             m_rev = _REV_NUM_RE.match(st.param)
             if m_rev is not None:
                 max_n = max(max_n, int(m_rev.group(1)))
+    rev_uri = req.plan_dir.join("revision_log.md")
+    existing: Optional[str] = ctx.vfs.read_text(rev_uri) if ctx.vfs.exists(rev_uri) else None
+    if existing is not None:
+        max_n = max(max_n, _scan_max_rev_in_text(existing))
     key = f"{max_n + 1:02d}"
     resolved_param = req.raw_param.strip() if (req.raw_param and req.raw_param.strip()) else None
     heading = f"### [REV-{key}] {resolved_param}" if resolved_param else f"### [REV-{key}] 快速迭代推進"
 
-    rev_uri = req.plan_dir.join("revision_log.md")
     section_block = (
         f"\n{heading}\n"
         "- **異動檔案**：\n"
@@ -324,7 +378,7 @@ def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
         "- **驗證結果**：\n"
         "- [ ] 完成變更與回歸驗證\n"
     )
-    if not ctx.vfs.exists(rev_uri):
+    if existing is None:
         header = (
             "# 快速迭代紀錄書 (Revision Log)\n\n"
             f"> 建立日期：{utc_now_label()}\n"
@@ -332,10 +386,8 @@ def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
             "## 1. 迭代紀錄清單\n"
         )
         ctx.vfs.write_text(rev_uri, header + section_block)
-    else:
-        existing = ctx.vfs.read_text(rev_uri)
-        if f"### [REV-{key}]" not in existing:
-            ctx.vfs.write_text(rev_uri, existing.rstrip("\n") + "\n" + section_block)
+    elif f"### [REV-{key}]" not in existing:
+        ctx.vfs.write_text(rev_uri, _insert_rev_section_in_sec1(existing, section_block))
     summary = f"快速迭代推進（{resolved_param}）" if resolved_param else "快速迭代推進"
     return PlanPrepareResult(
         resolved_param=resolved_param,
@@ -402,7 +454,12 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
     if ctx.vfs.exists(tpl_u):
         md_res = verify_markdown_document(
             ctx,
-            VerifyMarkdownInput(file_uri=rev_uri, template_uri=tpl_u, check_portability=True),
+            VerifyMarkdownInput(
+                file_uri=rev_uri,
+                template_uri=tpl_u,
+                check_portability=True,
+                ignore_extra_sections=True,
+            ),
         )
         warnings = md_res.warnings
         if md_res.issues:
@@ -429,7 +486,7 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
         if sec_start_idx is None:
             if raw_ln.startswith(tag):
                 sec_start_idx = idx
-        elif raw_ln.startswith("### ["):
+        elif raw_ln.startswith("### [") or raw_ln.startswith("## "):
             sec_end_idx = idx
             break
     if sec_start_idx is None:

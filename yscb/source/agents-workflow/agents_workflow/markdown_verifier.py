@@ -366,6 +366,15 @@ def verify_markdown_document(
         active_line_ranges: list[tuple[int, int]] = [(0, preamble_end_line)]
         for sec in scoped_doc_sections:
             active_line_ranges.append((sec.start_line - 1, sec.start_line + len(sec.body_lines)))
+    elif req.ignore_extra_sections:
+        expected_sections = tmpl_sections
+        scoped_doc_sections = [
+            act for act in doc_sections
+            if any(_heading_matches(exp.raw_heading, act.raw_heading) for exp in expected_sections)
+        ]
+        active_line_ranges = [(0, preamble_end_line)]
+        for sec in scoped_doc_sections:
+            active_line_ranges.append((sec.start_line - 1, sec.start_line + len(sec.body_lines)))
     else:
         expected_sections = tmpl_sections
         scoped_doc_sections = doc_sections

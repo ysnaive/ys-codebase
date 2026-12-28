@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from core.surface.sdk import DispatchMode, Module, ModuleEnv, SecurityTier, TaskContext, task
-from yscb.agents_workflow.sdk import PlanGateRequest, PlanGateResult
+from yscb.agents_workflow.sdk import (
+    PlanGateRequest,
+    PlanGateResult,
+    PlanPrepareRequest,
+    PlanPrepareResult,
+)
 from yscb.agents_workflow_coding.sdk import AwCodingConfig
 from yscb.knowledge_db.sdk import DocCheckHookRequest, DocCheckHookResult
 
@@ -20,6 +25,7 @@ from agents_workflow_coding.gates import (
     run_gate_perf_preflight,
     run_gate_perf_review,
     run_gate_perf_run,
+    run_prepare_iterate_dev,
 )
 
 
@@ -61,6 +67,10 @@ class AgentsWorkflowCodingModule(Module):
     @task(name="gate_p07", summary="Verify P07 walkthrough and 2-tier documentation alignment", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_p07(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:
         return run_gate_p07(ctx, req)
+
+    @task(name="prepare_iterate_dev", summary="Scaffold fresh or upgrade existing revision_log.md in place for code.iterate-dev", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def prepare_iterate_dev(self, req: PlanPrepareRequest, ctx: TaskContext) -> PlanPrepareResult:
+        return run_prepare_iterate_dev(ctx, req)
 
     @task(name="gate_iterate_dev", summary="Verify code.iterate-dev revision_log.md short-cycle iterations and §2 handoff gate", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def gate_iterate_dev(self, req: PlanGateRequest, ctx: TaskContext) -> PlanGateResult:

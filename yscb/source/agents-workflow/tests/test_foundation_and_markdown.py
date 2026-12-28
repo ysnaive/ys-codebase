@@ -779,7 +779,7 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         self.assertEqual(rpc_calls, 2)
 
     def test_commonmark_fence_stripping_and_backlog_newline_sanitization(self) -> None:
-        from yscb.agents_workflow.sdk import AwConfig, _strip_fenced_blocks
+        from yscb.agents_workflow.sdk import AwConfig, StepSpec, _strip_fenced_blocks
         from agents_workflow.backlog import QueueAddInput, TodoAddInput, run_queue_add, run_todo_add
 
         md_crlf = (
@@ -807,10 +807,22 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
                 return str(u) in files
 
             def read_text(self, u: object) -> str:
-                return files[str(u)]
+                key = str(u)
+                if key not in files:
+                    raise FileNotFoundError(key)
+                return files[key]
+
+            def read_bytes(self, u: object) -> bytes:
+                return self.read_text(u).encode("utf-8")
 
             def write_text(self, u: object, text: str) -> None:
                 files[str(u)] = text
+
+            def read_json(self, u: object) -> object:
+                return json.loads(self.read_text(u))
+
+            def write_json(self, u: object, obj: object) -> None:
+                files[str(u)] = json.dumps(obj)
 
             def read_bytes(self, u: object) -> bytes:
                 return files[str(u)].encode("utf-8")
@@ -830,6 +842,7 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         class _Ctx:
             vfs = _Vfs()
             profiler = NullProfiler()
+            caller_env: dict[str, str] = {}
 
             def load_config(self, _cls: object) -> AwConfig:
                 return AwConfig()
@@ -847,3 +860,272 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         q_uri_str = str(AwConfig().paths.roadmap.join("QUEUE.md"))
         q_lines = [ln for ln in files[q_uri_str].splitlines() if ln.startswith("1.")]
         self.assertEqual(q_lines, ["1. step A step B"])
+
+    def test_dev_validator_reuses_precompiled_tasks_index(self) -> None:
+        from agents_workflow.dev_validator import _collect_known_task_ids
+        from core.surface.sdk import TaskOutcome
+
+        compile_calls = 0
+
+        class _SpyCtx:
+            def call(self, ref: object, _req: object) -> TaskOutcome[object]:
+                nonlocal compile_calls
+                tid = str(getattr(ref, "task_id", ref))
+                if tid == "core.compile_contracts":
+                    compile_calls += 1
+                if tid == "core.tasks.list":
+                    return TaskOutcome(ok=True, value={"tasks": [{"task_id": "core.status", "module_id": "core"}]})
+                return TaskOutcome(ok=True, value=None)
+
+        precompiled = {"tasks": [{"task_id": "demo.my_gate", "module_id": "demo"}]}
+        known, idx = _collect_known_task_ids(
+            _SpyCtx(),  # type: ignore[arg-type]
+            "demo",
+            "module.source://demo",
+            need_workspace_tasks=True,
+            referenced_task_ids=frozenset({"demo.my_gate"}),
+            precompiled_tasks_index=precompiled,
+        )
+        self.assertEqual(compile_calls, 0)
+        self.assertEqual(idx, precompiled)
+        self.assertEqual(known, {"demo.my_gate"})
+
+    def test_revision_nway_shared_numbering_sec1_insert_and_ignore_extra_sections(self) -> None:
+        from agents_workflow.builtins_plan_hooks import run_check_revision, run_prepare_revision
+        from core.surface.sdk import SemanticUri, TaskOutcome
+        from core.surface.sdk.advanced import NullProfiler
+        from yscb.agents_workflow.sdk import LedgerStepSnapshot, PlanGateRequest, PlanPrepareRequest
+        from yscb.ast.sdk import FileRegionsResult, QueryRegionsOutput
+
+        plan_dir = SemanticUri.parse("aw.plans://demo_plan")
+        rev_uri = plan_dir.join("revision_log.md")
+        tpl_uri = SemanticUri("aw.template", "revision_log.tmpl.md")
+        files: dict[str, str] = {
+            str(tpl_uri): (
+                "# 快速迭代紀錄書 (Revision Log)\n\n"
+                "## 1. 迭代紀錄清單\n\n"
+                "### [REV-01] [修訂簡述]\n"
+                "- **異動檔案**：[待填寫：檔案]\n"
+            ),
+            str(rev_uri): (
+                "# 特別授權高頻迭代紀錄書\n\n"
+                "## 0. 特別授權聲明\n\n"
+                "- **授權範圍**：[待填寫：尚在編輯中]\n\n"
+                "---\n\n"
+                "## 1. 迭代紀錄清單 (Short-Cycle Iterations)\n\n"
+                "### [REV-01] First iterate round\n"
+                "- **異動檔案**：a.py\n"
+                "- **變更摘要**：first\n"
+                "- **驗證結果**：pass\n\n"
+                "### [REV-02] Second iterate round\n"
+                "- **異動檔案**：b.py\n"
+                "- **變更摘要**：second\n"
+                "- **驗證結果**：pass\n\n"
+                "---\n\n"
+                "## 2. 迭代結束與進入驗收確認\n\n"
+                "- [ ] 開發者確認高頻迭代結束\n"
+            ),
+        }
+
+        class _Vfs:
+            def exists(self, u: object) -> bool:
+                return str(u) in files
+
+            def read_text(self, u: object) -> str:
+                key = str(u)
+                if key not in files:
+                    raise FileNotFoundError(key)
+                return files[key]
+
+            def read_bytes(self, u: object) -> bytes:
+                return self.read_text(u).encode("utf-8")
+
+            def write_text(self, u: object, text: str) -> None:
+                files[str(u)] = text
+
+            def read_json(self, u: object) -> object:
+                return json.loads(self.read_text(u))
+
+            def write_json(self, u: object, obj: object) -> None:
+                files[str(u)] = json.dumps(obj)
+
+            def stat(self, _u: object) -> object:
+                return SimpleNamespace(exists=True, is_dir=False, is_file=True)
+
+            def mkdir(self, _u: object, **_kw: object) -> None:
+                return None
+
+            def try_get_physical_path(self, _u: object) -> None:
+                return None
+
+        class _Ctx:
+            vfs = _Vfs()
+            profiler = NullProfiler()
+            caller_env: dict[str, str] = {}
+
+            def call(self, _ref: object, req: object) -> TaskOutcome[object]:
+                items = getattr(req, "items", ())
+                return TaskOutcome(
+                    ok=True,
+                    value=QueryRegionsOutput(
+                        results=tuple(
+                            FileRegionsResult(target=it.target, language="markdown", content_hash="h", regions=())
+                            for it in items
+                        )
+                    ),
+                )
+
+        prep = run_prepare_revision(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanPrepareRequest(
+                plan_dir=plan_dir,
+                step_id="aw.revision",
+                raw_param="Hotfix",
+                outputs=(),
+                ledger_steps=(),
+            ),
+        )
+        self.assertEqual(prep.instance_key, "03")
+        updated = files[str(rev_uri)]
+        self.assertLess(updated.index("### [REV-03] Hotfix"), updated.index("## 2. 迭代結束與進入驗收確認"))
+
+        # Fill REV-03 while §0 still has [待填寫] and §2 still has unchecked - [ ]: aw.revision#03 must PASS!
+        files[str(rev_uri)] = updated.replace(
+            "### [REV-03] Hotfix\n- **異動檔案**：\n- **變更摘要**：\n- **驗證結果**：\n- [ ] 完成變更與回歸驗證",
+            "### [REV-03] Hotfix\n- **異動檔案**：c.py\n- **變更摘要**：fix\n- **驗證結果**：ok\n- [x] 完成變更與回歸驗證",
+        )
+        gate_res = run_check_revision(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanGateRequest(
+                plan_dir=plan_dir,
+                instance_id="aw.revision@Hotfix#03",
+                step_id="aw.revision",
+                param="Hotfix",
+                outputs=(),
+                ledger_steps=(
+                    LedgerStepSnapshot(
+                        instance_id="aw.revision@Hotfix#03",
+                        step_id="aw.revision",
+                        param="Hotfix",
+                        instance_key="03",
+                        files=("revision_log.md",),
+                    ),
+                ),
+                instance_key="03",
+            ),
+        )
+        self.assertEqual(gate_res.status, "PASS", f"Unexpected issues: {gate_res.issues}")
+
+    def test_promote_no_active_and_plan_new_focus_switch_note(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from agents_workflow.backlog import (
+            RoadmapPromoteInput,
+            TodoPromoteInput,
+            run_roadmap_promote,
+            run_todo_promote,
+        )
+        from agents_workflow.plan_engine import PlanMutationOutput, run_plan_new
+        from agents_workflow._cli_dtos import PlanNewInput
+        from core.surface.sdk import SemanticUri
+        from core.surface.sdk.advanced import NullProfiler
+        from yscb.agents_workflow.sdk import AwConfig, StepSpec
+
+        cfg = AwConfig()
+        rm_dir = cfg.paths.roadmap
+        plans_dir = cfg.paths.plans
+        todo_u = rm_dir.join("TODO.md")
+        rm_u = rm_dir.join("side_topic.md")
+        active_u = SemanticUri("cache", "agents-workflow/active_plan.json")
+        files: dict[str, str] = {
+            str(todo_u): "- [ ] **TODO-09** `[core]` Side task\n",
+            str(rm_u): "# Side Topic\n",
+            str(active_u): '{"active_plan": "2026_12_28_0100_main_plan"}',
+            str(plans_dir.join("2026_12_28_0100_main_plan").join("plan.md")): "# Main Plan\n",
+        }
+
+        class _Vfs:
+            def exists(self, u: object) -> bool:
+                s = str(u)
+                return s in files or s == str(rm_dir)
+
+            def read_text(self, u: object) -> str:
+                key = str(u)
+                if key not in files:
+                    raise FileNotFoundError(key)
+                return files[key]
+
+            def write_text(self, u: object, text: str) -> None:
+                files[str(u)] = text
+
+            def read_json(self, u: object) -> object:
+                return json.loads(self.read_text(u))
+
+            def write_json(self, u: object, obj: object) -> None:
+                files[str(u)] = json.dumps(obj)
+
+            def move(self, src: object, dst: object) -> None:
+                files[str(dst)] = files.pop(str(src))
+
+            def iter_entries(self, u: object, **_kw: object) -> tuple[object, ...]:
+                if str(u) == str(rm_dir) and str(rm_u) in files:
+                    return (rm_u,)
+                return ()
+
+            def stat(self, _u: object) -> object:
+                return SimpleNamespace(exists=True, is_dir=False, is_file=True)
+
+            def mkdir(self, _u: object, **_kw: object) -> None:
+                return None
+
+            def try_get_physical_path(self, _u: object) -> None:
+                return None
+
+        class _Agg:
+            def has_point(self, _p: str) -> bool:
+                return False
+
+        class _Ctx:
+            vfs = _Vfs()
+            profiler = NullProfiler()
+            caller_env: dict[str, str] = {}
+
+            def load_config(self, _cls: object) -> AwConfig:
+                return cfg
+
+            def load_contributes(self) -> _Agg:
+                return _Agg()
+
+        captured: list[PlanNewInput] = []
+
+        def _fake_plan_new(_ctx: object, req: PlanNewInput) -> PlanMutationOutput:
+            captured.append(req)
+            return PlanMutationOutput(
+                plan_rel=f"2026_12_28_0200_{req.slug}",
+                active_step="aw.discuss@init",
+                added_or_changed=("aw.discuss@init",),
+                message="ok",
+            )
+
+        with mock.patch("agents_workflow.backlog.run_plan_new", side_effect=_fake_plan_new), mock.patch(
+            "agents_workflow.vscode_providers.refresh_vscode_plans_snapshot"
+        ):
+            run_todo_promote(_Ctx(), TodoPromoteInput(todo_ids=("TODO-09",), slug="side_todo", no_active=True))  # type: ignore[arg-type]
+            run_roadmap_promote(_Ctx(), RoadmapPromoteInput(topic="side_topic.md", slug="side_rm", no_active=True))  # type: ignore[arg-type]
+        self.assertEqual([r.no_active for r in captured], [True, True])
+
+        # Verify plan_new emits focus-switch note when overwriting an existing active_plan, and stays silent with no_active=True
+        fake_steps = {"aw.discuss": StepSpec(title="Discuss", summary="Discuss")}
+        with mock.patch("agents_workflow.plan_engine._sync_vscode_plans_snapshot"), mock.patch(
+            "agents_workflow.plan_engine._resolve_active_frontier_guidance", return_value=((), (), ())
+        ), mock.patch("agents_workflow.plan_engine._load_workflow_registries", return_value=(fake_steps, {}, ())), mock.patch(
+            "agents_workflow.plan_engine._ensure_frontier_scaffolded", side_effect=lambda _c, _u, _r, steps, _m, **_kw: steps
+        ):
+            out_keep = run_plan_new(_Ctx(), PlanNewInput(slug="bg_plan", steps=(), no_active=True))  # type: ignore[arg-type]
+            self.assertNotIn("active_plan switched", out_keep.message)
+            self.assertIn("2026_12_28_0100_main_plan", files[str(active_u)])
+
+            out_switch = run_plan_new(_Ctx(), PlanNewInput(slug="new_main", steps=(), no_active=False))  # type: ignore[arg-type]
+            self.assertIn("active_plan switched from '2026_12_28_0100_main_plan'", out_switch.message)
+            self.assertIn("--no-active", out_switch.message)
+            self.assertIn(out_switch.plan_rel, files[str(active_u)])

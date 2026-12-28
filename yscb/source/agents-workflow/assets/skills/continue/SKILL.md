@@ -24,7 +24,7 @@ continue 狀態恢復檢核表：
 ```
 
 ### 步驟 1：CLI 優先確定性恢復 (`CLI-First Resume`)
-1. 執行 `@{task}("agents-workflow.plan_status")` 確認當前焦點與進行中計畫清單；若同時存在多個進行中計畫且未鎖定焦點，**嚴禁盲猜**，先向開發者詢問確認目標後執行 `@{task}("agents-workflow.plan_set_active", detail="usage")`。
+1. 執行 `@{task}("agents-workflow.plan_status")` 確認當前焦點與進行中計畫清單；若同時存在多個進行中計畫且未鎖定焦點，**嚴禁盲猜**，先向開發者詢問確認目標。欲切換工作區主焦點再跑 `@{task}("agents-workflow.plan_set_active", detail="usage")`；若屬多對話平行接續非主計畫，**嚴禁改動 `active_plan`**，改於 `plan resume` 與後續所有 `plan` 指令全程顯式帶 `-p <plan_rel>`。
 2. 執行 `@{task}("agents-workflow.plan_resume", detail="usage")`（帶入 `--model`），由引擎自動分流消費 `handoff.md`（閱後即焚）或萃取無快照確定性恢復膠囊（雙路徑完整契約見 `@{path}("skill://plan/references/handoff.md")` §3）。
 
 ### 步驟 2：唯讀沙盒 Fallback（僅於無 `@{locale}("agent_tool.run_command")` 權限時）

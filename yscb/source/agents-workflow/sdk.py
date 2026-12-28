@@ -363,13 +363,14 @@ class PlanResumeResult:
 
 @dataclass(frozen=True, slots=True)
 class VerifyMarkdownInput:
-    """Request DTO for AW_VERIFY_MARKDOWN_REF (full file or single H2 prefix slice)."""
+    """Request DTO for AW_VERIFY_MARKDOWN_REF (full file or scoped H2 sections)."""
 
     file_uri: SemanticUri
     template_uri: SemanticUri
     is_sub_plan: bool = False
     section_heading_prefix: Optional[str] = None
     check_portability: bool = True
+    ignore_extra_sections: bool = False
 
 
 @dataclass(frozen=True, slots=True)

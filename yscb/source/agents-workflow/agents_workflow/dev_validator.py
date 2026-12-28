@@ -77,13 +77,16 @@ def _collect_known_task_ids(
     *,
     need_workspace_tasks: bool = True,
     referenced_task_ids: Optional[frozenset[str]] = None,
+    precompiled_tasks_index: Optional[Mapping[str, JsonValue]] = None,
 ) -> tuple[set[str], Optional[Mapping[str, JsonValue]]]:
     known: set[str] = set()
-    donor_tasks_index: Optional[Mapping[str, JsonValue]] = None
-    cc_out = ctx.call(_COMPILE_CONTRACTS_REF, _CompileContractsReq(module_id=target_mod, source_uri=source_root_uri))
-    has_donor_index = cc_out.ok and cc_out.value is not None
-    if has_donor_index and cc_out.value is not None:
-        donor_tasks_index = cc_out.value.tasks_index
+    donor_tasks_index: Optional[Mapping[str, JsonValue]] = precompiled_tasks_index
+    has_donor_index = donor_tasks_index is not None
+    if not has_donor_index:
+        cc_out = ctx.call(_COMPILE_CONTRACTS_REF, _CompileContractsReq(module_id=target_mod, source_uri=source_root_uri))
+        has_donor_index = cc_out.ok and cc_out.value is not None
+        if has_donor_index and cc_out.value is not None:
+            donor_tasks_index = cc_out.value.tasks_index
     if need_workspace_tasks:
         if donor_tasks_index is not None:
             raw_idx_tasks = donor_tasks_index.get("tasks")
@@ -384,6 +387,7 @@ def validate_module_aw_contributes(
             req.source_root_uri,
             need_workspace_tasks=need_workspace_tasks,
             referenced_task_ids=frozenset(referenced_task_ids),
+            precompiled_tasks_index=req.tasks_index,
         )
     raw_skills = raw_obj.get("skills")
     if isinstance(raw_skills, Mapping):

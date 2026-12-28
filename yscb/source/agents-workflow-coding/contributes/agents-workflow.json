@@ -309,6 +309,7 @@
         "docs": ["skill://plan/references/code_iterate_dev.md", "aw.standard://CodeQualityStandards.md"]
       },
       "outputs": [{ "path": "revision_log.md", "template": "aw.template://iterate_revision_log.tmpl.md" }],
+      "prepare": "agents-workflow-coding.prepare_iterate_dev",
       "gates": ["agents-workflow-coding.gate_iterate_dev"]
     },
     "code.perf-preflight": {

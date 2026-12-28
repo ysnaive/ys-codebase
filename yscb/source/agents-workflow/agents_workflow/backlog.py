@@ -192,7 +192,7 @@ def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPr
     init_steps = req.steps if req.steps else ("aw.discuss",)
     created = run_plan_new(
         ctx,
-        PlanNewInput(slug=slug, steps=init_steps, parent=None, no_active=False, model=req.model),
+        PlanNewInput(slug=slug, steps=init_steps, parent=None, no_active=req.no_active, model=req.model),
     )
     dst_u = aw_cfg.paths.plans.join(created.plan_rel).join("roadmap.md")
     ctx.vfs.move(src_u, dst_u)
@@ -291,7 +291,7 @@ def run_todo_promote(ctx: TaskContext, req: TodoPromoteInput) -> TodoPromoteOutp
                 slug=_clean_slug(req.slug),
                 steps=("aw.discuss", *todo_steps),
                 parent=None,
-                no_active=False,
+                no_active=req.no_active,
                 model=req.model,
             ),
         )

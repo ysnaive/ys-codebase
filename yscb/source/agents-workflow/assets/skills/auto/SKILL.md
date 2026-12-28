@@ -10,7 +10,7 @@ description: 針對決策已確認之計畫自動連續巡航多個步階與子�
 ## 1. 進場模式引導表與 `--auto` 旗標紀律
 
 - **啟動前提**：僅於開發者顯式呼叫 @{skill}("auto") 且需求與排除邊界已確認時啟動（未釐清先依 @{skill}("discuss") 收斂並 End Turn；僅恢復中斷現場改用 @{skill}("continue")）。
-- **`--auto` 紀律**：巡航期間所有 `plan new/add/insert/check` **一律附加 `--auto`**，未獲顯式授權嚴禁附加。
+- **`--auto` 與多計畫隔離紀律**：巡航期間所有 `plan new/add/insert/check` **一律附加 `--auto`**，未獲顯式授權嚴禁附加。若工作區並存多計畫或平行推進非主計畫，新建必附 `--no-active` 且全程顯式帶 `-p <plan_rel>`（含 `aw.sub-plan` 切入），嚴禁擅跑 `plan set-active` 搶奪其他對話焦點。
 
 | 當前進場狀態 | 首步動作（皆附加 `--auto`） | 後續巡航與停靠邊界 |
 | :--- | :--- | :--- |

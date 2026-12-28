@@ -14,7 +14,7 @@
 
 ---
 
-## 1. 短循環迭代紀錄 (Short-Cycle Iterations)
+## 1. 迭代紀錄清單 (Short-Cycle Iterations)
 
 > 每輪短循環依下列格式遞增追加紀錄（由 `gate_iterate_dev` 檢核至少一節且三欄均不可留空）：
 >

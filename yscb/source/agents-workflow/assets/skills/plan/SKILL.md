@@ -20,6 +20,7 @@ plan 容器決策檢核表：
 ```
 
 - **原地延續 vs. 新建**：同主題未歸檔計畫以 `plan set-active` + `plan add/insert` 原地延續；全新主題才 `plan new`。需落檔討論一律寫入計畫目錄 `discuss_<topic>.md`，嚴禁寫入 IDE 私有暫存目錄。
+- **多計畫／多 Session／多子代理隔離紀律**：`active_plan` 為工作區單一共享焦點。單計畫時可沿用無參預設；一旦工作區並存 `>= 2` 筆未結案計畫（含多開 Session 平行或跨不同 `sub_XX` 子計畫平行），新建非主計畫必附 `--no-active`（`plan new` / `todo promote` / `roadmap promote` 皆適用）、嚴禁擅跑 `plan set-active` 搶奪工作區焦點，且該對話內**每條 `plan` 指令一律顯式帶 `-p <plan_rel>`**（或 `[plan]` 參數）。同計畫內之子代理不得直接操作 `aw plan` 改寫帳本，統一由主代理收斂過站。
 
 @{slot}("PLAN_PREFLIGHT_CHECKS")
 

@@ -15,6 +15,8 @@ from yscb.agents_workflow.sdk import (
     PlanGateIssue,
     PlanGateRequest,
     PlanGateResult,
+    PlanPrepareRequest,
+    PlanPrepareResult,
     VerifyMarkdownInput,
     VerifyMarkdownOutput,
     extract_active_requirement_ids,
@@ -32,7 +34,9 @@ _PYTHON_W_FLAG_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|\s)-W\s*(?:error|default|ignore|always|module|once)(?::[^\s,`\"']*)*",
     re.IGNORECASE,
 )
+_H2_SEC0_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+0(?:\.|\s|$)")
 _H2_SEC1_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+1(?:\.|\s|$)")
+_H2_SEC2_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+2(?:\.|\s|$)")
 _PERF_STATUS_COL_HEADER_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:執行狀態|狀態|結果|status|result|verdict)",
     re.IGNORECASE,
@@ -157,6 +161,7 @@ def _call_verify_md(
     *,
     is_sub_plan: bool,
     section_prefix: Optional[str] = None,
+    ignore_extra_sections: bool = False,
 ) -> tuple[Optional[VerifyMarkdownOutput], tuple[PlanGateIssue, ...]]:
     with prof_scope(ctx, "AwCoding/VerifyMarkdown"):
         out = ctx.call(
@@ -167,6 +172,7 @@ def _call_verify_md(
                 is_sub_plan=is_sub_plan,
                 section_heading_prefix=section_prefix,
                 check_portability=True,
+                ignore_extra_sections=ignore_extra_sections,
             ),
         )
     if not out.ok or out.value is None:
@@ -210,6 +216,8 @@ def _verify_single_doc(
     req: PlanGateRequest,
     filename: str,
     template_name: str,
+    *,
+    ignore_extra_sections: bool = False,
 ) -> tuple[SemanticUri, Optional[VerifyMarkdownOutput], Optional[PlanGateResult]]:
     """Verify a single fixed-name plan document against its template with standard NOT_STARTED/FAIL handling."""
     doc_uri = req.plan_dir.join(filename)
@@ -220,6 +228,7 @@ def _verify_single_doc(
         doc_uri,
         template_name,
         is_sub_plan=_is_sub_plan_dir(req.plan_dir),
+        ignore_extra_sections=ignore_extra_sections,
     )
     if call_errs or md_out is None:
         return (doc_uri, None, PlanGateResult(status="FAIL", files=(filename,), issues=call_errs))
@@ -592,7 +601,15 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                         ),
                     ),
                 )
-            expected_revs = _extract_active_rev_ids(ctx.vfs.read_text(rev_uri))
+            rev_text = ctx.vfs.read_text(rev_uri)
+            sec1_span = _find_h2_section_span(rev_text, _H2_SEC1_RE)
+            if sec1_span is not None:
+                rev_lines = rev_text.splitlines()
+                s_l, e_l = sec1_span
+                rev_scope_text = "\n".join(rev_lines[s_l - 1 : (e_l - 1 if e_l is not None else len(rev_lines))])
+            else:
+                rev_scope_text = rev_text
+            expected_revs = _extract_active_rev_ids(rev_scope_text) - _claimed_single_rev_ids(req)
             covered_revs = _extract_active_rev_ids(md_out.section_bodies.get("1", ""))
             missing_revs = sorted(expected_revs - covered_revs)
             if missing_revs:
@@ -710,8 +727,98 @@ def _extract_active_rev_ids(text: str) -> frozenset[str]:
     return frozenset(_REV_ID_RE.findall(cleaned))
 
 
-def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
-    """Ensure §1 contains >=1 '### [REV-XX]' section and each has non-empty bullet fields."""
+def _claimed_single_rev_ids(req: PlanGateRequest) -> frozenset[str]:
+    """Return REV-XX IDs owned by single-instance ledger steps sharing revision_log.md."""
+    claimed: set[str] = set()
+    for st in req.ledger_steps:
+        if st.instance_id == req.instance_id or not st.instance_key:
+            continue
+        if not st.instance_key.isdigit():
+            continue
+        if "revision_log.md" in st.files or st.step_id == "aw.revision":
+            claimed.add(f"REV-{st.instance_key}")
+    return frozenset(claimed)
+
+
+def _extract_h2_block(doc_text: str, heading_re: re.Pattern[str]) -> Optional[str]:
+    span = _find_h2_section_span(doc_text, heading_re)
+    if span is None:
+        return None
+    lines = doc_text.splitlines()
+    s_l, e_l = span
+    end_idx = e_l - 1 if e_l is not None else len(lines)
+    chunk = "\n".join(lines[s_l - 1 : end_idx]).strip()
+    while chunk.endswith(("---", "***", "___")):
+        chunk = chunk[:-3].rstrip()
+    return chunk or None
+
+
+def run_prepare_iterate_dev(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepareResult:
+    """Scaffold fresh revision_log.md or painlessly upgrade an existing one in place for code.iterate-dev."""
+    rev_uri = req.plan_dir.join("revision_log.md")
+    tpl_uri = SemanticUri("aw.template", "iterate_revision_log.tmpl.md")
+    tpl_text = ctx.vfs.read_text(tpl_uri) if ctx.vfs.exists(tpl_uri) else ""
+
+    if not ctx.vfs.exists(rev_uri):
+        if tpl_text:
+            ctx.vfs.write_text(rev_uri, tpl_text)
+        else:
+            ctx.vfs.write_text(
+                rev_uri,
+                "# 特別授權高頻迭代紀錄書 (Iterate Revision Log)\n\n"
+                "## 0. 特別授權聲明 (Special Authorization Scope)\n\n"
+                "- **授權範圍與目標**：[待填寫：經開發者顯式授權之高頻短循環開發範疇與排除邊界]\n\n"
+                "---\n\n"
+                "## 1. 迭代紀錄清單 (Short-Cycle Iterations)\n\n"
+                "---\n\n"
+                "## 2. 迭代結束與進入驗收確認 (Iteration Handoff Gate)\n\n"
+                "- [ ] 開發者確認高頻迭代結束，進入 code.p06 驗收\n",
+            )
+        return PlanPrepareResult(summary="特別授權高頻短循環開發", files=("revision_log.md",))
+
+    existing = ctx.vfs.read_text(rev_uri)
+    updated = existing
+    if _find_h2_section_span(updated, _H2_SEC0_RE) is None:
+        sec0_block = (
+            _extract_h2_block(tpl_text, _H2_SEC0_RE)
+            if tpl_text
+            else None
+        ) or (
+            "## 0. 特別授權聲明 (Special Authorization Scope)\n\n"
+            "- **授權範圍與目標**：[待填寫：經開發者顯式授權之高頻短循環開發範疇與排除邊界]"
+        )
+        sec1_span = _find_h2_section_span(updated, _H2_SEC1_RE)
+        if sec1_span is not None:
+            lines = updated.splitlines(keepends=True)
+            idx = sec1_span[0] - 1
+            before = "".join(lines[:idx]).rstrip("\n")
+            after = "".join(lines[idx:]).lstrip("\n")
+            updated = f"{before}\n\n{sec0_block}\n\n---\n\n{after}"
+        else:
+            updated = updated.rstrip("\n") + f"\n\n{sec0_block}\n"
+
+    if _find_h2_section_span(updated, _H2_SEC2_RE) is None:
+        sec2_block = (
+            _extract_h2_block(tpl_text, _H2_SEC2_RE)
+            if tpl_text
+            else None
+        ) or (
+            "## 2. 迭代結束與進入驗收確認 (Iteration Handoff Gate)\n\n"
+            "- [ ] 開發者確認高頻迭代結束，進入 code.p06 驗收"
+        )
+        updated = updated.rstrip("\n") + f"\n\n---\n\n{sec2_block}\n"
+
+    if updated != existing:
+        ctx.vfs.write_text(rev_uri, updated)
+    return PlanPrepareResult(summary="特別授權高頻短循環開發", files=("revision_log.md",))
+
+
+def _verify_iterate_rev_sections(
+    sec1_text: str,
+    *,
+    skip_rev_ids: frozenset[str] = frozenset(),
+) -> tuple[PlanGateIssue, ...]:
+    """Ensure §1 contains >=1 iterate-owned '### [REV-XX]' section and each has non-empty bullet fields."""
     rev_sections: list[tuple[str, list[str]]] = []
     cur_rev: Optional[str] = None
     cur_lines: list[str] = []
@@ -739,18 +846,25 @@ def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
     if cur_rev is not None:
         rev_sections.append((cur_rev, cur_lines))
 
-    if not rev_sections:
+    own_rev_sections = [(rid, bl) for rid, bl in rev_sections if rid not in skip_rev_ids]
+    if not own_rev_sections:
+        max_existing = 0
+        for rid, _ in rev_sections:
+            tail = rid.split("-", 1)[1] if "-" in rid else ""
+            if tail.isdigit():
+                max_existing = max(max_existing, int(tail))
+        next_tag = f"REV-{max_existing + 1:02d}"
         return (
             PlanGateIssue(
                 file="revision_log.md",
                 category="SECTION_STRUCTURE",
-                message="No '### [REV-XX]' iteration record found in §1 of revision_log.md.",
-                fix_hint="Add at least one '### [REV-XX] <goal>' section with modified files, summary, and verification results in §1.",
+                message="No iterate-owned '### [REV-XX]' record found in §1 of revision_log.md.",
+                fix_hint=f"Add at least one '### [{next_tag}] <goal>' section with modified files, summary, and verification results in §1.",
             ),
         )
 
     issues: list[PlanGateIssue] = []
-    for rev_id, body_lines in rev_sections:
+    for rev_id, body_lines in own_rev_sections:
         has_non_empty_bullet = False
         rev_empty_fields = 0
         sec_fence: Optional[tuple[str, int]] = None
@@ -798,11 +912,20 @@ def _verify_iterate_rev_sections(sec1_text: str) -> tuple[PlanGateIssue, ...]:
 
 def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     """Verify code.iterate-dev revision_log.md short-cycle records and §2 developer handoff gate."""
-    _rev_uri, md_out, early = _verify_single_doc(ctx, req, "revision_log.md", "iterate_revision_log.tmpl.md")
+    _rev_uri, md_out, early = _verify_single_doc(
+        ctx,
+        req,
+        "revision_log.md",
+        "iterate_revision_log.tmpl.md",
+        ignore_extra_sections=True,
+    )
     if early is not None or md_out is None:
         return early if early is not None else PlanGateResult(status="FAIL", files=("revision_log.md",))
 
-    rev_issues = _verify_iterate_rev_sections(md_out.section_bodies.get("1", ""))
+    rev_issues = _verify_iterate_rev_sections(
+        md_out.section_bodies.get("1", ""),
+        skip_rev_ids=_claimed_single_rev_ids(req),
+    )
     if rev_issues:
         return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*rev_issues, *md_out.warnings))
 

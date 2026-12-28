@@ -1150,3 +1150,169 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             gates._format_template_ref(_FakeCtx(), "P06_test_plan.tmpl.md"),  # type: ignore[arg-type]
             "yscb/storage.local/agents-workflow/published/templates/P06_test_plan.tmpl.md",
         )
+
+    def test_iterate_dev_painless_upgrade_and_nway_single_rev_exclusion(self) -> None:
+        from agents_workflow_coding import gates
+        from core.surface.sdk import SemanticUri, TaskOutcome
+        from core.surface.sdk.advanced import NullProfiler
+        from yscb.agents_workflow.sdk import (
+            LedgerStepSnapshot,
+            PlanGateRequest,
+            PlanPrepareRequest,
+            VerifyMarkdownOutput,
+        )
+        from yscb.agents_workflow_coding.sdk import AwCodingConfig
+
+        plan_dir = SemanticUri.parse("aw.plans://coexist_plan")
+        rev_uri = plan_dir.join("revision_log.md")
+        p06_uri = plan_dir.join("P06_test_plan.md")
+        tpl_uri = SemanticUri("aw.template", "iterate_revision_log.tmpl.md")
+
+        files: dict[str, str] = {
+            str(tpl_uri): (
+                "# 特別授權高頻迭代紀錄書\n\n"
+                "## 0. 特別授權聲明 (Special Authorization Scope)\n\n"
+                "- **授權範圍與目標**：[待填寫：範疇]\n\n"
+                "---\n\n"
+                "## 1. 迭代紀錄清單 (Short-Cycle Iterations)\n\n"
+                "[待填寫：紀錄]\n\n"
+                "---\n\n"
+                "## 2. 迭代結束與進入驗收確認 (Iteration Handoff Gate)\n\n"
+                "- [ ] 開發者確認高頻迭代結束，進入 code.p06 驗收\n"
+            ),
+            str(rev_uri): (
+                "# 快速迭代紀錄書 (Revision Log)\n\n"
+                "> 建立日期：2026-12-28\n"
+                "> 狀態帳本：[plan.md](./plan.md)\n\n"
+                "## 1. 迭代紀錄清單\n\n"
+                "### [REV-01] Initial aw.revision fix\n"
+                "- **異動檔案**：a.py\n"
+                "- **變更摘要**：small tweak\n"
+                "- **驗證結果**：pass\n"
+                "- [x] 完成變更與回歸驗證\n"
+            ),
+        }
+        seen_ignore_extra: list[bool] = []
+
+        class _Vfs:
+            def exists(self, u: object) -> bool:
+                return str(u) in files
+
+            def read_text(self, u: object) -> str:
+                return files[str(u)]
+
+            def write_text(self, u: object, text: str) -> None:
+                files[str(u)] = text
+
+            def try_get_physical_path(self, _u: object) -> None:
+                return None
+
+        class _Ctx:
+            vfs = _Vfs()
+            profiler = NullProfiler()
+
+            def load_config(self, _cls: object) -> AwCodingConfig:
+                return AwCodingConfig()
+
+            def call(self, _ref: object, req: object) -> TaskOutcome[VerifyMarkdownOutput]:
+                seen_ignore_extra.append(bool(getattr(req, "ignore_extra_sections", False)))
+                text = files[str(getattr(req, "file_uri"))]
+                sec_bodies: dict[str, str] = {}
+                unchecked_by_sec: dict[str, int] = {}
+                for sec_num, h2_re in (
+                    ("0", gates._H2_SEC0_RE),
+                    ("1", gates._H2_SEC1_RE),
+                    ("2", gates._H2_SEC2_RE),
+                    ("3", gates._PERF_SEC3_H2_RE),
+                ):
+                    sp = gates._find_h2_section_span(text, h2_re)
+                    if sp is not None:
+                        lines = text.splitlines()
+                        body = "\n".join(lines[sp[0] : (sp[1] - 1 if sp[1] is not None else len(lines))])
+                        sec_bodies[sec_num] = body
+                        unchecked_by_sec[sec_num] = sum(1 for ln in body.splitlines() if ln.strip().startswith("- [ ]"))
+                return TaskOutcome(
+                    ok=True,
+                    value=VerifyMarkdownOutput(
+                        unchecked_by_section=unchecked_by_sec,
+                        section_bodies=sec_bodies,
+                    ),
+                )
+
+        # 1. Painless in-place upgrade preserves REV-01 and inserts §0 and §2 without injecting placeholders in §1
+        prep = gates.run_prepare_iterate_dev(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanPrepareRequest(plan_dir=plan_dir, step_id="code.iterate-dev", raw_param=None, outputs=(), ledger_steps=()),
+        )
+        self.assertEqual(prep.files, ("revision_log.md",))
+        upgraded = files[str(rev_uri)]
+        self.assertIn("### [REV-01] Initial aw.revision fix", upgraded)
+        self.assertLess(upgraded.index("## 0. 特別授權聲明"), upgraded.index("## 1. 迭代紀錄清單"))
+        self.assertLess(upgraded.index("### [REV-01]"), upgraded.index("## 2. 迭代結束與進入驗收確認"))
+        sec1_sp = gates._find_h2_section_span(upgraded, gates._H2_SEC1_RE)
+        self.assertIsNotNone(sec1_sp)
+        sec1_lines = upgraded.splitlines()[sec1_sp[0] : (sec1_sp[1] - 1 if sec1_sp[1] is not None else None)]  # type: ignore[index]
+        self.assertNotIn("[待填寫", "\n".join(sec1_lines))
+
+        # 2. Cannot piggyback on aw.revision#01: iterate-dev requires at least one iterate-owned REV-XX
+        ledger = (
+            LedgerStepSnapshot("aw.revision#01", "aw.revision", None, "01", "passed", "", ("revision_log.md",)),
+            LedgerStepSnapshot("code.iterate-dev", "code.iterate-dev", None, None, "active", "", ("revision_log.md",)),
+            LedgerStepSnapshot("code.p06", "code.p06", None, None, "pending", "", ()),
+            LedgerStepSnapshot("aw.revision#03", "aw.revision", None, "03", "pending", "", ("revision_log.md",)),
+            LedgerStepSnapshot("docs.rev#04", "docs.rev", None, "04", "pending", "", ("revision_log.md",)),
+        )
+        res_empty = gates.run_gate_iterate_dev(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.iterate-dev", "code.iterate-dev", None, (), ledger),
+        )
+        self.assertEqual(res_empty.status, "FAIL")
+        self.assertTrue(any("REV-02" in i.fix_hint for i in res_empty.issues))
+        self.assertTrue(seen_ignore_extra[-1])
+
+        # 3. Add iterate-owned REV-02 + unfilled single-step REV-03 (aw.revision) & REV-04 (3rd-party docs.rev) + extra §3
+        files[str(rev_uri)] = (
+            "# 特別授權高頻迭代紀錄書\n\n"
+            "## 0. 特別授權聲明\n\n"
+            "- **授權範圍**：scoped\n\n"
+            "## 1. 迭代紀錄清單 (Short-Cycle Iterations)\n\n"
+            "### [REV-01] Initial aw.revision fix\n"
+            "- **異動檔案**：a.py\n"
+            "- **變更摘要**：small tweak\n"
+            "- **驗證結果**：pass\n"
+            "- [x] 完成變更與回歸驗證\n\n"
+            "### [REV-02] Iterate round\n"
+            "- **異動檔案**：b.py\n"
+            "- **變更摘要**：iterate change\n"
+            "- **實機驗證結果**：passed\n\n"
+            "### [REV-03] Unfilled post-iterate aw.revision\n"
+            "- **異動檔案**：\n"
+            "- [ ] 完成變更與回歸驗證\n\n"
+            "### [REV-04] Unfilled 3rd-party single-rev\n"
+            "- **異動檔案**：\n\n"
+            "## 2. 迭代結束與進入驗收確認\n\n"
+            "- [x] 開發者確認高頻迭代結束，進入 code.p06 驗收\n\n"
+            "## 3. Third-Party Extension\n\n"
+            "- [待填寫：other module]\n"
+        )
+        res_ok = gates.run_gate_iterate_dev(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.iterate-dev", "code.iterate-dev", None, (), ledger),
+        )
+        self.assertEqual(res_ok.status, "PASS", f"Unexpected issues: {res_ok.issues}")
+
+        # 4. code.p06 traces ONLY iterate-owned REV-02 (excludes REV-01, REV-03, and 3rd-party REV-04)
+        files[str(p06_uri)] = (
+            "# P06\n\n"
+            "## 1. 測試矩陣\n\n"
+            "| FT-01 | REV-02 | test_ok |\n\n"
+            "## 2. 實測日誌\n\n"
+            "| `dev test` | 1/1 Passed |\n\n"
+            "## 3. 驗收簽核\n\n"
+            "- [x] 開發者確認 [測試通過]\n"
+        )
+        res_p06 = gates.run_gate_p06(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p06", "code.p06", None, (), ledger),
+        )
+        self.assertEqual(res_p06.status, "PASS", f"Unexpected P06 issues: {res_p06.issues}")

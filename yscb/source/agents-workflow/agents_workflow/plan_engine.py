@@ -715,8 +715,14 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
         except Exception:
             pass
         raise
+    focus_note = ""
     if not req.no_active:
+        prev_active = read_active_plan_rel(ctx)
         write_active_plan_rel(ctx, plan_rel)
+        if prev_active and prev_active != plan_rel:
+            prev_uri = aw_cfg.paths.plans.join(prev_active)
+            if ctx.vfs.exists(prev_uri.join(PLAN_LEDGER_FILENAME)):
+                focus_note = f" (active_plan switched from '{prev_active}'; pass --no-active to keep previous focus)"
     _sync_vscode_plans_snapshot(ctx)
     f_idx = _active_frontier_index(norm_steps)
     out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
@@ -726,7 +732,7 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
         plan_rel=plan_rel,
         active_step=norm_steps[f_idx].instance_id if f_idx is not None else None,
         added_or_changed=tuple(s.instance_id for s in norm_steps),
-        message=f"Created plan '{plan_rel}'.",
+        message=f"Created plan '{plan_rel}'.{focus_note}",
         frontier_outputs=out_hints,
         frontier_guides=guide_hints,
         frontier_skills=skill_hints,

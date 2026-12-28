@@ -40,6 +40,7 @@ class DevCheckValidatorInput:
     module_id: str
     source_root_uri: str
     contributes_targets: tuple[str, ...] = ()
+    tasks_index: Optional[Mapping[str, JsonValue]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +205,7 @@ class RoadmapPromoteInput:
         Option(short="p", summary="Attach roadmap proposal into an existing plan instead of creating a new one"),
     ] = None
     steps: Annotated[tuple[str, ...], Option(short="s", summary="Optional initial workflow steps (default aw.discuss)")] = ()
+    no_active: Annotated[bool, Option(summary="Do not set the newly created plan as local active focus")] = False
     model: Annotated[Optional[str], Option(summary="Model name for audit log")] = None
 
 
@@ -265,6 +267,7 @@ class TodoPromoteInput:
     todo_ids: Annotated[tuple[str, ...], Arg(name="todo_id", summary="One or more TODO-XX identifiers")]
     slug: Annotated[Optional[str], Option(summary="Create a new plan with this slug; omit to append to active plan")] = None
     plan: Annotated[Optional[str], Option(short="p", summary="Target plan selector when omitting --slug")] = None
+    no_active: Annotated[bool, Option(summary="Do not set the newly created plan as local active focus")] = False
     model: Annotated[Optional[str], Option(summary="Model name for audit log")] = None
 
 
