@@ -22,7 +22,7 @@ Follow before running any `yscb` command via `@{locale}("agent_tool.run_command"
 
 - **`[SAFE]`**: Read-only queries, status, compile/release, gate checks (`status`, `aw compile`, `aw release`, `aw plan status/check`)—run autonomously.
 - **`[CONDITIONAL]`**: Reversible config/target updates, cache cleans, closing archives (`aw target add/remove/set`, `config set`, `fs/ast/kdb clean`, `aw plan archive`)—run when authorized and preconditions hold.
-- **`[GATED]` (Default-Deny)**: NEVER run without **same-turn** explicit developer approval. After approval, pass the CLI's single-use `--approve=<token>` (never reuse across tasks; workspace `gated_allow_rules` / `security.gated_allow_patterns` allowlists such as `@build` hot-deploy and `dev release --dry-run` downgrade to `[CONDITIONAL]`). Covers:
+- **`[GATED]` (Default-Deny)**: NEVER run without **same-turn** explicit developer approval. After approval, pass the CLI's single-use `--approve=<token>` (never reuse across tasks; workspace `gated_allow_rules` / `security.gated_allow_patterns` allowlists such as `@build` hot-deploy and `dev bump --dry-run` downgrade to `[CONDITIONAL]`). Covers:
   - Package mutations: non-`@build` `install`, `remove`, `update`, `restore`;
   - Irreversible overrides: `aw plan override`, `file-lock unlock`;
   - Module-specific `[GATED]` release/repair commands (see §5 and module manuals).

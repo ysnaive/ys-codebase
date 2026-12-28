@@ -23,25 +23,25 @@ Track A Local Loop:
 | :--- | :--- | :--- |
 | **1: Source** | `module.source://<mod>/` | **SSOT**. Author 100% of code, assets, contributes, and tests here. |
 | **2: Sandbox** | `cache://dev/sandboxes/` | **Disposable Test Gate**. Managed by `@{task}("dev.test")`; retains only recent failures (`test.max_kept_sandboxes`). |
-| **3: Runtime / Release** | `module://<mod>/`, `module.release://<mod>/` | **Materialized Artifacts**. NEVER edit directly; update via `@{task}("core.install")` or `@{task}("dev.release")`. |
+| **3: Runtime / Release** | `module://<mod>/`, `module.release://<mod>/` | **Materialized Artifacts**. NEVER edit directly; update via `@{task}("core.install")`, `@{task}("dev.build") --release`, or `@{task}("dev.bump")`. |
 
 ---
 
 ## @{num}() Dual-Track Lifecycle
 
 ### @{num}() Track A: Local Dogfooding & Project-Local `@build`
-- **Auto-Approved Allowlist**: With `dev` installed, `gated_allow_rules` auto-approves pure local `<mod>@build` installs (`dev.install_local_build`) and zero-mutation `@{task}("dev.release") ... --dry-run` (`dev.release_dry_run`). Adding non-`@build` specs, `--provider`, or `--ignore-sha256` reverts to `[GATED]`.
+- **Auto-Approved Allowlist**: With `dev` installed, `gated_allow_rules` auto-approves pure local `<mod>@build` installs (`dev.install_local_build`) and zero-mutation `@{task}("dev.bump") ... --dry-run` (`dev.bump_dry_run`). Adding non-`@build` specs, `--provider`, or `--ignore-sha256` reverts to `[GATED]`.
 - **Permanent Project-Local `@build`**: Keep repo-exclusive modules (internal tools, private automations, local skill packs) on `@build` without release version churn. On fresh clones, `@{task}("core.restore")` or `@{task}("core.install") <mod>@build` packages directly from `module.source://<mod>/`.
 
 ### @{num}() Track B: Formal Release (`[GATED]` Default-Deny)
-- **Safe / Non-Destructive Prep**: Record fragments (`@{task}("dev.change.add")`), preview folded `SemVer4` (`@{task}("dev.change.list")`), verify gates (`@{task}("dev.release_check")`), and dry-run (`@{task}("dev.release") ... --dry-run`).
-- **`[GATED]` Redlines**: Live `@{task}("dev.release")` (no `--dry-run`), `@{task}("dev.change.clear")`, `@{task}("dev.index_patch")`, and non-`@build` `@{task}("core.install")` / `@{task}("core.update")` / `@{task}("core.remove")`.
-- **Mandatory Confirmation Gate**: Before any live Track B `[GATED]` command, run `@{task}("dev.release_check")` and `@{task}("dev.release") ... --dry-run`, present this card, and **End Turn** for explicit same-turn approval:
+- **Safe / Non-Destructive Prep**: Record fragments (`@{task}("dev.change.add")`), preview folded `SemVer4` (`@{task}("dev.change.list")`), verify gates (`@{task}("dev.release_check")`), reproduce clean `.zip` (`@{task}("dev.build") <mod> --release`), and dry-run (`@{task}("dev.bump") ... --dry-run`).
+- **`[GATED]` Redlines**: Live `@{task}("dev.bump")` (no `--dry-run`), `@{task}("dev.change.clear")`, `@{task}("dev.index_patch")`, and non-`@build` `@{task}("core.install")` / `@{task}("core.update")` / `@{task}("core.remove")`.
+- **Mandatory Confirmation Gate**: Before any live Track B `[GATED]` command, run `@{task}("dev.release_check")` and `@{task}("dev.bump") ... --dry-run`, present this card, and **End Turn** for explicit same-turn approval:
 
 ```markdown
 ### Track B `[GATED]` Release Confirmation Card
 - **Target Module(s) & Version(s)**: [<mod>@<SemVer4>, ...]
-- **Command**: [exact `dev release` / `dev change clear` / `dev index-patch` command]
+- **Command**: [exact `dev bump` / `dev change clear` / `dev index-patch` command]
 - **Pre-Check & Dry-Run Result**: [PASS summary; `--sync-launcher` / `--with-tests` scope]
 - **Irreversible Effects**: [bumps `manifest.json`, writes `module.release://`, clears `.changes/`]
 ```
@@ -72,5 +72,5 @@ Load only the reference matching your task:
 ## @{num}() Common Gotchas
 
 - **Editing `module://` or host skill dirs**: Overwritten on the next install or `aw release`; edit `module.source://<mod>/` only.
-- **Misordered `--dry-run` flags**: `dev.release_dry_run` enforces exact order (`[--all] [--all-scopes] --dry-run [--sync-launcher] [--with-tests]`); misordering reverts to `[GATED]`.
+- **Misordered `--dry-run` flags**: `dev.bump_dry_run` enforces exact order (`[--all] [--all-scopes] --dry-run [--sync-launcher] [--with-tests]`); misordering reverts to `[GATED]`.
 - **Bare `python -m unittest`**: Blocked by `LogicalTestFixture.setUp()` (`YSCB_DEV_TEST_WORKER_CONTEXT_FILE`); always use `@{task}("dev.test")`.

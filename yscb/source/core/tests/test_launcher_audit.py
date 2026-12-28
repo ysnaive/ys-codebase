@@ -174,6 +174,17 @@ class TestLauncherAudit(LogicalTestFixture):
         for py_path in targets:
             _assert_py311_fstring_compat(py_path.read_bytes(), py_path.name)
 
+    def test_launcher_and_core_default_urls_sync(self) -> None:
+        from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, CLI_DEFAULT_SELF_UPDATE_URL
+
+        launcher_path = self._resolve_launcher_path()
+        with _load_launcher_module(launcher_path) as (mod, _mod_name):
+            self.assertEqual(mod.DEFAULT_PROVIDER_URL, "https://dl.ysnaive.com/yscb")
+            self.assertEqual(mod.DEFAULT_SELF_UPDATE_URL, "https://dl.ysnaive.com/yscb/yscb.py")
+            self.assertEqual(mod.DEFAULT_PROVIDER_URL, CLI_DEFAULT_PROVIDER_URL)
+            self.assertEqual(mod.DEFAULT_SELF_UPDATE_URL, CLI_DEFAULT_SELF_UPDATE_URL)
+            self.assertNotEqual(mod.DEFAULT_PROVIDER_URL, mod.DEFAULT_SELF_UPDATE_URL)
+
     def test_launcher_audit_guards_reject_violations(self) -> None:
         with self.assertRaises(AssertionError):
             _audit_pure_stdlib_imports(ast.parse("import third_party_pkg\n"), "bad_stdlib.py")

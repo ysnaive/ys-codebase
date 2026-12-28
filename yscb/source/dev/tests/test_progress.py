@@ -1,4 +1,4 @@
-"""ProgressEvent reporting tests for dev.test, dev.build, dev.check, dev.release_check, and dev.release."""
+"""ProgressEvent reporting tests for dev.test, dev.build, dev.check, dev.release_check, and dev.bump."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from dev.testing import (
 )
 from yscb.dev.sdk import (
     DEV_BUILD_REF,
+    DEV_BUMP_REF,
     DEV_CHANGE_ADD_REF,
     DEV_CHECK_REF,
     DEV_RELEASE_CHECK_REF,
-    DEV_RELEASE_REF,
     DEV_TEST_REF,
     BuildModuleInput,
     ChangeAddInput,
@@ -169,9 +169,9 @@ class TestDevProgressReporting(WorkspaceTestFixture):
             rel_out = assert_outcome_ok(
                 self,
                 cli.call(
-                    DEV_RELEASE_REF,
+                    DEV_BUMP_REF,
                     ReleaseModuleInput(name="prog_rel_mod"),
-                    approval_scope=frozenset({DEV_RELEASE_REF.task_id}),
+                    approval_scope=frozenset({DEV_BUMP_REF.task_id}),
                     on_progress=rel_events.append,
                 ),
             )

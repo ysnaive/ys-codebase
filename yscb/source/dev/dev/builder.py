@@ -184,6 +184,7 @@ def _build_single_module(
     mod_id: str,
     *,
     clean: bool,
+    release: bool = False,
     run_check: bool,
     sibling_modules: frozenset[str],
     check_config: Optional[CheckConfig],
@@ -192,11 +193,11 @@ def _build_single_module(
     py_stat_memo: Optional[dict[tuple[str, str], tuple[int, int, int, str]]] = None,
     lazy_disk_cache: Optional[_LazyPyAuditDiskCache] = None,
 ) -> BuiltModuleRecord:
-    """建置單一源碼模組為 module.build://<mod>/<ver>.build.zip（預檢或編譯失敗時不清除既有產物）。"""
+    """建置單一源碼模組為開發包（module.build://）或無副作用正式包（module.release://）；失敗不清除既有產物。"""
     zip_bytes, compiled, digest, emitted_contracts, file_count = package_module_zip_bytes(
         ctx,
         mod_id,
-        for_release=False,
+        for_release=release,
         run_check=run_check,
         sibling_modules=sibling_modules,
         check_config=check_config,
@@ -206,14 +207,21 @@ def _build_single_module(
         lazy_disk_cache=lazy_disk_cache,
     )
 
-    build_dir_uri = f"module.build://{mod_id}"
-    archive_uri = f"{build_dir_uri}/{compiled.version}.build.zip"
-    ctx.vfs.mkdir(build_dir_uri, parents=True)
-    if clean:
-        for old_uri in list(ctx.vfs.iter_entries(build_dir_uri, recursive=False)):
-            if str(old_uri) != archive_uri:
-                ctx.vfs.delete(old_uri, recursive=True)
-    ctx.vfs.write_bytes(archive_uri, zip_bytes)
+    if release:
+        # --release writes deterministic clean zip to module.release:// without touching index.json or old zips.
+        release_dir_uri = f"module.release://{mod_id}"
+        archive_uri = f"{release_dir_uri}/{compiled.version}.zip"
+        ctx.vfs.mkdir(release_dir_uri, parents=True)
+        ctx.vfs.write_bytes_through_readonly(archive_uri, zip_bytes)
+    else:
+        build_dir_uri = f"module.build://{mod_id}"
+        archive_uri = f"{build_dir_uri}/{compiled.version}.build.zip"
+        ctx.vfs.mkdir(build_dir_uri, parents=True)
+        if clean:
+            for old_uri in list(ctx.vfs.iter_entries(build_dir_uri, recursive=False)):
+                if str(old_uri) != archive_uri:
+                    ctx.vfs.delete(old_uri, recursive=True)
+        ctx.vfs.write_bytes(archive_uri, zip_bytes)
 
     return BuiltModuleRecord(
         module_id=compiled.module_id,
@@ -271,6 +279,7 @@ def build_modules(
                             ctx,
                             mod_id,
                             clean=not req.no_clean,
+                            release=req.release,
                             run_check=run_check,
                             sibling_modules=sibling_set,
                             check_config=check_cfg,
@@ -302,6 +311,7 @@ def build_modules(
         ctx,
         mid.value,
         clean=not req.no_clean,
+        release=req.release,
         run_check=run_check,
         sibling_modules=sibling_set,
         check_config=check_cfg,

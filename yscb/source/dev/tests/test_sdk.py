@@ -40,6 +40,7 @@ class TestDevSdkPureContract(LogicalTestFixture):
         self.assertEqual(str(dev_sdk.DEV_CREATE_REF.task_id), "dev.create")
         self.assertEqual(str(dev_sdk.DEV_CHECK_REF.task_id), "dev.check")
         self.assertEqual(str(dev_sdk.DEV_BUILD_REF.task_id), "dev.build")
+        self.assertEqual(str(dev_sdk.DEV_BUMP_REF.task_id), "dev.bump")
         self.assertEqual(str(dev_sdk.DEV_TEST_REF.task_id), "dev.test")
         for sym_name in dev_sdk.__all__:
             self.assertTrue(hasattr(dev_sdk, sym_name), f"Missing exported SDK symbol: {sym_name}")

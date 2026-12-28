@@ -41,7 +41,7 @@ last_updated: "2026-12-28"
 
 - **依賴邊界**：僅允許匯入 Python 3.11+ 標準庫、`core.surface.sdk` 與 `core.surface.sdk.advanced`（零內部 `core.*` 豁免）。
 - **純契約公開 SDK（`yscb.dev.sdk`）**：`yscb/source/dev/sdk.py` 為所有公開 Input/Output DTO、強型別組態（`DevConfig`）、擴充點（`DEV_EXTENSION_POINTS`）、14 支 `TaskRef` 與領域事件（`DEV_MODULE_RELEASED_EVENT`）的唯一真理來源；內部 `dev/models.py` 統一由 `yscb.dev.sdk` 轉匯出，避免雙載入導致類別身分分裂。
-- **零下游發布管線假設**：`dev release` 僅將純淨 `<ver>.zip` 與雙軌 `index.json` 寫入 `module.release://` 並依依賴 DAG 順序發射 `DEV_MODULE_RELEASED_EVENT`；遠端推送與版控完全交由下游訂閱者解耦承接。
+- **零下游發布管線假設**：`dev bump` 僅負責升版組態更新、將純淨 `<ver>.zip` 與雙軌 `index.json` 寫入 `module.release://` 並依依賴 DAG 順序發射 `DEV_MODULE_RELEASED_EVENT`；無副作用重現打包由 `dev build --release` 承接，遠端推送與版控完全交由下游訂閱者或 CI 解耦承接。
 
 | 路徑 | 職責邊界 |
 | :--- | :--- |
@@ -59,6 +59,6 @@ last_updated: "2026-12-28"
 
 ## 3. 擴充貢獻與核心組態摘要
 
-- **`contributes/core.json`**：貢獻 `module.release://`（映射 `yscb://release`）、`spaces.readonly`（保護 `module.release://**` 與 `module.source://*/manifest.json`，僅 `dev` 經唯讀穿隧寫入）與兩條 Fail-Closed `gated_allow_rules`（預放行純本機 `install <mod>@build` 熱部署與零寫入 `dev release --dry-run`）。
+- **`contributes/core.json`**：貢獻 `module.release://`（映射 `yscb://release`）、`spaces.readonly`（保護 `module.release://**` 與 `module.source://*/manifest.json`，僅 `dev` 經唯讀穿隧寫入）與兩條 Fail-Closed `gated_allow_rules`（預放行純本機 `install <mod>@build` 熱部署與零寫入 `dev bump --dry-run`）。
 - **`contributes/agents-workflow.json`**：註冊 `manual-yscb-dev` 技能（採 1 Hub `SKILL.md` + 4 份 `references/`：`sdk_and_cli_contract.md`、`contributes_and_skill_packs.md`、`testing_and_sandbox.md`、`acceptance_and_release.md` 之漸進式揭露架構，並內含 `has_skill="standards-docs"` 條件編譯守門），並注入 `HOW_TO_YSCB_MODULES`、`HOW_TO_CONFIG_MODULES` 與 `AGENTS_CLI_GUIDE` 插槽。
 - **`contributes/dev.json` 擴充點**：提供 `check_validators`（`MergeStrategy.EXTEND`），允許下游模組註冊外部 `dev check` 驗證任務；完整規格與 `DevConfig` 預設值見 [精確查表規格](./reference.md)。

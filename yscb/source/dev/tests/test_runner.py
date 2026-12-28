@@ -477,3 +477,16 @@ class TestTier1VenvIdentity(LogicalTestFixture):
         )
         self.assertIn("shared_ai", err.detail.message)
 
+    def test_worker_env_clears_inherited_host_locale(self) -> None:
+        from dev.tester import _build_worker_env
+
+        env_offline = _build_worker_env(None, network_enabled=False)
+        self.assertEqual(env_offline.get("YSCB_TEST_SANDBOX"), "1")
+        self.assertEqual(env_offline.get("YSCB_OFFLINE"), "1")
+        self.assertEqual(env_offline.get("YSCB_LOCALE"), "")
+
+        env_online = _build_worker_env(None, network_enabled=True)
+        self.assertEqual(env_online.get("YSCB_TEST_SANDBOX"), "1")
+        self.assertNotIn("YSCB_OFFLINE", env_online)
+        self.assertEqual(env_online.get("YSCB_LOCALE"), "")
+

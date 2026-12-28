@@ -52,11 +52,20 @@ class CreateModuleOutput:
 
 @dataclass(frozen=True, slots=True)
 class BuildModuleInput:
-    """dev build 指令輸入 DTO。"""
+    """dev build 指令輸入 DTO（支援預設 @build 開發包與 --release 無副作用正式包重現）。"""
 
     name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
     all: Annotated[bool, Option(short="a", summary="Build all modules under module.source://")] = False
-    no_clean: Annotated[bool, Option(summary="Keep previous files in module.build://<mod>/")] = False
+    release: Annotated[
+        bool,
+        Option(
+            summary="Build deterministic release zip(s) to module.release://<mod>/<ver>.zip without mutating manifests or index.json"
+        ),
+    ] = False
+    no_clean: Annotated[
+        bool,
+        Option(summary="Keep previous files in module.build://<mod>/ (ignored when --release is set)"),
+    ] = False
     no_check: Annotated[bool, Option(summary="Skip pre-build static compliance check")] = False
 
 
@@ -97,8 +106,9 @@ class BuildModuleOutput:
         for item in self.results:
             if item.ok:
                 contracts_txt = ",".join(item.contracts) if item.contracts else "none"
+                ver_label = item.version if item.archive_uri.startswith("module.release://") else f"{item.version}.build"
                 lines.append(
-                    f"[OK] {item.module_id}@{item.version}.build (Tier {item.tier}, {item.file_count} files, "
+                    f"[OK] {item.module_id}@{ver_label} (Tier {item.tier}, {item.file_count} files, "
                     f"contracts=[{contracts_txt}], sha256={item.sha256[:12]}...) -> {item.archive_uri}"
                 )
             else:
@@ -156,7 +166,7 @@ class TestConfig:
 
 @dataclass(frozen=True, slots=True)
 class ReleaseRetentionConfig:
-    """dev release 二維有界滑動視窗選配組態（預設 None 表示全版本保留不刪檔）。"""
+    """dev bump 二維有界滑動視窗選配組態（預設 None 表示全版本保留不刪檔）。"""
 
     max_revisions_per_triplet: Optional[int] = None
     max_triplets: Optional[int] = None
@@ -164,7 +174,7 @@ class ReleaseRetentionConfig:
 
 @dataclass(frozen=True, slots=True)
 class ReleaseConfig:
-    """dev release 行為組態（對應 config://dev 之 release 區段）。"""
+    """dev bump 發布行為組態（對應 config://dev 之 release 區段）。"""
 
     retention: ReleaseRetentionConfig = field(default_factory=ReleaseRetentionConfig)
 
@@ -671,12 +681,12 @@ class ReleaseCheckOutput:
 
 @dataclass(frozen=True, slots=True)
 class ReleaseModuleInput:
-    """dev release 指令輸入 DTO（純淨打 module.release:// 並發射 DEV_MODULE_RELEASED_EVENT）。"""
+    """dev bump 指令輸入 DTO（折疊升版、寫入 module.release:// 並發射 DEV_MODULE_RELEASED_EVENT）。"""
 
     name: Annotated[Optional[str], Arg(summary="Target module ID under module.source://")] = None
-    all: Annotated[bool, Option(short="a", summary="Release all modules with pending changes in DAG order")] = False
+    all: Annotated[bool, Option(short="a", summary="Bump and release all modules with pending changes in DAG order")] = False
     dry_run: Annotated[bool, Option(summary="Compute folded versions and run checks without mutating disk")] = False
-    with_tests: Annotated[bool, Option(summary="Run dev test before releasing")] = False
+    with_tests: Annotated[bool, Option(summary="Run dev test before bumping release")] = False
     all_scopes: Annotated[bool, Option(summary="When --with-tests is set, run all test scopes")] = False
     sync_launcher: Annotated[bool, Option(summary="Copy yscb.host://yscb.py to module.release://yscb.py")] = False
 
@@ -702,7 +712,7 @@ class ReleasedModuleRecord:
 
 @dataclass(frozen=True, slots=True)
 class ReleaseModuleOutput:
-    """dev release 指令輸出 DTO。"""
+    """dev bump 指令輸出 DTO。"""
 
     results: tuple[ReleasedModuleRecord, ...]
     launcher_synced: bool = False
@@ -854,8 +864,8 @@ DEV_RELEASE_CHECK_REF: Final[TaskRef[ReleaseCheckInput, ReleaseCheckOutput]] = T
     input_type=ReleaseCheckInput,
     output_type=ReleaseCheckOutput,
 )
-DEV_RELEASE_REF: Final[TaskRef[ReleaseModuleInput, ReleaseModuleOutput]] = TaskRef(
-    task_id="dev.release",
+DEV_BUMP_REF: Final[TaskRef[ReleaseModuleInput, ReleaseModuleOutput]] = TaskRef(
+    task_id="dev.bump",
     input_type=ReleaseModuleInput,
     output_type=ReleaseModuleOutput,
 )
@@ -888,6 +898,7 @@ __all__: tuple[str, ...] = (
     "CreateModuleInput",
     "CreateModuleOutput",
     "DEV_BUILD_REF",
+    "DEV_BUMP_REF",
     "DEV_CHANGE_ADD_REF",
     "DEV_CHANGE_CLEAR_REF",
     "DEV_CHANGE_LIST_REF",
@@ -901,7 +912,6 @@ __all__: tuple[str, ...] = (
     "DEV_MANIFEST_SHOW_REF",
     "DEV_MODULE_RELEASED_EVENT",
     "DEV_RELEASE_CHECK_REF",
-    "DEV_RELEASE_REF",
     "DEV_TEST_REF",
     "DevConfig",
     "IndexPatchInput",

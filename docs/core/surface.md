@@ -63,7 +63,7 @@ SDK 公開門面分為完全互斥之兩層（`core.surface.sdk` 60 符號與 `c
 
 ### 3.2 正規 CLI 字串化（`format_canonical_cli_command`）與受控 `GATED` 白名單
 
-為讓特定受控子模式（例如 `@build` 本地熱部署或 `dev release --dry-run`）在不鬆動全域 `GATED` 紅線的前提下順暢運作，CLI 在進入 `evaluate_security_gate` 前先以確定性格式正規化本次命令：
+為讓特定受控子模式（例如 `@build` 本地熱部署或 `dev bump --dry-run`）在不鬆動全域 `GATED` 紅線的前提下順暢運作，CLI 在進入 `evaluate_security_gate` 前先以確定性格式正規化本次命令：
 
 1. **確定性正規化規則（`format_canonical_cli_command`）**：
    - 剝除所有全域旗標（`--json`、`--cold`、`--profile` 等），以正規 `canonical_path` 起頭。

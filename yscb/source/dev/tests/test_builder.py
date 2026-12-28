@@ -259,3 +259,80 @@ class TestDevBuilder(WorkspaceTestFixture):
             self.assertEqual(probed_bundle.target_module, ModuleId("probe_demo"))
         finally:
             kernel.close()
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_build_release_deterministic_no_side_effects_preserves_existing_release_files(self) -> None:
+        from yscb.dev.sdk import ChangeAddInput, DEV_BUMP_REF, DEV_CHANGE_ADD_REF, ReleaseModuleInput
+
+        mod_dir = self.create_mock_source_module("rel_build_mod", version="0.1.0.0")
+        (mod_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "tests" / "test_dummy.py").write_text("x = 1\n", encoding="utf-8")
+        changes_dir = mod_dir / ".changes"
+        changes_dir.mkdir(parents=True, exist_ok=True)
+        pending_frag = changes_dir / "pending.json"
+        pending_frag.write_text('{"bump":"patch","urgency":"optional","summary":"keep me"}\n', encoding="utf-8")
+
+        rel_dir = self.sandbox.yscb_root / "release" / "rel_build_mod"
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        sentinel_index = rel_dir / "index.json"
+        sentinel_index.write_text('{"versions":["0.0.1.0"]}\n', encoding="utf-8")
+        sentinel_old_zip = rel_dir / "0.0.1.0.zip"
+        sentinel_old_zip.write_bytes(b"historic-zip-bytes")
+        orig_manifest = (mod_dir / "manifest.json").read_text(encoding="utf-8")
+
+        with self.client() as cli:
+            out1 = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="rel_build_mod", release=True)))
+            self.assertTrue(out1.all_ok)
+            rec1 = out1.results[0]
+            self.assertEqual(rec1.archive_uri, "module.release://rel_build_mod/0.1.0.0.zip")
+            self.assertIn("rel_build_mod@0.1.0.0 ", out1.render_text())
+            self.assertNotIn(".build", out1.render_text())
+
+            built_zip = rel_dir / "0.1.0.0.zip"
+            self.assertTrue(built_zip.is_file())
+            with zipfile.ZipFile(built_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("tasks.index.json", names)
+                self.assertFalse(any(n.startswith("tests/") for n in names))
+                self.assertFalse(any(n.startswith(".changes/") for n in names))
+
+            # EC-01 & zero state mutation: index.json, old zip, manifest.json, and .changes/ untouched
+            self.assertEqual(sentinel_index.read_text(encoding="utf-8"), '{"versions":["0.0.1.0"]}\n')
+            self.assertEqual(sentinel_old_zip.read_bytes(), b"historic-zip-bytes")
+            self.assertEqual((mod_dir / "manifest.json").read_text(encoding="utf-8"), orig_manifest)
+            self.assertTrue(pending_frag.is_file())
+
+            # EC-02: deterministic repeat build and exact sha256 parity with dev bump
+            out2 = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="rel_build_mod", release=True)))
+            self.assertEqual(out1.results[0].sha256, out2.results[0].sha256)
+
+            pending_frag.unlink()
+            sentinel_index.unlink()
+            assert_outcome_ok(
+                self,
+                cli.call(DEV_CHANGE_ADD_REF, ChangeAddInput(name="rel_build_mod", patch=True, summary="Bump parity")),
+            )
+            bumped = assert_outcome_ok(
+                self,
+                cli.call(
+                    DEV_BUMP_REF,
+                    ReleaseModuleInput(name="rel_build_mod"),
+                    approval_scope=frozenset({DEV_BUMP_REF.task_id}),
+                ),
+            )
+            self.assertTrue(bumped.all_ok)
+            bump_rec = bumped.results[0]
+            rebuilt = assert_outcome_ok(
+                self,
+                cli.call(DEV_BUILD_REF, BuildModuleInput(name="rel_build_mod", release=True)),
+            )
+            self.assertEqual(rebuilt.results[0].version, bump_rec.new_version)
+            self.assertEqual(rebuilt.results[0].sha256, bump_rec.sha256)
+
+            # Pre-check failure must not overwrite existing release zip
+            bad_mod = self.create_mock_source_module("bad_rel_mod", version="0.1.0.0")
+            (bad_mod / "bad.py").write_text('def f():\n    return open("x.txt")\n', encoding="utf-8")
+            bad_out = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(all=True, release=True)))
+            bad_rec = next(r for r in bad_out.results if r.module_id == "bad_rel_mod")
+            self.assertFalse(bad_rec.ok)
+            self.assertFalse((self.sandbox.yscb_root / "release" / "bad_rel_mod" / "0.1.0.0.zip").exists())

@@ -103,7 +103,7 @@ python yscb.py self-update
    ```
    回滾直接復用 `.mirror/` 與尚未被 GC 清除之舊 `.venv`，無須連網。
 3. **緊急解除受管檔案唯讀鎖**：
-   - 正常維護優先走對應模組工具（如模組 `manifest.json` 改版走 `dev change add` + `dev release`）。
+   - 正常維護優先走對應模組工具（如模組 `manifest.json` 改版走 `dev change add` + `dev bump`）。
    - 確需緊急手動修改受鎖檔案時，執行 `[GATED]` 指令 `python yscb.py file-lock unlock <path_or_uri>`，修畢後立即執行 `python yscb.py file-lock sync` 恢復保護。
 
 ---

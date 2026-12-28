@@ -134,7 +134,7 @@ CLI 入口於派發前先以 5 層防降級偵測分類 `CallerMode`（`HUMAN_TT
 
 對於 `GATED` 任務中無破壞性或受控本地熱部署之特定子模式，系統支援以正規化指令字串（`canonical_command`）進行全字串正則比對（`re.fullmatch`），命中即自動降級為 `CONDITIONAL` 直通（免簽發 `--approve` 權杖）：
 
-1. **模組貢獻來源**：`core` 內建擴充點 `gated_allow_rules`（策略 `UNIQUE`），例如 `dev` 模組貢獻 `dev.install_local_build`（放行本地 `@build` 熱部署）與 `dev.release_dry_run`（放行零異動預檢）。
+1. **模組貢獻來源**：`core` 內建擴充點 `gated_allow_rules`（策略 `UNIQUE`），例如 `dev` 模組貢獻 `dev.install_local_build`（放行本地 `@build` 熱部署）與 `dev.bump_dry_run`（放行零異動預檢）。
 2. **專案組態來源**：`core` 組態鍵 `security.gated_allow_patterns`（正則字串清單）。
 3. **Fail-Closed 保護**：組態層或擴充規則損毀時自動以 Fail-Closed 略過白名單並維持嚴格 `GATED` 守門；此白名單**絕不影響 `CRITICAL` 等級任務**。
 

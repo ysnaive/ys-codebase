@@ -1110,7 +1110,7 @@ def release_modules(
             ctx,
             req.name,
             req.all,
-            cmd_hint="release",
+            cmd_hint="bump",
             allow_empty=req.sync_launcher,
         )
 

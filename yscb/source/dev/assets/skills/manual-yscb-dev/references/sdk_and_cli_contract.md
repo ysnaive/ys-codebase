@@ -29,7 +29,7 @@ Run `@{task}("dev.create") <name> [--desc "..."]` to scaffold `module.source://<
 - `@{task}("dev.manifest.set") <mod> [--description ...] [--entry ...] [--venv-group ... | --clear-venv-group] [--eager-warmup | --no-eager-warmup] [--onboarding ...]` — Update metadata and re-lock (`--onboarding` is repeatable and validated against real CLI paths).
 - `@{task}("dev.manifest.dep") <mod> <dep> [constraint] [--optional] [--hint "..."] [--remove]` — Manage `dependencies`/`optional` (forbids self-deps; validates `VersionConstraint`).
 - `@{task}("dev.manifest.pip") <mod> <pkg> [constraint] [--remove]` — Manage `pip_dependencies` (normalizes PEP 503 names; validates PEP 440 specifiers).
-- **No Manual Version Edits**: `version` advances strictly via `@{task}("dev.change.add")` + `@{task}("dev.release")`.
+- **No Manual Version Edits**: `version` advances strictly via `@{task}("dev.change.add")` + `@{task}("dev.bump")`.
 
 ---
 

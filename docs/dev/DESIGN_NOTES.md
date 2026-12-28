@@ -61,7 +61,7 @@ last_updated: "2026-12-26"
 > [!CAUTION]
 > 嚴禁將編譯產物 `tasks.index.json`、`config.schema.json` 或 `contributes/_schema.json` 寫入或提交至 `module.source://<mod>/`。即使曾由舊流程或手動除錯產出，也不可留存空檔或墓碑檔。
 
-- **原因**：三份靜態契約在 2.0 架構中一律於 `dev build` / `dev release` 期間呼叫 `core.compile_contracts` 在記憶體即時編譯並寫入 Zip 封包；源碼目錄若殘留同名檔案，極易與最新 Python 定義漂移並誤導開發者或靜態掃描工具。
+- **原因**：三份靜態契約在 2.0 架構中一律於 `dev build`（含 `--release`）與 `dev bump` 期間呼叫 `core.compile_contracts` 在記憶體即時編譯並寫入 Zip 封包；源碼目錄若殘留同名檔案，極易與最新 Python 定義漂移並誤導開發者或靜態掃描工具。
 - **雙重防線**：
   1. `dev/checker.py` 將 `_STALE_CONTRACT_PATHS` 列為 `STALE_CONTRACT_ARTIFACT`（預設 `FAIL`），直接在源碼掃描期阻斷。
   2. `dev/builder.py` 打包源碼走訪時亦顯式跳過 `_GENERATED_CONTRACT_PATHS`，確保封包內永遠只納入剛編譯之新鮮契約。
@@ -120,9 +120,9 @@ last_updated: "2026-12-26"
 ## DN-09：`gated_allow_rules` Fail-Closed 正則邊界與稽核磁碟快取引擎指紋
 
 > [!CAUTION]
-> 修改 `contributes/core.json` 中之 `dev.install_local_build` 或 `dev.release_dry_run` 正則時，嚴禁以寬鬆萬用匹配（如 `.*`）放行任意旗標，否則可能意外繞過 `--provider`、`--ignore-sha256`、遠端安裝或正式 `dev release` 之 `[GATED]` 授權守門；同樣，變更靜態規則邏輯若未納入 `_PY_AUDIT_ENGINE_URIS` 指紋，可能導致 `cache://dev/py_audit_cache.json` 重播過時快取結果。
+> 修改 `contributes/core.json` 中之 `dev.install_local_build` 或 `dev.bump_dry_run` 正則時，嚴禁以寬鬆萬用匹配（如 `.*`）放行任意旗標，否則可能意外繞過 `--provider`、`--ignore-sha256`、遠端安裝或正式 `dev bump` 之 `[GATED]` 授權守門；同樣，變更靜態規則邏輯若未納入 `_PY_AUDIT_ENGINE_URIS` 指紋，可能導致 `cache://dev/py_audit_cache.json` 重播過時快取結果。
 
 - **Fail-Closed 正則邊界**：
   - `dev.install_local_build`：`^install(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$`（僅允許純 `@build` 規格與選配 `--force` / `--offline`）。
-  - `dev.release_dry_run`：`^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$`（必含 `--dry-run` 且嚴格限制旗標集合與順序）。
+  - `dev.bump_dry_run`：`^dev bump(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$`（必含 `--dry-run` 且嚴格限制旗標集合與順序）。
 - **引擎指紋不變量**：`_compute_py_audit_engine_fp()` 針對 `KNOWN_RULE_IDS` 數量與 `module://dev/dev/{ast_rules,checker,discovery}.py` 位元組雜湊產生 `engine_fp`；若未來將規則邏輯拆分至新檔案，必須同步加入 `_PY_AUDIT_ENGINE_URIS`。

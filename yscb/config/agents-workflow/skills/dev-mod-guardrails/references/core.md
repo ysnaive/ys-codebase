@@ -12,7 +12,7 @@ Verify all six architectural dimensions below before modifying `yscb/source/core
 
 - **SDK Layer Mutual Exclusion**: `core.surface.sdk.__all__` (63 symbols, incl. `HealthCheck*`) and `core.surface.sdk.advanced.__all__` (45 symbols) MUST have an empty intersection; `_LAZY_EXPORTS` keys in `sdk/__init__.py` and `foundation/__init__.py` MUST match their sorted `__all__` 100%.
 - **`yscb.py` ↔ `core` Protocol Sync**: `BOOTSTRAP_PROTOCOL_VERSION` in `yscb.py` MUST equal `CORE_BOOTSTRAP_PROTOCOL_VERSION` (`core/surface/cli/entrypoint.py`); `_GLOBAL_LAUNCHER_FLAGS` MUST equal `_GLOBAL_RESERVED_FLAGS` (`cli/parser.py`); lazy verification stamp (`env_verify_stamp.json`) and Fail-Closed auto-restore MUST keep `stdout -> stderr` pure under `--json`; keep `DEFAULT_SELF_UPDATE_URL` and `DEFAULT_PROVIDER_URL` separated (`DN-02`).
-- **Canonical CLI Coupling**: `format_canonical_cli_command` output is matched directly by `core.restore_default` and downstream `gated_allow_rules` regexes (e.g., `dev.install_local_build`, `dev.release_dry_run`); format changes silently break allowlists.
+- **Canonical CLI Coupling**: `format_canonical_cli_command` output is matched directly by `core.restore_default` and downstream `gated_allow_rules` regexes (e.g., `dev.install_local_build`, `dev.bump_dry_run`); format changes silently break allowlists.
 - **Two-Tier Doc Sync**: Sync `docs/core/{spec,reference}.md` and `yscb/source/core/README.md` when CLI, config, `ErrorCode` (`_map_error_exit_code`), the 14 schemes, 5 built-in extension points (`health_checks`), or public SDK change.
 
 ## @{num}() Six-Domain Unidirectional DAG & Isolation Red Lines
@@ -50,11 +50,11 @@ Cross-domain wiring uses consumer-defined Ports wired only in `core.surface.boot
 
 1. **Verify**: `@{task}("dev.check") core --strict` → `@{task}("dev.test") core -j 2` (`-j 2` on `virtiofs`; sandbox enforces `-W error::ResourceWarning`).
 2. **Track A Hot-Deploy**: `@{task}("dev.build") core && @{task}("core.install") core@build --force` (atomically switch affected downstream modules if shared SDK/URI/extension contracts changed); running Daemon drains and respawns on next call.
-3. **Track B Release**: `@{task}("dev.change.add") core` + `@{task}("dev.release") core` (append `--sync-launcher` if `yscb.py` changed).
+3. **Track B Release**: `@{task}("dev.change.add") core` + `@{task}("dev.bump") core` (append `--sync-launcher` if `yscb.py` changed).
 - **KB (`kdb.docs://core/`)**: `@{path}("kdb.docs://core/spec.md")` | `@{path}("kdb.docs://core/reference.md")` | `@{path}("kdb.docs://core/guide.md")` | `@{path}("kdb.docs://core/DESIGN_NOTES.md")` (`DN-01`–`DN-11`) | Six-domain: `@{path}("kdb.docs://core/foundation.md")` | `@{path}("kdb.docs://core/filesystem.md")` | `@{path}("kdb.docs://core/metadata.md")` | `@{path}("kdb.docs://core/packaging.md")` | `@{path}("kdb.docs://core/execution.md")` | `@{path}("kdb.docs://core/surface.md")`
 
 ## Common Gotchas
 
 - **`SemanticUri("project://foo")` single-arg crash**: `SemanticUri(scheme, rel_path)` expects pre-split args; always call `SemanticUri.parse("project://foo")` for full URI strings.
-- **Altering `format_canonical_cli_command` output**: Silently breaks `core.restore_default` and downstream `gated_allow_rules` regexes (e.g., `dev.install_local_build`, `dev.release_dry_run`).
+- **Altering `format_canonical_cli_command` output**: Silently breaks `core.restore_default` and downstream `gated_allow_rules` regexes (e.g., `dev.install_local_build`, `dev.bump_dry_run`).
 - **Swapping bare `os.replace` or dropping `PRAGMA query_only = ON` on `virtiofs`**: Causes Windows directory-lock failures or FUSE/`virtiofs` SQLite `SIGBUS` crashes; preserve `AtomicPackageDeployer` and `?mode=rw` + `PRAGMA query_only = ON`.

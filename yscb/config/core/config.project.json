@@ -2,6 +2,7 @@
   "project_root": "./",
   "locale": [
     "zh-TW",
+    "zh",
     "en"
   ],
   "idle_timeout_sec": 600.0,

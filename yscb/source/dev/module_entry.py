@@ -99,12 +99,12 @@ class BuildGroup(TaskGroup["DevModule"]):
 
     @task(
         cli=("build",),
-        summary="Run pre-build check, compile contracts, and build deterministic <ver>.build.zip archive(s)",
+        summary="Run pre-build check, compile contracts, and build deterministic @build or --release archive(s)",
         usage_pros=(
-            "預設於打包前預跑靜態合規檢查，並將 tasks.index.json / config.schema.json / contributes/_schema.json 編譯封裝至 .build/<mod>/",
-            "產出跨平台位元一致之確定性 @build.zip 供本地安裝與測試使用",
+            "預設編譯三契約並封裝至 module.build://<mod>/<ver>.build.zip 供本地安裝測試",
+            "加掛 --release 時依當前 manifest.json 無副作用重現純淨發布包至 module.release://<mod>/<ver>.zip（絕不異動 manifest.json / index.json / .changes/）",
         ),
-        usage_cons=("預設清空目標 .build/<mod>/ 舊檔（--no-clean 保留）並執行預檢（--no-check 略過）；絕不修改源碼目錄或隱式執行 pip install",),
+        usage_cons=("預設模式清空 .build/<mod>/ 舊檔（--no-clean 保留；--release 模式下永不清空目錄）；絕不修改源碼或隱式執行 pip install",),
         dispatch_mode=DispatchMode.HYBRID,
         security=SecurityTier.CONDITIONAL,
     )
@@ -168,7 +168,7 @@ class ChangeGroup(TaskGroup["DevModule"]):
         cli=("change", "list"),
         name="dev.change.list",
         summary="List pending changes and preview folded target version(s)",
-        usage_pros=("預覽待消費變更集與 dev release 將折疊計算之目標版號",),
+        usage_pros=("預覽待消費變更集與 dev bump 將折疊計算之目標版號",),
         dispatch_mode=DispatchMode.HYBRID,
         security=SecurityTier.SAFE,
     )
@@ -213,7 +213,7 @@ class ManifestGroup(TaskGroup["DevModule"]):
         cli=("manifest", "set"),
         name="dev.manifest.set",
         summary="Update non-version manifest.json fields through readonly tunnel",
-        usage_cons=("嚴禁直接修改 version；版號晉升一律走 dev change add + dev release",),
+        usage_cons=("嚴禁直接修改 version；版號晉升一律走 dev change add + dev bump",),
         dispatch_mode=DispatchMode.HYBRID,
         security=SecurityTier.CONDITIONAL,
     )
@@ -273,19 +273,19 @@ class ReleaseGroup(TaskGroup["DevModule"]):
         )
 
     @task(
-        cli=("release",),
-        name="dev.release",
-        summary="Fold changesets, package clean zip(s) to module.release://, update index.json, and emit dev.module_released",
+        cli=("bump",),
+        name="dev.bump",
+        summary="Fold changesets, bump manifest version, write release zip & index.json, and emit dev.module_released",
         usage_pros=(
-            "依依賴 DAG 順序單次折疊升版、編譯三契約打包純淨發布包（排除 tests/ 與 .changes/）並發射 DEV_MODULE_RELEASED_EVENT",
+            "依依賴 DAG 順序單次折疊升版、更新 manifest.json 與 index.json、順手產出純淨 <ver>.zip 並發射 DEV_MODULE_RELEASED_EVENT",
             "預設全版本保留不刪檔（可於 config://dev 設定 release.retention 二維視窗），支援 --dry-run 與 --sync-launcher",
         ),
         usage_cons=("屬 [GATED] 授權指令；任一階段失敗自動原子回滾 manifest.json 並保留 .changes/",),
         dispatch_mode=DispatchMode.HYBRID,
         security=SecurityTier.GATED,
     )
-    def release(self, req: ReleaseModuleInput, ctx: TaskContext) -> ReleaseModuleOutput:
-        """執行純淨模組發布。"""
+    def bump(self, req: ReleaseModuleInput, ctx: TaskContext) -> ReleaseModuleOutput:
+        """執行宣告式升版組態更新與發布帳本寫入。"""
         from .dev.releaser import release_modules
 
         return release_modules(

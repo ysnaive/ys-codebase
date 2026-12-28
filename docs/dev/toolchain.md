@@ -56,7 +56,7 @@ last_updated: "2026-12-28"
 
 ## 2. 確定性建置與三契約編譯 (`dev/builder.py`)
 
-`dev build` 與 `dev release` 共用 `package_module_zip_bytes()` 執行純記憶體編譯與封裝，絕不污染 `module.source://<mod>/`。
+`dev build`（含 `--release`）與 `dev bump` 共用 `package_module_zip_bytes()` 執行純記憶體編譯與封裝，絕不污染 `module.source://<mod>/`。
 
 ```mermaid
 flowchart TD
@@ -152,4 +152,4 @@ flowchart TD
 | :--- | :--- | :--- |
 | `uri_schemes.module.release` | `target_uri = "yscb://release"` | 掛載 `module.release://` 獨立發布空間並標記 `dev` 為原生提供者 |
 | `spaces.readonly` | `entries`: `["module.release://", "module.source://"]`<br>`include`: `["module.release://**", "module.source://*/manifest.json"]` | 阻擋一般任務誤寫已發布產物與模組清單（觸發 `READONLY_VIOLATION`）；僅 `dev` 經 `ScopedVfs.*_through_readonly()` 穿隧寫入並重鎖 |
-| `gated_allow_rules` | `dev.install_local_build`、`dev.release_dry_run`（精確正則見 [spec.md §3](./spec.md#3-track-a-本地熱部署白名單-gated_allow_rules)） | 安裝 `dev` 時自動放行純本機 `@build` 熱部署與零寫入 `dev release --dry-run` 免權杖直通，其餘一律 Fail-Closed 退回 `GATED` |
+| `gated_allow_rules` | `dev.install_local_build`、`dev.bump_dry_run`（精確正則見 [spec.md §3](./spec.md#3-track-a-本地熱部署白名單-gated_allow_rules)） | 安裝 `dev` 時自動放行純本機 `@build` 熱部署與零寫入 `dev bump --dry-run` 免權杖直通，其餘一律 Fail-Closed 退回 `GATED` |

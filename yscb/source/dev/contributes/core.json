@@ -23,9 +23,9 @@
       "pattern": "^install(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$",
       "description": "Allow local @build package hot-deployment without GATED approval token when dev is installed."
     },
-    "dev.release_dry_run": {
-      "pattern": "^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$",
-      "description": "Allow zero-mutation dev release --dry-run preview without GATED approval token."
+    "dev.bump_dry_run": {
+      "pattern": "^dev bump(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$",
+      "description": "Allow zero-mutation dev bump --dry-run preview without GATED approval token."
     }
   },
   "health_checks": {

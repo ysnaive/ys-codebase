@@ -20,7 +20,7 @@
     {
       "token": "AGENTS_CLI_GUIDE",
       "mode": "below",
-      "const": "- **Module Dev (`dev`)**: `@{task}(\"dev.release\")`, `@{task}(\"dev.change.clear\")`, and `@{task}(\"dev.index_patch\")` are `[GATED]`; see @{skill}(\"manual-yscb-dev\") for Track A/B lifecycle (`dev check/test/build`, `@build` hot-deploy)."
+      "const": "- **Module Dev (`dev`)**: `@{task}(\"dev.bump\")`, `@{task}(\"dev.change.clear\")`, and `@{task}(\"dev.index_patch\")` are `[GATED]`; see @{skill}(\"manual-yscb-dev\") for Track A/B lifecycle (`dev check/test/build [--release]`, `@build` hot-deploy)."
     }
   ]
 }

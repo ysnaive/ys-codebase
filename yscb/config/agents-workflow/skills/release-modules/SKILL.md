@@ -14,8 +14,8 @@ Track B release workflow: scans root `yscb.config.json` for `@build` (`.build`) 
 @{skill}("release-modules") 5-Step Checklist:
 - [ ] Step 1: Scan yscb.config.json for .build / @build modules and run dev change list
 - [ ] Step 2: Confirm bump level (--revision/--patch/--minor/--major), urgency, and summary for modules missing changesets, then run dev change add
-- [ ] Step 3: Run dev release-check and dev release --all --dry-run, present Preview Confirmation Card, and End Turn for authorization
-- [ ] Step 4: After approval, run [GATED] dev release --all [--sync-launcher] with --approve=<token> and install <mods> --force
+- [ ] Step 3: Run dev release-check and dev bump --all --dry-run, present Preview Confirmation Card, and End Turn for authorization
+- [ ] Step 4: After approval, run [GATED] dev bump --all [--sync-launcher] with --approve=<token> and install <mods> --force
 - [ ] Step 5: If skill-contributing modules were released, run aw compile && aw release --force and report results
 ```
 
@@ -40,7 +40,7 @@ Track B release workflow: scans root `yscb.config.json` for `@build` (`.build`) 
 
 Run read-only precheck and dry-run (pre-allowed by `gated_allow_rules`, no `--approve` needed):
 ```bash
-@{task}("dev.release_check") && @{task}("dev.release") --all --dry-run
+@{task}("dev.release_check") && @{task}("dev.bump") --all --dry-run
 ```
 Present a **Preview Confirmation Card** (modules, before/after versions, whether `--sync-launcher` is needed) and **End Turn to await explicit approval**.
 
@@ -49,7 +49,7 @@ Present a **Preview Confirmation Card** (modules, before/after versions, whether
 After explicit approval in the current turn, execute using the two-step single-use `--approve=<token>`:
 1. Fold, package, and update `yscb/release/<mod>/index.json`:
    ```bash
-   @{task}("dev.release") --all [--sync-launcher]
+   @{task}("dev.bump") --all [--sync-launcher]
    ```
 2. Switch local installs from `@build` to official versions:
    ```bash
@@ -65,6 +65,6 @@ After explicit approval in the current turn, execute using the two-step single-u
 
 ## Common Gotchas
 
-- **NEVER hand-edit `manifest.json` `version`**: Protected by `/readonly` lock; fold versions solely via `dev change add` + `dev release`.
+- **NEVER hand-edit `manifest.json` `version`**: Protected by `/readonly` lock; fold versions solely via `dev change add` + `dev bump`.
 - **NEVER use `update` to replace `@build`**: `update` preserves local `@build` versions; MUST use `install <mod> --force`.
 - **NEVER self-sign `[GATED]` tokens**: When first prompted for `--approve=<token>`, stop and ask the developer — never self-approve in an unauthorized turn.

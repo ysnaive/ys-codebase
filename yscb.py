@@ -23,8 +23,8 @@ from typing import IO, Callable, Final, Iterator, Mapping, NoReturn, Optional, S
 __version__: Final[str] = "2.0.0.0"
 BOOTSTRAP_PROTOCOL_VERSION: Final[int] = 2
 
-DEFAULT_PROVIDER_URL = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
-DEFAULT_SELF_UPDATE_URL = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
+DEFAULT_PROVIDER_URL = "https://dl.ysnaive.com/yscb"
+DEFAULT_SELF_UPDATE_URL = "https://dl.ysnaive.com/yscb/yscb.py"
 DEFAULT_YSCB_ROOT_REL = ".yscb"
 HOST_CONFIG_FILENAME = "yscb.config.json"
 HOST_LOCAL_CONFIG_FILENAME = "yscb.config.local.json"

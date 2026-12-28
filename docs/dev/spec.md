@@ -93,17 +93,18 @@ last_updated: "2026-12-27"
 | 規則鍵 | 精確白名單正則 | 放行邊界與拒放情境 |
 | :--- | :--- | :--- |
 | `dev.install_local_build` | `^install(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$` | 僅放行 1 至多個本機 `<mod>@build` 規格與選配 `--force` / `--offline`；混入正式版號、`--provider` 或 `--ignore-sha256` 一律退回 `[GATED]` |
-| `dev.release_dry_run` | `^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$` | 僅放行含 `--dry-run` 之零寫入預覽且嚴格限定旗標集合與順序；省略 `--dry-run` 一律維持 `[GATED]` |
+| `dev.bump_dry_run` | `^dev bump(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$` | 僅放行含 `--dry-run` 之零寫入預覽且嚴格限定旗標集合與順序；省略 `--dry-run` 一律維持 `[GATED]` |
 
 - **標準 Track A 閉環**：`dev check <mod> --strict` → `dev test <mod>`（內建同步，無須先跑 `dev build`）→ `dev build <mod> && install <mod>@build --force`（裝後無須重跑 `dev test`；若改動技能或工作流貢獻，裝完 `@build` 後再執行 `aw compile` / `aw release`）。
 
 ---
 
-## 4. Track B `[GATED]` 變更集與純淨發布管線 (`dev change` / `dev release` / `dev index-patch`)
+## 4. Track B `[GATED]` 變更集、無副作用正式建置與升版管線 (`dev change` / `dev build --release` / `dev bump` / `dev index-patch`)
 
+- **無副作用正式包重現 (`dev build --release`, `CONDITIONAL`)**：依當前 `manifest.json` 呼叫 `package_module_zip_bytes(for_release=True)` 將純淨 `<ver>.zip` 經唯讀穿隧寫至 `module.release://<mod>/<ver>.zip`；嚴禁清空 `module.release://<mod>/` 既有 `index.json` 或歷史 `.zip`，亦不改動 `manifest.json` / `index.json` / `.changes/`。
 - **變更集碎片 (`dev change add|list|clear`)**：
   - `dev change add <mod> --{major|minor|patch|revision} -m "<summary>" [--urgency critical|recommended|optional]`（`CONDITIONAL`）寫入獨立無衝突檔 `module.source://<mod>/.changes/<YYYYMMDDTHHMMSSZ>_<rand6>.json`；`dev change list [mod]`（`SAFE`）預覽單次折疊後目標 `SemVer4`（最高 `bump`、最高 `urgency`、按檔名保序去重以 `"; "` 串接摘要）；`dev change clear <mod>`（`GATED`）清空未發布碎片。
-- **發布預檢 (`dev release-check`, `SAFE`) 與發布 (`dev release`, `GATED`)**：
+- **發布預檢 (`dev release-check`, `SAFE`) 與升版發布 (`dev bump`, `GATED`)**：
   - 依 `dependencies` + `optional` 拓撲排序目標模組（有依賴環即失敗）；多模組發布若上游失敗，下游必要依賴模組自動級聯略過並報錯。
   - 依序檢核四道門禁：**Gate 1**（完整 `dev check` 含契約）、**Gate 2**（至少 1 筆合法 `.changes/*.json`）、**Gate 3**（目標 `SemVer4` 嚴格大於 `index.json` 全部歷史版本與現存 `.zip` 且絕不重複）、**選配 Gate 4**（`--with-tests` 執行 `dev test`，可搭 `--all-scopes`）。
   - 正式發布於單模組交易中依序穿隧更新 `manifest.json`、封裝純淨 `<ver>.zip`（強制排除 `tests/` 且 `<= 20 MiB`）並穿隧更新 `module.release://<mod>/index.json`（可選套用 `ReleaseRetentionConfig` 二維視窗）；提交前任一失敗自動刪除半成品 `.zip` 並還原 `manifest.json` 原文，同時保留 `.changes/`。
@@ -118,5 +119,5 @@ last_updated: "2026-12-27"
 1. `dev build` 或 `dev check` 於 `module.source://<mod>/` 殘留或寫入任何編譯產物／中繼檔。
 2. 相同源碼於 Windows 與 Linux 產出不同 SHA-256 之 `.build.zip` 或 `<ver>.zip`。
 3. 測項出現未關閉控制代碼（`ResourceWarning`）、`executed == 0`（未帶 `--allow-empty`）或 `--perf` 出現 `skipped` 卻仍回傳退出碼 `0`。
-4. `dev release` 於提交前失敗卻殘留已升版 `manifest.json`、半成品 `.zip` 或誤刪 `.changes/*.json`。
+4. `dev bump` 於提交前失敗卻殘留已升版 `manifest.json`、半成品 `.zip` 或誤刪 `.changes/*.json`。
 5. `gated_allow_rules` 放行含非 `@build` 規格、`--provider`、`--ignore-sha256` 或未帶 `--dry-run` 之正式發布指令。

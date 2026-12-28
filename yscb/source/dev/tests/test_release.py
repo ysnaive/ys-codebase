@@ -31,7 +31,7 @@ import yscb.dev.sdk as dev_sdk
 
 _GATED_APPROVAL = frozenset(
     {
-        dev_sdk.DEV_RELEASE_REF.task_id,
+        dev_sdk.DEV_BUMP_REF.task_id,
         dev_sdk.DEV_INDEX_PATCH_REF.task_id,
         dev_sdk.DEV_CHANGE_CLEAR_REF.task_id,
     }
@@ -93,7 +93,7 @@ class TestDevReleaseUnit(LogicalTestFixture):
         self.assertEqual(str(dev_sdk.DEV_MANIFEST_DEP_REF.task_id), "dev.manifest.dep")
         self.assertEqual(str(dev_sdk.DEV_MANIFEST_PIP_REF.task_id), "dev.manifest.pip")
         self.assertEqual(str(dev_sdk.DEV_RELEASE_CHECK_REF.task_id), "dev.release_check")
-        self.assertEqual(str(dev_sdk.DEV_RELEASE_REF.task_id), "dev.release")
+        self.assertEqual(str(dev_sdk.DEV_BUMP_REF.task_id), "dev.bump")
         self.assertEqual(str(dev_sdk.DEV_INDEX_PATCH_REF.task_id), "dev.index_patch")
 
 
@@ -283,7 +283,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             dry = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(name="demo_rel", dry_run=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -295,7 +295,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             rel = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(name="demo_rel", sync_launcher=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -441,7 +441,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             rel_all = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(all=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -485,7 +485,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 out = assert_outcome_ok(
                     self,
                     cli.call(
-                        dev_sdk.DEV_RELEASE_REF,
+                        dev_sdk.DEV_BUMP_REF,
                         dev_sdk.ReleaseModuleInput(name="ret_mod"),
                         approval_scope=_GATED_APPROVAL,
                     ),
@@ -520,7 +520,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             r1 = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(name="yank_ret_mod"),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -551,7 +551,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 rel_out = assert_outcome_ok(
                     self,
                     cli.call(
-                        dev_sdk.DEV_RELEASE_REF,
+                        dev_sdk.DEV_BUMP_REF,
                         dev_sdk.ReleaseModuleInput(name="yank_ret_mod"),
                         approval_scope=_GATED_APPROVAL,
                     ),
@@ -582,7 +582,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             r3_1 = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(name="yank_ret_mod"),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -671,7 +671,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 failed = assert_outcome_ok(
                     self,
                     cli.call(
-                        dev_sdk.DEV_RELEASE_REF,
+                        dev_sdk.DEV_BUMP_REF,
                         dev_sdk.ReleaseModuleInput(name="rb_mod"),
                         approval_scope=_GATED_APPROVAL,
                     ),
@@ -696,7 +696,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             rel_ok = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(name="rb_mod"),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -787,7 +787,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             rel_out = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(all=True, sync_launcher=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -859,7 +859,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             sync1 = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(sync_launcher=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -873,7 +873,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             sync2 = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(all=True, sync_launcher=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -931,7 +931,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             rel_all = assert_outcome_ok(
                 self,
                 cli.call(
-                    dev_sdk.DEV_RELEASE_REF,
+                    dev_sdk.DEV_BUMP_REF,
                     dev_sdk.ReleaseModuleInput(all=True),
                     approval_scope=_GATED_APPROVAL,
                 ),
@@ -985,3 +985,29 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                 (self.sandbox.yscb_root / "source" / "entry_chk" / "manifest.json").read_text(encoding="utf-8")
             )
             self.assertEqual(mf_doc.get("entry"), "module_entry.py")
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_cli_bump_dry_run_allowlist_and_gated_and_removed_release_cmd(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="cli_bump_mod")))
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="cli_bump_mod", patch=True, summary="CLI bump gate check"),
+                ),
+            )
+
+        # Removed `dev release` subcommand must fail cleanly
+        removed = self.run_cli(["dev", "release", "cli_bump_mod"])
+        self.assertNotEqual(removed.returncode, 0)
+
+        # `dev bump ... --dry-run` is pre-approved via dev.bump_dry_run allowlist without --approve
+        dry_ok = self.run_cli(["dev", "bump", "cli_bump_mod", "--dry-run"])
+        self.assertEqual(dry_ok.returncode, 0, f"dev bump --dry-run failed: {dry_ok.stderr}\n{dry_ok.stdout}")
+        self.assertIn("[DRY-RUN] cli_bump_mod: 0.1.0.0 -> 0.1.1.0", dry_ok.stdout)
+
+        # Live `dev bump` without --approve must be blocked as [GATED] (exit code 4)
+        live_blocked = self.run_cli(["dev", "bump", "cli_bump_mod"])
+        self.assertEqual(live_blocked.returncode, 4, f"Expected GATED exit 4, got {live_blocked.returncode}: {live_blocked.stderr}")
+        self.assertIn("--approve=", live_blocked.stderr)

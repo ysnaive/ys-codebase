@@ -33,7 +33,7 @@ last_updated: "2026-12-28"
 | :--- | :--- | :---: | :--- |
 | `dev create` | `dev.create` (`DEV_CREATE_REF`) | `CONDITIONAL` | `<name>`；`--desc <str>`（預設 `""`） |
 | `dev check` | `dev.check` (`DEV_CHECK_REF`) | `SAFE` | `[name]`；`--all` / `-a`、`--static-only`、`--strict` |
-| `dev build` | `dev.build` (`DEV_BUILD_REF`) | `CONDITIONAL` | `[name]`；`--all` / `-a`、`--no-clean`、`--no-check` |
+| `dev build` | `dev.build` (`DEV_BUILD_REF`) | `CONDITIONAL` | `[name]`；`--all` / `-a`、`--release`、`--no-clean`、`--no-check` |
 | `dev test` | `dev.test` (`DEV_TEST_REF`) | `SAFE` | `[name]`；`--all` / `-a`、`--e2e`、`--stress`、`--perf`、`--manual`、`--full`、`--all-scopes`、`--network`、`--filter` / `-k <expr>`、`--list`、`--no-contract`、`--no-build`、`--no-check`、`--jobs` / `-j <int>`（預設 `0`）、`--sequential`、`--timeout <float>`、`--keep-sandbox`、`--max-failures <int>`（預設 `10`）、`--verbose` / `-v`、`--allow-empty` |
 | `dev change add` | `dev.change.add` (`DEV_CHANGE_ADD_REF`) | `CONDITIONAL` | `<name>`；`--summary` / `-m <str>`（必填非空）；互斥群組 `bump_level` 必選一：`--major` / `--minor` / `--patch` / `--revision`；`--urgency <critical\|recommended\|optional>`（預設 `recommended`） |
 | `dev change list` | `dev.change.list` (`DEV_CHANGE_LIST_REF`) | `SAFE` | `[name]`（省略時列出所有含待發布 `.changes/` 之源碼模組） |
@@ -43,7 +43,7 @@ last_updated: "2026-12-28"
 | `dev manifest dep` | `dev.manifest.dep` (`DEV_MANIFEST_DEP_REF`) | `CONDITIONAL` | `<name> <dep_module> [constraint]`；`--optional`、`--hint <str>`、`--remove` |
 | `dev manifest pip` | `dev.manifest.pip` (`DEV_MANIFEST_PIP_REF`) | `CONDITIONAL` | `<name> <package> [constraint]`；`--remove` |
 | `dev release-check` | `dev.release_check` (`DEV_RELEASE_CHECK_REF`) | `SAFE` | `[name]`；`--all` / `-a`、`--with-tests`、`--all-scopes` |
-| `dev release` | `dev.release` (`DEV_RELEASE_REF`) | `GATED`\* | `[name]`；`--all` / `-a`、`--dry-run`、`--with-tests`、`--all-scopes`、`--sync-launcher`（\*合規 `--dry-run` 由 `gated_allow_rules` 降級為 `CONDITIONAL` 直通） |
+| `dev bump` | `dev.bump` (`DEV_BUMP_REF`) | `GATED`\* | `[name]`；`--all` / `-a`、`--dry-run`、`--with-tests`、`--all-scopes`、`--sync-launcher`（\*合規 `--dry-run` 由 `gated_allow_rules` 降級為 `CONDITIONAL` 直通） |
 | `dev index-patch` | `dev.index_patch` (`DEV_INDEX_PATCH_REF`) | `GATED` | `<name>`；`--ver <SemVer4>`（必填）、`--status <active\|pruned>`、`--yanked` / `--no-yanked`、`--urgency <critical\|recommended\|optional>`、`--summary <str>`、`--dep <mod=constraint>`（可重複，`mod=` 移除） |
 
 ---

@@ -156,7 +156,8 @@ def _resolve_worker_paths(ctx: TaskContext) -> tuple[HostPath, HostPath]:
 
 
 def _build_worker_env(ctx_file_hp: Optional[HostPath], *, network_enabled: bool) -> dict[str, str]:
-    env: dict[str, str] = {"YSCB_TEST_SANDBOX": "1"}
+    # Why: Clear host workspace YSCB_LOCALE so isolated test sandboxes never inherit caller locale overrides.
+    env: dict[str, str] = {"YSCB_TEST_SANDBOX": "1", "YSCB_LOCALE": ""}
     if not network_enabled:
         env["YSCB_OFFLINE"] = "1"
     if ctx_file_hp is not None:

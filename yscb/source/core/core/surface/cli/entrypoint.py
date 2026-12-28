@@ -94,8 +94,8 @@ from core.surface.cli.parser import (
 )
 from core.surface.cli.progress import CliProgressRenderer, stream_is_tty
 
-CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases"
-CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://raw.githubusercontent.com/ysnaive/ys-codebase/releases/yscb.py"
+CLI_DEFAULT_PROVIDER_URL: Final[str] = "https://dl.ysnaive.com/yscb"
+CLI_DEFAULT_SELF_UPDATE_URL: Final[str] = "https://dl.ysnaive.com/yscb/yscb.py"
 CORE_BOOTSTRAP_PROTOCOL_VERSION: Final[int] = 2
 _TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _DRIFT_NOTICE_SUPPRESSED_TASKS: Final[frozenset[str]] = frozenset(

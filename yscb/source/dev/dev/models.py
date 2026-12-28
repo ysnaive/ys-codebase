@@ -13,6 +13,7 @@ from core.surface.sdk import TaskRef
 from core.surface.sdk.advanced import JsonValue
 from yscb.dev.sdk import (
     DEV_BUILD_REF,
+    DEV_BUMP_REF,
     DEV_CHANGE_ADD_REF,
     DEV_CHANGE_CLEAR_REF,
     DEV_CHANGE_LIST_REF,
@@ -26,7 +27,6 @@ from yscb.dev.sdk import (
     DEV_MANIFEST_SHOW_REF,
     DEV_MODULE_RELEASED_EVENT,
     DEV_RELEASE_CHECK_REF,
-    DEV_RELEASE_REF,
     DEV_TEST_REF,
     BuildModuleInput,
     BuildModuleOutput,
@@ -130,6 +130,7 @@ __all__: tuple[str, ...] = (
     "CreateModuleInput",
     "CreateModuleOutput",
     "DEV_BUILD_REF",
+    "DEV_BUMP_REF",
     "DEV_CHANGE_ADD_REF",
     "DEV_CHANGE_CLEAR_REF",
     "DEV_CHANGE_LIST_REF",
@@ -143,7 +144,6 @@ __all__: tuple[str, ...] = (
     "DEV_MANIFEST_SHOW_REF",
     "DEV_MODULE_RELEASED_EVENT",
     "DEV_RELEASE_CHECK_REF",
-    "DEV_RELEASE_REF",
     "DEV_TEST_REF",
     "DevConfig",
     "IndexPatchInput",

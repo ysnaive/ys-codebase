@@ -49,23 +49,23 @@ Keep repo-exclusive modules permanently on `@build`:
 ## @{num}() Track B Formal Release (`[GATED]`) & CI Verification
 
 > [!CAUTION]
-> Live `@{task}("dev.release")` (no `--dry-run`), `@{task}("dev.change.clear")`, and `@{task}("dev.index_patch")` are `[GATED]`. NEVER run without explicit per-turn developer authorization.
+> Live `@{task}("dev.bump")` (no `--dry-run`), `@{task}("dev.change.clear")`, and `@{task}("dev.index_patch")` are `[GATED]`. NEVER run without explicit per-turn developer authorization.
 
 ### @{num}() Release Flow
 1. **Changesets (`CONDITIONAL`)**: `@{task}("dev.change.add") <mod> --{major|minor|patch|revision} -m "<summary>" [--urgency critical|recommended|optional]` writes conflict-free JSON under `module.source://<mod>/.changes/`. Preview folded `SemVer4` (max bump, max urgency, deduped summary) via `@{task}("dev.change.list") [<mod>]`.
 2. **4-Gate Pre-Check (`SAFE`)**: `@{task}("dev.release_check") [<mod> | --all] [--with-tests] [--all-scopes]` sorts in DAG order (fails on cycles) and checks: **Gate 1** full `dev check`; **Gate 2** >= 1 valid `.changes/*.json`; **Gate 3** target `SemVer4` strictly exceeds all `module.release://<mod>/index.json` versions and `.zip`s; **Gate 4** *(optional `--with-tests`)* `dev test` (or `--all-scopes`).
-3. **Dry-Run (`CONDITIONAL` allowlisted)**: `@{task}("dev.release") [<mod> | --all] [--all-scopes] --dry-run [--sync-launcher] [--with-tests]` (keep exact flag order for auto-approval).
-4. **Mandatory Confirmation Card & End Turn**: Before executing live `@{task}("dev.release")`, `@{task}("dev.change.clear")`, or `@{task}("dev.index_patch")`, present this card and **End Turn** for explicit same-turn approval:
+3. **Dry-Run (`CONDITIONAL` allowlisted)**: `@{task}("dev.bump") [<mod> | --all] [--all-scopes] --dry-run [--sync-launcher] [--with-tests]` (keep exact flag order for auto-approval).
+4. **Mandatory Confirmation Card & End Turn**: Before executing live `@{task}("dev.bump")`, `@{task}("dev.change.clear")`, or `@{task}("dev.index_patch")`, present this card and **End Turn** for explicit same-turn approval:
 
 ```markdown
 ### Track B `[GATED]` Release Confirmation Card
 - **Target Module(s) & Version(s)**: [<mod>@<SemVer4>, ...]
-- **Command**: [exact `dev release` / `dev change clear` / `dev index-patch` command]
+- **Command**: [exact `dev bump` / `dev change clear` / `dev index-patch` command]
 - **Pre-Check & Dry-Run Result**: [PASS summary; `--sync-launcher` / `--with-tests` scope]
 - **Irreversible Effects**: [bumps `manifest.json`, writes `module.release://`, clears `.changes/`]
 ```
 
-5. **Transactional Release (`[GATED]`)**: `@{task}("dev.release") [<mod> | --all] [--with-tests] [--all-scopes] [--sync-launcher]`.
+5. **Transactional Version Bump (`[GATED]`)**: `@{task}("dev.bump") [<mod> | --all] [--with-tests] [--all-scopes] [--sync-launcher]`.
    - Per module: tunnels bumped `manifest.json` -> packs pure `<ver>.zip` (excludes `tests/`, `<= 20 MiB`, deterministic Zip `create_system=3`, `2020-01-01`, `0o644`) -> updates `module.release://<mod>/index.json` (applying `release.retention` `max_triplets` × `max_revisions_per_triplet`) -> commits.
    - Pre-commit failure removes partial `.zip`, restores `manifest.json`, and keeps `.changes/`.
    - Post-commit deletes consumed `.changes/`, prunes expired `.zip`s, emits ordered `DEV_MODULE_RELEASED_EVENT`, and (`--sync-launcher`, all succeeded) syncs `module.release://yscb.py` + `yscb.py.sha256`.
@@ -74,8 +74,8 @@ Keep repo-exclusive modules permanently on `@build`:
 
 ### @{num}() CI Reproducibility
 Deterministic Zip metadata and canonical JSON guarantee bit-identical SHA-256 across Linux and Windows:
-- Run `@{task}("dev.check") --all --strict` -> `@{task}("dev.test") --all --full`.
-- Verify archive SHA-256 against `module.release://<mod>/index.json` before external publishing.
+- Run `@{task}("dev.build") <mod> --release` (zero-mutation clean zip reproduction to `module.release://<mod>/<ver>.zip`) and verify its SHA-256 against `module.release://<mod>/index.json`.
+- Run `@{task}("dev.check") --all --strict` -> `@{task}("dev.test") --all --full` before external publishing.
 
 ---
 
