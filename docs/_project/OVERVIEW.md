@@ -120,3 +120,4 @@ flowchart TD
 | **領域詞典 (`kdb lexicon`)** | 雙源合併（模組 `contributes` + `storage://knowledge-db/lexicon.json`）雙向術語表 | 持續維護 | 專案專有名詞、縮寫、同義詞與關聯概念 | `DN-XX` 防坑編號、`DR-XX` 決策編號（引擎硬性拒收） |
 | **計畫帳本 (`plans/`)** | 過程導向任務容器，由 `agents-workflow` 透過 `aw.plans://` / `aw.archived://` / `aw.roadmap://`（`/plans` 空間）與 Axiom-0 帳本驅動 | 執行期動態推進；歸檔至 `aw.archived://` 後**永久凍結唯讀** | 需求釐清、實作規格、測試紀錄、階段驗收與歷史決策脈絡 | 作為現行系統架構的唯一查詢入口 |
 | **隨包使用者文檔** | `yscb/source/*/README.md`、`assets/*_guide.md`、倉庫根 `README.md` | 隨套件發布同步 | 下游安裝者面向之操作指南、組態說明與入門介紹 | 母倉內部設計備忘或未公開實作細節 |
+| **里程碑報告 (`reports/`)** | 跨計畫關鍵節點之時間凍結敘事與實證總結（獨立於 `kdb` 託管之 `docs/`） | 撰寫完畢即封存，不隨後續源碼重寫 | 重大版本發版歷程、跨版本量化基準總評與交付 Checkpoint | 取代 `docs/` 作為現行系統規格查詢入口 |

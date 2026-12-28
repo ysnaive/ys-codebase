@@ -46,7 +46,7 @@ last_updated: "2026-12-28"
    - **記憶體層**：`DevModule` 持有上限 `_PY_AUDIT_CACHE_MAX_ENTRIES = 2048` 筆之 `_py_audit_cache`（常駐 Daemon 零磁碟重讀）。
    - **持久化磁碟層**：`cache://dev/py_audit_cache.json`（`schema_version = 1`），由 `_compute_py_audit_engine_fp()` 對 `len(KNOWN_RULE_IDS)` 與 `module://dev/dev/{ast_rules,checker,discovery}.py` 位元組雜湊產生 `engine_fp`；引擎程式碼或規則數異動時自動失效重算。
    - **快取鍵構成**：源碼檔以 `(kind="src", mod_id, rel_posix, blake2b_16, is_tier0, own_top_names, declared_dep_pkgs, sibling_pkgs, declared_pip_pkgs)` 為鍵；測試檔以 `("test", rel_posix, is_test_unit, blake2b_16)` 為鍵；啟動器檔以 `("__workspace_launcher__", display_path, full_audit, sha256)` 為鍵。
-4. **單次 AST 遍歷與專門稽核**：`audit_python_source()` 透過 `_collect_audit_nodes_fast()` 單次收集關注節點，結合 `check_file_syntax()`（`ast.parse` + 純記憶體 `compile` 捕捉 `SyntaxWarning`）、`check_py311_fstring_compat()`（UTF-8 位元組切片檢查 `ast.FormattedValue.value` 反斜線）、`symtable`（未定義／未使用區域變數）與 `tokenize`（`# type: ignore`）完成單檔規則判定。
+4. **單次 AST 遍歷與專門稽核**：`audit_python_source()` 透過 `_collect_audit_nodes_fast()` 單次收集關注節點，結合 `check_file_syntax()`（`ast.parse` + 純記憶體 `compile` 捕捉 `SyntaxWarning`）、`check_py311_fstring_compat()`（UTF-8 位元組切片檢查 `ast.FormattedValue.value` 反斜線，並於 Python 3.11 語法失敗時回退純詞法掃描 `_scan_py311_fstring_backslashes_text` 使 3.11 與 3.12+ 統一報告 `PY311_FSTRING_BACKSLASH`）、`symtable`（未定義／未使用區域變數）與 `tokenize`（`# type: ignore`）完成單檔規則判定。
 5. **非 `--static-only` 契約與擴充驗證**：
    - `contributes/<target>.json` 優先讀取已安裝之 `module://<target>/contributes/_schema.json`；若未安裝但存在於 `module.source://<target>`，則即時呼叫 `core.compile_contracts` 取得 Schema 並套用 `_validate_json_schema_value()` 遞迴驗證。
    - 透過 `ctx.load_contributes()` 解碼 `check_validators` 擴充點（`CheckValidatorContribution`），按 `trigger_contributes_targets` 篩選並以 `CheckValidatorInput`（透傳已編譯之 `tasks_index` 供驗證器直接複用）呼叫外部驗證任務，回傳之 `CheckFinding` 一併經 `_emit_finding()` 套用專案覆寫策略。
@@ -122,7 +122,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    T["解析目標模組\n(單一或 --all 篩選含 .changes/ 之模組)"] --> DAG["compile_dag 依 dependencies + optional 拓撲排序\n(偵測依賴環即拋 BUSINESS_FAILURE)"]
+    T["解析目標模組\n(單一或 --all 篩選含 .changes/ 之模組)"] --> DAG["compile_dag 僅依硬依賴 dependencies 拓撲排序\n(雙向 optional 不視為硬環；硬環拋 BUSINESS_FAILURE)"]
     DAG --> DEP{"上游依賴是否失敗?"}
     DEP -- "是" --> SKIP["級聯略過下游模組並回報失敗"]
     DEP -- "否" --> GATES["發布前預檢 Gates\nGate 1 靜態+契約 / Gate 2 .changes/ / Gate 3 單調性 / 選配 Gate 4 測試"]

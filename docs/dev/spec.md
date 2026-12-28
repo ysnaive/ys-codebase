@@ -107,7 +107,7 @@ last_updated: "2026-12-28"
 - **變更集碎片 (`dev change add|list|clear`)**：
   - `dev change add <mod> --{major|minor|patch|revision} -m "<summary>" [--urgency critical|recommended|optional]`（`CONDITIONAL`）寫入獨立無衝突檔 `module.source://<mod>/.changes/<YYYYMMDDTHHMMSSZ>_<rand6>.json`；`dev change list [mod]`（`SAFE`）預覽單次折疊後目標 `SemVer4`（最高 `bump`、最高 `urgency`、按檔名保序去重以 `"; "` 串接摘要）；`dev change clear <mod>`（`GATED`）清空未發布碎片。
 - **發布預檢 (`dev release-check`, `SAFE`) 與升版發布 (`dev bump`, `GATED`)**：
-  - 依 `dependencies` + `optional` 拓撲排序目標模組（有依賴環即失敗）；多模組發布若上游失敗，下游必要依賴模組自動級聯略過並報錯。
+  - 僅依硬依賴 `dependencies` 拓撲排序目標模組（Contributes 2.0 雙向 `optional` 軟貢獻不視為依賴環；硬依賴有環即失敗）；多模組發布若上游失敗，下游必要依賴模組自動級聯略過並報錯。
   - 依序檢核四道門禁：**Gate 1**（完整 `dev check` 含契約）、**Gate 2**（至少 1 筆合法 `.changes/*.json`）、**Gate 3**（目標 `SemVer4` 嚴格大於 `index.json` 全部歷史版本與現存 `.zip` 且絕不重複）、**選配 Gate 4**（`--with-tests` 執行 `dev test`，可搭 `--all-scopes`）。
   - 正式發布於單模組交易中依序穿隧更新 `manifest.json`、封裝純淨 `<ver>.zip`（強制排除 `tests/` 且 `<= 20 MiB`）並穿隧更新 `module.release://<mod>/index.json`（可選套用 `ReleaseRetentionConfig` 二維視窗）；提交前任一失敗自動刪除半成品 `.zip` 並還原 `manifest.json` 原文，同時保留 `.changes/`。
   - 提交後刪除已消費 `.changes/`、移除超窗舊 `.zip`、依 DAG 序發射有序事件 `DEV_MODULE_RELEASED_EVENT`；若附 `--sync-launcher` 且全數成功，穿隧同步 `yscb.host://yscb.py` 至 `module.release://yscb.py` 與 `yscb.py.sha256`。
