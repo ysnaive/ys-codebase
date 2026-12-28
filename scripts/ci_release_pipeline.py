@@ -414,9 +414,19 @@ def prepare_deps(repo_root: Path, detect_data: Mapping[str, Any], target_mod: st
 
     manifests = _load_local_manifests(repo_root)
     deps_topo = _collect_topo_deps(manifests, target_mod)
-    # If target_mod itself is Tier 1 (declares pip_dependencies), install it too so its .venv is provisioned.
+    # 1) If target_mod is Tier 1 (pip_dependencies), install it so its .venv is provisioned.
+    # 2) If agents-workflow is installed, its dev_validator compiles repo config://agents-workflow/
+    #    which references kdb.docs:// and vscode-support tasks; ensure those Tier 0 peers are present.
+    extra_peers: list[str] = []
+    if "agents-workflow" in deps_topo:
+        for peer in ("knowledge-db", "vscode-support"):
+            if peer in manifests and peer not in deps_topo:
+                extra_peers.append(peer)
     target_is_tier1 = bool(manifests.get(target_mod, {}).get("pip_dependencies"))
     install_plan = list(deps_topo)
+    for peer in extra_peers:
+        if peer not in install_plan:
+            install_plan.append(peer)
     if target_is_tier1 and target_mod not in install_plan:
         install_plan.append(target_mod)
     if not install_plan:
