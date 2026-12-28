@@ -311,6 +311,8 @@ class _NestedInvokeSpec:
     propagation: CallPropagationContext
     parent_prio: Optional[PriorityHandle]
     step_deadline: Optional[float]
+    expected_typed_output: Optional[type[object]] = None
+    typed_output_sink: Optional[list[object]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2017,6 +2019,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
     def _execute_single_step_with_coordination(
         self, *, request: InvokeRequest, turn: TurnScope, parent_step_cancel: Optional[CancellationToken] = None,
         parent_prio: Optional[PriorityHandle] = None, parent_deadline: Optional[float] = None,
+        expected_typed_output: Optional[type[object]] = None, typed_output_sink: Optional[list[object]] = None,
     ) -> StepExecutionResult[JsonValue]:
         """入請求與回合->過守門分流直派或協調->回結果"""
         sess = self._sessions.get_or_bind_turn_session(turn)
@@ -2056,6 +2059,8 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 step_guard=DeadlineGuard(cancel_token=step_cancel, deadline=merge_deadlines(static_outer_dl, spec_dl)),
                 dynamic_deadline_fn=sess.turn_deadline_fn,
                 reload_epoch=self._gates.current_epoch(desc.module_id),
+                expected_typed_output=expected_typed_output,
+                typed_output_sink=typed_output_sink,
             )
             step_ok = False
             try:
@@ -2104,6 +2109,18 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                     routing_policy=r_pol or default_nested_routing_policy(bool(t_ws and t_ws != self._workspace_root), step_req.routing_policy),
                     priority=priority_getter(), approval_scope=(frozenset() if (t_ws is not None and t_ws != self._workspace_root) else step_req.approval_scope), allow_conditional=step_req.allow_conditional,
                     propagation=replace(prop, call_tree_id=ctree), parent_prio=priority_getter, step_deadline=env.current_guard().deadline,
+                ),
+                env.step_cancel,
+            ),
+            on_invoke_task_typed=lambda c_tid, encoded_in, t_ws, r_pol, exp_tp, sink: self._invoke_nested_within_turn(
+                turn,
+                _NestedInvokeSpec(
+                    child_task_id=c_tid, raw_input=encoded_in, target_workspace=t_ws or self._workspace_root,
+                    caller_cwd=(t_ws if (t_ws is not None and t_ws != self._workspace_root) else step_req.caller_cwd), caller_env=dict(step_req.caller_env),
+                    routing_policy=r_pol or default_nested_routing_policy(bool(t_ws and t_ws != self._workspace_root), step_req.routing_policy),
+                    priority=priority_getter(), approval_scope=(frozenset() if (t_ws is not None and t_ws != self._workspace_root) else step_req.approval_scope), allow_conditional=step_req.allow_conditional,
+                    propagation=replace(prop, call_tree_id=ctree), parent_prio=priority_getter, step_deadline=env.current_guard().deadline,
+                    expected_typed_output=exp_tp, typed_output_sink=sink,
                 ),
                 env.step_cancel,
             ),
@@ -2252,6 +2269,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         if turn.kind != TurnKind.COLD or found is None or found[1].mutation_scope == SelfMutationScope.NONE:
             step_res = self._execute_single_step_with_coordination(
                 request=nested_req, turn=turn, parent_step_cancel=cancel_token, parent_prio=spec.parent_prio, parent_deadline=spec.step_deadline,
+                expected_typed_output=spec.expected_typed_output, typed_output_sink=spec.typed_output_sink,
             )
         else:
             gate_err, _ = self._validate_stage1_gates(nested_req, in_cold_turn=True)

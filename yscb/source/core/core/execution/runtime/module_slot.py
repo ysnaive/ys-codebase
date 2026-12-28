@@ -28,6 +28,7 @@ import uuid
 
 from core.execution.event import CausalLineage, EventMetadata, TaskLocalOutbox
 from core.execution.lifecycle import ContainerState, LifoResourceStack, WorkerContainerLifecycle
+from core.filesystem.space import SpaceFileEntry
 from core.execution.runtime.cli_contracts import (
     CORE_MODULE_ID,
     MODULES_DIRNAME,
@@ -123,6 +124,19 @@ class StepContextCallbacks:
     on_emit_imm: Callable[[EventId, JsonObject, CausalLineage, bool], None]
     on_invoke_task: Callable[[TaskId, JsonObject, Optional[HostPath], Optional[ClientRoutingPolicy]], TaskOutcome[JsonValue]]
     on_progress: Callable[[JsonObject], None]
+    on_invoke_task_typed: Optional[
+        Callable[
+            [
+                TaskId,
+                JsonObject,
+                Optional[HostPath],
+                Optional[ClientRoutingPolicy],
+                Optional[type[object]],
+                Optional[list[object]],
+            ],
+            TaskOutcome[JsonValue],
+        ]
+    ] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +156,8 @@ class LocalStepExecutionSpec:
     skip_module_init: bool = False
     foreground_waiters_probe: Optional[Callable[[], bool]] = None
     task_path: tuple[str, ...] = ()
+    expected_typed_output: Optional[type[object]] = None
+    typed_output_sink: Optional[list[object]] = None
 
 
 def build_progress_task_path(
@@ -1405,14 +1421,38 @@ class _StepTaskContext(TaskContext):
                     source_task=str(tid),
                 ),
             )
+        typed_sink: Optional[list[object]] = None
+        use_typed_fast_path = (
+            tid.value == "core.space.files"
+            and target_workspace is None
+            and eff_out_type == tuple[SpaceFileEntry, ...]
+            and self._spec.callbacks.on_invoke_task_typed is not None
+        )
         try:
-            raw_out = self._spec.callbacks.on_invoke_task(tid, encoded_in, target_workspace, routing_policy)
+            if use_typed_fast_path and self._spec.callbacks.on_invoke_task_typed is not None:
+                typed_sink = []
+                raw_out = self._spec.callbacks.on_invoke_task_typed(
+                    tid, encoded_in, target_workspace, routing_policy, eff_out_type, typed_sink
+                )
+            else:
+                raw_out = self._spec.callbacks.on_invoke_task(tid, encoded_in, target_workspace, routing_policy)
         except YscbError as exc:
             self._latch_if_fatal(exc.detail)
             raise
         if not raw_out.ok and raw_out.error is not None and is_fatal_error_code(raw_out.error.code):
             self._latch_if_fatal(raw_out.error)
             raw_out.error.raise_as_exception()
+        if raw_out.ok and typed_sink:
+            return TaskOutcome(
+                ok=True,
+                value=cast(TOut, typed_sink[-1]),
+                error=None,
+                event_diagnostics=raw_out.event_diagnostics,
+                teardown_diagnostics=raw_out.teardown_diagnostics,
+                executed_hot=raw_out.executed_hot,
+                rendered_text=raw_out.rendered_text,
+                exit_code=raw_out.exit_code,
+            )
         return (
             cast(TaskOutcome[TOut], decode_outcome_as(raw_out, eff_out_type, source_task=str(tid)))
             if eff_out_type is not None
@@ -2319,6 +2359,8 @@ class LocalModuleSlotRegistry:
                             spec.raw_input,
                             ctx,
                             include_presentation=spec.include_presentation,
+                            expected_typed_output=spec.expected_typed_output,
+                            typed_output_sink=spec.typed_output_sink,
                         )
             latched = ctx.latched_fatal_error()
             if latched is not None:

@@ -71,6 +71,8 @@ class StepExecutionEnv:
     step_guard: DeadlineGuard = field(default_factory=DeadlineGuard)
     dynamic_deadline_fn: Optional[Callable[[], Optional[float]]] = None
     reload_epoch: int = 0
+    expected_typed_output: Optional[type[object]] = None
+    typed_output_sink: Optional[list[object]] = None
 
     def current_guard(self) -> DeadlineGuard:
         """入環境->併靜動態時限->回守衛"""
@@ -526,6 +528,8 @@ class StepHostRunner:
             skip_module_init=step_req.skip_module_init,
             foreground_waiters_probe=_fg_waiters_probe,
             task_path=build_progress_task_path(step_req.propagation.call_stack, spec.task_id),
+            expected_typed_output=env.expected_typed_output,
+            typed_output_sink=env.typed_output_sink,
         )
         slots = self._sessions.slots_for_turn(turn)
         fallback_spec_tmo = None if env.dynamic_deadline_fn is not None else spec.timeout_ms

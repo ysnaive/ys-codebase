@@ -3240,6 +3240,29 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
         ]
         f_union = ctx.call("core.space.files", {"space_id": "/source"})
         f_cfg_pub = ctx.call("core.space.files", {"space_id": "mod_a/cfg_pub"})
+        from core.foundation.codec import DataclassCodec as _DC
+        from core.filesystem.space import SpaceFileEntry as _SFE
+
+        codec_enc_hits = 0
+        orig_enc = _DC.encode_typed
+
+        def _spy_enc(tp: object, val: object) -> object:
+            nonlocal codec_enc_hits
+            if tp == tuple[_SFE, ...]:
+                codec_enc_hits += 1
+            return orig_enc(tp, val)
+
+        _DC.encode_typed = staticmethod(_spy_enc)  # type: ignore[assignment]
+        try:
+            f_typed = ctx.spaces.list_files("/source")
+        finally:
+            _DC.encode_typed = orig_enc  # type: ignore[assignment]
+        f_typed_ok = (
+            isinstance(f_typed, tuple)
+            and len(f_typed) == 2
+            and all(type(e) is _SFE for e in f_typed)
+            and codec_enc_hits == 0
+        )
         denied_files = [
             r.error.code.value if (not r.ok and r.error is not None) else "ok"
             for r in (
@@ -3265,6 +3288,7 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
         return {
             "list_ids": list_ids,
             "f_union_ok": f_union.ok and isinstance(f_union.value, list) and len(f_union.value) == 2,
+            "f_typed_ok": f_typed_ok,
             "f_cfg_pub_ok": f_cfg_pub.ok and isinstance(f_cfg_pub.value, list) and len(f_cfg_pub.value) == 1,
             "denied_files": denied_files,
             "sc_foreign_ok": sc_foreign.ok,
@@ -3328,6 +3352,7 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
         )
         check(
             rv.get("f_union_ok") is True
+            and rv.get("f_typed_ok") is True
             and rv.get("f_cfg_pub_ok") is True
             and rv.get("denied_files") == ["access_denied"] * 5,
             f"A3 space files visibility mismatch: {rv}",

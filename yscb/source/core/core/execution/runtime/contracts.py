@@ -1045,8 +1045,11 @@ class BoundTask(ABC):
         ctx: TaskContext,
         *,
         include_presentation: bool = False,
+        expected_typed_output: Optional[type[object]] = None,
+        typed_output_sink: Optional[list[object]] = None,
     ) -> EncodedStepOutput:
         """入輸入與ctx->執行取呈現->回EncodedStepOutput"""
+        _ = (expected_typed_output, typed_output_sink)
         raw_out = self.execute_encoded(raw_input, ctx)
         if not include_presentation:
             return EncodedStepOutput(raw_output=raw_out)
@@ -1122,10 +1125,24 @@ class Task(BoundTask, Generic[TIn, TOut]):
         ctx: TaskContext,
         *,
         include_presentation: bool = False,
+        expected_typed_output: Optional[type[object]] = None,
+        typed_output_sink: Optional[list[object]] = None,
     ) -> EncodedStepOutput:
         """入輸入與ctx->跑run取呈現->回EncodedStepOutput"""
         typed_in = DataclassCodec.decode(self.metadata.input_type, raw_input)
         typed_out = self.run(typed_in, ctx)
+        if (
+            not include_presentation
+            and typed_output_sink is not None
+            and expected_typed_output is not None
+            and expected_typed_output == self.metadata.output_type
+            and expected_typed_output == tuple[_space.SpaceFileEntry, ...]
+            and isinstance(typed_out, tuple)
+            and all(type(item) is _space.SpaceFileEntry for item in typed_out)
+        ):
+            typed_output_sink.clear()
+            typed_output_sink.append(typed_out)
+            return EncodedStepOutput(raw_output=None)
         raw_out = DataclassCodec.encode_typed(self.metadata.output_type, typed_out)
         if not include_presentation:
             return EncodedStepOutput(raw_output=raw_out)

@@ -152,12 +152,16 @@ class _CustomizedBoundTask(BoundTask):
         ctx: TaskContext,
         *,
         include_presentation: bool = False,
+        expected_typed_output: Optional[type[object]] = None,
+        typed_output_sink: Optional[list[object]] = None,
     ) -> EncodedStepOutput:
         """入輸入,旗標->執行附排版->回StepOutput"""
         return self._inner.execute_encoded_with_presentation(
             raw_input,
             ctx,
             include_presentation=include_presentation,
+            expected_typed_output=expected_typed_output,
+            typed_output_sink=typed_output_sink,
         )
 
 
