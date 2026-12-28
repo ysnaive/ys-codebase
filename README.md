@@ -10,7 +10,7 @@
 
 ## 1. 系統架構全景 (Architecture Overview)
 
-YS-Codebase 2.0 採「控制反轉（IoC）、萬物皆 `Task`、單點派發收斂」架構，由純標準庫啟動器 `yscb.py`、六大正交功能域微內核 `core`（內建常駐 Daemon 與 SQLite WAL 邏輯空間）與五個標準生態模組組成：
+YS-Codebase 2.0 採「控制反轉（IoC）、萬物皆 `Task`、單點派發收斂」架構，由純標準庫啟動器 `yscb.py`、六大正交功能域微內核 `core`（內建常駐 Daemon 與 SQLite WAL 邏輯空間）與八個第一方生態模組組成：
 
 ```mermaid
 graph TD
@@ -22,12 +22,15 @@ graph TD
         D56["execution (RuntimeDispatcher / Warm Daemon) + surface (CLI / SDK)"]
     end
 
-    subgraph Ecosystem ["2.0 標準生態模組"]
+    subgraph Ecosystem ["2.0 第一方生態模組"]
         Dev["dev (Tier 0 — 靜態守門 / 沙盒測試 / 發布)"]
         AST["ast (Tier 1 — Tree-sitter L0 切片 / L1 符號圖譜)"]
         KDB["knowledge-db (Tier 0 — Frontmatter 文檔治理 / 詞典)"]
         AW["agents-workflow (Tier 0 — 巨集編譯 / 4 宿主發布 / Plan DAG)"]
         AWC["agents-workflow-coding (Tier 0 — 軟體研發工作流與門禁包)"]
+        VS["vscode-support (Tier 0 — VS Code 工作區投影 / Route A 本地擴充)"]
+        GCP["gcp-support (Tier 0 — Google OAuth 2.0 憑證與串流傳輸)"]
+        GDWS["gdrive-workspace (Tier 0 — Google Drive 協作工作區 / Model B+)"]
     end
 
     Host --> Core
@@ -41,22 +44,29 @@ graph TD
     AWC --> AST
     AWC --> AW
     AWC --> KDB
+    VS --> Core
+    GCP --> Core
+    GDWS --> Core
+    GDWS --> GCP
 ```
 
 ---
 
-## 2. 六大核心模組清冊 (Ecosystem Modules)
+## 2. 第一方模組清冊 (Ecosystem Modules)
 
-在六大核心模組中，僅 **`ast`** 為含第三方依賴（`tree-sitter*`）之 **Tier 1** 模組，由 `core` 管理獨立雜湊 `.venv`；其餘五模組（含 `knowledge-db`）皆為 100% Python 標準庫之 **Tier 0** 模組，無需虛擬環境即可直接運行。
+在九大第一方模組中，僅 **`ast`** 為含第三方依賴（`tree-sitter*`）之 **Tier 1** 模組，由 `core` 管理獨立雜湊 `.venv`；其餘八模組（含 `knowledge-db`、`vscode-support`、`gcp-support`、`gdrive-workspace`）皆為 100% Python 標準庫之 **Tier 0** 模組，無需虛擬環境即可直接運行。
 
 | 模組 ID | 層級 | 必要依賴 | 核心定位與能力 | 隨包手冊（安裝後） | 內部架構知識庫 |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| **`core`** | Tier 0 | 無 | 六域微內核：Scheme B 語意 VFS、三層 SQLite WAL 邏輯空間、2×2 組態矩陣、`Contributes` 2.0、不可變 `.venv` 池、單點派發、每工作區常駐 Daemon、零匯入 CLI 與雙層 SDK | `module://core/README.md` | [docs/core/README.md](./docs/core/README.md) |
-| **`dev`** | Tier 0 | `core` | 模組研發工具鏈：腳手架生成（`create`）、靜態與契約檢查（`check`）、隔離兩層沙盒測試（`test`）、`@build` 確定性打包與變更集發布（`change` / `release`） | `module://dev/README.md` | [docs/dev/README.md](./docs/dev/README.md) |
+| **`core`** | Tier 0 | 無 | 六域微內核：Scheme B 語意 VFS、三層 SQLite WAL 邏輯空間、2×2 組態矩陣、`Contributes` 2.0、不可變 `.venv` 池、單點派發、每工作區常駐 Daemon、統一體檢（`doctor`）、零匯入 CLI 與雙層 SDK | `module://core/README.md` | [docs/core/README.md](./docs/core/README.md) |
+| **`dev`** | Tier 0 | `core` | 模組研發工具鏈：腳手架生成（`create`）、靜態與契約檢查（`check`）、隔離兩層沙盒測試（`test`）、確定性打包（`build` / `build --release`）與變更集升版發布（`change` / `release-check` / `bump` / `index-patch`） | `module://dev/README.md` | [docs/dev/README.md](./docs/dev/README.md) |
 | **`ast`** | Tier 1 | `core` | 10 語言 Tree-sitter 引擎：L0 零鎖大綱（`outline`）與無損切片（`slice`）、跨空間多字面值掃描（`grep`）、確定性 SQLite WAL L1 符號圖譜與拓撲追蹤（`find` / `refs` / `callers` / `callees` / `impact` / `hierarchy` / `traverse`） | `module://ast/README.md` | [docs/ast/README.md](./docs/ast/README.md) |
 | **`knowledge-db`** | Tier 0 | `core`、`ast` | 純標準庫 `kdb.docs://` 文檔治理與詞典引擎：開放標籤託管／未託管雙表清冊（`docs list`）、`D1`–`D4`＋下游 `checkers` 靜態檢核（`docs check`）、領域無關 `standards-docs`、雙向領域詞典（`means` / `lexicon`）與 `kdb.sync-docs` 門禁 | `module://knowledge-db/README.md` | [docs/knowledge-db/README.md](./docs/knowledge-db/README.md) |
 | **`agents-workflow`** | Tier 0 | `core`、`ast` | 領域無關多代理工作流微內核：統一 `aw.*` 語意空間、兩階段巨集編譯器（`compile` / `release`）、4 宿主投影（`antigravity`、`claude`、`opencode`、`codex`）、Axiom-0 計畫 DAG 帳本（`plan`）與 `todo` / `roadmap` / `queue` | `module://agents-workflow/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
 | **`agents-workflow-coding`** | Tier 0 | `core`、`ast`、`agents-workflow`、`knowledge-db` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁、7 類 `coding.*` 文檔分類與 `check_coding_docs` 伴生檢核，以及品質審計技能（`manual-ast`、`standards-testing`、`code-audit`、`test-audit`） | `module://agents-workflow-coding/README.md` | [docs/agents-workflow/README.md](./docs/agents-workflow/README.md) |
+| **`vscode-support`** | Tier 0 | `core` | VS Code 工作區投影與 Route A 本地擴充底座：同步 `.vscode/settings.json`、JSON Schemas、Pylance SDK 型別橋接（`typings/yscb/`）與零執行期 npm 依賴之本地擴充（`ViewProtocol v1`） | `module://vscode-support/README.md` | [docs/vscode-support/README.md](./docs/vscode-support/README.md) |
+| **`gcp-support`** | Tier 0 | `core` | 通用 Google Cloud / Workspace 認證與傳輸底座：OAuth 2.0 User Loopback PKCE 憑證治理（`config.local://` 隔離）、增量 Scope 聯集聚合與呼叫端無狀態串流傳輸（`GcpTransport`） | `module://gcp-support/README.md` | [docs/gcp-support/README.md](./docs/gcp-support/README.md) |
+| **`gdrive-workspace`** | Tier 0 | `core`、`gcp-support` | Google Drive 協作工作區與異地備份：零預設顯式 Opt-in 空間（`/gdws_sync`）、Model B+ 非版控大檔路由、三向雜湊對帳（`sync`）、對稱安全隔離區與背景自動同步（`watch`） | `module://gdrive-workspace/README.md` | [docs/gdrive-workspace/README.md](./docs/gdrive-workspace/README.md) |
 
 > [!NOTE]
 > 隨時可透過 `python yscb.py uri resolve module://<mod>/README.md`（或查看 `assets/usage_guide.md`、`assets/config_guide.md`）取得任一已安裝模組隨包手冊的實體路徑。
@@ -89,17 +99,23 @@ graph TD
 
 ### 4.1 下游專案初始化與還原
 
+單檔啟動器 `yscb.py` 預設遠端套件來源為 `https://dl.ysnaive.com/yscb`，自更新通道為 `https://dl.ysnaive.com/yscb/yscb.py`（新專案預設 `yscb_root` 為 `.yscb`，可透過 `--yscb-root=./yscb` 自訂；本母倉使用 `./yscb`）：
+
 ```bash
-# 1. 新專案單檔自舉（拉取 core 並建立 ./yscb 與 yscb.config.json）
+# 1. 下載單檔啟動器並初始化新專案（自 https://dl.ysnaive.com/yscb 拉取 core 並建立 .yscb/ 與 yscb.config.json）
+curl -fsSL https://dl.ysnaive.com/yscb/yscb.py -o yscb.py
 python3 yscb.py init
 
-# 2. Clone 既有專案後一鍵還原 yscb.config.json 宣告之所有模組（常規還原已由內建規則放行，或於首次指令透過懶核驗自動補齊）
+# 2. Clone 既有專案後一鍵還原 yscb.config.json 宣告之所有模組（常規還原已由 core.restore_default 規則放行，或於首次指令透過懶核驗自動補齊）
 python3 yscb.py restore
 
 # 3. 單一指令統一診斷核心與全體已安裝下游模組健康狀態（純本地零網路，附修復指令）
 python3 yscb.py doctor
 python3 yscb.py status
 python3 yscb.py uri check
+
+# 4. 更新單檔啟動器 yscb.py（自 https://dl.ysnaive.com/yscb/yscb.py 下載並自動驗證 SHA-256 與語法）
+python3 yscb.py self-update
 ```
 
 ### 4.2 本生態系母倉 Day-0 開發自舉
@@ -136,23 +152,26 @@ python3 yscb.py aw release
 
 預設走每工作區常駐 **Warm Daemon** 熱派發（`HYBRID`，首次按需自動背景拉起）；附加 `--cold` 可強制單次隔離冷啟動，附加 `--json` 可輸出嚴格單一 JSON `TaskOutcome`。
 
-### 5.1 六模組常用指令速查
+### 5.1 核心與生態模組常用指令速查
 
 | 領域 | 常用指令 | 說明 |
 | :--- | :--- | :--- |
-| **`core` 工作區與套件** | `python3 yscb.py status` / `list`<br>`python3 yscb.py install <mod>` / `update` / `remove <mod>`<br>`python3 yscb.py daemon start\|stop\|status\|reload`<br>`python3 yscb.py config inspect <mod>` / `fs status` / `uri list` | 檢視狀態、管理模組生命週期、操作常駐 Daemon、檢視脫敏組態、邏輯空間與語意 URI |
+| **`core` 工作區與套件** | `python3 yscb.py doctor` / `status` / `list`<br>`python3 yscb.py install <mod>` / `update` / `remove <mod>`<br>`python3 yscb.py daemon start\|stop\|status\|reload`<br>`python3 yscb.py config inspect <mod>` / `fs status` / `uri list` | 執行統一體檢、檢視狀態、管理模組生命週期、操作常駐 Daemon、檢視脫敏組態、邏輯空間與語意 URI |
 | **`ast` 程式碼檢索** | `python3 yscb.py ast grep "<詞1>" "<詞2>"`<br>`python3 yscb.py ast find "<symbol>"` / `outline <file...>`<br>`python3 yscb.py ast slice "<file>::<fqn>" -p body\|skeleton`<br>`python3 yscb.py ast refs\|callers\|callees\|impact "<sel>"` | 跨空間多字面值掃描、符號檢索、零鎖大綱與無損切片、跨檔引用與影響面追蹤（`ast clean` 為 `[CONDITIONAL]` + `COLD_ONLY`） |
 | **`knowledge-db` 文檔與詞典** | `python3 yscb.py kdb docs list [prefix]`<br>`python3 yscb.py kdb docs check [prefix] --strict`<br>`python3 yscb.py kdb means <term...>`<br>`python3 yscb.py kdb lexicon add "<term>" -d "<定義>"` | 盤點託管／未託管文檔清冊、執行 `D1`–`D4` 靜態連結與符號錨點檢核、查詢與維護雙向領域詞典（`kdb clean` 為 `[CONDITIONAL]` + `COLD_ONLY`） |
 | **`agents-workflow` 工作流** | `python3 yscb.py aw compile` / `aw release`<br>`python3 yscb.py aw plan status\|new\|add\|check\|resume`<br>`python3 yscb.py aw todo` / `aw roadmap` / `aw queue` | 編譯發布多宿主規則與技能、推進 Axiom-0 單一前沿計畫帳本與門禁（含 `agents-workflow-coding` 之 `code.full` / `code.iterate` / `code.perf-loop`） |
-| **`dev` 模組研發** | `python3 yscb.py dev create <name>` / `dev check <mod> --strict`<br>`python3 yscb.py dev test <mod> --all-scopes`<br>`python3 yscb.py dev build <mod>` / `dev release --dry-run` | 骨架生成、靜態紅線檢核、兩層隔離沙盒測試、本地 `@build` 打包與變更集發布管線 |
+| **`dev` 模組研發** | `python3 yscb.py dev create <name>` / `dev check <mod> --strict`<br>`python3 yscb.py dev test <mod>`<br>`python3 yscb.py dev build <mod> [--release]` / `dev bump --dry-run` | 骨架生成、靜態紅線檢核、兩層隔離沙盒測試、本地 `@build` 或無副作用 `--release` 確定性打包與變更集升版發布管線 |
+| **`vscode-support` IDE 投影** | `python3 yscb.py vscode status` / `vscode sync` / `vscode revert` | 檢視、同步或可逆還原 `.vscode/settings.json`、JSON Schemas、Pylance SDK 橋接與 Route A 本地擴充 |
+| **`gcp-support` 雲端憑證** | `python3 yscb.py gcp auth status\|login\|logout` | 管理本機隔離之 Google OAuth 2.0 User 憑證與增量 Scope 聚合 |
+| **`gdrive-workspace` 雲端協作** | `python3 yscb.py gdrive-workspace init\|status\|sync\|watch\|clean` | 綁定 Drive 根目錄、三向雜湊對帳同步、背景監控與安全隔離區清理 |
 
 ### 5.2 四級安全守門與 `gated_allow_rules`
 
 | 安全等級 | 行為與守門規則 | 典型指令 |
 | :--- | :--- | :--- |
-| **`[SAFE]`** | 唯讀查詢、狀態檢視與靜態檢核，直接放行 | `status`、`list`、`ast outline/grep`、`kdb docs check`、`aw compile`、`dev check` |
-| **`[CONDITIONAL]`** | 具可逆副作用之組態、建置、清庫與歸檔操作，滿足前置條件即可執行 | `config set`、`aw target set`、`aw plan archive`、`ast clean`、`kdb clean`、`dev build` |
-| **`[GATED]`** | **預設拒絕**：人類互動終端提示 `[y/N]`；非互動／Agent 模式簽發 300 秒單次 `--approve=<token>`（綁定參數雜湊，焚毀即失效）；命中 `gated_allow_rules`（如本地 `install <mod>@build`、`dev release --dry-run`）或 `security.gated_allow_patterns` 時自動降級直通 | `install`、`update`、`remove`、`restore`、`aw plan override`、`dev release` |
+| **`[SAFE]`** | 唯讀查詢、狀態檢視與靜態檢核，直接放行 | `doctor`、`status`、`list`、`ast outline/grep`、`kdb docs check`、`aw compile`、`dev check` |
+| **`[CONDITIONAL]`** | 具可逆副作用之組態、建置、清庫與歸檔操作，滿足前置條件即可執行 | `config set`、`aw target set`、`aw plan archive`、`ast clean`、`kdb clean`、`dev build [--release]` |
+| **`[GATED]`** | **預設拒絕**：人類互動終端提示 `[y/N]`；非互動／Agent 模式簽發 300 秒單次 `--approve=<token>`（綁定參數雜湊，焚毀即失效）；命中 `gated_allow_rules`（如 `core.restore_default` 常規 `restore`、`dev.install_local_build` 本地 `install <mod>@build`、`dev.bump_dry_run` `dev bump --dry-run`）或 `security.gated_allow_patterns` 時自動降級直通 | `install`、`update`、`remove`、`restore`、`aw plan override`、`dev bump` |
 | **`[CRITICAL]`** | **僅限人類互動終端**：嚴禁 `--approve=<token>` 與白名單降級，非 TTY／Agent／CI 一律硬性阻斷，須於真實終端輸入確認詞組 | `purge`、`rollback` |
 
 ---

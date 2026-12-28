@@ -15,7 +15,7 @@ related_docs:
   - "./spec.md"
   - "./design.md"
   - "./reference.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # `vscode-support` 2.0 設計備忘與防坑邊界 (`DESIGN_NOTES`)
@@ -56,7 +56,7 @@ last_updated: "2026-12-27"
 > [!CAUTION]
 > 切勿移除 `rpcClient.ts` 建連前之 `isSameEndpointWorkspace` 校驗與 `PythonExecutableResolver` 實跑探針！
 
-- **工程根因**：在宿主机與 Linux Dev Container 共用 Bind Mount 工作區（含 `--network=host`）時，宿主机啟動之 `daemon.json` 或 macOS/Windows `.venv` 會直接出現在容器掛載內。透過 `realpathSync.native` 比對 `daemon.json.workspace_root === realYscbRoot` 可於 0 次 TCP 建連下隔離異端 Daemon，並以 `execFileSync` 實跑探針跳過跨 OS `ENOEXEC` 直譯器。此外在 Windows 宿主 `virtiofs` 上開發 `extension_src/` 時須以 `npm install --no-bin-links` 安裝開發依賴以避開無 Symlink 權限限制。
+- **工程根因**：在宿主機與 Linux Dev Container 共用 Bind Mount 工作區（含 `--network=host`）時，宿主機啟動之 `daemon.json` 或 macOS/Windows `.venv` 會直接出現在容器掛載內。透過 `realpathSync.native` 比對 `daemon.json.workspace_root === realYscbRoot` 可於 0 次 TCP 建連下隔離異端 Daemon，並以 `execFileSync` 實跑探針跳過跨 OS `ENOEXEC` 直譯器。此外在 Windows 宿主 `virtiofs` 上開發 `extension_src/` 時須以 `npm install --no-bin-links` 安裝開發依賴以避開無 Symlink 權限限制。
 
 ---
 

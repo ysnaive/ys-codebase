@@ -17,7 +17,7 @@ related_docs:
   - "./governance.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `knowledge-db` 下游使用端規格書 (`spec`)
@@ -42,7 +42,7 @@ last_updated: "2026-12-26"
 | `yscb kdb lexicon add <term> [-d] [--synonyms] [--aliases] [--related]` | 寫入新詞條至 Git 版控 `storage://knowledge-db/lexicon.json` 並立即失效快取；若詞條已存在專案詞典、為空白、或符合 `^(?:DN\|DR)-\d+$` 編號規則，必須拒絕寫入。 | 違規或重複拋出 `BUSINESS_FAILURE`。 |
 | `yscb kdb lexicon set <term> [-d] [--synonyms] [--aliases] [--related]` | 建立或局部覆寫專案詞條（未傳之選項保留既有值；僅當傳入非空 `-d` 時覆寫定義），同樣受空白與 `DN-XX`/`DR-XX` 守門限制，寫盤後立即生效。 | 違規拋出 `BUSINESS_FAILURE`。 |
 | `yscb kdb lexicon remove <term>` | 自專案 `lexicon.json` 移除詞條並立即失效快取；若該詞條僅存在於唯讀 `Contributes` 基底或不存在於專案詞典，必須拒絕移除。 | 不存在或屬唯讀基底拋出 `BUSINESS_FAILURE`。 |
-| `yscb kdb status [space] [-a/--all]` | $O(1)$ 零鎖讀取 `index.db` 水位、各空間世代同步狀態、託管／未託管篇數與合併後詞條數，不觸發掃描或寫入。 | 正常皆回傳 `0`。 |
+| `yscb kdb status [space] [-a/--all]` | $O(1)$ 零鎖讀取 `index.db` 水位、各空間世代同步狀態、未納入 `ast` 索引之 `unwatched_spaces` 警告、託管／未託管篇數與合併後詞條數，不觸發掃描或寫入。 | 正常皆回傳 `0`。 |
 | `yscb kdb clean [space] [-a/--all]` | `[CONDITIONAL]` 且 `COLD_ONLY`；指定單空間（未附 `-a`）時僅解除該空間關聯、按多空間引用計數回收孤立列並歸零檢核水位；附 `-a/--all` 或省略空間時清空整座 `index.db` 三表與全水位。 | 正常皆回傳 `0`。 |
 
 ## 3. `D1`–`D4` 與 `CUSTOM_RULE` 可觀測裁決契約

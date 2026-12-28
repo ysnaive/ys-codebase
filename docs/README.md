@@ -21,7 +21,7 @@ related_docs:
   - "./vscode-support/README.md"
   - "./gcp-support/README.md"
   - "./gdrive-workspace/README.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # YS-Codebase 2.0 系統知識庫 (`docs/`)
@@ -37,7 +37,7 @@ last_updated: "2026-12-27"
 
 | `doc_type` | 文檔 | 定位與涵蓋主題 |
 | :--- | :--- | :--- |
-| `coding.overview` | [生態系總覽 (`OVERVIEW.md`)](./_project/OVERVIEW.md) | 2.0 生態系定位、6 大核心模組依賴 DAG、工作區 `./yscb/` 拓撲與 `kdb.docs://` / `aw.plans://` SSOT 邊界 |
+| `coding.overview` | [生態系總覽 (`OVERVIEW.md`)](./_project/OVERVIEW.md) | 2.0 生態系定位、九大第一方模組依賴 DAG、工作區 `./yscb/` 拓撲與 `kdb.docs://` / `aw.plans://` SSOT 邊界 |
 | `coding.architecture` | [系統架構與跨領域不變量 (`ARCHITECTURE.md`)](./_project/ARCHITECTURE.md) | 6 域單向依賴、三層邏輯空間與 Scheme B VFS、2×2 組態、`Contributes` 2.0、Warm/Cold 派發、4×3 權限守門與 `Honest-but-Buggy` 基準 |
 | `coding.reference` | [全域 CLI 介面規格 (`CLI_SPECIFICATION.md`)](./_project/CLI_SPECIFICATION.md) | 頂層命令拓撲、全域旗標、`--json` `TaskOutcome` 封包、標準退出碼矩陣與 `CallerMode` 環境變數契約 |
 | `coding.guide` | [母倉研發與維運操作指南 (`GUIDE.md`)](./_project/GUIDE.md) | Day-0 冷自舉、Track A `@build` 熱部署、多宿主工作流編譯發布、`kdb` 治理閉環與常見排錯處置 |

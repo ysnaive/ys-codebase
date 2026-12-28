@@ -15,7 +15,7 @@ related_docs:
   - "./design.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # `vscode-support` 2.0 下游使用端規格書 (`spec`)
@@ -44,10 +44,11 @@ last_updated: "2026-12-27"
 
 1. **多版本隔離與 Dev Container 同域**：
    - 合成之 `.vscode/extensions/yscb-vscode/package.json` 固定宣告 `"extensionKind": ["workspace"]` 與小寫容器 `yscb-explorer`，確保遠端容器內執行且零全域 `.vsix` 衝突。
-   - 當 `daemon.json` 不存在或其 `workspace_root` 與當前環境 `realYscbRoot` 不符（如宿主机殘留於 Bind Mount）時，擴充維持 `SLEEPING` 態並執行 **0 次 TCP 建連**與 **0 次背景冷啟動 Python**。
-2. **Core Daemon 觀測、宣告式儀表板、零 Idle TTL 污染與背景即時同步**：
-   - 內建單一 0px 固定寬度底部狀態列膠囊（文字恆為 `<icon> YSCB`，僅切換前方圖示與警示底色；點擊開啟側邊欄，Hover 顯示粗粒度防閃爍遙測）、定高精簡儀表板 `Daemon & Runtime`（`PID:Port · UP`、單排 `MEM`/`HEALTH` 含 `{n}T`、單行灰階 `IN-FLIGHT` 附 450ms Hover 詳情、標題列按鈕於滑鼠移入儀表板時顯示）、居中貢獻視圖、獨立 `Daemon Profiling` 視圖（`Workers & Schedules`、`Perf Timings` SVG 柱狀圖、`Diagnostics & Locks`、`Logs & URI Spaces`）與置底 `Modules & Config`。
-   - 貢獻視圖支援 `render_mode: "tree" | "dashboard"`（`ViewHeaderCard`、`ViewMetricItem`、CSP 安全內聯單色 SVG）、通用檔案／目錄右鍵選單（`Open in Editor`、`Open Preview`、`Open Preview to the Side`、`Reveal in Explorer`、`Copy Relative Path`、`Copy Path`，涵蓋原生 TreeView 與 Webview `webview/context`）以及零領域偏見之 `vscode.git` 變動檔整合（`include_git_changes` 與 `git_changes_exclude_uris`）。
+   - 當 `daemon.json` 不存在或其 `workspace_root` 與當前環境 `realYscbRoot` 不符（如宿主機殘留於 Bind Mount）時，擴充維持 `SLEEPING` 態並執行 **0 次 TCP 建連**與 **0 次背景冷啟動 Python**。
+2. **Core Daemon 觀測、錯誤確認、宣告式儀表板、零 Idle TTL 污染與背景即時同步**：
+   - 內建單一 0px 固定寬度底部狀態列膠囊（文字恆為 `<icon> YSCB`，僅切換前方圖示與警示底色；點擊開啟側邊欄，常態 Hover 顯示粗粒度防閃爍遙測）、定高精簡儀表板 `Daemon & Runtime`（`PID:Port · UP`、單排 `MEM`/`HEALTH` 含 `{n}T`、單行灰階 `IN-FLIGHT` 附 450ms Hover 詳情、標題列按鈕於滑鼠移入儀表板時顯示）、居中貢獻視圖、獨立 `Daemon Profiling` 視圖（`Workers & Schedules`、`Perf Timings` SVG 柱狀圖、`Diagnostics & Locks`、`Logs & URI Spaces`）與置底 `Modules & Config`。
+   - **紅色錯誤膠囊與按 `boot_id` 隔離之錯誤日誌懸浮卡**：當 `degraded_modules` 非空或存在未確認之背景錯誤（`unackedCount > 0`）時，底部狀態列膠囊轉為紅色錯誤態（`$(error) YSCB`，`severity="error"`）且 Hover 顯示錯誤日誌卡（含 `Copy`、`Close` 與 `Daemon Log` 快捷動作）；`Daemon & Runtime` 之 `HEALTH` KPI 同步亮紅並於懸停／點擊彈出錯誤日誌懸浮卡（`Copy` / `Close`）。點選 `Close` 僅於 `workspaceState` 針對當前 Daemon `boot_id` 記錄已確認錯誤筆數，立即消除紅燈警示；後續新增背景錯誤或 Daemon 重啟換發新 `boot_id` 時自動重新浮現。
+   - 貢獻視圖支援 `render_mode: "tree" | "dashboard"`（`ViewHeaderCard`、`ViewMetricItem`、CSP 安全內聯單色 SVG）：儀表板標頭卡支援 `breadcrumb_*` 渲染頂部 `↑` 父計畫連結以承載傘狀子計畫焦點切換 UI（當前活躍子計畫卡片置頂，父計畫與同儕折疊列於下方），進度列 `n / m` 計數採不可裁切優先排版（步驟標籤隨寬度省略，計數固定完整保留）；同時支援通用檔案／目錄右鍵選單（`Open in Editor`、`Open Preview`、`Open Preview to the Side`、`Reveal in Explorer`、`Copy Relative Path`、`Copy Path`，涵蓋原生 TreeView 與 Webview `webview/context`）以及零領域偏見之 `vscode.git` 變動檔整合（`include_git_changes` 與 `git_changes_exclude_uris`）。
    - 在線心跳僅發 `CONTROL_STATUS`（`stream_id=0`）；拉取視圖／狀態列／診斷 `@task` 固定 `priority="background"` 與 `allow_conditional=false`，**0 次刷新 Daemon Idle TTL**；透過 `DaemonRefreshTracker` 扣除擴充自發 RPC 僅於外部任務異動 `tasks_handled` 時背景更新，並搭配視窗切回重整、自動監看 `offline_snapshot_uri` 離線 mtime 輪詢（零喚醒）與 `ECONNREFUSED` 啟動競態有界重試自癒。
    - 檔案事件經 `350 ms` debounce、Single-Flight `dirty` 合併、視圖可見性閘門與全域最多 `4` 筆並發上限節流；`ViewNodeCommand` 支援選配 `preview: bool = False`（對 `.md` 呼叫原生 `markdown.showPreview`）。
 3. **`hidden_modules` 本機隱藏與 Pylance 解耦契約**：
@@ -67,7 +68,7 @@ last_updated: "2026-12-27"
 
 | 觀測現象 | 判定 | 規範依據 |
 | :--- | :---: | :--- |
-| Dev Container 內偵測到宿主机路徑 `daemon.json` 仍顯示 `SLEEPING` 不連線 | **預期行為** | §2.1 同端 `workspace_root` 隔離防誤連宿主机 Daemon |
+| Dev Container 內偵測到宿主機路徑 `daemon.json` 仍顯示 `SLEEPING` 不連線 | **預期行為** | §2.1 同端 `workspace_root` 隔離防誤連宿主機 Daemon |
 | 使用者已在 `pyrightconfig.json` 設定 `stubPath`，`sync` 僅發告警未覆寫 | **預期行為** | §1.2 尊重非受管 `stubPath` |
 | 休眠態修改 `writeOnly: true` 機密時短暫啟動 Daemon 再寫入 | **預期行為** | §2.3 機密明文嚴禁進入 CLI `argv` |
 | `sync` 在無異動時重複改寫 `.vscode/settings.json` 或於末項殘留尾逗號 | **軟體缺陷 (Bug)** | §1.1 違反 Zero-Touch 與託管鍵零尾逗號契約 |

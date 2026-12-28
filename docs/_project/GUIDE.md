@@ -29,13 +29,14 @@ last_updated: "2026-12-28"
 python scripts/bootstrap_cabin.py
 
 # 2. 驗證工作區、模組、URI 掛載與邏輯空間健康狀態
+python yscb.py doctor
 python yscb.py status
 python yscb.py uri check
 python yscb.py fs status
 ```
 
 > [!NOTE]
-> `yscb/.modules/`、`yscb/.venv/`、`yscb/.cache/`、`yscb/.build/` 與 `yscb/storage.local/` 均屬非版控運行態目錄，嚴禁手動直接修改；所有模組異動一律於 `yscb/source/<mod>/`（`module.source://`）進行。
+> `yscb/.modules/`、`yscb/.venv/`、`yscb/.cache/`、`yscb/.build/` 與 `yscb/storage.local/` 均屬非版控運行態目錄，嚴禁手動直接修改；所有模組異動一律於 `yscb/source/<mod>/`（`module.source://`）進行。本節 `scripts/bootstrap_cabin.py` 僅供母倉冷自舉；下游專案改採 `python yscb.py init`（預設 Provider `https://dl.ysnaive.com/yscb`，自更新通道 `https://dl.ysnaive.com/yscb/yscb.py`）。
 
 ---
 
@@ -57,13 +58,13 @@ python yscb.py install <mod>@build --force --cold
 
 - **順序守門**：修改 `agents-workflow`、`agents-workflow-coding`、`knowledge-db` 或 `dev` 所貢獻之技能／模板／組態契約後，**必須先完成 `dev build` + `install <mod>@build --force`**，再執行 `aw compile` / `aw release`，否則編譯器讀到的仍是舊版 `module://` 產物。
 - **`gated_allow_rules` 直通**：本機 `install <mod>@build` 命中 `dev` 貢獻之白名單規則 `dev.install_local_build`，自動降級為 `[CONDITIONAL]` 直通，無需額外 `--approve` 權杖。
-- **正式發布（Track B `[GATED]`）**：登記變更集、打包發布至 `module.release://` 與切換正式版流程請由開發者顯式授權後依 `dev` 發布管線執行。
+- **正式發布（Track B `[GATED]`）**：變更集與正式升版流程採 `dev change add` → `dev release-check` → `dev bump [--dry-run]`（其中 `dev bump --dry-run` 命中 `dev.bump_dry_run` 白名單免審批，正式升版須開發者顯式授權；純重現當前版本發布包而不異動 `manifest.json` / `index.json` 則走 `[CONDITIONAL]` 指令 `dev build <mod> --release`）。
 
 ---
 
 ## 3. 多宿主 AI 工作流與專案客製擴充發布
 
-本倉透過 `yscb/config/agents-workflow/contribute.json` 統一管理專案層插槽片段（`snippets/`）與母倉專屬技能（`skills/`，含單一樞紐被動攔截手冊 `dev-mod-guardrails` ＋ 7 份單層模組 `references/` 與發版技能 `release-modules`）：
+本倉透過 `yscb/config/agents-workflow/contribute.json` 統一管理專案層插槽片段（`snippets/`）與母倉專屬技能（`skills/`，含單一樞紐被動攔截手冊 `dev-mod-guardrails` ＋ 7 份單層模組 `references/`、發版技能 `release-modules` 與基準評測技能 `eval-ab-benchmark`）：
 
 ```bash
 # 檢視或切換宿主投影目標（antigravity / claude / opencode / codex）

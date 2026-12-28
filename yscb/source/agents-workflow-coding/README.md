@@ -22,9 +22,9 @@ Compiled and materialized to active host targets via `yscb aw release`:
 | `standards-testing` | `standard` | `passive` | Automated test matrix planning, authoring standards, and regression quality gates *(pruned when `testing: "off"`)*. |
 | `code-audit` | `specialist` | `explicit` | Read-only 5-dimension source code audit and lossless refactoring prescriptions. |
 | `test-audit` | `specialist` | `explicit` | Read-only test suite smell and subsystem mapping audit *(pruned when `testing: "off"`)*. |
-| `workflow-code-full` | `workflow` | `hybrid` | Guided launcher for `code.full`. |
+| `workflow-code-full` | `workflow` | `passive` | Guided launcher for `code.full`. |
 | `workflow-code-iterate` | `workflow` | `hybrid` | Guided launcher for `code.iterate`. |
-| `workflow-code-perf-loop` | `workflow` | `hybrid` | Guided launcher for `code.perf-loop` *(pruned when `testing: "off"`)*. |
+| `workflow-code-perf-loop` | `workflow` | `passive` | Guided launcher for `code.perf-loop` *(pruned when `testing: "off"`)*. |
 
 Also mounts coding-specific reference guides into `plan`, `auto`, and `standards-docs`.
 

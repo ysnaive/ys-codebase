@@ -12,7 +12,7 @@ related_docs:
   - "./OVERVIEW.md"
   - "./ARCHITECTURE.md"
   - "./GUIDE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # YS-Codebase 2.0 全域 CLI 介面規格 (`CLI_SPECIFICATION`)
@@ -29,8 +29,9 @@ python yscb.py <command> [subcommand...] [options] [args...]
 
 - **零匯入靜態路由**：命令解析與 `-h`/`--help` 渲染由 `core.surface.cli` 直接讀取預編譯快取 `cache://core/tasks.index.json`（搭配 `WorkspaceTasksIndexCache`）完成，解析階段零匯入下游模組業務源碼。
 - **頂層命令分流**：
-  - **核心內建命令（`core`）**：`status`、`list`、`install`、`update`、`remove`（別名 `rm`）、`reload`、`restore`、`purge`、`rollback`、`config`、`contributes`、`daemon`、`env`、`file-lock`、`fs`、`gitignore`、`schema`、`uri`。
-  - **生態模組命令群組**：`dev`、`ast`、`knowledge-db`（別名 `kdb`）、`agents-workflow`（別名 `aw`）。（`agents-workflow-coding` 透過 `Contributes` 掛載至 `aw` 與 `kdb`，不另設頂層 CLI 群組。）
+  - **啟動器直屬命令（`yscb.py`）**：`init`（預設遠端 Provider `https://dl.ysnaive.com/yscb`，預設 `yscb_root: ".yscb"`）、`self-update`（預設通道 `https://dl.ysnaive.com/yscb/yscb.py`）；非互動環境寫入需顯式附加 `--allow-bootstrap-mutation`。
+  - **核心內建命令（`core`）**：`doctor`、`status`、`list`、`install`、`update`、`remove`（別名 `rm`）、`reload`、`restore`、`purge`、`rollback`、`config`、`contributes`、`daemon`、`env`、`file-lock`、`fs`、`gitignore`、`schema`、`uri`。
+  - **生態模組命令群組**：`dev`、`ast`、`knowledge-db`（別名 `kdb`）、`agents-workflow`（別名 `aw`）、`vscode-support`（別名 `vscode`）、`gcp-support`（別名 `gcp`）、`gdrive-workspace`。（`agents-workflow-coding` 透過 `Contributes` 掛載至 `aw` 與 `kdb`，不另設頂層 CLI 群組。）
 
 ---
 
@@ -92,3 +93,6 @@ python yscb.py <command> [subcommand...] [options] [args...]
 | **`ast`（語法樹與符號圖譜）** | [`docs/ast/reference.md`](../ast/reference.md) |
 | **`knowledge-db` / `kdb`** | [`docs/knowledge-db/reference.md`](../knowledge-db/reference.md) |
 | **`agents-workflow` / `aw`（含 `agents-workflow-coding`）** | [`docs/agents-workflow/reference.md`](../agents-workflow/reference.md) |
+| **`vscode-support` / `vscode`** | [`docs/vscode-support/reference.md`](../vscode-support/reference.md) |
+| **`gcp-support` / `gcp`** | [`docs/gcp-support/spec.md`](../gcp-support/spec.md) |
+| **`gdrive-workspace`** | [`docs/gdrive-workspace/spec.md`](../gdrive-workspace/spec.md) |

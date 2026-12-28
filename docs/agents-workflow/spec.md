@@ -45,7 +45,7 @@ last_updated: "2026-12-28"
   - `@{if}` 的 `config` 參數必須為 `"<module>:<dotted.key>"` 並通過 `core.config` Schema 與型別校驗；鍵名不存在或型別不符報 `ERROR`，目標模組未安裝則安全判 `false`（不報錯），未命中分支內之巨集短路不求值。
   - `@{path}` 驗證 `skill://<id>/<subpath>` 目標真實存在；`@{locale}` 驗證鍵名存在；`@{lang}` 依有效 BCP-47 語系鏈輸出主標籤（`mode="tag"`）、英文代理互動語言指令（`mode="directive"`）或完整回退鏈（`mode="chain"`），未知模式報 `ERROR`；`@{skill}` 驗證目標技能存活；`@{task}` 讀取目標模組 `tasks.index.json` 驗證 Task 存在且非 `sdk_only`（未裝模組未包 `@{if}` 守門必報 `ERROR`）。
   - `@{num}(group="", style="")` 於 Stage 1 靜態展開與 Stage 2 `@{if}` 剪枝收斂後、且於 `@{literal}` 還原前按最終存活文件順序計算（各宿主輸出獨立計數、絕不斷號、不展開 `@{literal}` 與 HTML 註解內呼叫）；未指定 `group` 且位於非 fenced code block 之 Markdown 標題行（`#{1,6} `）時自動以該檔使用 `@{num}()` 之最淺標題為深度 1 維護階層編號（`1.`、`1.1`、`1.2`、`2.`、`2.1`），指定 `group` 時維護獨立計數器；支援 `arabic`、`alpha`、`ALPHA`、`roman`、`ROMAN`、`greek`、`GREEK`、`circled` 共 8 種樣式，未知樣式報 `ERROR`（不提供文內交叉引用）。
-  - 技能 `SKILL.md` 展開後若全空，整顆技能不落盤且不觸發 Frontmatter 錯誤；非空 `SKILL.md` 必須含有效 YAML Frontmatter（`name == skill_id`、無重複鍵、非空 `description`），物化時 `name:` 自動同步改寫為生效名。
+  - 技能 `SKILL.md` 展開後若全空，整顆技能不落盤且不觸發 Frontmatter 錯誤；非空 `SKILL.md` 必須通過嚴格 YAML 1.2 子集 Frontmatter 校驗（`name == skill_id`、無重複鍵、拒收未加引號之 `: `／尾端 `:`／前導 `@` 與未閉合引號、非空 `description` 且長度 `<= 1024` 字元並禁用 `<`/`>`），物化時 `name:` 自動同步改寫為生效名；對 `trigger == "explicit"` 技能，當共享該 `skills_dir` 之全體活躍目標皆宣告 `supports_disable_model_invocation=true`（如 `antigravity`、`claude`）時自動冪等注入 `disable-model-invocation: true`（共享目錄若混含不支援目標則保守省略）。
   - `references/*.md` 強制單層檔名，未於所屬 `SKILL.md` 出現引用時發出 `WARN`（不阻斷編譯）。
 - **多宿主共用輸出並聯**：多個活躍目標共用同一實體檔（如 `antigravity` + `codex` 共用 `AGENTS.md`）且巨集產出異值時，一般內文以 ` | ` 並聯、表格列轉義為 ` \| ` 防破表、連結目標取首位宿主防死鏈。
 
@@ -56,7 +56,7 @@ last_updated: "2026-12-28"
 - **單一前沿與四態判定**：
   - 由上往下首個非 `[x]` / `[-]` 步階必為唯一前沿 `[/]`，其後未豁免步階為 `[ ]`。
   - 計畫四態：前沿存在且宣告 `on_resume` $\to$ `PAUSED`；其餘前沿存在 $\to$ `ACTIVE`；無前沿且末步為 `[x] aw.close` $\to$ `CLOSED`；無前沿但未以 `aw.close` 封口 $\to$ `IDLE`。
-- **顯式本機焦點不盲猜**：`plan current` 恆回 `EXIT 0`（未綁定時輸出 `none`）。除顯式傳入選擇器或 `-p <plan>`（**不改寫**本機快取）外，操作指令嚴格以本機焦點為準，未設定焦點時直接報錯提示而非猜測目錄。
+- **顯式本機焦點與選用並行計畫規則（Opt-In Parallel Focus）**：`plan current` 恆回 `EXIT 0`（未綁定時輸出 `none`）。預設為單一活躍工作階段模型，可自由以 `plan set-active` 切換 `active_plan`（含進出 `sub_XX` 子計畫），不受停駐中的 `PAUSED`/`IDLE` 計畫牽制（`aw.sub-plan` 於前沿 JIT 建置空 `IDLE` 子帳本時不自動切換焦點）。**僅當**開發者顯式宣告並行工作階段或要求不移動焦點之支線計畫時，須以 `--no-active` 建立、嚴禁呼叫 `plan set-active`，並於每條 `plan` 指令顯式帶入 `-p <plan_rel>`（`-p` **不改寫**本機快取）；未設定焦點且未傳選擇器時直接報錯提示而非猜測目錄。
 - **`plan status` 摘要與 `Recent closed`**：列示全體未封存頂層與子計畫狀態框；當開放中（非 `CLOSED`）計畫為 0 筆但存在未封存 `CLOSED` 計畫時，額外顯示最近結案之 `Recent closed` 指標。
 
 ## 4. 門禁裁決、防偽重驗、覆寫與封存契約
@@ -70,8 +70,8 @@ last_updated: "2026-12-28"
 
 - **前置防偽重驗（`ANTI_TAMPER`）**：每次 `plan check` 先重驗前沿前全體 `[x]` 步階（跳過 `[-]` 與已消費之 `on_resume` 步階）；任一歷史步階重驗非 `PASS` 時，強制退回該步為唯一前沿 `[/]`、後續重置 `[ ]`、寫入 `ANTI_TAMPER` 審計列並回 `EXIT 1`。
 - **`plan override`（`[GATED]`）**：僅提供互斥二元 `--skip`（標記 `[-]`，可搭 `--step <instance_id>`）與 `--truncate`（截除前沿與尾巴），並強制必填 `-m "<理由>"`；**絕不提供**強制打勾 `[x]` 的選項。
-- **`plan archive`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（傳子計畫報錯）；必須確認母計畫與全體 `sub_XX` 均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md` 後按年月分層搬移至 `aw.archived://<YYYY>/<MM>/<plan_rel>`（優先解析 `<plan_rel>` 的 `YYYY_MM_` 前綴，非日期前綴退回歸檔當月；若搬移或刪除來源失敗則原子回滾 `dst` 與來源 `plan.md`）並按需清空失效本機焦點。
-- **`plan search <query>`（`[SAFE]`）**：跨活躍與封存計畫不分大小寫檢索，支援 `--dr` 僅篩選決策列、`--plan` 路徑子字串篩選與 `--limit`。
+- **`plan archive`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（傳子計畫報錯）；必須確認母計畫與全體 `sub_XX` 均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md` 後按年月分層搬移至 `aw.archived://<YYYY>/<MM>/<plan_rel>`（優先解析 `<plan_rel>` 的 `YYYY_MM_` 前綴，非日期前綴退回歸檔當下 UTC 年月；若搬移或刪除來源失敗則原子回滾 `dst` 與來源 `plan.md`）並按需清空失效本機焦點。
+- **`plan search <query>`（`[SAFE]`）**：跨活躍與封存計畫不分大小寫檢索，支援 `--include-archived` / `--no-include-archived`（預設 `true`）、`--dr` 僅篩選決策列、`--plan` 路徑子字串篩選與 `--limit`（預設 `50`）。
 
 ## 5. `--auto`、內建工作流與儲備排程契約
 

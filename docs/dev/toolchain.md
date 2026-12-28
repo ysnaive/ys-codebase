@@ -36,7 +36,7 @@ last_updated: "2026-12-28"
 
 ## 1. 無特例 AST 靜態憲法檢查與雙層快取 (`dev/checker.py` & `dev/ast_rules.py`)
 
-`dev check` 遵循「引擎零模組名硬編碼特判」原則，共定義 **46 條** `KNOWN_RULE_IDS`（涵蓋 `MANIFEST`、`STRUCTURE`、`IMPORT`、`QUALITY`、`ISOLATION`、`CONTRACT` 六大類別，完整代碼表見 [reference.md §2](./reference.md#2-dev-check-46-條規則代碼查表)）。
+`dev check` 遵循「引擎零模組名硬編碼特判」原則，共定義 **47 條** `KNOWN_RULE_IDS`（涵蓋 `MANIFEST`、`STRUCTURE`、`IMPORT`、`QUALITY`、`ISOLATION`、`CONTRACT` 六大類別，完整代碼表見 [reference.md §2](./reference.md#2-dev-check-47-條規則代碼查表)）。
 
 ### 1.1 檢查執行管線
 
@@ -82,7 +82,7 @@ flowchart TD
 | 內建排除集 | `__pycache__`, `*.pyc`, `*.pyo`, `.git`, `.DS_Store`, `.pytest_cache`, `*.egg-info`, `.yscbignore`, `.changes` + `.yscbignore` 規則 | 同左，額外強制排除 `tests/` |
 | 編譯三契約 | 必產 `tasks.index.json`；若有宣告則另產 `config.schema.json` 與 `contributes/_schema.json` | 同左（走訪期忽略源碼內任何同名殘留） |
 | 體積上限 | 無硬上限 | 強制 ≤ `MAX_RELEASE_PACKAGE_BYTES`（`20 MiB`） |
-| 舊檔清理安全性 | 新封包寫入成功後，才依 `clean=not req.no_clean` 刪除同目錄舊檔 | 提交前失敗於 `finally` 刪除半成品並還原 `manifest.json` |
+| 舊檔清理安全性 | 新封包寫入成功後，才依 `clean=not req.no_clean` 刪除同目錄舊檔 | `dev build --release` 僅穿隧寫入目標 `<ver>.zip`（絕不清理 `module.release://<mod>/` 既有舊檔，`--no-clean` 忽略）；`dev bump` 提交前失敗於 `finally` 刪除半成品並還原 `manifest.json` |
 
 ---
 
@@ -111,7 +111,7 @@ flowchart TD
 
 ### 3.2 Worker 執行橋接與 Auto-Contract 2.0 (`dev/testing/worker.py` & `contract.py`)
 
-- **隔離啟動**：`dev/tester.py` 以 `-X utf8 -B -W error::ResourceWarning` 啟動子行程，注入 `YSCB_TEST_SANDBOX=1`、`YSCB_DEV_TEST_WORKER_CONTEXT_FILE` 與（非 `--network` 時）`YSCB_OFFLINE=1`。`worker.py` 將沙盒 `.modules/<target>` 與 `core` 置入 `sys.path`，並於 `sys.meta_path` **尾部**掛載唯讀 `_SandboxSdkMetaFinder` 解析 `yscb.<mod>.sdk`（不搶佔 `ProtectedModuleLoader` 置頂權）。
+- **隔離啟動**：`dev/tester.py` 以 `-X utf8 -B -W error::ResourceWarning` 啟動子行程，注入 `YSCB_TEST_SANDBOX=1`、`YSCB_LOCALE=""`（清空宿主語系覆寫防沙盒穿透）、`YSCB_DEV_TEST_WORKER_CONTEXT_FILE` 與（非 `--network` 時）`YSCB_OFFLINE=1`。`worker.py` 將沙盒 `.modules/<target>` 與 `core` 置入 `sys.path`，並於 `sys.meta_path` **尾部**掛載唯讀 `_SandboxSdkMetaFinder` 解析 `yscb.<mod>.sdk`（不搶佔 `ProtectedModuleLoader` 置頂權）。
 - **資源洩漏攔截**：`_UnitTestResult` 於每個測項前後掛載 `sys.unraisablehook` 並於 `stopTest()` 執行 `gc.collect()`，搭配 `LogicalTestFixture.tearDown()` 及 `AutoContractTestCase.test_client_local_load_and_close_clean` 形成三層防線。
 - **`-k` 篩選剖析 (`filter_expr.py`)**：純遞迴下降剖析器（零 `eval`/`ast.parse`），支援 `not > and > or` 與括號，且僅將獨立詞視為運算子（避免 `order`/`android` 誤判）。
 - **Auto-Contract 2.0**：`AutoContractTestCase` 繼承 `WorkspaceTestFixture` 並標記 `@contract_test`，自動驗證已安裝 `manifest.json` v2、編譯契約嚴格 JSON 結構、`YscbClient.local` 零 `ResourceWarning` 啟停，以及 `yscb --help` / `yscb <mod> --help` 渲染。
@@ -153,3 +153,4 @@ flowchart TD
 | `uri_schemes.module.release` | `target_uri = "yscb://release"` | 掛載 `module.release://` 獨立發布空間並標記 `dev` 為原生提供者 |
 | `spaces.readonly` | `entries`: `["module.release://", "module.source://"]`<br>`include`: `["module.release://**", "module.source://*/manifest.json"]` | 阻擋一般任務誤寫已發布產物與模組清單（觸發 `READONLY_VIOLATION`）；僅 `dev` 經 `ScopedVfs.*_through_readonly()` 穿隧寫入並重鎖 |
 | `gated_allow_rules` | `dev.install_local_build`、`dev.bump_dry_run`（精確正則見 [spec.md §3](./spec.md#3-track-a-本地熱部署白名單-gated_allow_rules)） | 安裝 `dev` 時自動放行純本機 `@build` 熱部署與零寫入 `dev bump --dry-run` 免權杖直通，其餘一律 Fail-Closed 退回 `GATED` |
+| `health_checks.source_hygiene` | `task_id = "dev.health_check"`、`supports_remote = false`、`timeout_sec = 5.0` | 向 `yscb doctor` 註冊 `dev` 模組純本地唯讀源碼健康探針 |

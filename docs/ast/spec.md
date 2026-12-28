@@ -15,7 +15,7 @@ related_docs:
   - "./engine.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `ast 2.0` 下游使用端規格書 (`spec`)
@@ -31,7 +31,7 @@ last_updated: "2026-12-26"
 3. **L1 查詢三態追平（`find` / `resolve` / `traverse` / 5 支拓撲門面）**：
    - **顯式強制追平（`--sync`）**：強制呼叫 `ast.catch_up_sync` 追平後查詢；若當下遭前景 `ast.sync` 搶占（`TASK_PREEMPTED`），優雅降級讀取既有快照並顯示 `[STALE SNAPSHOT: ...]` 橫幅。
    - **自動微秒追平（`1 <= pending_dirty <= auto_sync_max_dirty_files`，預設 `5`）**：對使用者透明完成增量同步，不顯示陳舊橫幅；若遇組態雜湊漂移且總計待掃檔數 `<= 5`，亦自動觸發追平重建。
-   - **大批量陳舊直讀（`pending_dirty > auto_sync_max_dirty_files` 且未帶 `--sync`）**：不阻塞查詢，立即讀取既有 SQLite WAL 快照並輸出 `[STALE SNAPSHOT: gen=<N>, <M> dirty files pending; pass --sync to catch up]` 提醒。
+   - **大批量陳舊或冷庫直讀（`pending_dirty > auto_sync_max_dirty_files` 且未帶 `--sync`）**：不阻塞查詢，立即讀取既有 SQLite WAL 快照並輸出橫幅——若索引尚未建立（`ast_generation == 0`）輸出 `[INDEX NOT BUILT: <M> files; run 'python yscb.py ast sync' or pass --sync]`；若已有舊世代則輸出 `[STALE SNAPSHOT: gen=<N>, <M> dirty files pending; pass --sync to catch up]`。
    - **冷空間自動首掃**：若任一目標空間 `space_generation == 0`，前置自動執行 `spaces.scan` 以取得真實髒檔水位。
 
 ---
@@ -84,7 +84,7 @@ last_updated: "2026-12-26"
 
 ### 2.6 生命週期與維護指令（`status` / `sync` / `clean`）
 
-- **`ast status`**：$O(1)$ 零鎖回報 `ast_generation`、`db=ready|missing`、`is_stale`、全庫檔案／符號／邊計數、各納管空間世代與髒檔數，以及已安裝／缺漏 Grammar 清單（僅探測套件存在性，不載入原生二進位檔）。
+- **`ast status`**：$O(1)$ 零鎖回報 `ast_generation`、`db=ready|missing`、`is_stale`、全庫檔案／符號／邊計數、各納管空間世代與髒檔數，以及已安裝／缺漏 Grammar 清單（僅探測套件存在性，不載入原生二進位檔）。另於 `contributes/core.json` 註冊唯讀無鎖 `ast.health_check` 探針供 `yscb doctor` 彙報未建庫／陳舊／無空間告警（絕不自動建庫）。
 - **`ast sync`**：`CONDITIONAL` 寫入命令；依異動性質自動分流 `noop` / `body_only` / `contract_relink` / `rebuild`（`--rebuild` 強制全量重建），並於 `ast_generation` 推進後發射 `AST_INDEX_UPDATED_EVENT`。`noop` 不推進世代且不發射事件。
 - **`ast clean`**：`CONDITIONAL` + `COLD_ONLY`；未帶 `-s` 時關閉資料庫句柄後移除 `storage.local://ast/index.db`（含 `-wal`、`-shm`）並重設所有空間游標；帶 `-s <space>` 時僅清除指定空間之 M:N 歸屬列，僅刪除剩餘歸屬數歸零之孤兒檔案並對留存檔案重連，確保跨多空間共屬檔案不受波及。
 

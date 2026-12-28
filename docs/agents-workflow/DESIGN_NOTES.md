@@ -17,7 +17,7 @@ related_docs:
   - "./plan_engine.md"
   - "./coding_pack.md"
   - "./reference.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `agents-workflow` 設計備忘與防坑不變量 (`DESIGN_NOTES`)
@@ -92,7 +92,7 @@ last_updated: "2026-12-26"
 > [!CAUTION]
 > **切勿在 Stage 2 展開前對 `SKILL.md` 執行嚴格 YAML 解析，亦不可先編譯 `references/*.md` 或 Tier 1/3 再判定存活技能集合。**
 
-- **兩階段解析**：Pre-Stage-2 允許檔首或 Frontmatter 內含 `@{if}` 條件編譯（如宿主專屬鍵或全檔裁剪）；Stage 2 展開後非空才由 `parse_frontmatter` 嚴格拒收重複鍵、檢查 `name == skill_id` 並經 `rewrite_frontmatter_name` 同步生效名。
+- **兩階段解析與嚴格 YAML 1.2 守門**：Pre-Stage-2 允許檔首或 Frontmatter 內含 `@{if}` 條件編譯（如宿主專屬鍵或全檔裁剪）；Stage 2 展開後非空才由 `parse_frontmatter` 嚴格拒收重複鍵、未加引號之 `: `／尾端 `:`／前導 `@`，並由 `compiler` 驗證 `name == skill_id`、`description` 非空且 `<= 1024` 字元、禁用 `<`/`>`，再經 `rewrite_frontmatter_name` 同步生效名。對 `trigger == "explicit"` 技能，僅於共享該 `skills_dir` 之全體目標皆宣告 `supports_disable_model_invocation=True` 時才注入 `disable-model-invocation: true`，共享目錄混含不支援目標（如 `antigravity` + `codex` 共用 `.agents/skills`）時必保守省略。
 - **Liveness 不動點**：`_compile_all_tiers` 先對全體 `SKILL.md` 迭代收斂 `live_skills`（上限 `_MAX_LIVENESS_PASSES = 4`），使空輸出裁剪回傳至 `has_skill` / `@{skill}` 檢查後再展開其餘資產，根除順序假陽性。
 
 ---

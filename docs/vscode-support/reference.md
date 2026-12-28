@@ -14,7 +14,7 @@ related_docs:
   - "./spec.md"
   - "./design.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # `vscode-support` 2.0 精確查表規格 (`reference`)
@@ -66,5 +66,5 @@ last_updated: "2026-12-27"
 ## 4. `yscb.vscode_support.sdk` 公開常數與 DTO
 
 - **常數與驗證器**：`VIEW_PROTOCOL_VERSION = 1`、`MAX_VIEW_TREE_DEPTH = 12`、`MAX_VIEW_TOTAL_NODES = 1000`、`CONTRIB_ID_PATTERN`、`MODULE_ID_PATTERN`、`validate_contrib_identifier`。
-- **ViewProtocol v1 回傳與宣告 DTO**：`ViewTreeResponse`（含選配 `header_card: ViewHeaderCard | None`）、`ViewHeaderCard`、`ViewMetricItem`、`ViewNode`（支援 `resource_uri` / `resource_kind` 啟用通用檔案與目錄右鍵選單）、`ViewNodeCommand`（`open_file` 支援選配 `preview: bool = False` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`ViewActionSpec`（`task_id` 與 `local_command` 互斥，支援 `confirm_message` 與 `run_in_terminal`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
+- **ViewProtocol v1 回傳與宣告 DTO**：`ViewTreeResponse`（含選配 `header_card: ViewHeaderCard | None`）、`ViewHeaderCard`（支援 `title` / `subtitle` / `badge` / `badge_tone`、傘狀父層麵包屑 `breadcrumb_label` / `breadcrumb_tooltip` / `breadcrumb_command` / `breadcrumb_resource_uri`、步驟進度 `progress_done` / `progress_total` / `progress_label`、告警 `alert_text` / `alert_tone`、`metrics` 及 `resource_uri` / `resource_kind` / `command` / `action_ids` / `action_args`）、`ViewMetricItem`、`ViewNode`（支援 `resource_uri` / `resource_kind` 啟用通用檔案與目錄右鍵選單）、`ViewNodeCommand`（`open_file` 支援選配 `preview: bool = False` / `open_diff` / `run_task` / `pick_and_run` / `open_config`）、`ViewActionSpec`（`task_id` 與 `local_command` 互斥，支援 `confirm_message` 與 `run_in_terminal`）、`QuickPickItemSpec`、`StatusBarBadgeResponse`、`WorkspaceDiagnosticsResponse`、`WorkspaceDiagnosticItem`。
 - **任務輸入輸出與 `TaskRef`**：`VscodeSyncInput`、`VscodeProjectionReport`（繼承 `HumanRenderable`）、`VSCODE_STATUS_REF`、`VSCODE_SYNC_REF`、`VSCODE_REVERT_REF`。

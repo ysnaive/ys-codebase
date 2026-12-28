@@ -49,7 +49,7 @@ flowchart TD
 - **三鉤子委派**：`_invoke_prepare`（於 `plan new`/`add`/`insert` 呼叫，未指定時預設回退 `agents-workflow.scaffold_outputs`）、`_invoke_gate`（於 `plan check`/`archive` 呼叫，未指定時回退 `agents-workflow.check_outputs`）、`_invoke_on_resume`（於 `plan resume` 命中 `PAUSED` 前沿時呼叫；非 `PAUSED` 則由 `_build_recovery_capsule` 彙整最近討論決策與進行中項目）。
 - **JIT 子計畫腳手架與雙向同步**：`aw.sub-plan` 於 `prepare` 階段僅分配單調 `NN` 不預建子目錄；待前沿抵達該步時由 `_ensure_frontier_scaffolded` 延遲建立 `sub_{NN}_{slug}/plan.md`。若使用者直接呼叫 `plan new --parent <top>`，則由 `_sync_parent_for_new_sub_plan` 雙向對齊父帳本並寫入 `SUB_PLAN_LINK` 審計列。
 - **`--auto` 透傳與指引裁剪**：`auto` 布林旗標貫穿 `PlanPrepareRequest` / `PlanGateRequest`；`_resolve_frontier_guidance` 依 `auto=True` 優先套用 `StepSpec.auto_refs` / `auto_outputs`，並經 `_filter_live_skill_hints` 剔除已被條件編譯裁剪之技能（避免輸出死技能名稱）。
-- **`Recent closed` 與封存原子回滾**：`run_plan_status` 遇 0 筆開放計畫時由 `_resolve_closed_plan_summary_rel` 解析最近結案計畫之摘要指標檔（`P07_walkthrough.md` $\to$ 末步 `.md` $\to$ `plan.md`）；`_run_plan_archive_scoped` 經 `_verify_plan_ready_for_archive` 確認母子計畫全數終局重驗通過後，透過 `_archive_copy_through_readonly` 搬移並在異常時清理殘留目標。
+- **`Recent closed` 與封存原子回滾**：`run_plan_status` 遇 0 筆開放計畫時由 `_resolve_closed_plan_summary_rel` 解析最近結案計畫之摘要指標檔（`P07_walkthrough.md` $\to$ 末步 `.md` $\to$ `plan.md`）；`_run_plan_archive_scoped` 經 `_verify_plan_ready_for_archive` 確認母子計畫全數終局重驗通過後，由 `_resolve_archive_ym` 解析 `YYYY_MM_` 前綴或退回當下 UTC 年月，並透過 `_archive_copy_through_readonly` 搬移且於異常時清理殘留目標。
 
 ## 4. `AW_VERIFY_MARKDOWN_REF` 檢核引擎（`markdown_verifier.py`）
 

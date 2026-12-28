@@ -16,7 +16,7 @@ related_docs:
   - "./OVERVIEW.md"
   - "./CLI_SPECIFICATION.md"
   - "./GUIDE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # YS-Codebase 2.0 宏觀系統架構與跨領域不變量 (`ARCHITECTURE`)
@@ -31,7 +31,7 @@ last_updated: "2026-12-26"
 
 ```mermaid
 flowchart TD
-    MOD["下游業務模組 (dev / ast / knowledge-db / agents-workflow* / vscode-support)"]
+    MOD["下游業務模組 (dev / ast / knowledge-db / agents-workflow* / vscode-support / gcp-support / gdrive-workspace)"]
     D6["Domain 6: surface/ (bootstrap -> cli -> sdk)"]
     D5["Domain 5: execution/ (daemon -> runtime -> lifecycle, event, rpc)"]
     D4["Domain 4: packaging/ (installer -> env)"]
@@ -98,7 +98,7 @@ flowchart TD
 
 ### 3.2 `Contributes` 2.0 宣告式擴充
 
-模組可於 `contributes/<host>.json`、專案可於 `config://<host>/contribute.json` 進行免改源碼之 JSON 擴充。宿主模組以 Python `@dataclass` 定義 `ExtensionPointSpec` 作為唯一真理來源（如 `core` 內建 `uri_schemes`、`spaces`、`locales`、`gated_allow_rules`），編譯階段自動產出 JSON Schema 並提供不可變強型別聚合結果與離帶來源追蹤（`ProvenanceGraph`）。
+模組可於 `contributes/<host>.json`、專案可於 `config://<host>/contribute.json` 進行免改源碼之 JSON 擴充。宿主模組以 Python `@dataclass` 定義 `ExtensionPointSpec` 作為唯一真理來源（如 `core` 內建 `uri_schemes`、`spaces`、`locales`、`gated_allow_rules`、`health_checks`），編譯階段自動產出 JSON Schema 並提供不可變強型別聚合結果與離帶來源追蹤（`ProvenanceGraph`）。
 
 跨領域能力亦採同等宣告式組合：例如 `agents-workflow-coding` 透過 `contributes/knowledge-db.json` 向領域無關之 `knowledge-db` 註冊 7 類 `coding.*` 文檔分類與 `check_coding_docs` 檢核器，並透過 `contributes/agents-workflow.json` 向 `agents-workflow` 掛載軟體研發工作流與技能，無需在底層引擎寫入任何軟體領域耦合邏輯。
 
@@ -115,7 +115,7 @@ flowchart TD
 | **`DAEMON_ONLY`** | 僅於常駐 Daemon 內執行或直接控制 Daemon 生命週期 | `daemon` 管理與背景常駐協調任務 |
 
 - **零匯入快速 CLI 路由**：`core.surface.cli` 透過預編譯快取 `tasks.index.json` 完成命令解析與 `-h`/`--help` 渲染，無需在命令解析階段匯入任何下游業務源碼。
-- **生命週期與靜止屏障**：`WorkspaceDaemon` 搭配 `IdleTtlMonitor`（預設 `idle_timeout_sec: 300.0`）與三路檔案監視；升級、重載或移除模組時，經由 `LifecycleReloadGate` 執行全域 `QUIESCE` 排空屏障後再安全切換或回收。
+- **生命週期與靜止屏障**：`WorkspaceDaemon` 搭配 `IdleTtlMonitor`（預設 `idle_timeout_sec: 600.0`）與三路檔案監視；升級、重載或移除模組時，經由 `LifecycleReloadGate` 執行全域 `QUIESCE` 排空屏障後再安全切換或回收。
 
 ---
 
@@ -134,7 +134,7 @@ CLI 入口於派發前先以 5 層防降級偵測分類 `CallerMode`（`HUMAN_TT
 
 對於 `GATED` 任務中無破壞性或受控本地熱部署之特定子模式，系統支援以正規化指令字串（`canonical_command`）進行全字串正則比對（`re.fullmatch`），命中即自動降級為 `CONDITIONAL` 直通（免簽發 `--approve` 權杖）：
 
-1. **模組貢獻來源**：`core` 內建擴充點 `gated_allow_rules`（策略 `UNIQUE`），例如 `dev` 模組貢獻 `dev.install_local_build`（放行本地 `@build` 熱部署）與 `dev.bump_dry_run`（放行零異動預檢）。
+1. **模組貢獻來源**：`core` 內建擴充點 `gated_allow_rules`（策略 `UNIQUE`），包含 `core` 內建之 `core.restore_default`（放行常規 `restore` / `restore --offline`）以及 `dev` 模組貢獻之 `dev.install_local_build`（放行本地 `@build` 熱部署）與 `dev.bump_dry_run`（放行零異動預檢）。
 2. **專案組態來源**：`core` 組態鍵 `security.gated_allow_patterns`（正則字串清單）。
 3. **Fail-Closed 保護**：組態層或擴充規則損毀時自動以 Fail-Closed 略過白名單並維持嚴格 `GATED` 守門；此白名單**絕不影響 `CRITICAL` 等級任務**。
 

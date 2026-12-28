@@ -31,7 +31,7 @@ last_updated: "2026-12-28"
 | :--- | :--- | :--- |
 | [下游規格書 (`spec.md`)](./spec.md) | `coding.spec` | 下游模組作者行為 SSOT：14 支指令預期行為、`dev check` 憲法與 UX 規則、`dev test` 沙盒／軌道／超時、`@build` 白名單與 Track B 發布管線 |
 | [工具鏈內部設計 (`toolchain.md`)](./toolchain.md) | `coding.design` | 維護者視角：AST 靜態檢查與雙層快取、確定性契約建置器、沙盒配給與 Worker 橋接、變更集折疊與 DAG 發布交易引擎 |
-| [精確查表規格 (`reference.md`)](./reference.md) | `coding.reference` | 查表視角：14 支 CLI 完整旗標、46 條 `dev check` 規則代碼、`DevConfig` 欄位、`dev.testing` API、`check_validators` 擴充點與公開 SDK |
+| [精確查表規格 (`reference.md`)](./reference.md) | `coding.reference` | 查表視角：14 支 CLI 完整旗標、47 條 `dev check` 規則代碼、`DevConfig` 欄位、`dev.testing` API、`check_validators` 擴充點與公開 SDK |
 | [設計備忘與防坑邊界 (`DESIGN_NOTES.md`)](./DESIGN_NOTES.md) | `coding.adr` | 修改 `dev` 前必讀：跨平台確定性 Zip、宣告式豁免、零墓碑契約、`ResourceWarning`、`virtiofs` 與 `gated_allow_rules` 紅線 |
 | [專案全域總覽](../_project/OVERVIEW.md) / [Core 2.0 總覽](../core/README.md) | `coding.overview` | 專案宏觀拓撲與 Core 2.0 微內核底座契約 |
 
@@ -45,11 +45,11 @@ last_updated: "2026-12-28"
 
 | 路徑 | 職責邊界 |
 | :--- | :--- |
-| `module_entry.py` | 宣告 `DevModule`（`id = "dev"`）與 7 個 `TaskGroup`（共 14 支 `HYBRID` 任務），維護行程內 `_py_audit_cache` |
+| `module_entry.py` | 宣告 `DevModule`（`id = "dev"`）與 7 個 `TaskGroup`（共 14 支 CLI 任務及 1 支非 CLI 健檢探針 `dev.health_check`，皆採 `HYBRID`），維護行程內 `_py_audit_cache` |
 | `sdk.py` / `dev/models.py` | 公開純契約 SSOT（`yscb.dev.sdk`）與 `CORE_COMPILE_CONTRACTS_REF` 內部契約編譯請求 DTO |
 | `dev/scaffold.py` | `dev create` 骨架引擎，純 `ScopedVfs` 建立最小 Core 2.0 模組（`manifest.json` 經唯讀穿隧寫入） |
 | `dev/discovery.py` | `module.source://` 掃描、`.yscbignore` 預編譯（`CompiledExcludePatterns`）、區段級 POSIX glob 與 PEP 503/440 解析 |
-| `dev/checker.py` / `dev/ast_rules.py` | 46 條六大類別無特例靜態規則（含 `--all` 啟動器靜態守門）、雙層稽核快取、`core.compile_contracts` 與外部 `check_validators` 調度 |
+| `dev/checker.py` / `dev/ast_rules.py` | 47 條六大類別無特例靜態規則（含 `--all` 啟動器靜態守門）、雙層稽核快取、`core.compile_contracts` 與外部 `check_validators` 調度 |
 | `dev/builder.py` | 三契約記憶體編譯與跨平台確定性 Zip 封裝（`@build.zip` 保留 `tests/`；發布 `.zip` 排除 `tests/` 且 ≤ 20 MiB） |
 | `dev/tester.py` / `dev/sandbox_provisioner.py` | 四階段兩段式（Parallel → Serial）隔離測試調度、最小依賴閉包模板、Tier 1 影子 venv 與滾動清理 |
 | `dev/testing/` | 隔離 Worker 子行程橋接層（三軸宣告、三層測試基類、Auto-Contract 2.0、`-k` 布林篩選、強型別斷言） |
@@ -59,6 +59,6 @@ last_updated: "2026-12-28"
 
 ## 3. 擴充貢獻與核心組態摘要
 
-- **`contributes/core.json`**：貢獻 `module.release://`（映射 `yscb://release`）、`spaces.readonly`（保護 `module.release://**` 與 `module.source://*/manifest.json`，僅 `dev` 經唯讀穿隧寫入）與兩條 Fail-Closed `gated_allow_rules`（預放行純本機 `install <mod>@build` 熱部署與零寫入 `dev bump --dry-run`）。
+- **`contributes/core.json`**：貢獻 `module.release://`（映射 `yscb://release`）、`spaces.readonly`（保護 `module.release://**` 與 `module.source://*/manifest.json`，僅 `dev` 經唯讀穿隧寫入）、兩條 Fail-Closed `gated_allow_rules`（預放行純本機 `install <mod>@build` 熱部署與零寫入 `dev bump --dry-run`），以及 `health_checks.source_hygiene`（註冊 `dev.health_check` 供 `yscb doctor` 聚合）。
 - **`contributes/agents-workflow.json`**：註冊 `manual-yscb-dev` 技能（採 1 Hub `SKILL.md` + 4 份 `references/`：`sdk_and_cli_contract.md`、`contributes_and_skill_packs.md`、`testing_and_sandbox.md`、`acceptance_and_release.md` 之漸進式揭露架構，並內含 `has_skill="standards-docs"` 條件編譯守門），並注入 `HOW_TO_YSCB_MODULES`、`HOW_TO_CONFIG_MODULES` 與 `AGENTS_CLI_GUIDE` 插槽。
 - **`contributes/dev.json` 擴充點**：提供 `check_validators`（`MergeStrategy.EXTEND`），允許下游模組註冊外部 `dev check` 驗證任務；完整規格與 `DevConfig` 預設值見 [精確查表規格](./reference.md)。

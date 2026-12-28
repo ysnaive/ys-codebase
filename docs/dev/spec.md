@@ -16,7 +16,7 @@ related_docs:
   - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "../core/README.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # `dev 2.0` 下游模組作者行為規格書 (`spec`)
@@ -52,10 +52,12 @@ last_updated: "2026-12-27"
 - **工作區啟動器守門**：執行 `dev check --all` 時，若工作區存在 `yscb.host://yscb.py` 或 `project://scripts/bootstrap_cabin.py`，自動追加一份 `workspace-launcher` 報告。
 - **宣告式策略覆寫**：僅允許透過 `config://dev` 的 `check.rule_overrides`（區段級 POSIX glob）與 `check.rule_severities`（`FAIL` / `WARN` / `OFF`）調整；任何未知規則名、保留非模組 ID 或路徑穿越（`..` / `\`）直接拋 `CONFIG_INVALID`。
 
-### 1.3 確定性本地建置 (`dev build`)
+### 1.3 確定性本地與無副作用正式建置 (`dev build`)
 
-- `dev build [name | --all/-a] [--no-check] [--no-clean]`（`CONDITIONAL`）預設先執行靜態預檢（`static_only=True`），再呼叫 `core.compile_contracts` 於記憶體編譯 `tasks.index.json`（必產）與可選之 `config.schema.json`、`contributes/_schema.json`，組裝跨平台位元一致的 `module.build://<mod>/<ver>.build.zip`（保留 `tests/`，排除 `.changes/`、`.yscbignore` 與快取檔）。
-- 絕不於 `module.source://<mod>/` 寫入任何中繼產物，且僅在新封包完成編譯與打包後，才依預設（未帶 `--no-clean`）清除同目錄舊 `.build.zip`。
+- `dev build [name | --all/-a] [--release] [--no-check] [--no-clean]`（`CONDITIONAL`）預設先執行靜態預檢（`static_only=True`），再呼叫 `core.compile_contracts` 於記憶體編譯 `tasks.index.json`（必產）與可選之 `config.schema.json`、`contributes/_schema.json`，組裝跨平台位元一致的封包：
+  - **預設開發包**：輸出至 `module.build://<mod>/<ver>.build.zip`（保留 `tests/`，排除 `.changes/`、`.yscbignore` 與快取檔），且僅在新封包完成編譯與打包後，才依預設（未帶 `--no-clean`）清除同目錄舊 `.build.zip`。
+  - **無副作用正式包（`--release`）**：以 `for_release=True` 排除 `tests/` 且強制 `<= 20 MiB`，經唯讀穿隧寫入 `module.release://<mod>/<ver>.zip`；絕不清理 `module.release://<mod>/` 既有歷史 `.zip` 或 `index.json`（`--no-clean` 於 `--release` 時忽略），亦不改動 `manifest.json`、`.changes/` 或 `index.json`。
+- 兩種模式皆絕不於 `module.source://<mod>/` 寫入任何中繼產物。
 
 ---
 
@@ -82,7 +84,7 @@ last_updated: "2026-12-27"
 - **反假綠雙重守門**：
   1. **反零執行假綠**：若 `passed + failed + errors == 0` 且未傳 `--allow-empty`，該模組直接判 `FAIL`。
   2. **`--perf` 0-skip 守門**：啟用 `--perf` 時若出現任何 `skipped` 測項，該模組直接判 `FAIL`。
-- **網路隔離與失敗現場**：未帶 `--network` 時注入 `YSCB_OFFLINE=1`；完整日誌寫入 `cache://dev/test-logs/<mod>_latest.log`；通過之 Worker 沙盒立即清理，失敗沙盒依 `test.max_kept_sandboxes`（預設 `3`）全域滾動保留。
+- **環境與網路隔離及失敗現場**：Worker 子行程一律注入 `YSCB_TEST_SANDBOX=1` 並顯式清空 `YSCB_LOCALE=""`（防止沙盒繼承宿主工作區語系覆寫），未帶 `--network` 時另注入 `YSCB_OFFLINE=1`；完整日誌寫入 `cache://dev/test-logs/<mod>_latest.log`；通過之 Worker 沙盒立即清理，失敗沙盒依 `test.max_kept_sandboxes`（預設 `3`）全域滾動保留。
 
 ---
 

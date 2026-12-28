@@ -10,12 +10,15 @@ source_paths:
   - "yscb/source/knowledge-db/manifest.json"
   - "yscb/source/agents-workflow/manifest.json"
   - "yscb/source/agents-workflow-coding/manifest.json"
+  - "yscb/source/vscode-support/manifest.json"
+  - "yscb/source/gcp-support/manifest.json"
+  - "yscb/source/gdrive-workspace/manifest.json"
 related_docs:
   - "../README.md"
   - "./ARCHITECTURE.md"
   - "./CLI_SPECIFICATION.md"
   - "./GUIDE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # YS-Codebase 2.0 生態系總覽 (`OVERVIEW`)
@@ -30,7 +33,7 @@ last_updated: "2026-12-26"
 
 ---
 
-## 2. 六大核心模組與單向依賴 DAG
+## 2. 九大第一方模組與單向依賴 DAG
 
 ```mermaid
 flowchart TD
@@ -40,6 +43,9 @@ flowchart TD
     KDB["knowledge-db (Tier 0, doc governance & lexicon)"]
     AW["agents-workflow (Tier 0, workflow microkernel)"]
     AWC["agents-workflow-coding (Tier 0, coding pack)"]
+    VS["vscode-support (Tier 0, VS Code projection & Route A ext)"]
+    GCP["gcp-support (Tier 0, OAuth 2.0 & GCP transport)"]
+    GDWS["gdrive-workspace (Tier 0, Drive collaborative workspace)"]
 
     DEV --> CORE
     AST --> CORE
@@ -49,29 +55,45 @@ flowchart TD
     AW --> CORE
     AW --> AST
     AW -. optional .-> DEV
+    AW -. optional .-> VS
     AWC --> CORE
     AWC --> AST
     AWC --> AW
     AWC --> KDB
+    VS --> CORE
+    VS -. optional .-> DEV
+    VS -. optional .-> AW
+    VS -. optional .-> KDB
+    GCP --> CORE
+    GCP -. optional .-> AW
+    GCP -. optional .-> KDB
+    GDWS --> CORE
+    GDWS --> GCP
+    GDWS -. optional .-> AW
+    GDWS -. optional .-> KDB
+    GDWS -. optional .-> VS
 ```
 
 | 模組 ID | 執行層級 | 必要依賴（選配依賴） | 核心定位與職責 |
 | :--- | :--- | :--- | :--- |
-| **`core`** | Tier 0（純標準庫） | 無 | 六大正交功能域微內核：提供 VFS、邏輯空間、2×2 組態、`Contributes`、套件與 `.venv` 管理、單點 `RuntimeDispatcher`、常駐 `WorkspaceDaemon`、CLI 與雙層 SDK |
-| **`dev`** | Tier 0（純標準庫） | `core` | 模組研發工具鏈：骨架生成、靜態與契約檢查（`dev check`）、確定性 `@build` 打包、隔離測試沙盒（`dev test`）及變更集正式發布管線 |
+| **`core`** | Tier 0（純標準庫） | 無 | 六大正交功能域微內核：提供 VFS、邏輯空間、2×2 組態、`Contributes`、套件與 `.venv` 管理、統一體檢（`doctor`）、單點 `RuntimeDispatcher`、常駐 `WorkspaceDaemon`、CLI 與雙層 SDK |
+| **`dev`** | Tier 0（純標準庫） | `core` | 模組研發工具鏈：骨架生成、靜態與契約檢查（`dev check`）、確定性 `@build` 與 `--release` 打包、隔離測試沙盒（`dev test`）及變更集升版發布管線（`dev change` / `release-check` / `bump` / `index-patch`） |
 | **`ast`** | Tier 1（`venv_group: ast`） | `core` | 多語言靜態語法樹與符號圖譜引擎：L0 Tree-sitter 結構大綱與無損切片、跨空間多字面值掃描（`grep`）與確定性 SQLite WAL L1 符號圖譜 |
 | **`knowledge-db`** | Tier 0（純標準庫） | `core`、`ast`（選配 `agents-workflow`） | `kdb.docs://` 系統知識庫治理引擎：YAML Frontmatter 開放標籤雙表清冊、`D1`–`D4`＋下游 `checkers` 檢核、領域無關 `standards-docs` 與雙向領域詞典（`lexicon` / `means`） |
-| **`agents-workflow`** | Tier 0（純標準庫） | `core`、`ast`（選配 `dev`） | 領域無關多代理工作流微內核：兩階段巨集編譯器、多宿主技能／入口發布器、Axiom-0 計畫 DAG 帳本引擎（`aw.*`）與佇列／待辦／路線圖工具 |
+| **`agents-workflow`** | Tier 0（純標準庫） | `core`、`ast`（選配 `dev`、`vscode-support`） | 領域無關多代理工作流微內核：兩階段巨集編譯器、多宿主技能／入口發布器、Axiom-0 計畫 DAG 帳本引擎（`aw.*`）與佇列／待辦／路線圖工具 |
 | **`agents-workflow-coding`** | Tier 0（純標準庫） | `core`、`ast`、`agents-workflow`、`knowledge-db` | 軟體工程工作流能力包：提供 `code.full`、`code.iterate`、`code.perf-loop`、純 SDK 門禁、7 類 `coding.*` 文檔分類與 `check_coding_docs`、研發標準與品質審計技能 |
+| **`vscode-support`** | Tier 0（純標準庫） | `core`（選配 `dev`、`agents-workflow`、`knowledge-db`） | VS Code 官方工作區投影與 Route A 本地擴充底座：靜態同步 `.vscode/settings.json`、JSON Schemas、Pylance SDK 橋接與零執行期 npm 依賴之本地擴充（`ViewProtocol v1`） |
+| **`gcp-support`** | Tier 0（純標準庫） | `core`（選配 `agents-workflow`、`knowledge-db`） | 通用 Google Cloud / Workspace 認證與傳輸底座：OAuth 2.0 User Loopback PKCE 憑證治理（`config.local://` 隔離）、增量 Scope 聯集聚合與呼叫端無狀態串流傳輸（`GcpTransport`） |
+| **`gdrive-workspace`** | Tier 0（純標準庫） | `core`、`gcp-support`（選配 `agents-workflow`、`knowledge-db`、`vscode-support`） | Google Drive 協作工作區與異地備份：零預設顯式 Opt-in 空間（`/gdws_sync`）、Model B+ 非版控大檔路由、三向雜湊對帳、對稱安全隔離區與背景自動同步 |
 
 > [!NOTE]
-> 在六大核心模組中，僅 **`ast`** 為含 `pip_dependencies`（`tree-sitter*`）之 Tier 1 模組，由 `core` 管理單一隔離虛擬環境；其餘五模組（含 `knowledge-db`）皆為 100% Python 標準庫之 Tier 0 模組，無需額外虛擬環境即可直接運行。
+> 在九大第一方模組中，僅 **`ast`** 為含 `pip_dependencies`（`tree-sitter*`）之 Tier 1 模組，由 `core` 管理單一隔離虛擬環境；其餘八模組（含 `knowledge-db`、`vscode-support`、`gcp-support`、`gdrive-workspace`）皆為 100% Python 標準庫之 Tier 0 模組，無需額外虛擬環境即可直接運行。
 
 ---
 
 ## 3. 工作區 `./yscb/` 目錄拓撲
 
-宿主倉庫根目錄包含 `yscb.py`、`yscb.config.json`（Git 追蹤之模組清冊與 `yscb_root: "./yscb"`）及選配本機覆寫 `yscb.config.local.json`（不入版控）；核心工作區全部收斂於 `./yscb/`：
+宿主倉庫根目錄包含 `yscb.py`、`yscb.config.json`（Git 追蹤之模組清冊；下游新專案 `init` 預設 `yscb_root: ".yscb"`、`default_provider: "https://dl.ysnaive.com/yscb"` 與自更新通道 `https://dl.ysnaive.com/yscb/yscb.py`，本母倉設定 `yscb_root: "./yscb"`、`default_provider: "./yscb/release"`）及選配本機覆寫 `yscb.config.local.json`（不入版控）；母倉核心工作區全部收斂於 `./yscb/`：
 
 | 路徑 | 語意 URI Scheme | 版控與生命週期 | 職責說明 |
 | :--- | :--- | :--- | :--- |
@@ -86,7 +108,7 @@ flowchart TD
 | `yscb/.venv/` | `yscb.venv://` | 不入版控（不可變雜湊池） | Tier 1 模組之 `<group>_<hash>` 隔離虛擬環境 |
 | `yscb/.mirror/` | `module.mirror://` | 不入版控（本機鏡像） | 已下載套件快取，供離線 `reload` / `restore` 與 `rollback` 重建 |
 | `yscb/.snapshots/` | `snapshot://` | 不入版控（唯讀快照） | `SnapshotVault` 自動留存之部署前組態與安裝快照（排除 `config.local`、`storage.local`、`.cache`） |
-| `yscb/release/` | `module.release://` | 由 `dev` 託管（唯讀保護） | `dev` 模組貢獻之本地套件發布倉與 `index.json`（本地預設 `default_provider`） |
+| `yscb/release/` | `module.release://` | 由 `dev` 託管（唯讀保護） | `dev` 模組貢獻之本地套件發布倉與 `index.json`（本母倉預設 `default_provider`） |
 
 ---
 

@@ -43,8 +43,8 @@ last_updated: "2026-12-28"
 | `aw plan add\|insert <nodes...> [-p <plan>] [--model <M>] [--auto]` | `SAFE` | 於尾端追加或前沿前插入展平工作流節點 |
 | `aw plan check [plan] [-p <plan>] [--model <M>] [--auto]` *(別名 `verify`)* | `SAFE` | 防偽重驗 `[x]` 步階並貪婪推進前沿門禁 |
 | `aw plan resume [plan] [-p <plan>] [--model <M>]` | `SAFE` | 消費 `PAUSED` `on_resume` 步階或萃取恢復膠囊 |
-| `aw plan search <query> [--dr] [--plan <subpath>] [--limit N]` | `SAFE` | 檢索活躍與封存計畫內容或 `DR-XX` 決策紀錄 |
-| `aw plan archive [plan] [--model <M>]` | `CONDITIONAL` | 驗證母計畫與全體 `sub_XX` 達 `CLOSED` 後按年月搬入 `aw.archived://<YYYY>/<MM>/<plan_rel>` |
+| `aw plan search <query> [--include-archived\|--no-include-archived] [--dr] [--plan <subpath>] [--limit N]` | `SAFE` | 檢索活躍與封存計畫內容或 `DR-XX` 決策紀錄（預設含封存、`--limit 50`） |
+| `aw plan archive [plan] [--model <M>]` | `CONDITIONAL` | 驗證母計畫與全體 `sub_XX` 達 `CLOSED` 後按年月（`YYYY_MM_` 前綴或當下 UTC 年月）搬入 `aw.archived://<YYYY>/<MM>/<plan_rel>` |
 | `aw plan override (--skip [--step <id>] \| --truncate) -m <reason> [-p <plan>] [--model <M>]` | `GATED` | 人工強制標記 `[-]` 或截尾（須當輪授權與理由） |
 | `aw roadmap list` / `aw roadmap promote <topic> [--slug <s>] [-p <plan>] [-s <ref>...] [--no-active] [--model <M>]` | `SAFE` | 列示或實體搬移長期路線圖提案入計畫 |
 | `aw todo add <text> [--tag <t>]` / `list [-a] [--tag <t>]` / `promote <ids...> [--slug <s>] [-p <plan>] [--no-active] [--model <M>]` | `SAFE` | 單調 `TODO-XX` 待辦追加、查詢與晉升 |
@@ -148,13 +148,13 @@ last_updated: "2026-12-28"
 | `gate_p03` | 預設 | `code.p03` | 模板結構與佔位符檢核 |
 | `gate_p04` | 預設 | `code.p04` | `COMPANION`、`TRACEABILITY` |
 | `gate_p05` | 預設 | `code.p05` | `BACKPROP` |
-| `gate_p06` | 預設 | `code.p06` | `TEST_MATRIX`、`EXECUTION_LOG`、`TRACEABILITY`、`SIGN_OFF` |
+| `gate_p06` | 預設 | `code.p06` | `ID_MATRIX`、`TEST_EXECUTION`、`TRACEABILITY`、`UNCHECKED_ITEM`、`UX_VERDICT`、`SIGN_OFF` |
 | `gate_p07` | 預設 | `code.p07` | 模板結構與核對項 |
 | `prepare_iterate_dev` | 預設 | `code.iterate-dev` (`prepare`) | 新建或原地無痛升級 `revision_log.md`（補齊 `§0`/`§2`） |
-| `gate_iterate_dev` | 預設 | `code.iterate-dev` | `EMPTY_FIELD`、`SECTION_STRUCTURE`、`SIGN_OFF` |
-| `gate_perf_preflight` | 預設 | `code.perf-preflight` | `TESTING_DISABLED`、`PREFLIGHT_READINESS`、`PREFLIGHT_ABORTED` |
-| `gate_perf_run` | 預設 | `code.perf-run` | `COMPANION`、基線／實驗列／停機宣告 |
-| `gate_perf_review` | 預設 | `code.perf-review` | `TEMP_GOAL_RESIDUAL`、回歸實證、`REVIEW_REJECTED` |
+| `gate_iterate_dev` | 預設 | `code.iterate-dev` | `EMPTY`、`EMPTY_FIELD`、`SECTION_STRUCTURE`、`SIGN_OFF` |
+| `gate_perf_preflight` | 預設 | `code.perf-preflight` | `TESTING_DISABLED`、`PREFLIGHT_READINESS`、`STOP_CONDITION`、`PREFLIGHT_ABORTED`、`SIGN_OFF` |
+| `gate_perf_run` | 預設 | `code.perf-run` | `COMPANION`、`EMPTY`、`EXPERIMENT_LOG`、`LOOP_ACTIVE` |
+| `gate_perf_review` | 預設 | `code.perf-review` | `TEMP_GOAL_RESIDUAL`、`REGRESSION_EVIDENCE`、`EMPTY`、`REVIEW_REJECTED`、`SIGN_OFF` |
 | `check_coding_docs` | `None` | `knowledge-db.checkers` (`coding.spec_companion`) | `CUSTOM_RULE:coding.missing_spec` |
 
 ## 7. 公開 SDK 匯出總表

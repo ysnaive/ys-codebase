@@ -16,7 +16,7 @@ related_docs:
   - "./spec.md"
   - "./governance.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # `knowledge-db` CLI、組態、擴充點與 SDK 參考 (`reference`)
@@ -93,8 +93,8 @@ last_updated: "2026-12-27"
 | :--- | :--- | :--- | :--- |
 | `KDB_MEANS_REF` | `knowledge-db.means` | `MeansInput(terms, exact=False)` | `MeansOutput(queries, exact_matches, related_matches, unmatched_terms)` |
 | `KDB_DOCS_LIST_REF` | `knowledge-db.docs_list` | `DocsListInput(path_prefixes, scope="all", space=None, status=None, full=False)` | `DocsListOutput(ast_generation, managed, unmanaged, filtered_prefixes, full)` |
-| `KDB_DOCS_CHECK_REF` | `knowledge-db.docs_check` | `DocsCheckInput(path_prefixes, strict=False)` | `DocsCheckOutput(ast_generation, checked_managed_count, unmanaged_count, error_count, warn_count, watermark_stamped, issues, max_rendered_issues)` |
-| `KDB_STATUS_REF` | `knowledge-db.status` | `KdbStatusInput(space=None, all_spaces=False)` | `KdbStatusOutput(db_exists, ast_generation, acked_ast_generation, last_docs_check_gen, lexicon_term_count, managed_doc_count, unmanaged_doc_count, spaces)` |
+| `KDB_DOCS_CHECK_REF` | `knowledge-db.docs_check` | `DocsCheckInput(path_prefixes, strict=False)` | `DocsCheckOutput(ast_generation, checked_managed_count, unmanaged_count, error_count, warn_count, watermark_stamped, issues, max_rendered_issues, warnings)` |
+| `KDB_STATUS_REF` | `knowledge-db.status` | `KdbStatusInput(space=None, all_spaces=False)` | `KdbStatusOutput(db_exists, ast_generation, acked_ast_generation, last_docs_check_gen, lexicon_term_count, managed_doc_count, unmanaged_doc_count, spaces, unwatched_spaces)` |
 
 ### 4.2 下游 `checkers` 鉤子與核心資料模型 DTO
 

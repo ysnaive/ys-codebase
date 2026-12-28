@@ -7,6 +7,7 @@ source_paths:
   - "yscb/source/agents-workflow/sdk.py"
   - "yscb/source/agents-workflow/contributes/agents-workflow.json"
   - "yscb/source/agents-workflow/contributes/core.json"
+  - "yscb/source/agents-workflow/contributes/vscode-support.json"
   - "yscb/source/agents-workflow-coding/manifest.json"
   - "yscb/source/agents-workflow-coding/module_entry.py"
   - "yscb/source/agents-workflow-coding/sdk.py"
@@ -21,7 +22,7 @@ related_docs:
   - "./coding_pack.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `agents-workflow` 2.0 與 `agents-workflow-coding` 總覽
@@ -38,6 +39,7 @@ flowchart TD
     Core["core >= 2.0.0.0 (VFS / Config / Locale / Contributes / DAG)"]
     Ast["ast >= 2.0.0.0 (L0 唯讀 Markdown 區段解析)"]
     Dev["dev >= 2.0.0.0 (optional: check_validators)"]
+    Vsc["vscode-support >= 2.0.0.0 (optional: views / diagnostics)"]
     AW["agents-workflow (別名 aw)\n零領域偏見微內核：編譯發布 + Plan DAG"]
     KDB["knowledge-db\n文檔治理引擎 (kdb.docs:// + standards-docs)"]
     AWC["agents-workflow-coding\n純 SDK 軟體工程能力包 (無頂層 CLI)"]
@@ -45,6 +47,7 @@ flowchart TD
     AW --> Core
     AW --> Ast
     AW -. optional .-> Dev
+    AW -. optional .-> Vsc
     KDB --> Core
     KDB --> Ast
     KDB -. optional wires / skills .-> AW
@@ -56,11 +59,11 @@ flowchart TD
 
 | 維度 | `agents-workflow`（通用微內核） | `agents-workflow-coding`（軟體工程能力包） |
 | :--- | :--- | :--- |
-| **相依邊界** | 必選 `core`、`ast`；選配 `dev`；**零依賴 `knowledge-db`** | 必選 `core`、`agents-workflow`、`ast`、**`knowledge-db`**；純 SDK 零內部匯入 |
+| **相依邊界** | 必選 `core`、`ast`；選配 `dev`、`vscode-support`；**零依賴 `knowledge-db`** | 必選 `core`、`agents-workflow`、`ast`、**`knowledge-db`**；純 SDK 零內部匯入 |
 | **CLI 入口** | `python yscb.py aw ...`（編譯發布、目標、計畫、儲備、工作流檢視） | 無獨立頂層 CLI（全數掛載為 `steps`、`workflows`、`gates`、`checkers` 與技能） |
 | **組態契約** | `AwConfig`（多宿主目標、語系、前後綴、入口投影、`cli_prefix`、路徑映射） | `AwCodingConfig`（`subagents: "auto"\|"manual"\|"off"`、`testing: "on"\|"off"`） |
 | **語意 URI** | `aw.standard://`、`aw.template://`、`aw.plans://`、`aw.archived://`、`aw.roadmap://` | 復用 `aw.*` 與 `kdb.docs://`（無自訂 URI Scheme） |
-| **核心資產** | 10 擴充點、10 自貢獻巨集、15 基座插槽、4 內建宿主、5 規範、10 模板、17 技能、11 步階、2 工作流 | 3 工作流、11 純 SDK 門禁、1 規範、13 模板、7 技能、14 專案插槽、7 類 `coding.*` 與 `check_coding_docs` |
+| **核心資產** | 10 擴充點、12 自貢獻巨集、15 基座插槽、4 內建宿主、5 規範、10 模板、17 技能、11 步階、2 工作流 | 3 工作流、11 純 SDK 門禁、1 規範、13 模板、7 技能、14 專案插槽、7 類 `coding.*` 與 `check_coding_docs` |
 
 ## 2. 7 類文檔導航地圖
 

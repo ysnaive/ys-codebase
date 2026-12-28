@@ -21,7 +21,7 @@ last_updated: "2026-12-28"
 
 # `dev 2.0` 精確查表規格 (`reference`)
 
-本手冊彙整 `dev 2.0` 的 14 支 CLI 指令與完整旗標、46 條 `dev check` 規則代碼、`DevConfig` 強型別組態、`dev.testing` 公開測試 API、`check_validators` 擴充點與 `yscb.dev.sdk` 契約清單。行為語意詳見 [下游規格書](./spec.md)。
+本手冊彙整 `dev 2.0` 的 14 支 CLI 指令與完整旗標、47 條 `dev check` 規則代碼、`DevConfig` 強型別組態、`dev.testing` 公開測試 API、`check_validators` 擴充點與 `yscb.dev.sdk` 契約清單。行為語意詳見 [下游規格書](./spec.md)。
 
 ---
 
@@ -33,24 +33,27 @@ last_updated: "2026-12-28"
 | :--- | :--- | :---: | :--- |
 | `dev create` | `dev.create` (`DEV_CREATE_REF`) | `CONDITIONAL` | `<name>`；`--desc <str>`（預設 `""`） |
 | `dev check` | `dev.check` (`DEV_CHECK_REF`) | `SAFE` | `[name]`；`--all` / `-a`、`--static-only`、`--strict` |
-| `dev build` | `dev.build` (`DEV_BUILD_REF`) | `CONDITIONAL` | `[name]`；`--all` / `-a`、`--release`、`--no-clean`、`--no-check` |
+| `dev build` | `dev.build` (`DEV_BUILD_REF`) | `CONDITIONAL` | `[name]`；`--all` / `-a`、`--release`、`--no-clean`（`--release` 時忽略，絕不清理 `module.release://`）、`--no-check` |
 | `dev test` | `dev.test` (`DEV_TEST_REF`) | `SAFE` | `[name]`；`--all` / `-a`、`--e2e`、`--stress`、`--perf`、`--manual`、`--full`、`--all-scopes`、`--network`、`--filter` / `-k <expr>`、`--list`、`--no-contract`、`--no-build`、`--no-check`、`--jobs` / `-j <int>`（預設 `0`）、`--sequential`、`--timeout <float>`、`--keep-sandbox`、`--max-failures <int>`（預設 `10`）、`--verbose` / `-v`、`--allow-empty` |
 | `dev change add` | `dev.change.add` (`DEV_CHANGE_ADD_REF`) | `CONDITIONAL` | `<name>`；`--summary` / `-m <str>`（必填非空）；互斥群組 `bump_level` 必選一：`--major` / `--minor` / `--patch` / `--revision`；`--urgency <critical\|recommended\|optional>`（預設 `recommended`） |
 | `dev change list` | `dev.change.list` (`DEV_CHANGE_LIST_REF`) | `SAFE` | `[name]`（省略時列出所有含待發布 `.changes/` 之源碼模組） |
 | `dev change clear` | `dev.change.clear` (`DEV_CHANGE_CLEAR_REF`) | `GATED` | `<name>` |
 | `dev manifest show` | `dev.manifest.show` (`DEV_MANIFEST_SHOW_REF`) | `SAFE` | `<name>` |
-| `dev manifest set` | `dev.manifest.set` (`DEV_MANIFEST_SET_REF`) | `CONDITIONAL` | `<name>`；`--description <str>`、`--entry <str>`、`--venv-group <str>`、`--clear-venv-group`、`--eager-warmup` / `--no-eager-warmup` |
+| `dev manifest set` | `dev.manifest.set` (`DEV_MANIFEST_SET_REF`) | `CONDITIONAL` | `<name>`；`--description <str>`、`--entry <str>`、`--venv-group <str>`、`--clear-venv-group`、`--eager-warmup` / `--no-eager-warmup`、`--onboarding <str>`（可重複） |
 | `dev manifest dep` | `dev.manifest.dep` (`DEV_MANIFEST_DEP_REF`) | `CONDITIONAL` | `<name> <dep_module> [constraint]`；`--optional`、`--hint <str>`、`--remove` |
 | `dev manifest pip` | `dev.manifest.pip` (`DEV_MANIFEST_PIP_REF`) | `CONDITIONAL` | `<name> <package> [constraint]`；`--remove` |
 | `dev release-check` | `dev.release_check` (`DEV_RELEASE_CHECK_REF`) | `SAFE` | `[name]`；`--all` / `-a`、`--with-tests`、`--all-scopes` |
 | `dev bump` | `dev.bump` (`DEV_BUMP_REF`) | `GATED`\* | `[name]`；`--all` / `-a`、`--dry-run`、`--with-tests`、`--all-scopes`、`--sync-launcher`（\*合規 `--dry-run` 由 `gated_allow_rules` 降級為 `CONDITIONAL` 直通） |
 | `dev index-patch` | `dev.index_patch` (`DEV_INDEX_PATCH_REF`) | `GATED` | `<name>`；`--ver <SemVer4>`（必填）、`--status <active\|pruned>`、`--yanked` / `--no-yanked`、`--urgency <critical\|recommended\|optional>`、`--summary <str>`、`--dep <mod=constraint>`（可重複，`mod=` 移除） |
 
+> [!NOTE]
+> 除上表 14 支 CLI 指令外，`DevModule` 另註冊 1 支非 CLI 健檢探針任務 `dev.health_check`（`SAFE`、`HYBRID`），由 `contributes/core.json` 之 `health_checks.source_hygiene` 掛接供 `yscb doctor` 並發聚合。
+
 ---
 
-## 2. `dev check` 46 條規則代碼查表
+## 2. `dev check` 47 條規則代碼查表
 
-所有 46 條 `KNOWN_RULE_IDS` 預設嚴重度均為 `FAIL`，可透過 `config://dev` 宣告式覆寫為 `FAIL` / `WARN` / `OFF` 或檔案 glob 豁免：
+所有 47 條 `KNOWN_RULE_IDS` 預設嚴重度均為 `FAIL`，可透過 `config://dev` 宣告式覆寫為 `FAIL` / `WARN` / `OFF` 或檔案 glob 豁免：
 
 | 類別 | 數量 | 精確規則代碼 (`KNOWN_RULE_IDS`) | 觸發條件摘要 |
 | :--- | :---: | :--- | :--- |
@@ -59,7 +62,7 @@ last_updated: "2026-12-28"
 | `IMPORT` | 6 | `FORBIDDEN_CORE_IMPORT`, `INVALID_YSCB_SDK_IMPORT`, `CROSS_MODULE_SOURCE_IMPORT`, `UNDECLARED_THIRD_PARTY_IMPORT`, `FORBIDDEN_PICKLE_IMPORT`, `SDK_PURITY_VIOLATION` | 匯入非 `core.surface.sdk(.advanced)` 之 `core.*`；匯入未宣告依賴之 `yscb.<mod>.sdk` 或非 `.sdk` 路徑；直導兄弟模組源碼包；匯入未於 `pip_dependencies` 宣告之第三方套件（Tier 0 禁任何第三方）；匯入 `pickle`/`_pickle`；`sdk.py`/`sdk/*.py` 含相對匯入或內部依賴 |
 | `QUALITY` | 13 | `SYNTAX_ERROR`, `PY311_FSTRING_BACKSLASH`, `SYMTABLE_UNDEFINED`, `SYMTABLE_UNUSED_LOCAL`, `UNUSED_OR_DUPLICATE_IMPORT`, `DUPLICATE_DEF`, `MUTABLE_DEFAULT_ARG`, `FORBIDDEN_ANY`, `FORBIDDEN_TYPE_IGNORE`, `FORBIDDEN_ASSERT`, `FORBIDDEN_PRINT`, `FORBIDDEN_PROCESS_CACHE`, `FORBIDDEN_DYNAMIC_REFLECTION` | 語法錯誤或 `SyntaxWarning`；Python 3.11 f-string 表達式含反斜線；`symtable` 未定義／未使用區域變數；未用或重複匯入；同作用域重複定義；可變預設參數；使用 `Any`、`# type: ignore`、`assert`、`print`、`@lru_cache`/`@cache` 或 `eval`/`exec`/`getattr`/`setattr`/`delattr`/`__import__` |
 | `ISOLATION` | 12 | `FORBIDDEN_IMPLICIT_CWD`, `FORBIDDEN_SYS_PATH_MUTATION`, `FORBIDDEN_OS_ENVIRON`, `FORBIDDEN_RAW_OPEN`, `FORBIDDEN_OS_PATH`, `FORBIDDEN_HOST_PATHLIB`, `FORBIDDEN_SUBPROCESS`, `FORBIDDEN_THREADING_LOCK`, `FORBIDDEN_UNMANAGED_THREAD`, `FORBIDDEN_DAEMON_KILLER`, `FORBIDDEN_GLOBAL_STMT`, `LAUNCHER_STATIC_VIOLATION` | 隱式 CWD（`getcwd`/`chdir`/`abspath`/`Path.cwd()`）；修改 `sys.path`；存取 `os.environ`；裸 `open()` / `os.path` / `pathlib.Path`；裸 `subprocess`；`threading.Lock/RLock/Semaphore`；非受管執行緒／行程池；`sys.exit`/`os._exit`/`input`/`signal.signal`/`importlib.reload`/裸 `except:`；`global` 陳述式；`yscb.py` 啟動器靜態違規 |
-| `CONTRACT` | 4 | `CONTRIBUTES_JSON_INVALID`, `CONTRIBUTES_SCHEMA_VIOLATION`, `CONTRACT_COMPILE_FAILED`, `EXTERNAL_VALIDATOR_ERROR` | `contributes/*.json` 語法錯誤；違反目標模組 `contributes/_schema.json`；`core.compile_contracts` 編譯失敗；外部 `check_validators` 載入或執行失敗 |
+| `CONTRACT` | 5 | `CONTRIBUTES_JSON_INVALID`, `CONTRIBUTES_SCHEMA_VIOLATION`, `CONTRACT_COMPILE_FAILED`, `EXTERNAL_VALIDATOR_ERROR`, `INVALID_ONBOARDING_COMMAND` | `contributes/*.json` 語法錯誤；違反目標模組 `contributes/_schema.json`；`core.compile_contracts` 編譯失敗；外部 `check_validators` 載入或執行失敗；`manifest.json:onboarding` 指令與模組已編譯 CLI 指令集不符 |
 
 ---
 

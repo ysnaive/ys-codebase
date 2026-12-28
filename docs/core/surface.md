@@ -13,7 +13,7 @@ related_docs:
   - "./guide.md"
   - "./execution.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # Domain 6：對外門面、組裝根與純標準庫啟動器（`core.surface` & `yscb.py`）
@@ -24,7 +24,7 @@ last_updated: "2026-12-27"
 
 ## 1. 兩層零反射 SDK 編譯架構（`core.surface.sdk` & `sdk.advanced`）
 
-SDK 公開門面分為完全互斥之兩層（`core.surface.sdk` 60 符號與 `core.surface.sdk.advanced` 45 符號，完整匯出查表見 [reference.md](./reference.md)），前者經 PEP 562 `__getattr__` 按需延遲載入以維持零執行期 I/O。
+SDK 公開門面分為完全互斥之兩層（`core.surface.sdk` 63 符號與 `core.surface.sdk.advanced` 45 符號，完整匯出查表見 [reference.md](./reference.md)），前者經 PEP 562 `__getattr__` 按需延遲載入以維持零執行期 I/O。
 
 ### 宣告式 DSL 編譯與生命週期規則
 - **類別定義期零反射編譯**：`Module` 與協變泛型 `TaskGroup` 透過內部 Metaclass 於定義期收集裝飾器並編譯為強型別 `TaskMetadata` 與 `YscbModule`；模組入口若未定義 `create_module()`，載入器自動偵測唯一具象 `Module` 子類。
@@ -129,7 +129,7 @@ flowchart TD
 根目錄 `yscb.py`（`BOOTSTRAP_PROTOCOL_VERSION = 2`）為 100% Python 3.11+ 純標準庫單檔宿主，嚴禁匯入任何第三方套件或業務模組：
 
 - **唯二無依賴冷自舉原語**：
-  1. `yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--fix] [--allow-bootstrap-mutation]`：建立或修復 `yscb.config.json` 並下載驗證（SHA-256 + CRC + Zip Slip）原子物化 `.modules/core`。空工作區首次 `init` 免額外旗標；非人類互動環境（`AGENT`/`CI`/`NON_TTY`）執行 `--fix` 須帶 `--allow-bootstrap-mutation`（否則退出碼 `4`）。
-  2. `yscb self-update [--url=<url>] [--sha256=<hex>] [--ignore-sha256] [--allow-bootstrap-mutation]`：使用與 `DEFAULT_PROVIDER_URL` 物理獨立之 `DEFAULT_SELF_UPDATE_URL`，驗證 `.sha256` 與 Python AST 結構後原子替換 `yscb.py`；非人類互動環境強制要求 `--allow-bootstrap-mutation`。
+  1. `yscb init [--provider=<url_or_path>] [--yscb-root=<rel>] [--offline] [--fix] [--ignore-sha256] [--allow-bootstrap-mutation]`：建立或修復 `yscb.config.json`（預設 `DEFAULT_PROVIDER_URL = "https://dl.ysnaive.com/yscb"`）並下載驗證（SHA-256 + CRC + Zip Slip）原子物化 `.modules/core`。空工作區首次 `init` 免額外旗標；非人類互動環境（`AGENT`/`CI`/`NON_TTY`）執行 `--fix` 須帶 `--allow-bootstrap-mutation`（否則退出碼 `4`）。
+  2. `yscb self-update [--url=<url_or_path>] [--sha256=<hex>] [--offline] [--ignore-sha256] [--allow-bootstrap-mutation]`：使用與 `DEFAULT_PROVIDER_URL` 物理獨立之 `DEFAULT_SELF_UPDATE_URL = "https://dl.ysnaive.com/yscb/yscb.py"`，驗證 `.sha256` 與 Python AST 結構後原子替換 `yscb.py`；非人類互動環境強制要求 `--allow-bootstrap-mutation`。
 - **確定性自舉還原（零盲猜）**：若 `yscb.config.json` 存在但 `.modules/core` 缺失或版本不健康，僅依組態既有 `provider` 與 `installed_modules["core"]["version"]`（支援 `pruned` 同三元組最高 `active` 補位）確定性還原，絕不回退硬編碼版本或預設遠端 URL。
 - **純粹微內核委派**：其餘所有指令（含 `--help`、`daemon`、`install` 與全部業務模組指令）僅將 `{yscb_root}/.modules/core` 插入 `sys.path[0]`，傳入顯式 `(argv, host_dir, yscb_root)` 呼叫 `core.surface.cli.main` 並原樣透傳退出碼。
