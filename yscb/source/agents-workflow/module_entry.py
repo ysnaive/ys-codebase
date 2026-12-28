@@ -190,7 +190,7 @@ class AgentsWorkflowModule(Module):
             rep = materialize_workspace_bundle(ctx, force=False, dry_run=False)
         if not rep.ok:
             detail = "; ".join(rep.errors) or "workflow compilation or release failed"
-            ctx.logger.error("agents-workflow auto_sync failed: %s", detail)
+            ctx.logger.error(f"agents-workflow auto_sync failed: {detail}")
             raise YscbError(
                 ErrorCode.BUSINESS_FAILURE,
                 f"agents-workflow auto_sync failed: {detail}",

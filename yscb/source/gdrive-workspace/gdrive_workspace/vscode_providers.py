@@ -150,7 +150,7 @@ def persist_last_sync_conflicts(
     try:
         _write_json_if_changed(ctx, LAST_SYNC_SUMMARY_URI, doc)
     except (OSError, UnicodeDecodeError, YscbError) as exc:
-        ctx.logger.warning("Failed to persist gdrive-workspace conflict summary: %s", exc)
+        ctx.logger.warning(f"Failed to persist gdrive-workspace conflict summary: {exc}")
 
 
 def _summarize_local_sizes(
@@ -570,4 +570,4 @@ def refresh_vscode_snapshots(
                     },
                 )
         except (OSError, UnicodeDecodeError, YscbError) as exc:
-            ctx.logger.warning("Failed to refresh gdrive-workspace VS Code snapshots: %s", exc)
+            ctx.logger.warning(f"Failed to refresh gdrive-workspace VS Code snapshots: {exc}")

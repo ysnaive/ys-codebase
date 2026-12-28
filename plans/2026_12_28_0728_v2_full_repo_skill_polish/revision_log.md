@@ -26,3 +26,15 @@
 - **變更摘要**：① 於 `vscode_providers.py::build_plans_view_response` 實作傘計畫 Focus-Swap：當 `active_plan` 位於子計畫 `sub_XX` 時，頂部卡片與攤平檔案維持當前子計畫，下方直接列出母計畫 foldout（固定置首、`arrow-up` 圖示）＋其餘兄弟子計畫（不重複列出當前子計畫、不再塞進 `Other Open Plans`）；② 於 `dashboardWebview.ts` 新增 `.prog-lbl`（`flex: 1 1 auto; min-width: 0`）與 `.prog-cnt`（`flex: 0 0 auto; overflow: visible; text-overflow: clip`），確保 `n / m` 步階計數高優先顯示不被長 step 名稱壓制；③ 補齊 Python 與 Node 單元回歸測試。
 - **驗證結果**：TS `npm run typecheck && npm run build && npm test` PASS（16/16, `dist/extension.js=135,372B`）；`dev check --all --strict` 10/10 PASS；`dev test agents-workflow -j 2` 51/51 PASS、`dev test vscode-support -j 2` 21/21 PASS；雙模組 `dev build` + `install @build --force` + `git checkout -- yscb.config.json` + `vscode sync`（`extension_synced=True`）全綠。
 - [x] 完成變更與回歸驗證
+
+### [REV-04] utc_plan_and_logger_fix
+- **異動檔案**：`yscb/source/agents-workflow/agents_workflow/plan_engine.py`、`yscb/source/agents-workflow/module_entry.py`、`yscb/source/agents-workflow/agents_workflow/vscode_providers.py`、`yscb/source/vscode-support/module_entry.py`、`yscb/source/gdrive-workspace/gdrive_workspace/vscode_providers.py`
+- **變更摘要**：① 將 `plan_engine.py::_resolve_archive_ym` 缺省日期由裸 `datetime.now()` 統一為 `datetime.now(timezone.utc)`，確保全 `plans/` 時間戳 100% 鎖死 UTC（日誌維持 UTC，後續本地時間轉換留交 UI 層處理，不增 `core` 組態）；② 全面修復跨 3 模組共 5 處 `ctx.logger.error/warning` 誤傳 stdlib printf 位置參數（`"%s", arg`）導致 `_StructuredLoggerBase` 拋出 `TypeError` 的潛藏缺陷，改為單一格式化字串。
+- **驗證結果**：`dev check --strict` 3/3 PASS（`agents-workflow` 32F、`vscode-support` 13F、`gdrive-workspace` 21F，皆 `0F/0W`）；`dev test -j 2` 全綠（`agents-workflow` 57/57、`vscode-support` 21/21、`gdrive-workspace` 28/28）；3 模組 `dev build` + `install @build --force` + `git checkout -- yscb.config.json` 潔淨完成。
+- [x] 完成變更與回歸驗證
+
+### [REV-05] dashboard_error_ack
+- **異動檔案**：`yscb/source/vscode-support/extension_src/src/{viewCoordinator.ts,dashboardWebview.ts,extension.ts}`、`yscb/source/vscode-support/extension_src/test/extension.test.mjs`、`yscb/source/vscode-support/assets/extension/{dist/extension.js,bundle_manifest.json}`
+- **變更摘要**：① 實作 per-`boot_id` 錯誤受理水位線（存於 `workspaceState` `yscb.daemonErrorAck`，零 `core` RPC 寫入、不污染 Idle TTL）；② 有未受理背景錯誤或降級模組時，底部狀態列膠囊改為**紅色**（`errorBackground` + `$(error) YSCB`），Hover Card 切換為錯誤日誌視圖並附 `Copy`（`yscb.copyDaemonErrors`）與 `Close`（`yscb.dismissDaemonErrors`）動作連結；③ 側欄 Dashboard `HEALTH` 格於錯誤態同樣提供互動式錯誤 Hover Card（含 `Copy` / `Close`）；點選 `Close` 受理後同步清除底部膠囊紅燈、Dashboard `HEALTH` `ERROR` 與 `Daemon Profiling` 的 `Diagnostics & Locks` 該批錯誤，新錯誤或 Daemon 重啟時自動重新亮紅。
+- **驗證結果**：TS `npm run typecheck && npm run build && npm test` PASS（16/16，`dist/extension.js=144,550B`，`sha256=b098030148c4`）；`dev check vscode-support --strict` PASS（13F, 0F/0W）；`dev test vscode-support -j 2` PASS（21/21）；`dev build` + `install vscode-support@build --force` + `git checkout -- yscb.config.json` + `python yscb.py vscode sync`（`extension_synced=True`）全綠。
+- [x] 完成變更與回歸驗證

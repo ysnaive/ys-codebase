@@ -1,6 +1,12 @@
 import { DaemonLogShortcuts, DaemonStatusSnapshot, JsonObject, ViewHeaderCard, ViewNode } from "./types";
 import { PerfTimingRow } from "./offlineStore";
-import { formatDurationSec, formatQuiesceSummary } from "./viewCoordinator";
+import {
+  computeUnackedDaemonErrors,
+  DaemonErrorAckState,
+  formatDaemonErrorLine,
+  formatDurationSec,
+  formatQuiesceSummary,
+} from "./viewCoordinator";
 
 export interface DaemonDashboardPayload {
   connectionState: string;
@@ -16,6 +22,8 @@ export interface DaemonDashboardPayload {
   healthValue: string;
   healthSub: string;
   healthTone: "" | "yellow" | "red" | "muted";
+  unackedErrorCount: number;
+  errorEntries: string[];
   inFlightCount: number;
   inFlightTask: string;
   inFlightTooltip: string;
@@ -38,6 +46,7 @@ export function buildDaemonDashboardPayload(
   perfRows: readonly PerfTimingRow[],
   logs: DaemonLogShortcuts,
   uriMounts: Readonly<Record<string, string>>,
+  errorAck?: DaemonErrorAckState | null,
 ): DaemonDashboardPayload {
   const uriSpaces = Object.entries(uriMounts).map(([scheme, rel]) => ({ scheme, rel }));
   const topPerf = [...perfRows]
@@ -71,6 +80,8 @@ export function buildDaemonDashboardPayload(
       healthValue: "-",
       healthSub: "0L · 0E",
       healthTone: "muted",
+      unackedErrorCount: 0,
+      errorEntries: [],
       inFlightCount: 0,
       inFlightTask: "",
       inFlightTooltip: "Daemon is sleeping (zero auto-wake).",
@@ -101,8 +112,7 @@ export function buildDaemonDashboardPayload(
   const activeTurns = safeNum(snap.active_foreground_calls) + safeNum(snap.active_background_turns);
   const isRunning = !isReloading && (totalInFlight > 0 || activeTurns > 0 || stateUpper !== "READY");
   const degraded = Array.isArray(snap.degraded_modules) ? snap.degraded_modules : [];
-  const bgErrs = Array.isArray(snap.recent_background_errors) ? snap.recent_background_errors : [];
-  const bgErrCount = Math.max(safeNum(snap.background_error_count), bgErrs.length);
+  const { unackedCount: bgErrCount, unackedErrors: bgErrs } = computeUnackedDaemonErrors(snap, errorAck);
   const locks = Array.isArray(snap.active_locks) ? snap.active_locks : [];
   const workersRaw = Array.isArray(snap.active_tier1_workers) ? snap.active_tier1_workers : [];
   const schedulesRaw = Array.isArray(snap.periodic_schedules) ? snap.periodic_schedules : [];
@@ -121,15 +131,22 @@ export function buildDaemonDashboardPayload(
   const memorySub = workersRaw.length > 0 ? `+${workerRssTotal.toFixed(0)}M · ${workersRaw.length}w` : "daemon";
 
   const alerts: Array<{ tone: "red" | "yellow" | "muted"; icon: string; text: string }> = [];
-  for (const dm of degraded) alerts.push({ tone: "red", icon: "error", text: `Degraded: ${dm}` });
+  const errorEntries: string[] = [];
+  for (const dm of degraded) {
+    const txt = `Degraded: ${dm}`;
+    alerts.push({ tone: "red", icon: "error", text: txt });
+    errorEntries.push(txt);
+  }
   if (quiesce) alerts.push({ tone: "yellow", icon: "debug-pause", text: `Quiesce: ${quiesce}` });
-  for (const err of bgErrs.slice(0, 5)) {
-    const obj = err as JsonObject;
-    alerts.push({
-      tone: "red",
-      icon: "error",
-      text: `${String(obj.code ?? "BG_ERROR")}: ${String(obj.source_task ?? obj.task_id ?? "unknown")} — ${String(obj.message ?? "")}`,
-    });
+  for (const err of bgErrs.slice(-6).reverse()) {
+    const line = formatDaemonErrorLine(err);
+    alerts.push({ tone: "red", icon: "error", text: line });
+    errorEntries.push(line);
+  }
+  if (bgErrCount > 0 && bgErrs.length === 0) {
+    errorEntries.push(`${bgErrCount} background error(s) recorded.`);
+  } else if (bgErrCount > Math.min(bgErrs.length, 6)) {
+    errorEntries.push(`… +${bgErrCount - Math.min(bgErrs.length, 6)} more background error(s)`);
   }
   for (const lk of locks.slice(0, 6)) {
     const obj = lk as JsonObject;
@@ -209,6 +226,8 @@ export function buildDaemonDashboardPayload(
     healthValue: degraded.length > 0 ? "DEGRADED" : bgErrCount > 0 ? "ERROR" : quiesce ? "QUIESCED" : "OK",
     healthSub: `${locks.length}L · ${bgErrCount}E`,
     healthTone: degraded.length > 0 || bgErrCount > 0 ? "red" : quiesce ? "yellow" : "",
+    unackedErrorCount: bgErrCount,
+    errorEntries,
     inFlightCount,
     inFlightTask,
     inFlightTooltip,
@@ -384,6 +403,36 @@ details[open] > summary .chev { transform: rotate(90deg); }
   box-shadow: 0 3px 10px rgba(0,0,0,0.35);
 }
 #yscb-tip.show { display: block; }
+#yscb-err-card {
+  position: fixed; z-index: 10000; display: none;
+  max-width: calc(100vw - 12px); min-width: 190px;
+  padding: 6px 8px; border-radius: 4px;
+  font-size: 11px; line-height: 1.38;
+  background: var(--vscode-editorHoverWidget-background, #252526);
+  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-testing-iconFailed, #f14c4c);
+  box-shadow: 0 4px 12px rgba(0,0,0,0.42);
+}
+#yscb-err-card.show { display: block; }
+.err-card-hdr {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  margin-bottom: 4px; padding-bottom: 4px;
+  border-bottom: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.28));
+}
+.err-card-title { font-size: 10.5px; font-weight: 700; color: var(--vscode-testing-iconFailed, #f14c4c); letter-spacing: 0.3px; text-transform: uppercase; }
+.err-card-actions { display: inline-flex; align-items: center; gap: 4px; }
+.err-act-btn {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 1.5px 5px; border-radius: 3px; font-size: 10.5px; cursor: pointer;
+  border: 1px solid var(--vscode-widget-border, rgba(128,128,128,0.32));
+  background: rgba(128,128,128,0.12); color: var(--vscode-foreground);
+}
+.err-act-btn:hover { background: var(--vscode-list-hoverBackground); border-color: var(--vscode-focusBorder); }
+.err-act-btn svg { width: 11px; height: 11px; display: block; }
+.err-card-list { max-height: 150px; overflow-y: auto; user-select: text; font-family: var(--vscode-editor-font-family, monospace); font-size: 10.5px; }
+.err-card-line { padding: 2px 0; word-break: break-word; border-bottom: 1px solid rgba(128,128,128,0.12); }
+.err-card-line:last-child { border-bottom: none; }
+.kpi.has-err { border-color: rgba(241,76,76,0.45); cursor: pointer; }
 `;
 
 const CODICON_SVG_SCRIPT = `
@@ -416,6 +465,8 @@ const SVG_PATHS = {
   "gear": '<circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 2.5v1.6M8 11.9v1.6M2.5 8h1.6M11.9 8h1.6M4.1 4.1l1.1 1.1M10.8 10.8l1.1 1.1M11.9 4.1l-1.1 1.1M5.2 10.8l-1.1 1.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
   "clock": '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 5v3.2l2.2 1.3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
   "dot": '<circle cx="8" cy="8" r="3" fill="currentColor"/>',
+  "copy": '<rect x="5" y="5" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3 10.5V3.5A1 1 0 0 1 4 2.5h7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
+  "close": '<path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>',
   "ellipsis": '<circle cx="4" cy="8" r="1" fill="currentColor"/><circle cx="8" cy="8" r="1" fill="currentColor"/><circle cx="12" cy="8" r="1" fill="currentColor"/>'
 };
 function svgIcon(name, color) {
@@ -506,12 +557,81 @@ function esc(s) {
 }
 ${CODICON_SVG_SCRIPT}
 ${THEMED_TIP_SCRIPT}
+let errCardEl = null;
+let errShowTimer = null;
+let errHideTimer = null;
+let lastErrPayload = null;
+function ensureErrCard() {
+  if (!errCardEl) {
+    errCardEl = document.createElement("div");
+    errCardEl.id = "yscb-err-card";
+    errCardEl.addEventListener("mouseenter", () => {
+      if (errHideTimer !== null) { clearTimeout(errHideTimer); errHideTimer = null; }
+    });
+    errCardEl.addEventListener("mouseleave", () => scheduleHideErrCard(160));
+    errCardEl.addEventListener("click", (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest("[data-err-act]") : null;
+      if (!btn) return;
+      const act = btn.getAttribute("data-err-act");
+      if (act === "copy") {
+        vscode.postMessage({ type: "copyDaemonErrors" });
+        btn.setAttribute("data-copied", "1");
+        setTimeout(() => { if (btn && btn.isConnected) btn.removeAttribute("data-copied"); }, 1200);
+      } else if (act === "close") {
+        hideErrCardNow();
+        vscode.postMessage({ type: "dismissDaemonErrors" });
+      }
+    });
+    document.body.appendChild(errCardEl);
+  }
+  return errCardEl;
+}
+function hideErrCardNow() {
+  if (errShowTimer !== null) { clearTimeout(errShowTimer); errShowTimer = null; }
+  if (errHideTimer !== null) { clearTimeout(errHideTimer); errHideTimer = null; }
+  if (errCardEl) errCardEl.classList.remove("show");
+}
+function scheduleHideErrCard(ms) {
+  if (errShowTimer !== null) { clearTimeout(errShowTimer); errShowTimer = null; }
+  if (errHideTimer !== null) clearTimeout(errHideTimer);
+  errHideTimer = setTimeout(() => { errHideTimer = null; hideErrCardNow(); }, ms);
+}
+function showErrCardFor(anchorEl) {
+  if (!lastErrPayload || !Array.isArray(lastErrPayload.errorEntries) || lastErrPayload.errorEntries.length === 0) {
+    hideErrCardNow();
+    return;
+  }
+  hideTip();
+  const card = ensureErrCard();
+  const canDismiss = Number(lastErrPayload.unackedErrorCount) > 0;
+  let inner = '<div class="err-card-hdr"><span class="err-card-title">' + esc(lastErrPayload.healthValue) + ' Log</span><span class="err-card-actions">'
+    + '<button class="err-act-btn" type="button" data-err-act="copy"><svg viewBox="0 0 16 16" aria-hidden="true">' + SVG_PATHS["copy"] + '</svg>Copy</button>'
+    + (canDismiss ? '<button class="err-act-btn" type="button" data-err-act="close"><svg viewBox="0 0 16 16" aria-hidden="true">' + SVG_PATHS["close"] + '</svg>Close</button>' : '')
+    + '</span></div><div class="err-card-list">';
+  for (const line of lastErrPayload.errorEntries) {
+    inner += '<div class="err-card-line">' + esc(line) + '</div>';
+  }
+  inner += '</div>';
+  card.innerHTML = inner;
+  card.classList.add("show");
+  const rect = anchorEl.getBoundingClientRect();
+  const cw = card.offsetWidth;
+  const ch = card.offsetHeight;
+  let left = Math.max(6, Math.min(rect.right - cw, window.innerWidth - cw - 6));
+  let top = rect.bottom + 4;
+  if (top + ch > window.innerHeight - 4) top = Math.max(4, rect.top - ch - 4);
+  card.style.left = left + "px";
+  card.style.top = top + "px";
+}
 function renderDaemon(p) {
+  lastErrPayload = p;
   const wasTipShown = Boolean(tipEl && tipEl.classList.contains("show"));
+  const wasErrShown = Boolean(errCardEl && errCardEl.classList.contains("show"));
   const root = document.getElementById("root");
   const leftMeta = p.online
     ? (p.pidPort + ' · ' + p.uptimeValue)
     : '- · -';
+  const hasErr = Array.isArray(p.errorEntries) && p.errorEntries.length > 0;
   let html = '<div class="card">'
     + '<div class="hero-top">'
     + '<span class="mono-sub">' + esc(leftMeta) + '</span>'
@@ -519,7 +639,7 @@ function renderDaemon(p) {
     + '</div>'
     + '<div class="kpi-grid">'
     + '<div class="kpi"><div class="kpi-top"><span class="kpi-lbl">MEM</span><span class="kpi-sub">' + esc(p.memorySub) + '</span></div><div class="kpi-val' + (p.online ? '' : ' tone-muted') + '">' + esc(p.memoryValue) + '</div></div>'
-    + '<div class="kpi"><div class="kpi-top"><span class="kpi-lbl">HEALTH</span><span class="kpi-sub">' + esc(p.healthSub) + '</span></div><div class="kpi-val-row"><span class="kpi-val' + (p.healthTone ? ' tone-' + esc(p.healthTone) : '') + '">' + esc(p.healthValue) + '</span><span class="kpi-sub">' + esc(p.tasksValue + 'T') + '</span></div></div>'
+    + '<div class="kpi' + (hasErr ? ' has-err' : '') + '"' + (hasErr ? ' data-err-anchor="1"' : '') + '><div class="kpi-top"><span class="kpi-lbl">HEALTH</span><span class="kpi-sub">' + esc(p.healthSub) + '</span></div><div class="kpi-val-row"><span class="kpi-val' + (p.healthTone ? ' tone-' + esc(p.healthTone) : '') + '">' + esc(p.healthValue) + '</span><span class="kpi-sub">' + esc(p.tasksValue + 'T') + '</span></div></div>'
     + '</div></div>';
 
   const countSuffix = p.inFlightTask ? ('| ' + p.inFlightCount) : String(p.inFlightCount);
@@ -530,7 +650,21 @@ function renderDaemon(p) {
     + '<span class="if-num">' + esc(countSuffix) + '</span>'
     + '</div></div>';
   root.innerHTML = html;
-  if (wasTipShown) {
+  const errAnchor = root.querySelector("[data-err-anchor]");
+  if (errAnchor) {
+    errAnchor.addEventListener("mouseenter", () => {
+      if (errHideTimer !== null) { clearTimeout(errHideTimer); errHideTimer = null; }
+      if (errCardEl && errCardEl.classList.contains("show")) return;
+      if (errShowTimer !== null) clearTimeout(errShowTimer);
+      errShowTimer = setTimeout(() => { errShowTimer = null; showErrCardFor(errAnchor); }, 250);
+    });
+    errAnchor.addEventListener("mouseleave", () => scheduleHideErrCard(220));
+    errAnchor.addEventListener("click", () => showErrCardFor(errAnchor));
+    if (wasErrShown) showErrCardFor(errAnchor);
+  } else {
+    hideErrCardNow();
+  }
+  if (wasTipShown && !hasErr) {
     const box = root.querySelector("[data-tip]");
     if (box) { tipTarget = box; showTipFor(box); } else hideTip();
   } else {

@@ -877,4 +877,4 @@ def refresh_vscode_plans_snapshot(ctx: TaskContext) -> None:
                     pass
             ctx.vfs.write_text(VSCODE_PLANS_SNAPSHOT_URI, payload)
         except (OSError, UnicodeDecodeError, YscbError) as exc:
-            ctx.logger.warning("Failed to refresh VS Code offline plans snapshot: %s", exc)
+            ctx.logger.warning(f"Failed to refresh VS Code offline plans snapshot: {exc}")

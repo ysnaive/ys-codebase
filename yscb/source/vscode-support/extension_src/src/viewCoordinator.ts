@@ -534,10 +534,90 @@ function formatCoarseDurationSec(rawSec: number): string {
   return remMin > 0 ? `${hrs}h ${remMin}m` : `${hrs}h`;
 }
 
+export interface DaemonErrorAckState {
+  bootId: string;
+  ackCount: number;
+}
+
+export interface UnackedDaemonErrors {
+  rawCount: number;
+  unackedCount: number;
+  unackedErrors: JsonObject[];
+}
+
+export function computeUnackedDaemonErrors(
+  snap: DaemonStatusSnapshot | null,
+  ack?: DaemonErrorAckState | null,
+): UnackedDaemonErrors {
+  if (!snap) return { rawCount: 0, unackedCount: 0, unackedErrors: [] };
+  const rawErrors = Array.isArray(snap.recent_background_errors) ? snap.recent_background_errors : [];
+  const rawCount =
+    typeof snap.background_error_count === "number" && Number.isFinite(snap.background_error_count)
+      ? Math.max(0, Math.floor(snap.background_error_count))
+      : rawErrors.length;
+  const bootMatches = Boolean(
+    ack &&
+      typeof ack.bootId === "string" &&
+      ack.bootId.length > 0 &&
+      ack.bootId === snap.boot_id &&
+      typeof ack.ackCount === "number" &&
+      Number.isFinite(ack.ackCount) &&
+      ack.ackCount >= 0 &&
+      ack.ackCount <= rawCount,
+  );
+  const acked = bootMatches ? Math.floor(ack!.ackCount) : 0;
+  const unackedCount = Math.max(0, rawCount - acked);
+  if (unackedCount === 0) return { rawCount, unackedCount: 0, unackedErrors: [] };
+  const unackedErrors =
+    unackedCount >= rawErrors.length ? rawErrors.slice() : rawErrors.slice(rawErrors.length - unackedCount);
+  return { rawCount, unackedCount, unackedErrors };
+}
+
+export function formatDaemonErrorLine(err: JsonObject): string {
+  const code = String(err.code ?? "BG_ERROR");
+  const src = String(err.source_task ?? err.task_id ?? "unknown");
+  const msg = String(err.message ?? "").replace(/\s+/g, " ").trim();
+  const ts = typeof err.ts_utc === "string" && err.ts_utc ? `[${err.ts_utc}] ` : "";
+  return `${ts}${code}: ${src}${msg ? ` — ${msg}` : ""}`;
+}
+
+export function formatDaemonErrorsForClipboard(
+  snap: DaemonStatusSnapshot | null,
+  ack?: DaemonErrorAckState | null,
+): string {
+  if (!snap) return "";
+  const lines: string[] = [];
+  const degraded = Array.isArray(snap.degraded_modules) ? snap.degraded_modules : [];
+  if (degraded.length > 0) {
+    lines.push(`Degraded modules: ${degraded.join(", ")}`);
+  }
+  const { unackedCount, unackedErrors } = computeUnackedDaemonErrors(snap, ack);
+  for (const err of unackedErrors) {
+    lines.push(formatDaemonErrorLine(err));
+  }
+  if (unackedCount > unackedErrors.length) {
+    lines.push(`(+${unackedCount - unackedErrors.length} earlier errors omitted)`);
+  }
+  return lines.join("\n");
+}
+
+function escapeMdInline(text: string): string {
+  return text.replace(/[`\\*_\[\]()]/g, "\\$&");
+}
+
+function formatDaemonErrorMarkdownLine(err: JsonObject): string {
+  const code = String(err.code ?? "BG_ERROR").replace(/`/g, "'");
+  const src = String(err.source_task ?? err.task_id ?? "unknown").replace(/`/g, "'");
+  const msg = String(err.message ?? "").replace(/\s+/g, " ").trim();
+  const ts = typeof err.ts_utc === "string" && err.ts_utc ? `\`${err.ts_utc.replace(/`/g, "'")}\` ` : "";
+  return `- ${ts}\`${code}\` \`${src}\`${msg ? ` — ${escapeMdInline(msg)}` : ""}`;
+}
+
 export function buildDaemonStatusBarState(
   connectionState: string,
   snap: DaemonStatusSnapshot | null,
   busyAction: "starting" | "stopping" | "reloading" | null = null,
+  errorAck?: DaemonErrorAckState | null,
 ): DaemonStatusBarState {
   // Keep status bar text fixed to "YSCB" (only changing icon and background tint) to achieve 0px zero-jitter.
   if (busyAction === "reloading") {
@@ -583,7 +663,7 @@ export function buildDaemonStatusBarState(
   const ttlCoarse = snap.idle_ttl_remaining_sec === null ? "exempt" : `~${formatCoarseDurationSec(safeNum(snap.idle_ttl_remaining_sec))}`;
   const uptimeCoarse = formatCoarseDurationSec(safeNum(snap.uptime_sec));
   const degraded = Array.isArray(snap.degraded_modules) ? snap.degraded_modules : [];
-  const bgErrs = safeNum(snap.background_error_count);
+  const { unackedCount: bgErrs, unackedErrors } = computeUnackedDaemonErrors(snap, errorAck);
   const locks = Array.isArray(snap.active_locks) ? snap.active_locks : [];
   const workers = Array.isArray(snap.active_tier1_workers) ? snap.active_tier1_workers : [];
   const inFlightCount = Math.max(
@@ -611,8 +691,8 @@ export function buildDaemonStatusBarState(
   let severity: "normal" | "warning" | "error" = "normal";
   let icon = isReloading || isRunning ? "$(sync~spin)" : "$(pulse)";
   if (alerts.length > 0) {
-    severity = degraded.length > 0 ? "error" : "warning";
-    icon = "$(warning)";
+    severity = "error";
+    icon = "$(error)";
   } else if (quiesce && !isReloading) {
     severity = "warning";
     icon = "$(debug-pause)";
@@ -626,6 +706,31 @@ export function buildDaemonStatusBarState(
       : alerts.length > 0
         ? `Daemon · ${stateUpper} (${alerts.join(", ")})`
         : `Daemon · READY (${rssInt}M)`;
+
+  if (alerts.length > 0) {
+    const errTitle = degraded.length > 0 ? "DEGRADED" : "ERROR";
+    const errLines: string[] = [
+      `**YS-Codebase Daemon** — \`${errTitle}\` (\`${snap.pid}:${snap.port}\`)`,
+      "",
+    ];
+    if (degraded.length > 0) {
+      errLines.push(`- **Degraded**: \`${degraded.join(", ")}\``);
+    }
+    const recentToShow = unackedErrors.slice(-6).reverse();
+    for (const err of recentToShow) {
+      errLines.push(formatDaemonErrorMarkdownLine(err));
+    }
+    if (bgErrs > recentToShow.length) {
+      errLines.push(`- _… +${bgErrs - recentToShow.length} more background error(s)_`);
+    } else if (bgErrs > 0 && recentToShow.length === 0) {
+      errLines.push(`- ${bgErrs} background error(s) recorded (open Daemon Log for details).`);
+    }
+    const actions: string[] = ["[$(copy) Copy](command:yscb.copyDaemonErrors)"];
+    if (bgErrs > 0) actions.push("[$(close) Close](command:yscb.dismissDaemonErrors)");
+    actions.push("[$(output) Daemon Log](command:yscb.openLatestDaemonLog)");
+    errLines.push("", actions.join(" · "));
+    return { text, collapsedTitle, tooltip: errLines.join("\n"), severity };
+  }
 
   // Use minute/integer-level values in hover tooltip so 2s polling never causes hover popup flicker.
   const stateBadge = isReloading ? "RELOAD" : isRunning ? "RUNNING" : stateUpper;

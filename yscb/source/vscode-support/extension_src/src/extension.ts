@@ -52,7 +52,10 @@ import {
   buildNodeContextValue,
   buildWebviewContextAttrs,
   computeNextHiddenModules,
+  computeUnackedDaemonErrors,
+  DaemonErrorAckState,
   DaemonRefreshTracker,
+  formatDaemonErrorsForClipboard,
   GitChangedFileItem,
   insertGitChangedSection,
   isProtectedBuiltinModule,
@@ -267,6 +270,8 @@ export function activate(context: vscode.ExtensionContext): void {
         p.healthSub,
         p.healthTone,
         p.healthValue,
+        p.unackedErrorCount,
+        p.errorEntries,
         p.tasksValue,
         p.inFlightTask,
         p.inFlightCount,
@@ -296,6 +301,8 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   let dispatchCommandRef: (cmd: ViewNodeCommand) => Promise<void> = async () => {};
   let syncDaemonTitleRef = (): void => {};
+  let copyDaemonErrorsRef: () => Promise<void> = async () => {};
+  let dismissDaemonErrorsRef: () => Promise<void> = async () => {};
   const daemonWebviewProvider: vscode.WebviewViewProvider = {
     resolveWebviewView(webviewView: vscode.WebviewView): void {
       daemonWebviewView = webviewView;
@@ -306,6 +313,10 @@ export function activate(context: vscode.ExtensionContext): void {
         if (msg?.type === "ready") {
           daemonWebviewReady = true;
           postDaemonPayload(true);
+        } else if (msg?.type === "copyDaemonErrors") {
+          void copyDaemonErrorsRef();
+        } else if (msg?.type === "dismissDaemonErrors") {
+          void dismissDaemonErrorsRef();
         } else if (msg?.type === "hover") {
           if (msg.active === true) {
             setDaemonHoverContext(true);
@@ -635,6 +646,10 @@ export function activate(context: vscode.ExtensionContext): void {
   dispatchCommandRef = dispatchCommand;
   context.subscriptions.push(vscode.commands.registerCommand("yscb._dispatchNodeCommand", dispatchCommand));
 
+  const DAEMON_ERROR_ACK_KEY = "yscb.daemonErrorAck";
+  let daemonErrorAck: DaemonErrorAckState | null =
+    context.workspaceState.get<DaemonErrorAckState | null>(DAEMON_ERROR_ACK_KEY, null) ?? null;
+
   let lastStatusBarText = "";
   let lastStatusBarTooltip = "";
   let lastStatusBarSeverity: "normal" | "warning" | "error" | null = null;
@@ -649,7 +664,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
   syncDaemonTitleRef = () => {
-    const sb = buildDaemonStatusBarState(rpc.getState(), latestSnap, daemonBusyAction);
+    const sb = buildDaemonStatusBarState(rpc.getState(), latestSnap, daemonBusyAction, daemonErrorAck);
     syncDaemonHeaderTitle(sb.collapsedTitle);
   };
 
@@ -661,7 +676,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.commands.executeCommand("setContext", "yscb.daemonOnline", isOnline);
     }
 
-    const sb = buildDaemonStatusBarState(connState, latestSnap, daemonBusyAction);
+    const sb = buildDaemonStatusBarState(connState, latestSnap, daemonBusyAction, daemonErrorAck);
     syncDaemonHeaderTitle(sb.collapsedTitle);
     if (sb.text !== lastStatusBarText) {
       lastStatusBarText = sb.text;
@@ -784,9 +799,34 @@ export function activate(context: vscode.ExtensionContext): void {
         cachedPerfRows,
         cachedLogShortcuts,
         sandboxCtx.uriMounts,
+        daemonErrorAck,
       );
       postDaemonPayload();
     }
+  };
+
+  copyDaemonErrorsRef = async (): Promise<void> => {
+    const text = formatDaemonErrorsForClipboard(latestSnap, daemonErrorAck);
+    if (!text) return;
+    await vscode.env.clipboard.writeText(text);
+    vscode.window.setStatusBarMessage("$(check) YSCB Daemon error log copied", 2500);
+  };
+  dismissDaemonErrorsRef = async (): Promise<void> => {
+    if (!latestSnap) return;
+    const { rawCount } = computeUnackedDaemonErrors(latestSnap, daemonErrorAck);
+    daemonErrorAck = { bootId: latestSnap.boot_id, ackCount: rawCount };
+    await context.workspaceState.update(DAEMON_ERROR_ACK_KEY, daemonErrorAck);
+    updateDaemonStatusBar();
+    latestDaemonPayload = buildDaemonDashboardPayload(
+      rpc.getState(),
+      latestSnap,
+      daemonBusyAction,
+      cachedPerfRows,
+      cachedLogShortcuts,
+      sandboxCtx.uriMounts,
+      daemonErrorAck,
+    );
+    postDaemonPayload(true);
   };
 
   coordinator.register("builtin:daemon", refreshBuiltins, true);
@@ -1560,6 +1600,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("yscb.openConsole", openYscbConsole),
     vscode.commands.registerCommand("yscb.syncWorkspace", () => openInTerminal("vscode.sync", ["vscode", "sync"])),
     vscode.commands.registerCommand("yscb.openLatestDaemonLog", () => openLatestLog("daemon")),
+    vscode.commands.registerCommand("yscb.copyDaemonErrors", () => copyDaemonErrorsRef()),
+    vscode.commands.registerCommand("yscb.dismissDaemonErrors", () => dismissDaemonErrorsRef()),
     vscode.commands.registerCommand("yscb.hideModule", (node?: ViewNode) => setModuleHidden(node, true)),
     vscode.commands.registerCommand("yscb.unhideModule", (node?: ViewNode) => setModuleHidden(node, false)),
     vscode.commands.registerCommand("yscb.node.openInEditor", (rawArg?: unknown) => {

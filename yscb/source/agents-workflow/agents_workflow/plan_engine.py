@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from typing import Final, Literal, Optional
 
@@ -1460,11 +1460,11 @@ _ARCHIVE_DATE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{4})_(\d{2})_
 
 
 def _resolve_archive_ym(plan_rel: str) -> tuple[str, str]:
-    """Derive (YYYY, MM) archive bucket from plan directory prefix or current local date."""
+    """Derive (YYYY, MM) archive bucket from plan directory prefix or current UTC date."""
     m = _ARCHIVE_DATE_PREFIX_RE.match(plan_rel)
     if m is not None:
         return (m.group(1), m.group(2))
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     return (f"{now.year:04d}", f"{now.month:02d}")
 
 

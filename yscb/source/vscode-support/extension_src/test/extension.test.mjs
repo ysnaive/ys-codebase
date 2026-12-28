@@ -540,10 +540,11 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
 
   const alertSb = views.buildDaemonStatusBarState("ONLINE", richSnap);
   assert.equal(alertSb.severity, "error");
-  assert.equal(alertSb.text, "$(warning) YSCB");
+  assert.equal(alertSb.text, "$(error) YSCB");
   assert.equal(alertSb.collapsedTitle, "Daemon · RELOADING (64M)");
-  assert.equal(alertSb.tooltip.includes("1h 2m"), true);
-  assert.equal(alertSb.tooltip.includes("command:yscb.stopDaemon"), true);
+  assert.equal(alertSb.tooltip.includes("kdb.bg_sync"), true);
+  assert.equal(alertSb.tooltip.includes("command:yscb.copyDaemonErrors"), true);
+  assert.equal(alertSb.tooltip.includes("command:yscb.dismissDaemonErrors"), true);
 
   const stateReloadingSb = views.buildDaemonStatusBarState("ONLINE", {
     ...richSnap,
@@ -592,8 +593,59 @@ test("Core Daemon full telemetry nodes, status bar states, latest log discovery,
   assert.equal(healthySbTick.tooltip, healthySb.tooltip);
   const exemptSb = views.buildDaemonStatusBarState("ONLINE", { ...healthySnap, idle_ttl_remaining_sec: null });
   assert.equal(exemptSb.tooltip.includes("TTL**: `exempt`"), true);
-  const bgWarnSb = views.buildDaemonStatusBarState("ONLINE", { ...healthySnap, background_error_count: 1 });
-  assert.equal(bgWarnSb.severity, "warning");
+  const bgErrSnap = {
+    ...healthySnap,
+    active_locks: [],
+    background_error_count: 1,
+    recent_background_errors: [{ code: "INTERNAL_ERROR", source_task: "aw.on_workspace_reloaded", message: "boom" }],
+  };
+  const bgErrSb = views.buildDaemonStatusBarState("ONLINE", bgErrSnap);
+  assert.equal(bgErrSb.severity, "error");
+  assert.equal(bgErrSb.text, "$(error) YSCB");
+  assert.equal(bgErrSb.tooltip.includes("aw.on_workspace_reloaded"), true);
+  assert.equal(bgErrSb.tooltip.includes("command:yscb.copyDaemonErrors"), true);
+  assert.equal(bgErrSb.tooltip.includes("command:yscb.dismissDaemonErrors"), true);
+  assert.equal(views.formatDaemonErrorsForClipboard(bgErrSnap).includes("INTERNAL_ERROR: aw.on_workspace_reloaded"), true);
+
+  // Dismissing (acknowledging) errors clears red status bar, Dashboard HEALTH, and Profiling alerts (Option A)
+  const ack1 = { bootId: bgErrSnap.boot_id, ackCount: 1 };
+  const ackedSb = views.buildDaemonStatusBarState("ONLINE", bgErrSnap, null, ack1);
+  assert.equal(ackedSb.severity, "normal");
+  assert.equal(ackedSb.text, "$(pulse) YSCB");
+  assert.equal(ackedSb.tooltip.includes("command:yscb.stopDaemon"), true);
+  const ackedPayload = dashWeb.buildDaemonDashboardPayload(
+    "ONLINE",
+    bgErrSnap,
+    null,
+    [],
+    { latestDaemonLogUri: null, latestPerfLogUri: null },
+    {},
+    ack1,
+  );
+  assert.equal(ackedPayload.healthValue, "OK");
+  assert.equal(ackedPayload.healthSub, "0L · 0E");
+  assert.equal(ackedPayload.healthTone, "");
+  assert.equal(ackedPayload.badgeTone, "green");
+  assert.equal(ackedPayload.unackedErrorCount, 0);
+  assert.equal(ackedPayload.errorEntries.length, 0);
+  assert.equal(ackedPayload.alerts.length, 0);
+
+  // New background error after ack re-triggers red alert showing only the new error
+  const bgErrSnap2 = {
+    ...bgErrSnap,
+    background_error_count: 2,
+    recent_background_errors: [
+      ...bgErrSnap.recent_background_errors,
+      { code: "BUSINESS_FAILURE", source_task: "kdb.sync", message: "disk full" },
+    ],
+  };
+  const retriggeredSb = views.buildDaemonStatusBarState("ONLINE", bgErrSnap2, null, ack1);
+  assert.equal(retriggeredSb.severity, "error");
+  assert.equal(retriggeredSb.tooltip.includes("kdb.sync"), true);
+  assert.equal(retriggeredSb.tooltip.includes("aw.on_workspace_reloaded"), false);
+  // New daemon boot_id automatically invalidates stale ack watermark
+  const newBootSb = views.buildDaemonStatusBarState("ONLINE", { ...bgErrSnap, boot_id: "boot-next" }, null, ack1);
+  assert.equal(newBootSb.severity, "error");
   const healthyPayload = dashWeb.buildDaemonDashboardPayload(
     "ONLINE",
     { ...healthySnap, total_in_flight_tasks: 0, queued_background_events: 0, in_flight_tasks: [], active_tier1_workers: [], periodic_schedules: [] },

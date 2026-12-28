@@ -132,7 +132,7 @@ class VscodeSupportModule(Module):
         rep = run_sync(ctx, dry_run=False, cfg=cfg)
         if not rep.ok:
             detail = "; ".join(rep.warnings) or "VS Code workspace sync failed"
-            ctx.logger.error("vscode-support auto_sync on %s failed: %s", trigger, detail)
+            ctx.logger.error(f"vscode-support auto_sync on {trigger} failed: {detail}")
             raise YscbError(
                 ErrorCode.BUSINESS_FAILURE,
                 f"vscode-support auto_sync failed: {detail}",
