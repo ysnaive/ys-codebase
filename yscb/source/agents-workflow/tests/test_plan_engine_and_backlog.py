@@ -620,6 +620,10 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.set_module_config("agents-workflow", {"language": "zh-TW"})
+
     @e2e_test
     @test_timeout(90000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)

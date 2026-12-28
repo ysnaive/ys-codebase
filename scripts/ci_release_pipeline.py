@@ -350,7 +350,16 @@ def detect_releases(
 
 
 def _collect_topo_deps(manifests: Mapping[str, Mapping[str, Any]], target_mod: str) -> list[str]:
-    """Return transitive dependencies of `target_mod` in topological order (excluding `target_mod`)."""
+    """Return hard deps + direct optional deps (and their hard deps) in hard-dependency topological order."""
+    seeds: set[str] = set()
+    target_mf = manifests.get(target_mod, {})
+    for dep_id in (target_mf.get("dependencies") or {}).keys():
+        if dep_id in manifests and dep_id != target_mod:
+            seeds.add(dep_id)
+    for opt_id in (target_mf.get("optional") or {}).keys():
+        if opt_id in manifests and opt_id != target_mod and opt_id != "dev":
+            seeds.add(opt_id)
+
     visited: set[str] = set()
     visiting: set[str] = set()
     order: list[str] = []
@@ -363,14 +372,14 @@ def _collect_topo_deps(manifests: Mapping[str, Mapping[str, Any]], target_mod: s
         visiting.add(mod_id)
         deps = manifests.get(mod_id, {}).get("dependencies") or {}
         for dep_id in sorted(deps.keys()):
-            if dep_id in manifests:
+            if dep_id in manifests and dep_id != target_mod:
                 dfs(dep_id)
         visiting.remove(mod_id)
         visited.add(mod_id)
-        if mod_id != target_mod:
-            order.append(mod_id)
+        order.append(mod_id)
 
-    dfs(target_mod)
+    for seed in sorted(seeds):
+        dfs(seed)
     return order
 
 
@@ -405,7 +414,12 @@ def prepare_deps(repo_root: Path, detect_data: Mapping[str, Any], target_mod: st
 
     manifests = _load_local_manifests(repo_root)
     deps_topo = _collect_topo_deps(manifests, target_mod)
-    if not deps_topo:
+    # If target_mod itself is Tier 1 (declares pip_dependencies), install it too so its .venv is provisioned.
+    target_is_tier1 = bool(manifests.get(target_mod, {}).get("pip_dependencies"))
+    install_plan = list(deps_topo)
+    if target_is_tier1 and target_mod not in install_plan:
+        install_plan.append(target_mod)
+    if not install_plan:
         return
 
     pending = detect_data.get("pending_modules") or {}
@@ -419,23 +433,22 @@ def prepare_deps(repo_root: Path, detect_data: Mapping[str, Any], target_mod: st
             if raw_c:
                 constraints_by_dep.setdefault(dep_id, []).append(str(raw_c))
 
-    for dep_id in deps_topo:
-        use_local = (dep_id in pending) or (not remote_latest.get(dep_id))
-        if dep_id == "core":
-            _run_cmd([py, "yscb.py", "daemon", "stop"], cwd=repo_root, check=False)
+    for dep_id in install_plan:
+        use_local = (dep_id == target_mod) or (dep_id in pending) or (not remote_latest.get(dep_id))
+        _run_cmd([py, "yscb.py", "--cold", "daemon", "stop", "--force"], cwd=repo_root, check=False)
 
         if use_local:
             if dep_id in pending:
                 ver = pending[dep_id]["target_version"]
                 print(f"[prepare-deps] {dep_id}: LOCAL PENDING release {ver}", flush=True)
-                _run_cmd([py, "yscb.py", "dev", "build", dep_id, "--release", "--no-check"], cwd=repo_root)
+                _run_cmd([py, "yscb.py", "--cold", "dev", "build", dep_id, "--release", "--no-check"], cwd=repo_root)
                 _run_cmd(
                     [py, "yscb.py", "install", f"{dep_id}@{ver}", "--provider", "./yscb/release", "--force"],
                     cwd=repo_root,
                 )
             else:
                 print(f"[prepare-deps] {dep_id}: LOCAL @build (not on remote)", flush=True)
-                _run_cmd([py, "yscb.py", "dev", "build", dep_id, "--no-check"], cwd=repo_root)
+                _run_cmd([py, "yscb.py", "--cold", "dev", "build", dep_id, "--no-check"], cwd=repo_root)
                 _run_cmd([py, "yscb.py", "install", f"{dep_id}@build", "--force"], cwd=repo_root)
         else:
             joined_c = ",".join(dict.fromkeys(constraints_by_dep.get(dep_id, [])))
@@ -445,6 +458,7 @@ def prepare_deps(repo_root: Path, detect_data: Mapping[str, Any], target_mod: st
                 [py, "yscb.py", "install", spec, "--provider", remote_url, "--force"],
                 cwd=repo_root,
             )
+    _run_cmd([py, "yscb.py", "--cold", "daemon", "stop", "--force"], cwd=repo_root, check=False)
 
 
 def verify_module(

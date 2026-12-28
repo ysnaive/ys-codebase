@@ -100,6 +100,9 @@ def check_file_syntax_only(raw_text: str, rel_posix: str) -> list[CheckFinding]:
         try:
             compile(raw_text, rel_posix, "exec")
         except SyntaxError as exc:
+            fstr_hits = _scan_py311_fstring_backslashes_text(raw_text)
+            if fstr_hits:
+                return fstr_hits
             findings.append(
                 CheckFinding(
                     rule_id="SYNTAX_ERROR",
@@ -122,6 +125,9 @@ def check_file_syntax(raw_text: str, rel_posix: str) -> tuple[Optional[ast.Modul
             tree = ast.parse(raw_text, filename=rel_posix)
             compile(tree, rel_posix, "exec")
         except SyntaxError as exc:
+            fstr_hits = _scan_py311_fstring_backslashes_text(raw_text)
+            if fstr_hits:
+                return (None, fstr_hits)
             findings.append(
                 CheckFinding(
                     rule_id="SYNTAX_ERROR",
@@ -1233,6 +1239,115 @@ def _extract_expr_byte_slice(raw_lines: Sequence[bytes], node: ast.expr) -> str:
     parts.extend(raw_lines[lineno : end_lineno - 1])
     parts.append(raw_lines[end_lineno - 1][:end_col])
     return b"".join(parts).decode("utf-8", errors="replace")
+
+
+def _scan_py311_fstring_backslashes_text(raw_text: str) -> list[CheckFinding]:
+    """Python 3.11 語法失敗回退掃描器：以純詞法狀態機辨識所有 f-string `{...}` 運算式內之反斜線（涵蓋 PEP 701 跨行運算式）。"""
+    if not may_contain_fstring_backslash(raw_text):
+        return []
+    findings: list[CheckFinding] = []
+    n = len(raw_text)
+    i = 0
+    line = 1
+
+    def _advance_str_body(pos: int, q: str, cur_line: int, is_raw: bool) -> tuple[int, int]:
+        ql = len(q)
+        while pos < n:
+            if raw_text.startswith(q, pos):
+                return pos + ql, cur_line
+            ch = raw_text[pos]
+            if ch == "\\" and not is_raw and pos + 1 < n:
+                if raw_text[pos + 1] == "\n":
+                    cur_line += 1
+                pos += 2
+                continue
+            if ch == "\n":
+                cur_line += 1
+            pos += 1
+        return pos, cur_line
+
+    while i < n:
+        ch = raw_text[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == "#":
+            nl = raw_text.find("\n", i)
+            i = n if nl == -1 else nl
+            continue
+        if ch in ("'", '"') or (ch.isalpha() and i + 1 < n):
+            j = i
+            while j < n and raw_text[j] in "rRuUbBfF":
+                j += 1
+            prefix = raw_text[i:j]
+            if j < n and raw_text[j] in ("'", '"') and (i == 0 or not (raw_text[i - 1].isalnum() or raw_text[i - 1] == "_")):
+                q = raw_text[j : j + 3] if raw_text[j : j + 3] in ("'''", '"""') else raw_text[j]
+                is_f = "f" in prefix.lower()
+                is_r = "r" in prefix.lower()
+                pos = j + len(q)
+                if not is_f:
+                    i, line = _advance_str_body(pos, q, line, is_r)
+                    continue
+                # Inside f-string body
+                ql = len(q)
+                while pos < n:
+                    if raw_text.startswith(q, pos):
+                        pos += ql
+                        break
+                    c = raw_text[pos]
+                    if c == "\\" and not is_r and pos + 1 < n:
+                        if raw_text[pos + 1] == "\n":
+                            line += 1
+                        pos += 2
+                        continue
+                    if c == "{" and pos + 1 < n and raw_text[pos + 1] == "{":
+                        pos += 2
+                        continue
+                    if c == "}" and pos + 1 < n and raw_text[pos + 1] == "}":
+                        pos += 2
+                        continue
+                    if c == "{":
+                        expr_start_line = line
+                        expr_start = pos + 1
+                        pos += 1
+                        depth = 1
+                        while pos < n and depth > 0:
+                            ec = raw_text[pos]
+                            if ec == "\n":
+                                line += 1
+                                pos += 1
+                                continue
+                            if ec in ("'", '"'):
+                                eq = raw_text[pos : pos + 3] if raw_text[pos : pos + 3] in ("'''", '"""') else ec
+                                pos, line = _advance_str_body(pos + len(eq), eq, line, False)
+                                continue
+                            if ec == "{":
+                                depth += 1
+                            elif ec == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    expr_seg = raw_text[expr_start:pos]
+                                    if "\\" in expr_seg:
+                                        findings.append(
+                                            CheckFinding(
+                                                rule_id="PY311_FSTRING_BACKSLASH",
+                                                category="QUALITY",
+                                                message=f"Python 3.11 incompatibility: backslash inside f-string expression: {expr_seg!r}",
+                                                line=expr_start_line,
+                                            )
+                                        )
+                                    pos += 1
+                                    break
+                            pos += 1
+                        continue
+                    if c == "\n":
+                        line += 1
+                    pos += 1
+                i = pos
+                continue
+        i += 1
+    return findings
 
 
 def check_py311_fstring_compat(

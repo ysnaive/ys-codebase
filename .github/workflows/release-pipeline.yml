@@ -20,8 +20,6 @@ concurrency:
 
 env:
   PYTHONUTF8: "1"
-  YSCB_CI_APPROVE_GATED: "1"
-  YSCB_NO_UPDATE_CHECK: "1"
   REMOTE_PROVIDER_URL: "https://dl.ysnaive.com/yscb"
   GCS_BUCKET_PREFIX: "gs://dl.ysnaive.com/yscb"
 
@@ -73,6 +71,9 @@ jobs:
           name: detect-manifest
           path: /tmp/yscb-ci
       - name: Cold-boot & install dependencies (Strategy II)
+        env:
+          YSCB_CI_APPROVE_GATED: "1"
+          YSCB_NO_UPDATE_CHECK: "1"
         run: |
           python3 scripts/ci_release_pipeline.py prepare-deps \
             --detect /tmp/yscb-ci/detect.json \

@@ -863,6 +863,14 @@ class TestDevChecker(WorkspaceTestFixture):
             ).reports[0]
             self.assertTrue(ok_rep.ok, f"Clean f-strings must pass: {ok_rep}")
 
+        # Directly verify the Python 3.11 syntax-fallback f-string scanner matches AST behavior
+        from dev.ast_rules import _scan_py311_fstring_backslashes_text
+
+        bad_src = (bad_mod / "bad_fstr.py").read_text(encoding="utf-8")
+        ok_src = (good_mod / "ok_fstr.py").read_text(encoding="utf-8")
+        self.assertEqual(len(_scan_py311_fstring_backslashes_text(bad_src)), 2)
+        self.assertEqual(_scan_py311_fstring_backslashes_text(ok_src), [])
+
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_readme_missing_internal_tags_and_expanded_docs_pollution(self) -> None:
         missing_mod = self.create_mock_source_module("no_readme_mod")
@@ -983,10 +991,8 @@ class TestDevChecker(WorkspaceTestFixture):
                 "def _delegate_to_microkernel() -> object:",
                 "    from core.surface.cli import main",
                 "    return (main, third_party_leak, json, _Helper, BAD_GLOBAL, os)",
-                "def _bad_fstr(xs: list[str]) -> str:",
-                '    return f"{"\\n".join(xs)}"',
                 "def main() -> object:",
-                "    return (_delegate_to_microkernel(), _bad_fstr([]))",
+                "    return _delegate_to_microkernel()",
             ),
         )
         _write_lines(
@@ -1005,7 +1011,7 @@ class TestDevChecker(WorkspaceTestFixture):
             self.assertFalse(l_rep.ok)
             self.assertEqual(_rule_ids(l_rep), {"LAUNCHER_STATIC_VIOLATION", "PY311_FSTRING_BACKSLASH"})
             fstr_files = {it.file_path for it in l_rep.issues if it.rule_id == "PY311_FSTRING_BACKSLASH"}
-            self.assertEqual(fstr_files, {"yscb.py", "scripts/bootstrap_cabin.py"})
+            self.assertEqual(fstr_files, {"scripts/bootstrap_cabin.py"})
             l_msgs = " | ".join(it.message for it in l_rep.issues if it.rule_id == "LAUNCHER_STATIC_VIOLATION")
             for expected_fragment in (
                 "third_party_leak",
@@ -1019,6 +1025,24 @@ class TestDevChecker(WorkspaceTestFixture):
             self.assertNotIn("core.surface.cli", l_msgs)
             self.assertNotIn("msvcrt", l_msgs)
             self.assertNotIn("pathlib", l_msgs)
+
+            # Verify PY311_FSTRING_BACKSLASH directly on yscb.py across Python 3.11 and 3.12+
+            _write_lines(
+                launcher_path,
+                (
+                    "from __future__ import annotations",
+                    "def _bad_fstr(xs: list[str]) -> str:",
+                    '    return f"{"\\n".join(xs)}"',
+                ),
+            )
+            bad_fstr_all = assert_outcome_ok(
+                self, cli.call(DEV_CHECK_REF, CheckModuleInput(all=True, static_only=True))
+            )
+            l_fstr_rep = next(r for r in bad_fstr_all.reports if r.module_id == "workspace-launcher")
+            self.assertEqual(
+                {it.file_path for it in l_fstr_rep.issues if it.rule_id == "PY311_FSTRING_BACKSLASH"},
+                {"yscb.py", "scripts/bootstrap_cabin.py"},
+            )
 
     def test_schema_content_sig_handles_frozen_mappingproxy(self) -> None:
         from types import MappingProxyType

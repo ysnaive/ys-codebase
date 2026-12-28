@@ -9,7 +9,7 @@
     },
     "dev": {
       "version": "2.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "installed_at": "2026-12-28T16:08:16Z",
       "provider": "./yscb/release"
     },
     "ast": {
