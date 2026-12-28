@@ -18,7 +18,7 @@ related_docs:
   - "./plan_engine.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `agents-workflow` 下游使用端行為規格書 (`spec`)
@@ -31,7 +31,8 @@ last_updated: "2026-12-26"
 - **差量物化與短迴路（`aw release`）**：`aw release [--dry-run] [--force]` 依活躍 `release_targets` 投影三層產物：
   1. **Tier 1（宿主入口）**：於 `enable_entry_projection=true` 時將規範注入對應入口檔（如 `AGENTS.md`、`CLAUDE.md`）之 `<!-- === YSCB_AGENTS BEGIN/END === -->` 受託管區塊；區塊外手寫內容必須原樣保留。停用目標或自我卸載時僅**軟剝離**託管區塊，唯獨整檔內容歸零時才刪除入口檔。
   2. **Tier 2（宿主技能目錄）**：每顆存活技能投影為 `<skills_dir>/<eff_name>/`；非受管自訂技能必須完全保留不受干擾。
-  3. **Tier 3（工作區單例）**：所有規範與模板物化至 `aw.standard://` 與 `aw.template://`。
+  3. **Tier 3（工作區單例）**：所有規範與模板物化至 `aw.standard://` 與 `aw.template://`。模板來源支援多語系子目錄（`templates/{lang}/<name>.tmpl.md` 或 `templates/en/<name>.tmpl.md`）與既有平鋪路徑（`templates/<name>.tmpl.md`），編譯時依有效 BCP-47 語系鏈依序探測 `<parent>/<tag>/<name>` → `<parent>/en/<name>` → 平鋪路徑，輸出單例檔名維持 `aw.template://<name>`。
+- **專案語系繼承與互動語言注入**：`agents-workflow.language` 預設為 `"auto"`，自動繼承 `core.locale` 並展開標準 BCP-47 回退鏈（如 `zh-TW` → `("zh-TW", "zh", "en")`、恆以 `"en"` 保底）；顯式指定 `language` 時置首展開。`AgentsStandards.md` 透過 `@{lang}("directive")` 與 `@{lang}()` 自動於宿主入口檔宣告專案互動與產物語言規範；`core.locale` 或語系模板檔異動必即時使編譯快取與短迴路失效。
 - **動態空間保護**：發布完成後，受管技能子目錄（**絕非**整個 `skills_dir`）、`entry_copy` 與 Tier 3／已封存計畫自動納入動態 `agents-workflow/readonly` 與 `agents-workflow/gitignore`；組態變更或工作區重載事件觸發自動差量重發布。
 - **目標切換（`aw target`）**：`target add|remove|set` 預設寫入個人層 `config.local.json`，帶 `--project` 改寫團隊層 `config.project.json`，並立即執行差量物化；傳入未註冊目標 ID 必須報錯拒收。
 - **前後綴正規化與碰撞**：設定 `skill_prefix` / `skill_postfix` 時僅套用於 `apply_affix=true` 之技能，自動正規化為單連字號並防疊字；非小寫 kebab-case 或任兩顆技能展開為相同生效名時，必須於編譯期硬阻斷報錯。
@@ -42,7 +43,8 @@ last_updated: "2026-12-26"
 - **所見即所得與獨佔行剝除**：巨集展開不得吞噬外圍反引號或 Markdown 括號；若區間控制標籤或求值為空字串之巨集獨佔整行，整行含換行符必須無痕剝除。
 - **條件編譯與靜態連結守門**：
   - `@{if}` 的 `config` 參數必須為 `"<module>:<dotted.key>"` 並通過 `core.config` Schema 與型別校驗；鍵名不存在或型別不符報 `ERROR`，目標模組未安裝則安全判 `false`（不報錯），未命中分支內之巨集短路不求值。
-  - `@{path}` 驗證 `skill://<id>/<subpath>` 目標真實存在；`@{locale}` 驗證鍵名存在；`@{skill}` 驗證目標技能存活；`@{task}` 讀取目標模組 `tasks.index.json` 驗證 Task 存在且非 `sdk_only`（未裝模組未包 `@{if}` 守門必報 `ERROR`）。
+  - `@{path}` 驗證 `skill://<id>/<subpath>` 目標真實存在；`@{locale}` 驗證鍵名存在；`@{lang}` 依有效 BCP-47 語系鏈輸出主標籤（`mode="tag"`）、英文代理互動語言指令（`mode="directive"`）或完整回退鏈（`mode="chain"`），未知模式報 `ERROR`；`@{skill}` 驗證目標技能存活；`@{task}` 讀取目標模組 `tasks.index.json` 驗證 Task 存在且非 `sdk_only`（未裝模組未包 `@{if}` 守門必報 `ERROR`）。
+  - `@{num}(group="", style="")` 於 Stage 1 靜態展開與 Stage 2 `@{if}` 剪枝收斂後、且於 `@{literal}` 還原前按最終存活文件順序計算（各宿主輸出獨立計數、絕不斷號、不展開 `@{literal}` 與 HTML 註解內呼叫）；未指定 `group` 且位於非 fenced code block 之 Markdown 標題行（`#{1,6} `）時自動以該檔使用 `@{num}()` 之最淺標題為深度 1 維護階層編號（`1.`、`1.1`、`1.2`、`2.`、`2.1`），指定 `group` 時維護獨立計數器；支援 `arabic`、`alpha`、`ALPHA`、`roman`、`ROMAN`、`greek`、`GREEK`、`circled` 共 8 種樣式，未知樣式報 `ERROR`（不提供文內交叉引用）。
   - 技能 `SKILL.md` 展開後若全空，整顆技能不落盤且不觸發 Frontmatter 錯誤；非空 `SKILL.md` 必須含有效 YAML Frontmatter（`name == skill_id`、無重複鍵、非空 `description`），物化時 `name:` 自動同步改寫為生效名。
   - `references/*.md` 強制單層檔名，未於所屬 `SKILL.md` 出現引用時發出 `WARN`（不阻斷編譯）。
 - **多宿主共用輸出並聯**：多個活躍目標共用同一實體檔（如 `antigravity` + `codex` 共用 `AGENTS.md`）且巨集產出異值時，一般內文以 ` | ` 並聯、表格列轉義為 ` \| ` 防破表、連結目標取首位宿主防死鏈。

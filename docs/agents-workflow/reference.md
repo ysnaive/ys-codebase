@@ -26,7 +26,7 @@ last_updated: "2026-12-28"
 
 # `agents-workflow` 與 `agents-workflow-coding` 精確參考手冊 (`reference`)
 
-本文件集中提供雙套件之 CLI 指令表、組態 Schema、語意 URI、10 擴充點、10 巨集、7 方言鍵、4 宿主目標、15+14 插槽、11 門禁與公開 SDK 查表索引。
+本文件集中提供雙套件之 CLI 指令表、組態 Schema、語意 URI、10 擴充點、12 巨集、7 方言鍵、4 宿主目標、15+14 插槽、11 門禁與公開 SDK 查表索引。
 
 ## 1. CLI 指令與安全分級矩陣（`python yscb.py aw ...`）
 
@@ -61,7 +61,7 @@ last_updated: "2026-12-28"
 | :--- | :--- | :--- | :--- |
 | `agents-workflow.release_targets` | `tuple[str, ...]` | `("antigravity",)` | 活躍投影宿主目標清單（可於 `config.local.json` 覆寫） |
 | `agents-workflow.auto_sync` | `bool` | `true` | 是否於工作區重載或組態變更事件時自動差量重釋出（失敗寫入 `cache://agents-workflow/last_release_status.json` 並拋錯） |
-| `agents-workflow.language` | `str` | `"zh"` | 編譯語系代碼 |
+| `agents-workflow.language` | `str` | `"auto"` | 編譯語系代碼或 `"auto"`（自動繼承 `core.locale` 並展開 BCP-47 回退鏈，恆以 `"en"` 結尾） |
 | `agents-workflow.skill_prefix` / `skill_postfix` | `str` | `""` / `""` | 投影技能名稱前後綴（小寫 kebab-case） |
 | `agents-workflow.enable_entry_projection` | `bool` | `true` | 是否啟用 Tier 1 宿主入口託管區塊投影 |
 | `agents-workflow.cli_prefix` | `str` | `"auto"` | `@{task}` 解析之 CLI 啟動前綴 |
@@ -90,9 +90,9 @@ last_updated: "2026-12-28"
 | | `workflows` | `dict[str, WorkflowSpec]` | `MERGE` | 有序工作流容器（`chain` 可巢狀引用步階與子工作流） |
 | | `wires` | `tuple[WireSpec, ...]` | `EXTEND` | 拓撲織入規則（`step`、`after`、`before`、`scope`） |
 
-## 4. 10 顆內建巨集、7 組方言鍵與 4 個內建宿主目標
+## 4. 12 顆內建巨集、7 組方言鍵與 4 個內建宿主目標
 
-### 10 顆自貢獻巨集（`agents-workflow/contributes/agents-workflow.json`）
+### 12 顆自貢獻巨集（`agents-workflow/contributes/agents-workflow.json`）
 
 | 巨集 | 類型 / 階段 | `parse_inner` | 參數簽章 | 綁定 `@task` |
 | :--- | :---: | :---: | :--- | :--- |
@@ -103,6 +103,8 @@ last_updated: "2026-12-28"
 | `if` | `span` / `stage2` | `true` | `(target="", module="", has_skill="", config="", value=true, expect=true)` | `agents-workflow.macro_if` |
 | `path` | `call` / `stage2` | - | `(uri: str, base="project://")` | `agents-workflow.macro_path` |
 | `locale` | `call` / `stage2` | - | `(key: str, **kwargs)` | `agents-workflow.macro_locale` |
+| `lang` | `call` / `stage2` | - | `(mode="tag")`（`tag` \| `directive` \| `chain`） | `agents-workflow.macro_lang` |
+| `num` | `call` / `stage2` *(post-pruning)* | - | `(group="", style="")`（`arabic`\|`alpha`\|`ALPHA`\|`roman`\|`ROMAN`\|`greek`\|`GREEK`\|`circled`） | `agents-workflow.macro_num` |
 | `skill` | `call` / `stage2` | - | `(id: str, raw=false)` | `agents-workflow.macro_skill` |
 | `task` | `call` / `stage2` | - | `(id: str, detail="cmd", alias=true)` | `agents-workflow.macro_task` |
 | `aw.workflows_catalog` | `call` / `stage2` | - | `()` | `agents-workflow.macro_workflows_catalog` |

@@ -16,7 +16,7 @@ related_docs:
   - "./DESIGN_NOTES.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `dev 2.0` 模組總覽
@@ -60,5 +60,5 @@ last_updated: "2026-12-26"
 ## 3. 擴充貢獻與核心組態摘要
 
 - **`contributes/core.json`**：貢獻 `module.release://`（映射 `yscb://release`）、`spaces.readonly`（保護 `module.release://**` 與 `module.source://*/manifest.json`，僅 `dev` 經唯讀穿隧寫入）與兩條 Fail-Closed `gated_allow_rules`（預放行純本機 `install <mod>@build` 熱部署與零寫入 `dev release --dry-run`）。
-- **`contributes/agents-workflow.json`**：註冊 `manual-yscb-dev` 技能（內含 `has_skill="standards-docs"` 條件編譯守門），並注入 `HOW_TO_YSCB_MODULES`、`HOW_TO_CONFIG_MODULES` 與 `AGENTS_CLI_GUIDE` 插槽。
+- **`contributes/agents-workflow.json`**：註冊 `manual-yscb-dev` 技能（採 1 Hub `SKILL.md` + 4 份 `references/`：`sdk_and_cli_contract.md`、`contributes_and_skill_packs.md`、`testing_and_sandbox.md`、`acceptance_and_release.md` 之漸進式揭露架構，並內含 `has_skill="standards-docs"` 條件編譯守門），並注入 `HOW_TO_YSCB_MODULES`、`HOW_TO_CONFIG_MODULES` 與 `AGENTS_CLI_GUIDE` 插槽。
 - **`contributes/dev.json` 擴充點**：提供 `check_validators`（`MergeStrategy.EXTEND`），允許下游模組註冊外部 `dev check` 驗證任務；完整規格與 `DevConfig` 預設值見 [精確查表規格](./reference.md)。

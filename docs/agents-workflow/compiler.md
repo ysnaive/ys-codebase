@@ -5,6 +5,8 @@ source_paths:
   - "yscb/source/agents-workflow/agents_workflow/compiler.py"
   - "yscb/source/agents-workflow/agents_workflow/macro_parser.py"
   - "yscb/source/agents-workflow/agents_workflow/builtins_macros.py"
+  - "yscb/source/agents-workflow/agents_workflow/i18n.py"
+  - "yscb/source/agents-workflow/agents_workflow/autonum.py"
   - "yscb/source/agents-workflow/agents_workflow/releaser.py"
   - "yscb/source/agents-workflow/agents_workflow/packaging_cli.py"
   - "yscb/source/agents-workflow/agents_workflow/frontmatter.py"
@@ -19,7 +21,7 @@ related_docs:
   - "./reference.md"
   - "./plan_engine.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # 雙階段巨集編譯器與三層物化內部設計 (`compiler`)
@@ -45,7 +47,8 @@ flowchart TD
 
 ## 2. 語法掃描、批次派發與三層執行期快取
 
-- **批次群組求值（`macro_parser.py`）**：解析器掃描單點呼叫與區間呼叫並驗證純字面量引數型別，再依 `(stage, pass_index, macro_name)` 批次打包為 `MacroEvalRequest`，透過統一 `@task` 介面派發（10 顆內建巨集與第三方巨集走完全相同協定）。
+- **批次群組求值（`macro_parser.py`）**：解析器掃描單點呼叫與區間呼叫並驗證純字面量引數型別，再依 `(stage, pass_index, macro_name)` 批次打包為 `MacroEvalRequest`，透過統一 `@task` 介面派發（12 顆內建巨集與第三方巨集走完全相同協定）；其中 `@{num}` 於 Stage 2 主迴圈（含 `@{if}` 剪枝與 `@{literal}` 哨兵化）收斂後、還原 `literal_stash` 前由 `apply_autonum_pass` 按各輸出文件最終存活順序獨立計數，確保零斷號且不誤觸 `@{literal}` 與 HTML 註解。
+- **語系回退與多語系模板探測（`i18n.py`）**：`resolve_effective_locale_chain` 於 `AwConfig.language == "auto"`（或空值）時即時讀取 `core.locale` 並經 `expand_bcp47_chain` 展開標準 BCP-47 父鏈（去重且恆以 `"en"` 結尾），同時將 `"core"` 組態快照寫入 `config_fingerprints`；模板資產編譯透過 `template_candidate_uris` 依序探測 `<parent>/<tag>/<name>` → `<parent>/en/<name>` → 原始平鋪路徑，並於 `_collect_source_uris`、`_compute_meta_fingerprint` 與 `compute_validation_env_fp` 納入全部候選路徑與有效語系鏈以確保三層快取與短迴路即時失效。
 - **AST 區段優先序分類（`compiler.py` / `ast_adapter.py`）**：呼叫 `ast` L0 內建 `markdown` 語法樹批次查詢區段，按 `_REGION_PRIORITY` 決定每個巨集調用點之 `EnclosingRegion`（`frontmatter`、`fenced_code_block`、`code_span`、`link_destination`、`table_row`、`prose`），同時跳過 HTML 註解區間內的巨集。
 - **三層執行期快取範圍（`module_entry.py`）**：單次 `compile` / `release` / `validate_module_contributes` 皆透過 `_compile_cache_scope` 開啟三層快取並於 `CONFIG_CHANGED_EVENT` / `WORKSPACE_RELOADED_EVENT` 時統一清空：
   1. `begin_module_vfs_cache_scope`（`_vfs_cache.py`）：快取不可變 `module://` VFS 讀取，上限 512 筆。

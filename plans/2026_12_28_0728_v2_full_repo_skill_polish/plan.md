@@ -1,0 +1,36 @@
+# 計畫狀態與變更帳本 (Plan Ledger)
+
+> **計畫名稱**：`2026_12_28_0728_v2_full_repo_skill_polish`
+> **建立日期**：2026-12-28 07:28
+
+## 1. Timeline
+
+- [x] `aw.discuss@init` — [discuss_init.md](./discuss_init.md)
+- [x] `aw.batch-plan` — [batch_blueprint.md](./batch_blueprint.md)
+- [x] `aw.sub-plan@aw_i18n_and_autonum#01` — [sub_01_aw_i18n_and_autonum/](./sub_01_aw_i18n_and_autonum/plan.md)
+- [x] `aw.sub-plan@en_rewrite_and_dev_manual#02` — [sub_02_en_rewrite_and_dev_manual/](./sub_02_en_rewrite_and_dev_manual/plan.md)
+- [x] `aw.sub-plan@skill_precision_polish#03` — [sub_03_skill_precision_polish/](./sub_03_skill_precision_polish/plan.md)
+- [x] `aw.revision@en_workflows_catalog#01` — [revision_log.md](./revision_log.md)
+- [x] `aw.revision@opt_in_parallel_plan_focus#02` — [revision_log.md](./revision_log.md)
+- [x] `aw.revision@vscode_umbrella_focus_swap#03` — [revision_log.md](./revision_log.md)
+- [x] `aw.batch-review` — [batch_summary.md](./batch_summary.md)
+
+## 2. Changelog
+
+| 日期時間 | 事件 | 模型 | 摘要 |
+| :--- | :--- | :--- | :--- |
+| 2026-12-28 09:11 | PASS aw.batch-review | Unknown | 完成批次總驗收與延後項裁決 |
+| 2026-12-28 09:08 | PASS aw.revision@vscode_umbrella_focus_swap#03 | Unknown | 快速迭代推進：vscode_umbrella_focus_swap |
+| 2026-12-28 09:05 | PLAN_INSERT | Unknown | 前沿插隊：aw.revision@vscode_umbrella_focus_swap#03 |
+| 2026-12-28 08:56 | PASS aw.revision@opt_in_parallel_plan_focus#02 | Unknown | 快速迭代推進：opt_in_parallel_plan_focus |
+| 2026-12-28 08:54 | PLAN_INSERT | Unknown | 前沿插隊：aw.revision@opt_in_parallel_plan_focus#02 |
+| 2026-12-28 08:49 | PASS aw.revision@en_workflows_catalog#01 | Unknown | 快速迭代推進：en_workflows_catalog |
+| 2026-12-28 08:47 | PLAN_INSERT | Unknown | 前沿插隊：aw.revision@en_workflows_catalog#01 |
+| 2026-12-28 08:44 | PASS aw.sub-plan@skill_precision_polish#03 | Unknown | 子計畫 sub_03_skill_precision_polish 已結案 |
+| 2026-12-28 08:30 | PASS aw.sub-plan@en_rewrite_and_dev_manual#02 | Unknown | 子計畫 sub_02_en_rewrite_and_dev_manual 已結案 |
+| 2026-12-28 08:10 | PASS aw.sub-plan@aw_i18n_and_autonum#01 | Unknown | 子計畫 sub_01_aw_i18n_and_autonum 已結案 |
+| 2026-12-28 07:51 | PLAN_INSERT | Unknown | 前沿插隊：aw.sub-plan@aw_i18n_and_autonum#01, aw.sub-plan@en_rewrite_and_dev_manual#02, aw.sub-plan@skill_precision_polish#03 |
+| 2026-12-28 07:51 | PASS aw.batch-plan | Unknown | 完成批次子計畫藍圖與授權簽核 |
+| 2026-12-28 07:49 | PLAN_ADD | Unknown | 追加步階：aw.batch-plan, aw.batch-review |
+| 2026-12-28 07:49 | PASS aw.discuss@init | Unknown | 完成討論對齊（init） |
+| 2026-12-28 07:28 | PLAN_NEW | Unknown | 建立計畫並排入 1 步 |
