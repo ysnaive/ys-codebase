@@ -220,7 +220,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertIn("wave-subagent", auto_run_txt)
             self.assertIn("BlindSubagentStandards.md", auto_run_txt)
             self.assertIn("no-ast-kdb", auto_run_txt)
-            self.assertIn("Profiling 埋點完善", auto_run_txt)
+            self.assertIn("Profiling instrumentation", auto_run_txt)
             self.assertIn("YSCB_TEMP_LOOP_GOAL", auto_run_txt)
 
             # Switch agents-workflow-coding:subagents = "manual" -> inline default, explicit blind-subagent delegation
@@ -232,10 +232,10 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             man_charter_txt = perf_files_auto[3].read_text(encoding="utf-8")
             for p_man in perf_files_auto:
                 self.assertNotIn("@{if.", p_man.read_text(encoding="utf-8"))
-            self.assertIn("預設由主代理分軸循序內聯探路", man_run_txt)
+            self.assertIn("defaults to main-agent sequential inline", man_run_txt)
             self.assertIn("blind-subagent", man_run_txt)
             self.assertIn("no-ast-kdb", man_run_txt)
-            self.assertIn("Profiling 埋點完善", man_run_txt)
+            self.assertIn("Profiling instrumentation", man_run_txt)
             self.assertIn("wave-inline", man_charter_txt)
 
             # Switch agents-workflow-coding:subagents = "off" -> exploration-and-delegation.md auto-pruned,
@@ -252,13 +252,13 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertNotIn("BlindSubagentStandards.md", p04_ref)
             for p_off in perf_files_auto:
                 off_txt = p_off.read_text(encoding="utf-8")
-                for forbidden in ("@{if.", "wave-subagent", "BlindSubagentStandards.md", "子代理"):
+                for forbidden in ("@{if.", "wave-subagent", "BlindSubagentStandards.md", "子代理", "subagent"):
                     self.assertNotIn(forbidden, off_txt, f"Unexpected {forbidden!r} in off-mode {p_off.name}")
             off_run_txt = perf_files_auto[2].read_text(encoding="utf-8")
             off_charter_txt = perf_files_auto[3].read_text(encoding="utf-8")
             self.assertIn("wave-inline", off_run_txt)
             self.assertIn("no-ast-kdb", off_run_txt)
-            self.assertIn("Profiling 埋點完善", off_run_txt)
+            self.assertIn("Profiling instrumentation", off_run_txt)
             self.assertIn("YSCB_TEMP_LOOP_GOAL", off_run_txt)
             self.assertIn("wave-inline", off_charter_txt)
 
@@ -1316,3 +1316,118 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             PlanGateRequest(plan_dir, "code.p06", "code.p06", None, (), ledger),
         )
         self.assertEqual(res_p06.status, "PASS", f"Unexpected P06 issues: {res_p06.issues}")
+
+    def test_bilingual_en_templates_gates_and_prepare_iterate_dev(self) -> None:
+        """Verify English templates pass P05 BACKPROP, P06 UX verdicts, iterate prepare/gate, and perf-loop gates."""
+        from agents_workflow_coding import gates
+        from core.surface.sdk import SemanticUri, TaskOutcome
+        from core.surface.sdk.advanced import NullProfiler
+        from yscb.agents_workflow.sdk import PlanPrepareRequest, VerifyMarkdownOutput
+        from yscb.agents_workflow_coding.sdk import AwCodingConfig
+
+        # 1. English P05 BACKPROP (Severity header + Synced / Back-propagated)
+        en_p05_fail = (
+            "## 2. Implementation Deviations\n\n"
+            "| Task ID | Severity | Deviation Description & Rationale | Resolution & Sync Status |\n"
+            "| :--- | :---: | :--- | :--- |\n"
+            "| TASK-01 | Major | Changed signature | Pending update |\n"
+        )
+        self.assertEqual(len(gates._check_backprop_deviations("P05_task.md", en_p05_fail)), 1)
+        self.assertEqual(
+            gates._check_backprop_deviations("P05_task.md", en_p05_fail.replace("Pending update", "Synced to P03")),
+            (),
+        )
+        self.assertEqual(
+            gates._check_backprop_deviations("P05_task.md", en_p05_fail.replace("Pending update", "Back-propagated §3")),
+            (),
+        )
+
+        # 2. English P06 §2 header & §3 [PASSED] / [SKIPPED/WAIVED] verdicts
+        en_sec2 = (
+            "| Test ID | Execution Status | Real Execution Log Summary | Verified At |\n"
+            "| :--- | :---: | :--- | :---: |\n"
+            "| **FT-01** | Passed | 12/12 passed | 2026-12-28 08:00 |\n"
+        )
+        self.assertIsNone(gates._verify_p06_sec2_execution_log(en_sec2))
+        self.assertIsNotNone(gates._CHECKED_UX_VERDICT_RE.search("- [x] **UX-01**: Verified [PASSED]"))
+        self.assertIsNotNone(gates._CHECKED_UX_VERDICT_RE.search("- [x] **UX-01**: Batch waived [SKIPPED/WAIVED]"))
+        self.assertIsNone(gates._CHECKED_UX_VERDICT_RE.search("- [x] **UX-01**: Looks good"))
+
+        # 3. English iterate_revision_log prepare & empty-field check
+        plan_dir = SemanticUri.parse("aw.plans://en_iter")
+        rev_uri = plan_dir.join("revision_log.md")
+        tpl_uri = SemanticUri("aw.template", "iterate_revision_log.tmpl.md")
+        en_tpl_path = (
+            Path(__file__).resolve().parent.parent
+            / "assets"
+            / "templates"
+            / "en"
+            / "iterate_revision_log.tmpl.md"
+        )
+        files: dict[str, str] = {
+            str(tpl_uri): en_tpl_path.read_text(encoding="utf-8"),
+            str(rev_uri): (
+                "# Revision Log\n\n"
+                "## 1. Short-Cycle Iterations\n\n"
+                "### [REV-01] Initial change\n"
+                "- **Modified Files**: `src/a.py`\n"
+                "- **Change Summary**: Updated parser\n"
+                "- **Verification Results**: 10/10 passed\n"
+            ),
+        }
+
+        class _Vfs:
+            def exists(self, u: object) -> bool:
+                return str(u) in files
+
+            def read_text(self, u: object) -> str:
+                return files[str(u)]
+
+            def write_text(self, u: object, text: str) -> None:
+                files[str(u)] = text
+
+            def try_get_physical_path(self, _u: object) -> None:
+                return None
+
+        class _Ctx:
+            vfs = _Vfs()
+            profiler = NullProfiler()
+
+            def load_config(self, _cls: object) -> AwCodingConfig:
+                return AwCodingConfig()
+
+            def call(self, _ref: object, _req: object) -> TaskOutcome[VerifyMarkdownOutput]:
+                return TaskOutcome(ok=True, value=VerifyMarkdownOutput())
+
+        gates.run_prepare_iterate_dev(
+            _Ctx(),  # type: ignore[arg-type]
+            PlanPrepareRequest(plan_dir=plan_dir, step_id="code.iterate-dev", raw_param=None, outputs=(), ledger_steps=()),
+        )
+        upgraded = files[str(rev_uri)]
+        self.assertIn("## 0. Special Authorization Scope", upgraded)
+        self.assertIn("## 2. Iteration Handoff Gate", upgraded)
+        self.assertLess(upgraded.index("## 0. Special Authorization Scope"), upgraded.index("## 1. Short-Cycle Iterations"))
+
+        en_empty_rev = "### [REV-02] Incomplete\n- **Modified Files**: \n- **Change Summary**: ok\n"
+        self.assertTrue(any(i.category == "EMPTY_FIELD" for i in gates._verify_iterate_rev_sections(en_empty_rev)))
+        en_ok_rev = "### [REV-02] Complete\n- **Modified Files**: `a.py`\n- **Change Summary**: ok\n- **Verification Results**: pass\n"
+        self.assertEqual(gates._verify_iterate_rev_sections(en_ok_rev), ())
+
+        # 4. English perf-loop sign-off & experiment table regexes
+        self.assertIsNotNone(gates._PERF_LAUNCH_CHECKED_RE.search("- [x] `[LAUNCH AUTHORIZED]`: Go"))
+        self.assertIsNotNone(gates._PERF_ABORT_CHECKED_RE.search("- [x] `[PREFLIGHT FAILED/ABORTED]`: Stop"))
+        self.assertIsNotNone(gates._PERF_REVIEW_PASS_RE.search("- [x] `[ACCEPTED]`: Ship"))
+        self.assertIsNotNone(gates._PERF_REVIEW_REJECT_RE.search("- [x] `[REWORK REQUIRED]`: Fix"))
+        en_exp_tbl = (
+            "| Round | UTC Time | Type | Target | Hypothesis | Metric | Regression | Verdict | Commit |\n"
+            "| :--- | :---: | :---: | :--- | :--- | :--- | :---: | :---: | :---: |\n"
+            "| R01 | 08:15 | Exit A | `a.py::fn` | cache | 10ms -> 6ms | Passed | KEEP | `abc1234` |\n"
+        )
+        self.assertTrue(gates._has_perf_experiment_row(en_exp_tbl))
+        self.assertFalse(
+            gates._has_perf_experiment_row(
+                "| Round | Verdict |\n| :--- | :---: |\n"
+            )
+        )
+        self.assertTrue(gates._has_perf_experiment_row("All deferred to Exit B; zero keep."))
+        self.assertIsNotNone(gates._PERF_PENDING_STOP_RE.search("Still in progress"))

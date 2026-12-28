@@ -48,7 +48,7 @@ class AwConfig:
     """agents-workflow 2.0 microkernel configuration (supports config.local.json override)."""
 
     release_targets: tuple[str, ...] = ("antigravity",)
-    language: str = "zh"
+    language: str = "auto"
     skill_prefix: str = ""
     skill_postfix: str = ""
     enable_entry_projection: bool = True

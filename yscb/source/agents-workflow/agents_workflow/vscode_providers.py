@@ -302,12 +302,15 @@ def _build_plan_node(
     is_active: bool = False,
     sub_nodes: tuple[ViewNode, ...] = (),
     prescanned_files: Optional[tuple[SemanticUri, ...]] = None,
+    icon_override: Optional[str] = None,
 ) -> Optional[ViewNode]:
     status = _load_plan_status(ctx, plan_u, plan_rel, step_specs, on_resume_steps)
     if status is None:
         return None
     p_state, f_id, done, total = status
     icon, color = _plan_visual(p_state)
+    if icon_override:
+        icon = icon_override
     desc = f"{p_state} · {f_id} ({done}/{total})" if f_id else f"{p_state} ({done}/{total})"
     file_nodes = _build_plan_file_nodes(ctx, plan_rel, plan_u, prescanned_files=prescanned_files)
     children = (*file_nodes, *sub_nodes)
@@ -605,20 +608,21 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
                         )
                         is not None
                     )
-                    if sibling_nodes:
-                        parent_node = _build_plan_node(
-                            ctx,
-                            top_rel,
-                            top_u,
-                            step_specs,
-                            on_resume_steps,
-                            display_name=pretty_top,
-                            expanded=False,
-                            sub_nodes=sibling_nodes,
-                            prescanned_files=top_files,
-                        )
-                        if parent_node is not None:
-                            other_children.append(parent_node)
+                    parent_node = _build_plan_node(
+                        ctx,
+                        top_rel,
+                        top_u,
+                        step_specs,
+                        on_resume_steps,
+                        display_name=pretty_top,
+                        expanded=False,
+                        sub_nodes=(),
+                        prescanned_files=top_files,
+                        icon_override="arrow-up",
+                    )
+                    if parent_node is not None:
+                        active_flat_nodes.append(parent_node)
+                    active_flat_nodes.extend(sibling_nodes)
                     continue
 
                 sub_nodes = tuple(

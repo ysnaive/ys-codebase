@@ -189,7 +189,7 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
                 items=(aw_sdk.MacroCallItem("c_loc", src_u, src_u, 1, "prose", (), args=("agent_tool.view_file",)),),
             ),
         )
-        self.assertEqual(loc_res.values["c_loc"], "agent_tool.view_file:zh")
+        self.assertEqual(loc_res.values["c_loc"], "agent_tool.view_file:zh,en")
         sk_res = eval_macro_skill(
             mctx,
             aw_sdk.MacroEvalRequest(
@@ -348,6 +348,212 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
         )
         self.assertEqual(r_donor.diagnostics, ())
         self.assertEqual(r_donor.values["c_d"], "python yscb.py nm go")
+
+    def test_i18n_bcp47_fallback_directives_template_candidates_and_lang_macro(self) -> None:
+        from agents_workflow.builtins_macros import BuiltinMacroContext, eval_macro_lang
+        from agents_workflow.i18n import (
+            decompose_bcp47_tag,
+            expand_bcp47_chain,
+            format_language_directive,
+            resolve_effective_locale_chain,
+            template_candidate_uris,
+        )
+        from core.surface.sdk import SemanticUri, TaskOutcome
+
+        self.assertEqual(aw_sdk.AwConfig().language, "auto")
+        self.assertEqual(decompose_bcp47_tag("zh-TW"), ("zh-TW", "zh"))
+        self.assertEqual(decompose_bcp47_tag("zh_Hant_TW.UTF-8@mod"), ("zh-Hant-TW", "zh-Hant", "zh"))
+        self.assertEqual(decompose_bcp47_tag("en_US"), ("en-US", "en"))
+        self.assertEqual(decompose_bcp47_tag("C"), ())
+        self.assertEqual(expand_bcp47_chain(("zh-TW",)), ("zh-TW", "zh", "en"))
+        self.assertEqual(expand_bcp47_chain(("zh-TW", "en")), ("zh-TW", "zh", "en"))
+        self.assertEqual(expand_bcp47_chain(("ja-JP", "zh-TW")), ("ja-JP", "ja", "zh-TW", "zh", "en"))
+        self.assertEqual(expand_bcp47_chain(()), ("en",))
+
+        self.assertEqual(
+            format_language_directive("zh-TW"),
+            "Traditional Chinese (繁體中文; do not mix Simplified Chinese)",
+        )
+        self.assertEqual(format_language_directive("zh-CN"), "Simplified Chinese (简体中文)")
+        self.assertEqual(format_language_directive("en-US"), "English")
+        self.assertEqual(format_language_directive("ja"), "Japanese (日本語)")
+        self.assertEqual(
+            format_language_directive("th-TH"),
+            "the language matching BCP-47 locale 'th-TH'",
+        )
+
+        # Template candidate probing across {lang}, en/, zh-TW/, and flat paths
+        for decl in (
+            "module://agents-workflow/assets/templates/en/plan.tmpl.md",
+            "module://agents-workflow/assets/templates/{lang}/plan.tmpl.md",
+            "module://agents-workflow/assets/templates/plan.tmpl.md",
+        ):
+            cands = tuple(str(u) for u in template_candidate_uris(SemanticUri.parse(decl), ("zh-TW", "zh", "en")))
+            self.assertEqual(
+                cands,
+                (
+                    "module://agents-workflow/assets/templates/zh-TW/plan.tmpl.md",
+                    "module://agents-workflow/assets/templates/zh/plan.tmpl.md",
+                    "module://agents-workflow/assets/templates/en/plan.tmpl.md",
+                    "module://agents-workflow/assets/templates/plan.tmpl.md",
+                ),
+            )
+            self.assertFalse(any("{lang}" in c for c in cands))
+
+        cands_zh_en = tuple(
+            str(u)
+            for u in template_candidate_uris(
+                SemanticUri.parse("module://agents-workflow/assets/templates/zh-TW/plan.tmpl.md"),
+                ("en",),
+            )
+        )
+        self.assertEqual(
+            cands_zh_en,
+            (
+                "module://agents-workflow/assets/templates/en/plan.tmpl.md",
+                "module://agents-workflow/assets/templates/zh-TW/plan.tmpl.md",
+                "module://agents-workflow/assets/templates/plan.tmpl.md",
+            ),
+        )
+
+        class _CoreInspectCtx:
+            def __init__(self, core_locale: list[str]) -> None:
+                self._loc = core_locale
+
+            def call(self, ref: object, req: object) -> TaskOutcome:
+                _ = ref, req
+                view = type("_V", (), {"data": {"effective": {"locale": self._loc}, "schema": None}})()
+                return TaskOutcome(ok=True, value=view)
+
+        ctx_auto = _CoreInspectCtx(["zh-TW", "en"])
+        self.assertEqual(
+            resolve_effective_locale_chain(ctx_auto, aw_sdk.AwConfig(language="auto")),  # type: ignore[arg-type]
+            ("zh-TW", "zh", "en"),
+        )
+        self.assertEqual(
+            resolve_effective_locale_chain(ctx_auto, aw_sdk.AwConfig(language="ja-JP")),  # type: ignore[arg-type]
+            ("ja-JP", "ja", "en"),
+        )
+
+        mctx = BuiltinMacroContext(
+            ctx=ctx_auto,  # type: ignore[arg-type]
+            aw_config=aw_sdk.AwConfig(release_targets=(), language="auto"),
+            tokens={},
+            inserts=(),
+            insert_owners=(),
+            targets={},
+            skills={},
+            live_skills=frozenset(),
+            eff_skill_names={},
+            locale_def_keys=frozenset(),
+            locale_dialect_keys={},
+        )
+        src_u = SemanticUri.parse("module://agents-workflow/assets/standards/AgentsStandards.md")
+        r_lang = eval_macro_lang(
+            mctx,
+            aw_sdk.MacroEvalRequest(
+                macro_name="lang",
+                stage="stage2",
+                items=(
+                    aw_sdk.MacroCallItem("c_tag", src_u, src_u, 1, "prose", (), args=()),
+                    aw_sdk.MacroCallItem("c_dir", src_u, src_u, 2, "prose", (), args=("directive",)),
+                    aw_sdk.MacroCallItem("c_ch", src_u, src_u, 3, "prose", (), kwargs={"mode": "chain"}),
+                    aw_sdk.MacroCallItem("c_bad", src_u, src_u, 4, "prose", (), args=("bogus",)),
+                ),
+            ),
+        )
+        self.assertEqual(r_lang.values["c_tag"], "zh-TW")
+        self.assertEqual(
+            r_lang.values["c_dir"],
+            "Traditional Chinese (繁體中文; do not mix Simplified Chinese)",
+        )
+        self.assertEqual(r_lang.values["c_ch"], "zh-TW, zh, en")
+        self.assertEqual(len(r_lang.diagnostics), 1)
+        self.assertIn("bogus", r_lang.diagnostics[0].message)
+        self.assertIn("core", mctx.config_cache)
+
+        # Validation cache env fingerprint reflects effective locale_chain changes
+        from agents_workflow._validation_cache import compute_validation_env_fp
+
+        class _FpVfs:
+            def try_get_physical_path(self, u: object) -> str:
+                return f"/fake/{u}"
+
+            def stat(self, u: object) -> object:
+                _ = u
+                return type("_St", (), {"exists": False, "is_dir": False, "size_bytes": 0, "mtime_ns": 0})()
+
+            def iter_entries(self, u: object, recursive: bool = False) -> tuple[object, ...]:
+                _ = u, recursive
+                return ()
+
+        fp_ctx_zh = type("_FpCtx", (), {"vfs": _FpVfs(), "call": ctx_auto.call})()
+        fp_ctx_en = type("_FpCtx", (), {"vfs": _FpVfs(), "call": _CoreInspectCtx(["en"]).call})()
+        fp_zh = compute_validation_env_fp(fp_ctx_zh, aw_sdk.AwConfig(language="auto"))  # type: ignore[arg-type]
+        fp_en = compute_validation_env_fp(fp_ctx_en, aw_sdk.AwConfig(language="auto"))  # type: ignore[arg-type]
+        self.assertNotEqual(fp_zh, fp_en)
+
+    def test_autonum_styles_heading_hierarchy_groups_and_invalid_style(self) -> None:
+        from agents_workflow.autonum import apply_autonum_pass, format_counter
+        from agents_workflow.macro_parser import parse_macro_invocations
+        from core.surface.sdk.advanced import TaskId
+
+        # All 8 styles + boundary values
+        self.assertEqual([format_counter(n, "arabic") for n in (1, 2, 10)], ["1", "2", "10"])
+        self.assertEqual([format_counter(n, "alpha") for n in (1, 2, 26, 27)], ["a", "b", "z", "aa"])
+        self.assertEqual([format_counter(n, "ALPHA") for n in (1, 2, 26, 27)], ["A", "B", "Z", "AA"])
+        self.assertEqual([format_counter(n, "roman") for n in (1, 2, 4, 9, 14)], ["i", "ii", "iv", "ix", "xiv"])
+        self.assertEqual([format_counter(n, "ROMAN") for n in (1, 2, 4, 9, 14)], ["I", "II", "IV", "IX", "XIV"])
+        self.assertEqual([format_counter(n, "greek") for n in (1, 2, 24, 25)], ["α", "β", "ω", "αα"])
+        self.assertEqual([format_counter(n, "GREEK") for n in (1, 2, 24, 25)], ["Α", "Β", "Ω", "ΑΑ"])
+        self.assertEqual([format_counter(n, "circled") for n in (1, 2, 20, 21, 50, 51)], ["①", "②", "⑳", "㉑", "㊿", "(51)"])
+        with self.assertRaises(ValueError):
+            format_counter(1, "unknown_style")
+
+        specs = {
+            "num": aw_sdk.MacroSpec(
+                task=TaskId("agents-workflow.macro_num"),
+                kind="call",
+                stage="stage2",
+                params=(
+                    aw_sdk.MacroParamSpec("group", "str", False, ""),
+                    aw_sdk.MacroParamSpec("style", "str", False, ""),
+                ),
+            )
+        }
+        doc = (
+            "# Unnumbered Title\n\n"
+            "## @{num}() Overview\n"
+            "### @{num}() Detail A\n"
+            "#### @{num}() Deep\n"
+            "### @{num}() Detail B\n"
+            "```markdown\n"
+            "## @{num}(group=\"code_ex\") Fenced Heading Ignored For Hierarchy\n"
+            "```\n"
+            "## @{num}() Next\n"
+            "### @{num}() Sub\n"
+            "- @{num}(group=\"steps\", style=\"circled\") Step one\n"
+            "- @{num}(group=\"steps\", style=\"circled\") Step two\n"
+            "- @{num}(group=\"alpha_list\", style=\"alpha\") Alpha A\n"
+            "- @{num}(group=\"alpha_list\", style=\"alpha\") Alpha B\n"
+            "- @{num}(group=\"bad\", style=\"bogus\") Bad style\n"
+        )
+        invs, p_diags = parse_macro_invocations(doc, specs, stage="stage2")
+        self.assertEqual(p_diags, ())
+        out, n_diags = apply_autonum_pass("doc:test", doc, invs)
+        self.assertIn("## 1. Overview\n", out)
+        self.assertIn("### 1.1 Detail A\n", out)
+        self.assertIn("#### 1.1.1 Deep\n", out)
+        self.assertIn("### 1.2 Detail B\n", out)
+        self.assertIn("## 2. Next\n", out)
+        self.assertIn("### 2.1 Sub\n", out)
+        self.assertIn("- ① Step one\n", out)
+        self.assertIn("- ② Step two\n", out)
+        self.assertIn("- a Alpha A\n", out)
+        self.assertIn("- b Alpha B\n", out)
+        self.assertEqual(len(n_diags), 1)
+        self.assertIn("bogus", n_diags[0].message)
+        self.assertIn("circled", n_diags[0].fix_hint)
 
 
 class TestAwVerifyMarkdownService(WorkspaceTestFixture):
@@ -630,10 +836,10 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             rendered = (self.sandbox.project_dir / ".agents" / "skills" / "catalog-demo" / "SKILL.md").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("### 標準工作流 (Workflows)", rendered)
-            self.assertIn("### 獨立步階 (Standalone Steps)", rendered)
-            self.assertIn("| Workflow | 參數 | 適用情境 |", rendered)
-            self.assertNotIn("展開步階", rendered)
+            self.assertIn("### Standard Workflows", rendered)
+            self.assertIn("### Standalone Steps", rendered)
+            self.assertIn("| Workflow | Param | When to Use |", rendered)
+            self.assertNotIn("標準工作流", rendered)
             self.assertIn("`aw.research`", rendered)
             self.assertIn("`aw.discuss`", rendered)
             self.assertIn("`aw.sub-plan`", rendered)
@@ -711,6 +917,146 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
                 any(f.rule_id == "AW_SKILL_INVALID" for f in v_ok_wf.findings),
                 f"Unexpected AW_SKILL_INVALID for kind='workflow': {v_ok_wf.findings}",
             )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_english_template_markdown_verifier_and_revision_prepare(self) -> None:
+        """Verify markdown_verifier and run_prepare_revision/check_revision work seamlessly with English templates."""
+        from core.surface.sdk import SemanticUri
+
+        verify_ref = aw_sdk.AW_VERIFY_MARKDOWN_REF
+        pub_tmpls = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "published" / "templates"
+        pub_tmpls.mkdir(parents=True, exist_ok=True)
+
+        en_p06_tmpl = (
+            "# Test & Acceptance Report\n\n"
+            "## 1. Test Cases\n\n"
+            "| ID | Case |\n| :--- | :--- |\n| FT-01 | [Fill in test case] |\n\n"
+            "## 2. Final Sign-Off\n\n"
+            "- [ ] Confirmed [PASSED] or [SKIPPED/WAIVED]\n"
+        )
+        en_p06_ok = (
+            "# Test & Acceptance Report\n\n"
+            "## 1. Test Cases\n\n"
+            "| ID | Case |\n| :--- | :--- |\n| FT-01 | Verify BCP-47 fallback |\n\n"
+            "## 2. Final Sign-Off\n\n"
+            "- [x] Confirmed [SKIPPED/WAIVED] per batch blueprint\n"
+        )
+        en_p06_bad = (
+            "# Test & Acceptance Report\n\n"
+            "## 1. Test Cases\n\n"
+            "| ID | Case |\n| :--- | :--- |\n| FT-01 | [To be filled] |\n\n"
+            "## 2. Final Sign-Off\n\n"
+            "- [x] Confirmed [PASSED]\n"
+        )
+        en_rev_tmpl = (
+            "# Revision Log\n\n"
+            "> **Created**: [YYYY-MM-DD]\n"
+            "> **Ledger**: [plan.md](./plan.md)\n\n"
+            "## 1. Revision Entries\n\n"
+            "### [REV-01] [Short Summary]\n\n"
+            "- **Modified Files**: [To be filled]\n"
+            "- **Change Summary**: [To be filled]\n"
+            "- **Verification**: [To be filled]\n"
+            "- [ ] Completed changes and regression verification\n"
+        )
+        (pub_tmpls / "en_p06.tmpl.md").write_text(en_p06_tmpl, encoding="utf-8")
+        (pub_tmpls / "revision_log.tmpl.md").write_text(en_rev_tmpl, encoding="utf-8")
+        plan_dir = self.sandbox.project_dir / "plans" / "en_demo"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        (plan_dir / "P06_ok.md").write_text(en_p06_ok, encoding="utf-8")
+        (plan_dir / "P06_bad.md").write_text(en_p06_bad, encoding="utf-8")
+
+        with self.client() as cli:
+            out_ok = assert_outcome_ok(
+                self,
+                cli.call(
+                    verify_ref,
+                    aw_sdk.VerifyMarkdownInput(
+                        file_uri=SemanticUri.parse("project://plans/en_demo/P06_ok.md"),
+                        template_uri=SemanticUri.parse("aw.template://en_p06.tmpl.md"),
+                    ),
+                ),
+            )
+            self.assertEqual(out_ok.issues, (), f"Unexpected English verifier issues: {out_ok.issues}")
+            self.assertEqual(out_ok.unchecked_count, 0)
+
+            out_bad = assert_outcome_ok(
+                self,
+                cli.call(
+                    verify_ref,
+                    aw_sdk.VerifyMarkdownInput(
+                        file_uri=SemanticUri.parse("project://plans/en_demo/P06_bad.md"),
+                        template_uri=SemanticUri.parse("aw.template://en_p06.tmpl.md"),
+                    ),
+                ),
+            )
+            self.assertTrue(any(i.category == "PLACEHOLDER" for i in out_bad.issues))
+
+            prep_ref = TaskRef(TaskId("agents-workflow.prepare_revision"), aw_sdk.PlanPrepareRequest, aw_sdk.PlanPrepareResult)
+            chk_ref = TaskRef(TaskId("agents-workflow.check_revision"), aw_sdk.PlanGateRequest, aw_sdk.PlanGateResult)
+            p_res = assert_outcome_ok(
+                self,
+                cli.call(
+                    prep_ref,
+                    aw_sdk.PlanPrepareRequest(
+                        plan_dir=SemanticUri.parse("project://plans/en_demo"),
+                        step_id="aw.revision",
+                        raw_param="polish_en",
+                        outputs=(),
+                        ledger_steps=(),
+                    ),
+                ),
+            )
+            self.assertEqual(p_res.instance_key, "01")
+            rev_path = plan_dir / "revision_log.md"
+            rev_txt = rev_path.read_text(encoding="utf-8")
+            self.assertIn("## 1. Revision Entries", rev_txt)
+            self.assertIn("- **Modified Files**:", rev_txt)
+
+            rev_path.write_text(
+                rev_txt.replace("- **Modified Files**: ", "- **Modified Files**: `i18n.py`")
+                .replace("- **Change Summary**: ", "- **Change Summary**: Add BCP-47 fallback")
+                .replace("- **Verification**: ", "- **Verification**: All tests passed")
+                .replace("- [ ]", "- [x]"),
+                encoding="utf-8",
+            )
+            g_res = assert_outcome_ok(
+                self,
+                cli.call(
+                    chk_ref,
+                    aw_sdk.PlanGateRequest(
+                        plan_dir=SemanticUri.parse("project://plans/en_demo"),
+                        instance_id="aw.revision@polish_en#01",
+                        step_id="aw.revision",
+                        param="polish_en",
+                        outputs=(),
+                        ledger_steps=(),
+                        instance_key="01",
+                    ),
+                ),
+            )
+            self.assertEqual(g_res.status, "PASS", f"Expected PASS for English revision_log, got: {g_res}")
+
+            # Second prepare_revision (REV-02) on existing English revision_log.md also appends English fields
+            p_res2 = assert_outcome_ok(
+                self,
+                cli.call(
+                    prep_ref,
+                    aw_sdk.PlanPrepareRequest(
+                        plan_dir=SemanticUri.parse("project://plans/en_demo"),
+                        step_id="aw.revision",
+                        raw_param="second_en_rev",
+                        outputs=(),
+                        ledger_steps=(),
+                    ),
+                ),
+            )
+            self.assertEqual(p_res2.instance_key, "02")
+            rev_txt2 = rev_path.read_text(encoding="utf-8")
+            self.assertIn("### [REV-02] second_en_rev", rev_txt2)
+            rev2_block = rev_txt2.split("### [REV-02] second_en_rev", 1)[1]
+            self.assertIn("- **Modified Files**:", rev2_block)
+            self.assertNotIn("異動檔案", rev2_block)
 
 
 class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):

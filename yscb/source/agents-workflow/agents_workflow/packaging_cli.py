@@ -52,6 +52,7 @@ from .compiler import (
     _template_output_name,
     compile_workspace_bundle,
 )
+from .i18n import resolve_effective_locale_chain
 from .markdown_verifier import _display_uri_rel_to_project
 from .releaser import ReleaseReport, materialize_workspace_bundle
 
@@ -87,6 +88,7 @@ def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:
         )
     except ValueError:
         eff_names = {sid: sid for sid in all_skills}
+    locale_chain = resolve_effective_locale_chain(ctx, aw_cfg)
     return BuiltinMacroContext(
         ctx=ctx,
         aw_config=aw_cfg,
@@ -99,6 +101,7 @@ def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:
         eff_skill_names=eff_names,
         locale_def_keys=def_keys,
         locale_dialect_keys=dialect_keys,
+        locale_chain=locale_chain,
     )
 
 

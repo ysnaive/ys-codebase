@@ -85,7 +85,7 @@ def _strip_fenced_blocks(text: str) -> str:
         out.append(raw_ln)
     return "".join(out)
 _NO_DEFERRED_ONLY_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:[-*]\s+)?(?:\*\*[^*]+\*\*[：:]\s*)?(?:無延後議題|無待審計項目|無|none|n/a)[。.\s]*$",
+    r"^(?:[-*]\s+)?(?:\*\*[^*]+\*\*[：:]\s*)?(?:無延後議題|無待審計項目|無|no deferred issues?|no pending items?|none|n/a)[。.\s]*$",
     re.IGNORECASE,
 )
 
@@ -369,22 +369,40 @@ def run_prepare_revision(ctx: TaskContext, req: PlanPrepareRequest) -> PlanPrepa
         max_n = max(max_n, _scan_max_rev_in_text(existing))
     key = f"{max_n + 1:02d}"
     resolved_param = req.raw_param.strip() if (req.raw_param and req.raw_param.strip()) else None
-    heading = f"### [REV-{key}] {resolved_param}" if resolved_param else f"### [REV-{key}] 快速迭代推進"
-
-    section_block = (
-        f"\n{heading}\n"
-        "- **異動檔案**：\n"
-        "- **變更摘要**：\n"
-        "- **驗證結果**：\n"
-        "- [ ] 完成變更與回歸驗證\n"
-    )
-    if existing is None:
-        header = (
-            "# 快速迭代紀錄書 (Revision Log)\n\n"
-            f"> 建立日期：{utc_now_label()}\n"
-            "> 狀態帳本：[plan.md](./plan.md)\n\n"
-            "## 1. 迭代紀錄清單\n"
+    tpl_u = SemanticUri("aw.template", "revision_log.tmpl.md")
+    tpl_text = ctx.vfs.read_text(tpl_u) if ctx.vfs.exists(tpl_u) else None
+    ref_text = tpl_text if tpl_text is not None else existing
+    is_en_tpl = ref_text is not None and re.search(r"[\u4e00-\u9fff]", ref_text) is None
+    if is_en_tpl:
+        heading = f"### [REV-{key}] {resolved_param}" if resolved_param else f"### [REV-{key}] Iterative Revision"
+        section_block = (
+            f"\n{heading}\n"
+            "- **Modified Files**: \n"
+            "- **Change Summary**: \n"
+            "- **Verification**: \n"
+            "- [ ] Completed changes and regression verification\n"
         )
+    else:
+        heading = f"### [REV-{key}] {resolved_param}" if resolved_param else f"### [REV-{key}] 快速迭代推進"
+        section_block = (
+            f"\n{heading}\n"
+            "- **異動檔案**：\n"
+            "- **變更摘要**：\n"
+            "- **驗證結果**：\n"
+            "- [ ] 完成變更與回歸驗證\n"
+        )
+    if existing is None:
+        if tpl_text is not None:
+            m_sample = re.search(r"^###\s+\[REV-\d+\]", tpl_text, re.MULTILINE)
+            prefix = tpl_text[: m_sample.start()].rstrip("\n") if m_sample is not None else tpl_text.rstrip("\n")
+            header = prefix.replace("[YYYY-MM-DD]", utc_now_label()) + "\n"
+        else:
+            header = (
+                "# 快速迭代紀錄書 (Revision Log)\n\n"
+                f"> 建立日期：{utc_now_label()}\n"
+                "> 狀態帳本：[plan.md](./plan.md)\n\n"
+                "## 1. 迭代紀錄清單\n"
+            )
         ctx.vfs.write_text(rev_uri, header + section_block)
     elif f"### [REV-{key}]" not in existing:
         ctx.vfs.write_text(rev_uri, _insert_rev_section_in_sec1(existing, section_block))

@@ -1579,7 +1579,12 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             assert_outcome_ok(self, cli.call(todo_add_ref, TodoAddInput(text="Clean dead helper", tag="tech-debt")))
             assert_outcome_ok(self, cli.call(queue_add_ref, QueueAddInput(entry="Run nightly perf audit")))
 
-            # 3. Verify dashboard header_card (↑ Parent breadcrumb, #XX Title Case), flat active files, and zero archived
+            # Also scaffold a sibling sub-plan dir to verify umbrella focus-swap ordering
+            sub2_dir = self.sandbox.project_dir / "plans" / p_main.plan_rel / "sub_02_next"
+            sub2_dir.mkdir(parents=True, exist_ok=True)
+            (sub2_dir / "plan.md").write_text("# Sub 02\n\n## 1. 時間軸\n", encoding="utf-8")
+
+            # 3. Verify dashboard header_card (↑ Parent breadcrumb, #XX Title Case), flat active files, focus-swap umbrella directory, and zero archived
             tree = assert_outcome_ok(self, cli.call(view_ref, Empty()))
             self.assertIsNotNone(tree.header_card)
             hc = tree.header_card
@@ -1590,7 +1595,17 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertEqual(hc.resource_kind, "dir")
             self.assertEqual(hc.action_ids, ("open_plan_editor", "open_plan_preview"))
 
+            umbrella_ids = [n.id for n in tree.nodes if n.id.startswith("aw:plan:")]
+            self.assertEqual(
+                umbrella_ids,
+                [f"aw:plan:{p_main.plan_rel}", f"aw:plan:{p_main.plan_rel}/sub_02_next"],
+            )
+            parent_foldout = next(n for n in tree.nodes if n.id == f"aw:plan:{p_main.plan_rel}")
+            self.assertEqual(parent_foldout.icon, "arrow-up")
+            self.assertEqual(parent_foldout.label, "Umbrella Main")
+            self.assertIn("set_active_plan", parent_foldout.action_ids)
             other_sec = next(n for n in tree.nodes if n.id == "aw:section:other")
+            self.assertEqual([c.label for c in other_sec.children], ["Other Open"])
             backlog_sec = next(n for n in tree.nodes if n.id == "aw:backlog")
             active_file_nodes = [n for n in tree.nodes if n.id.startswith("aw:file:")]
             self.assertFalse(other_sec.expanded)

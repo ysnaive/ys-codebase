@@ -44,8 +44,12 @@ _PERF_STATUS_COL_HEADER_RE: Final[re.Pattern[str]] = re.compile(
 _FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
 _SEC2_PASS_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"(?:\b(?:passed|pass|ok)\b|通過)", re.IGNORECASE)
 _CHECKED_UX_VERDICT_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*[-*]\s+\[[xX]\].*\[(?:測試通過|跳過/免測)\]",
-    re.MULTILINE,
+    r"^\s*[-*]\s+\[[xX]\].*\[(?:測試通過|跳過/免測|PASSED|SKIPPED/WAIVED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
+_BACKPROP_SYNCED_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:已回寫|\b(?:synced|back[- ]?propagated)\b)",
+    re.IGNORECASE,
 )
 _MAJOR_OR_CRITICAL_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:Major|Critical)\b", re.IGNORECASE)
 _HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -53,18 +57,41 @@ _STRIKE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"~~.*?~~", re.DOTALL)
 _REV_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bREV-\d{2,}\b")
 _REV_H3_RE: Final[re.Pattern[str]] = re.compile(r"^###\s+\[(REV-\d{2,})\](.*)$")
 _BULLET_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\S")
-_EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+(?:\*\*([^*]+)\*\*|([^：:\n]+?))[：:]\s*$")
+_EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+(?:\*\*([^*]+?)\*\*[：:]|\*\*([^*]+?)[：:]\*\*|([^：:\n]+?)[：:])\s*$"
+)
 _CHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", re.MULTILINE)
-_PERF_LAUNCH_CHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[授權啟動\]", re.MULTILINE)
-_PERF_ABORT_CHECKED_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[自檢未過[／/]中止\]", re.MULTILINE)
-_PERF_ANY_LAUNCH_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[ xX]\][^\n]*\[(?:授權啟動|自檢未過[／/]中止)\]", re.MULTILINE)
-_PERF_REVIEW_PASS_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[驗收通過\]", re.MULTILINE)
-_PERF_REVIEW_REJECT_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\][^\n]*\[退回重修\]", re.MULTILINE)
-_PERF_ANY_REVIEW_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[ xX]\][^\n]*\[(?:驗收通過|退回重修)\]", re.MULTILINE)
+_PERF_LAUNCH_CHECKED_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+\[[xX]\][^\n]*\[(?:授權啟動|LAUNCH\s+AUTHORIZED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
+_PERF_ABORT_CHECKED_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+\[[xX]\][^\n]*\[(?:自檢未過[／/]中止|PREFLIGHT\s+FAILED\s*[／/]\s*ABORTED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
+_PERF_ANY_LAUNCH_BOX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+\[[ xX]\][^\n]*\[(?:授權啟動|自檢未過[／/]中止|LAUNCH\s+AUTHORIZED|PREFLIGHT\s+FAILED\s*[／/]\s*ABORTED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
+_PERF_REVIEW_PASS_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+\[[xX]\][^\n]*\[(?:驗收通過|ACCEPTED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
+_PERF_REVIEW_REJECT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+\[[xX]\][^\n]*\[(?:退回重修|REWORK\s+REQUIRED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
+_PERF_ANY_REVIEW_BOX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*[-*]\s+\[[ xX]\][^\n]*\[(?:驗收通過|退回重修|ACCEPTED|REWORK\s+REQUIRED)\]",
+    re.MULTILINE | re.IGNORECASE,
+)
 _PERF_VERDICT_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:KEEP|REVERT|Exit\s*B)$", re.IGNORECASE)
-_PERF_ALL_EXIT_B_RE: Final[re.Pattern[str]] = re.compile(r"(?:Exit\s*B|全數分流|無合規熱點|全數收斂|零\s*KEEP)", re.IGNORECASE)
+_PERF_ALL_EXIT_B_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:Exit\s*B|全數分流|無合規熱點|全數收斂|零\s*KEEP|\bzero\s+keep\b|\ball\s+deferred\b|\bno\s+compliant\s+hotspots\b)",
+    re.IGNORECASE,
+)
 _PERF_PENDING_STOP_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\b(?:pending|tbd|wip)\b|尚未停機|進行中|待收官|未停機|待填寫)",
+    r"(?:\b(?:pending|tbd|wip)\b|\bin\s+progress\b|\bnot\s+yet\s+stopped\b|\bto\s+be\s+filled\b|尚未停機|進行中|待收官|未停機|待填寫)",
     re.IGNORECASE,
 )
 _PERF_SEC3_H2_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+3(?:\.|\s|$)")
@@ -261,7 +288,7 @@ def _extract_p01_text(ctx: TaskContext, req: PlanGateRequest) -> tuple[Optional[
 
 
 def _check_backprop_deviations(filename: str, text: str) -> tuple[PlanGateIssue, ...]:
-    """Require explicit '已回寫' annotation on every Major/Critical deviation table row."""
+    """Require explicit 'Synced' / '已回寫' annotation on every Major/Critical deviation table row."""
     issues: list[PlanGateIssue] = []
     fence: Optional[tuple[str, int]] = None
     in_table = False
@@ -287,7 +314,8 @@ def _check_backprop_deviations(filename: str, text: str) -> tuple[PlanGateIssue,
             has_header = True
             severity_col_idx = None
             for idx_c, cell in enumerate(cells):
-                if "偏差等級" in cell:
+                low = cell.lower()
+                if "偏差等級" in cell or "severity" in low or "deviation level" in low:
                     severity_col_idx = idx_c
                     break
             if severity_col_idx is not None:
@@ -301,13 +329,13 @@ def _check_backprop_deviations(filename: str, text: str) -> tuple[PlanGateIssue,
             is_major_crit = _MAJOR_OR_CRITICAL_RE.search(sev_cell) is not None
         else:
             is_major_crit = _MAJOR_OR_CRITICAL_RE.search(stripped) is not None
-        if is_major_crit and "已回寫" not in stripped:
+        if is_major_crit and _BACKPROP_SYNCED_RE.search(stripped) is None:
             issues.append(
                 PlanGateIssue(
                     file=filename,
                     category="BACKPROP",
-                    message="Major/Critical implementation deviation row is missing explicit '已回寫' sync confirmation.",
-                    fix_hint="Back-propagate the architectural/API change to P02/P03 (or §2/§3) and mark '已回寫' in the deviation row.",
+                    message="Major/Critical implementation deviation row is missing explicit 'Synced' / '已回寫' sync confirmation.",
+                    fix_hint="Back-propagate the architectural/API change to P02/P03 (or §2/§3) and mark 'Synced' (or '已回寫') in the deviation row.",
                     line=line_no,
                 )
             )
@@ -519,7 +547,12 @@ def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
                     continue
                 first_low = cells[0].lower()
                 second_low = cells[1].lower()
-                if "測試編號" in cells[0] or "執行狀態" in cells[1] or first_low in ("id", "test id") or second_low == "status":
+                if (
+                    "測試編號" in cells[0]
+                    or "執行狀態" in cells[1]
+                    or first_low in ("id", "test id", "check id", "case id", "suite", "check")
+                    or second_low in ("status", "execution status", "result")
+                ):
                     continue
                 table_data_rows += 1
                 status_val = cells[1].strip().strip("`*_[] ").strip()
@@ -681,7 +714,7 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                     file="P06_test_plan.md",
                     category="SIGN_OFF",
                     message=wait_msg,
-                    fix_hint="Confirm UX result ('[測試通過]' or '[跳過/免測]') and check off '- [x]' in §3.",
+                    fix_hint="Confirm UX result ('[PASSED]'/'[SKIPPED/WAIVED]' or '[測試通過]'/'[跳過/免測]') and check off '- [x]' in §3.",
                     severity="INFO",
                 ),
             ),
@@ -696,8 +729,8 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
                 PlanGateIssue(
                     file="P06_test_plan.md",
                     category="UX_VERDICT",
-                    message="§3 sign-off is checked without explicit '[測試通過]' or '[跳過/免測]' on the checked line.",
-                    fix_hint="Include '[測試通過]' or '[跳過/免測]' on the checked '- [x]' line in §3.",
+                    message="§3 sign-off is checked without explicit '[PASSED]'/'[SKIPPED/WAIVED]' or '[測試通過]'/'[跳過/免測]' on the checked line.",
+                    fix_hint="Include '[PASSED]'/'[SKIPPED/WAIVED]' (or '[測試通過]'/'[跳過/免測]') on the checked '- [x]' line in §3.",
                 ),
             ),
         )
@@ -885,7 +918,7 @@ def _verify_iterate_rev_sections(
                     has_non_empty_bullet = True
                 else:
                     rev_empty_fields += 1
-                    fname = (m_empty.group(1) or m_empty.group(2) or "").strip()
+                    fname = (m_empty.group(1) or m_empty.group(2) or m_empty.group(3) or "").strip()
                     issues.append(
                         PlanGateIssue(
                             file="revision_log.md",
@@ -1149,10 +1182,10 @@ def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateR
         positive_checked=launch_checked,
         negative_checked=abort_checked,
         any_checked=any_sec4_checked,
-        pos_label="[授權啟動]",
-        neg_label="[自檢未過／中止]",
+        pos_label="[LAUNCH AUTHORIZED] / [授權啟動]",
+        neg_label="[PREFLIGHT FAILED/ABORTED] / [自檢未過／中止]",
         neg_category="PREFLIGHT_ABORTED",
-        neg_message="Pre-flight readiness audit did not pass / aborted ('[自檢未過／中止]'); code.perf-loop halted.",
+        neg_message="Pre-flight readiness audit did not pass / aborted ('[PREFLIGHT FAILED/ABORTED]' / '[自檢未過／中止]'); code.perf-loop halted.",
         neg_fix_hint="Resolve missing readiness prerequisites before re-running pre-flight, or close/re-scope the plan.",
         warnings=md_out.warnings,
     )
@@ -1195,11 +1228,11 @@ def run_gate_perf_preflight(ctx: TaskContext, req: PlanGateRequest) -> PlanGateR
         sec4_clean=sec4_clean,
         any_box_re=_PERF_ANY_LAUNCH_BOX_RE,
         positive_checked=launch_checked,
-        missing_message="§4 launch sign-off checkboxes ('[授權啟動]' / '[自檢未過／中止]') are missing.",
+        missing_message="§4 launch sign-off checkboxes ('[LAUNCH AUTHORIZED]' / '[PREFLIGHT FAILED/ABORTED]' or '[授權啟動]' / '[自檢未過／中止]') are missing.",
         missing_fix_hint=f"Restore the §4 sign-off checkboxes from {_format_template_ref(ctx, 'perf_charter.tmpl.md')}.",
         wait_summary="前置自檢與契約備妥，待開發者 §4 啟動簽核",
         wait_message="Pre-flight readiness audit and charter passed; awaiting developer §4 launch sign-off.",
-        wait_fix_hint="Review §1-§3 with developer and check '[授權啟動]' or '[自檢未過／中止]' in §4.",
+        wait_fix_hint="Review §1-§3 with developer and check '[LAUNCH AUTHORIZED]'/'[PREFLIGHT FAILED/ABORTED]' (or '[授權啟動]'/'[自檢未過／中止]') in §4.",
         pass_summary="效能閉環前置自檢全過並獲開發者啟動簽核",
         warnings=md_out.warnings,
     )
@@ -1218,7 +1251,11 @@ def _has_perf_experiment_row(sec1_text: str) -> bool:
             if len(cells) >= 2:
                 if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
                     continue
-                if "輪次" in cells[0] or any("裁決" in c for c in cells):
+                if (
+                    "輪次" in cells[0]
+                    or cells[0].lower() in ("round", "iter", "iteration")
+                    or any("裁決" in c or c.lower() == "verdict" for c in cells)
+                ):
                     continue
                 for cell in cells:
                     norm = cell.strip().strip("`*_[] ").strip()
@@ -1508,10 +1545,10 @@ def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
         positive_checked=approved_checked,
         negative_checked=rejected_checked,
         any_checked=any_sec4_checked,
-        pos_label="[驗收通過]",
-        neg_label="[退回重修]",
+        pos_label="[ACCEPTED] / [驗收通過]",
+        neg_label="[REWORK REQUIRED] / [退回重修]",
         neg_category="REVIEW_REJECTED",
-        neg_message="Developer selected '[退回重修]' in §4; rework required before acceptance.",
+        neg_message="Developer selected '[REWORK REQUIRED]' / '[退回重修]' in §4; rework required before acceptance.",
         neg_fix_hint="Address developer review feedback, re-run full regression, and re-submit perf_summary.md.",
         warnings=md_out.warnings,
     )
@@ -1523,11 +1560,11 @@ def run_gate_perf_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
         sec4_clean=sec4_clean,
         any_box_re=_PERF_ANY_REVIEW_BOX_RE,
         positive_checked=approved_checked,
-        missing_message="§4 acceptance sign-off checkboxes ('[驗收通過]' / '[退回重修]') are missing.",
+        missing_message="§4 acceptance sign-off checkboxes ('[ACCEPTED]' / '[REWORK REQUIRED]' or '[驗收通過]' / '[退回重修]') are missing.",
         missing_fix_hint=f"Restore the §4 sign-off checkboxes from {_format_template_ref(ctx, 'perf_summary.tmpl.md')}.",
         wait_summary="最終全量回歸與成果總結備妥，待開發者 §4 驗收簽核",
         wait_message="Final regression verification and summary passed; awaiting developer §4 acceptance sign-off.",
-        wait_fix_hint="Confirm regression results and Exit B disposition with developer, then check '[驗收通過]' or '[退回重修]' in §4.",
+        wait_fix_hint="Confirm regression results and Exit B disposition with developer, then check '[ACCEPTED]'/'[REWORK REQUIRED]' (or '[驗收通過]'/'[退回重修]') in §4.",
         pass_summary="效能閉環全量回歸與量化成果已獲開發者驗收通過",
         warnings=md_out.warnings,
     )

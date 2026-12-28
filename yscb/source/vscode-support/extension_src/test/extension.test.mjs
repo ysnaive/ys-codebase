@@ -1323,6 +1323,9 @@ test("DaemonRefreshTracker prevents self-feedback loops, webview context & git c
   assert.ok(cHtml.includes("title-line"));
   assert.ok(cHtml.includes("with-ico"));
   assert.ok(cHtml.includes("prog-row"));
+  assert.ok(cHtml.includes("prog-lbl"));
+  assert.ok(cHtml.includes("prog-cnt"));
+  assert.ok(cHtml.includes(".prog-cnt { flex: 0 0 auto;"));
   assert.ok(cHtml.includes('"dot"'));
   assert.ok(!cHtml.includes("data-tip="));
 });

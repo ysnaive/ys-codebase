@@ -330,6 +330,20 @@ class AgentsWorkflowModule(Module):
 
         return eval_macro_locale(build_standalone_macro_context(ctx), req)
 
+    @task(name="macro_lang", summary="Stage 2 effective locale tag and interaction language directive macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def macro_lang(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
+        from agents_workflow.builtins_macros import eval_macro_lang
+        from agents_workflow.packaging_cli import build_standalone_macro_context
+
+        return eval_macro_lang(build_standalone_macro_context(ctx), req)
+
+    @task(name="macro_num", summary="Stage 2 post-pruning compile-time auto-numbering macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
+    def macro_num(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
+        from agents_workflow.builtins_macros import eval_macro_num
+
+        _ = ctx
+        return eval_macro_num(req)
+
     @task(name="macro_skill", summary="Stage 2 skill trigger & affix macro", dispatch_mode=DispatchMode.HYBRID, security=SecurityTier.SAFE)
     def macro_skill(self, req: MacroEvalRequest, ctx: TaskContext) -> MacroEvalResult:
         from agents_workflow.builtins_macros import eval_macro_skill

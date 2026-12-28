@@ -530,6 +530,9 @@ class TestMacroParserLogic(LogicalTestFixture):
             def load_config(self, _tp: object) -> AwConfig:
                 return self._cfg
 
+            def call(self, _ref: object, _req: object) -> object:
+                return type("_Out", (), {"ok": False, "value": None})()
+
         with (
             patch("agents_workflow.packaging_cli._load_packaging_state", return_value=fake_state),
             patch("agents_workflow.packaging_cli._load_locale_key_sets", return_value=(frozenset(), {}, [])),
@@ -1204,3 +1207,147 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             hc3 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
             self.assertEqual(hc3.status, "error")
             self.assertIn("synthetic failure", hc3.items[0].message)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_auto_locale_templates_fallback_agents_lang_and_cache_invalidation(self) -> None:
+        """Verify auto->core.locale inheritance, templates/{lang} + en + flat compat, AGENTS.md lang, and cache invalidation."""
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        tmpl_root = cfg_aw / "templates"
+        (tmpl_root / "en").mkdir(parents=True, exist_ok=True)
+        (tmpl_root / "zh-TW").mkdir(parents=True, exist_ok=True)
+        (tmpl_root / "en" / "dual.tmpl.md").write_text("# Dual EN\n\n## 1. Scope\n\nEN body.\n", encoding="utf-8")
+        (tmpl_root / "zh-TW" / "dual.tmpl.md").write_text("# Dual ZH-TW\n\n## 1. 範疇\n\nZH-TW body.\n", encoding="utf-8")
+        (tmpl_root / "en" / "en_only.tmpl.md").write_text("# EN Only\n\n## 1. Summary\n\nFallback EN.\n", encoding="utf-8")
+        (tmpl_root / "flat_legacy.tmpl.md").write_text("# Flat Legacy\n\n## 1. Body\n\nFlat body.\n", encoding="utf-8")
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps(
+                {
+                    "templates": {
+                        "dual": {"source": "config://agents-workflow/templates/{lang}/dual.tmpl.md"},
+                        "en_only": {"source": "config://agents-workflow/templates/en/en_only.tmpl.md"},
+                        "flat_legacy": {"source": "config://agents-workflow/templates/flat_legacy.tmpl.md"},
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        core_cfg_path = self.sandbox.yscb_root / "config" / "core" / "config.project.json"
+        core_cfg_doc = json.loads(core_cfg_path.read_text(encoding="utf-8")) if core_cfg_path.is_file() else {}
+        core_cfg_doc["locale"] = ["zh-TW", "en"]
+        core_cfg_path.write_text(json.dumps(core_cfg_doc, indent=2), encoding="utf-8")
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"], "language": "auto"}, local=False)
+
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        pub_tmpls = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "published" / "templates"
+        agents_md = self.sandbox.project_dir / "AGENTS.md"
+
+        with self.client() as cli:
+            r1 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r1.ok, f"Release 1 errors: {r1.errors}")
+            ag_txt = agents_md.read_text(encoding="utf-8")
+            self.assertIn("Traditional Chinese (繁體中文; do not mix Simplified Chinese)", ag_txt)
+            self.assertIn("`zh-TW`", ag_txt)
+            self.assertIn("ZH-TW body.", (pub_tmpls / "dual.tmpl.md").read_text(encoding="utf-8"))
+            self.assertIn("Fallback EN.", (pub_tmpls / "en_only.tmpl.md").read_text(encoding="utf-8"))
+            self.assertIn("Flat body.", (pub_tmpls / "flat_legacy.tmpl.md").read_text(encoding="utf-8"))
+
+            # Unchanged release short-circuits
+            r_noop = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r_noop.ok)
+            self.assertEqual(r_noop.written, ())
+
+            # Changing core.locale invalidates short-circuit and switches AGENTS.md + templates to en
+            self.set_module_config("core", {"locale": ["en"]}, local=True)
+            r2 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r2.ok, f"Release 2 errors: {r2.errors}")
+            self.assertIn("project://AGENTS.md", r2.written)
+            self.assertIn("**English**", agents_md.read_text(encoding="utf-8"))
+            self.assertIn("`en`", agents_md.read_text(encoding="utf-8"))
+            self.assertIn("EN body.", (pub_tmpls / "dual.tmpl.md").read_text(encoding="utf-8"))
+
+            # Explicit aw.language override takes precedence over core.locale
+            self.set_module_config("agents-workflow", {"language": "zh-TW"}, local=True)
+            r3 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r3.ok, f"Release 3 errors: {r3.errors}")
+            self.assertIn("ZH-TW body.", (pub_tmpls / "dual.tmpl.md").read_text(encoding="utf-8"))
+            self.assertIn("Fallback EN.", (pub_tmpls / "en_only.tmpl.md").read_text(encoding="utf-8"))
+
+            # Creating higher-priority zh-TW/en_only.tmpl.md invalidates short-circuit and overrides en fallback
+            (tmpl_root / "zh-TW" / "en_only.tmpl.md").write_text("# ZH-TW Override\n\n## 1. 摘要\n\nNew ZH-TW.\n", encoding="utf-8")
+            r4 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
+            self.assertTrue(r4.ok, f"Release 4 errors: {r4.errors}")
+            self.assertIn("New ZH-TW.", (pub_tmpls / "en_only.tmpl.md").read_text(encoding="utf-8"))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_autonum_post_if_pruning_per_target_literal_and_invalid_style(self) -> None:
+        """Verify @{num}() runs after @{if} pruning with per-target counters, literal protection, and error diagnostics."""
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        skill_dir = cfg_aw / "skills" / "num-demo"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_md = skill_dir / "SKILL.md"
+        skill_md.write_text(
+            "---\n"
+            "name: num-demo\n"
+            "description: Auto-numbering verification skill.\n"
+            "---\n"
+            "# AutoNum Demo\n\n"
+            "## @{num}() Intro\n"
+            "### @{num}() Sub A\n"
+            "@{if.begin}(module=\"nonexistent_mod_xyz\")\n"
+            "## @{num}() Pruned Module Section\n"
+            "@{if.end}()\n"
+            "@{if.begin}(target=\"claude\")\n"
+            "## @{num}() Claude Exclusive\n"
+            "@{if.end}()\n"
+            "## @{num}() Closing\n"
+            "- @{num}(group=\"steps\", style=\"circled\") First\n"
+            "- @{num}(group=\"steps\", style=\"circled\") Second\n"
+            "- @{num}(group=\"rom\", style=\"roman\") One\n"
+            "- @{num}(group=\"rom\", style=\"roman\") Two\n"
+            "@{literal.begin}()\n"
+            "## @{num}() Literal Example\n"
+            "@{literal.end}()\n"
+            "<!-- ## @{num}() Commented Out -->\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps({"skills": {"num-demo": {"source": "config://agents-workflow/skills/num-demo"}}}, indent=2),
+            encoding="utf-8",
+        )
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity", "claude"]}, local=False)
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        cmp_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
+
+        with self.client() as cli:
+            r_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r_out.ok, f"Release errors: {r_out.errors}")
+
+            ag_txt = (self.sandbox.project_dir / ".agents" / "skills" / "num-demo" / "SKILL.md").read_text(encoding="utf-8")
+            cl_txt = (self.sandbox.project_dir / ".claude" / "skills" / "num-demo" / "SKILL.md").read_text(encoding="utf-8")
+
+            # Antigravity pruned both nonexistent_mod_xyz and target="claude": 1., 1.1, 2. (zero gap)
+            self.assertIn("## 1. Intro", ag_txt)
+            self.assertIn("### 1.1 Sub A", ag_txt)
+            self.assertNotIn("Claude Exclusive", ag_txt)
+            self.assertIn("## 2. Closing", ag_txt)
+            self.assertIn("- ① First\n- ② Second", ag_txt)
+            self.assertIn("- i One\n- ii Two", ag_txt)
+            self.assertIn("## @{num}() Literal Example", ag_txt)
+            self.assertIn("<!-- ## @{num}() Commented Out -->", ag_txt)
+
+            # Claude kept target="claude" with independent counters: 1., 1.1, 2., 3. (zero gap)
+            self.assertIn("## 1. Intro", cl_txt)
+            self.assertIn("### 1.1 Sub A", cl_txt)
+            self.assertIn("## 2. Claude Exclusive", cl_txt)
+            self.assertIn("## 3. Closing", cl_txt)
+            self.assertIn("## @{num}() Literal Example", cl_txt)
+
+            # Negative path: unknown style triggers clean compile ERROR diagnostic
+            skill_md.write_text(
+                "---\nname: num-demo\ndescription: Bad style test.\n---\n## @{num}(style=\"bad_style\") Fail\n",
+                encoding="utf-8",
+            )
+            c_bad = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
+            self.assertFalse(c_bad.ok)
+            self.assertTrue(any("bad_style" in err for err in c_bad.errors), f"Unexpected errors: {c_bad.errors}")

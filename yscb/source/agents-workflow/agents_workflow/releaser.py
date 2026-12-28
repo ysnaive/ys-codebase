@@ -32,6 +32,7 @@ from .compiler import (
     compile_workspace_bundle,
     compute_config_fingerprint,
 )
+from .i18n import resolve_effective_locale_chain, template_candidate_uris
 
 MANIFEST_URI: Final[SemanticUri] = SemanticUri("storage.local", "agents-workflow/release_manifest.json")
 _MANIFEST_SCHEMA_VERSION: Final[int] = 1
@@ -136,7 +137,10 @@ def _collect_source_uris(
     aw_cfg: AwConfig,
     state: _LoadedPackagingState,
     extra_uris: Sequence[str] = (),
+    *,
+    locale_chain: Optional[Sequence[str]] = None,
 ) -> tuple[str, ...]:
+    eff_chain = tuple(locale_chain) if locale_chain is not None else resolve_effective_locale_chain(ctx, aw_cfg)
     uris: set[str] = set()
     for sspec in state.skills.values():
         if sspec.source is None:
@@ -147,14 +151,17 @@ def _collect_source_uris(
         _collect_vfs_files_safe(ctx, sspec.source.join("assets"), recursive=True, out=uris)
         for u in (*sspec.references.values(), *sspec.scripts.values(), *sspec.assets.values()):
             uris.add(str(u))
-    for aspec in (*state.standards.values(), *state.templates.values()):
+    for aspec in state.standards.values():
         uris.add(str(aspec.source))
+    for aspec in state.templates.values():
+        for cand_u in template_candidate_uris(aspec.source, eff_chain):
+            uris.add(str(cand_u))
     for ins in state.inserts:
         if ins.uri is not None:
             uris.add(str(ins.uri))
     uris.add("module://agents-workflow/locales/definition.json")
-    if aw_cfg.language:
-        uris.add(f"module://agents-workflow/locales/{aw_cfg.language}.json")
+    for loc_tag in eff_chain:
+        uris.add(f"module://agents-workflow/locales/{loc_tag}.json")
     for tid in aw_cfg.release_targets:
         tspec = state.targets.get(tid)
         if tspec is None:
@@ -190,7 +197,10 @@ def _compute_meta_fingerprint(
     aw_cfg: AwConfig,
     state: _LoadedPackagingState,
     source_uris: Sequence[str],
+    *,
+    locale_chain: Optional[Sequence[str]] = None,
 ) -> str:
+    eff_chain = tuple(locale_chain) if locale_chain is not None else resolve_effective_locale_chain(ctx, aw_cfg)
     phys_roots: dict[str, str] = {}
     for scheme_u in ("project://", "storage.local://", "yscb.host://"):
         try:
@@ -202,6 +212,7 @@ def _compute_meta_fingerprint(
     payload = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
         "phys_roots": phys_roots,
+        "effective_locale_chain": list(eff_chain),
         "aw_cfg": {
             "release_targets": list(aw_cfg.release_targets),
             "language": aw_cfg.language,
@@ -399,8 +410,9 @@ def _try_short_circuit_release(
     prev_written_raw = prev_doc.get("written_at_ns")
     prev_written_ns = prev_written_raw if type(prev_written_raw) is int else 0
 
-    cur_source_uris = _collect_source_uris(ctx, aw_cfg, state, prev_included)
-    cur_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, cur_source_uris)
+    eff_chain = resolve_effective_locale_chain(ctx, aw_cfg)
+    cur_source_uris = _collect_source_uris(ctx, aw_cfg, state, prev_included, locale_chain=eff_chain)
+    cur_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, cur_source_uris, locale_chain=eff_chain)
     if cur_fp != prev_fp or len(prev_sources) != len(cur_source_uris):
         return None
 
@@ -713,8 +725,9 @@ def materialize_workspace_bundle(
 
     if not dry_run:
         with prof_scope(ctx, "Aw/ReleaseSaveManifest"):
-            source_uris = _collect_source_uris(ctx, aw_cfg, state, bundle.included_uris)
-            source_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, source_uris)
+            eff_chain = resolve_effective_locale_chain(ctx, aw_cfg)
+            source_uris = _collect_source_uris(ctx, aw_cfg, state, bundle.included_uris, locale_chain=eff_chain)
+            source_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, source_uris, locale_chain=eff_chain)
             source_records = _build_source_file_records(ctx, source_uris)
         payload: dict[str, JsonValue] = {
             "schema_version": _MANIFEST_SCHEMA_VERSION,

@@ -14,6 +14,7 @@ from core.surface.sdk.advanced import JsonValue
 from yscb.agents_workflow.sdk import AwConfig, MacroDiagnostic
 
 from ._vfs_cache import CompileDependencyRecorder, _relative_entry_names
+from .i18n import resolve_effective_locale_chain
 
 _VAL_CACHE_URI: Final[SemanticUri] = SemanticUri("cache", "agents-workflow/compile_validation_cache.json")
 _VAL_CACHE_SCHEMA_VERSION: Final[int] = 1
@@ -50,8 +51,13 @@ def _stat_dir_children(ctx: TaskContext, dir_uri: SemanticUri, suffix: str, pref
     return out
 
 
-def compute_validation_env_fp(ctx: TaskContext, aw_cfg: AwConfig) -> str:
-    """Fingerprint engine code/queries, physical space roots, and locale files for disk validation cache."""
+def compute_validation_env_fp(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    locale_chain: Optional[Sequence[str]] = None,
+) -> str:
+    """Fingerprint engine code/queries, physical space roots, and locale chain files for disk validation cache."""
+    eff_chain = tuple(locale_chain) if locale_chain is not None else resolve_effective_locale_chain(ctx, aw_cfg)
     roots: list[str] = []
     for scheme in ("project", "yscb.host", "storage.local"):
         try:
@@ -66,7 +72,11 @@ def compute_validation_env_fp(ctx: TaskContext, aw_cfg: AwConfig) -> str:
         "ast_ctb": _stat_tuple(ctx, SemanticUri("module", "ast/contributes/ast.json")),
         "ast_md_scm": _stat_dir_children(ctx, SemanticUri("module", "ast/assets/queries"), ".scm", "markdown"),
         "roots": roots,
-        "mod_locale": _stat_tuple(ctx, SemanticUri("module", f"agents-workflow/locales/{aw_cfg.language}.json")),
+        "locale_chain": list(eff_chain),
+        "mod_locales": [
+            (tag, _stat_tuple(ctx, SemanticUri("module", f"agents-workflow/locales/{tag}.json")))
+            for tag in eff_chain
+        ],
         "cfg_locales": _stat_dir_children(ctx, SemanticUri("config", "agents-workflow/locales"), ".json"),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

@@ -1,4 +1,4 @@
-"""Implementations of the 10 self-contributed agents-workflow 2.0 compiler macros."""
+"""Implementations of the self-contributed agents-workflow 2.0 compiler macros."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ from yscb.agents_workflow.sdk import (
 )
 
 from ._vfs_cache import vfs_exists_cached, vfs_read_text_cached, vfs_try_phys_cached
+from .autonum import VALID_NUM_STYLES, format_counter
+from .i18n import format_language_directive, resolve_effective_locale_chain
 
 _CORE_CONFIG_INSPECT_TASK: Final[TaskId] = TaskId("core.config.inspect")
 
@@ -64,6 +66,7 @@ class BuiltinMacroContext:
     eff_skill_names: Mapping[str, str]
     locale_def_keys: frozenset[str]
     locale_dialect_keys: Mapping[str, frozenset[str]]
+    locale_chain: tuple[str, ...] = ()
     installed_cache: dict[str, bool] = field(default_factory=dict)
     config_cache: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = field(
         default_factory=dict
@@ -707,11 +710,26 @@ def eval_macro_path(
     return MacroEvalResult(values=vals, per_target_values=per_target, diagnostics=tuple(diags))
 
 
+def _effective_locale_chain(mctx: BuiltinMacroContext) -> tuple[str, ...]:
+    """Return cached BCP-47 fallback chain, inspecting core.locale when language is 'auto'."""
+    if mctx.locale_chain:
+        return mctx.locale_chain
+    raw_lang = (mctx.aw_config.language or "").strip()
+    if not raw_lang or raw_lang.lower() == "auto":
+        core_eff, _sc = _inspect_module_config(mctx, "core")
+        chain = resolve_effective_locale_chain(mctx.ctx, mctx.aw_config, core_eff=core_eff)
+    else:
+        chain = resolve_effective_locale_chain(mctx.ctx, mctx.aw_config)
+    mctx.locale_chain = chain
+    return chain
+
+
 def eval_macro_locale(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
     """Stage 2 locale macro: validate key existence and translate per target dialect chain."""
     vals: dict[str, str] = {}
     per_target: dict[str, dict[str, str]] = {}
     diags: list[MacroDiagnostic] = []
+    eff_chain = _effective_locale_chain(mctx)
     for it in req.items:
         key = str(it.args[0]) if it.args else str(it.kwargs.get("key", ""))
         if mctx.locale_def_keys and key not in mctx.locale_def_keys:
@@ -726,18 +744,74 @@ def eval_macro_locale(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> Macro
             continue
         params: dict[str, object] = {k: v for k, v in it.kwargs.items() if k != "key"}
         if not it.active_targets:
-            chain = (mctx.aw_config.language,) if mctx.aw_config.language else ()
-            vals[it.call_id] = mctx.ctx.locale.translate(key, chain=chain, params=params or None)
+            vals[it.call_id] = mctx.ctx.locale.translate(key, chain=eff_chain, params=params or None)
             continue
         t_map: dict[str, str] = {}
         for tid in it.active_targets:
             tspec = mctx.targets.get(tid)
             dialect = tspec.dialect if tspec is not None else ""
-            chain = tuple(seg for seg in (dialect, mctx.aw_config.language) if seg)
+            chain = tuple(dict.fromkeys((dialect, *eff_chain))) if dialect else eff_chain
             translated = mctx.ctx.locale.translate(key, chain=chain, params=params or None)
             t_map[tid] = translated
         per_target[it.call_id] = t_map
     return MacroEvalResult(values=vals, per_target_values=per_target, diagnostics=tuple(diags))
+
+
+_VALID_LANG_MODES: Final[frozenset[str]] = frozenset({"tag", "directive", "chain"})
+
+
+def eval_macro_lang(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
+    """Stage 2 lang macro: emit effective BCP-47 tag, agent interaction directive, or fallback chain."""
+    vals: dict[str, str] = {}
+    diags: list[MacroDiagnostic] = []
+    eff_chain = _effective_locale_chain(mctx)
+    primary = eff_chain[0] if eff_chain else "en"
+    for it in req.items:
+        mode = str(it.args[0]) if it.args else str(it.kwargs.get("mode", "tag"))
+        mode_clean = mode.strip().lower() if mode.strip() else "tag"
+        if mode_clean not in _VALID_LANG_MODES:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"Unknown @{{lang}} mode '{mode}'.",
+                    fix_hint="Use mode='tag', 'directive', or 'chain'.",
+                )
+            )
+            continue
+        if mode_clean == "tag":
+            vals[it.call_id] = primary
+        elif mode_clean == "directive":
+            vals[it.call_id] = format_language_directive(primary)
+        else:
+            vals[it.call_id] = ", ".join(eff_chain)
+    return MacroEvalResult(values=vals, diagnostics=tuple(diags))
+
+
+def eval_macro_num(req: MacroEvalRequest) -> MacroEvalResult:
+    """Standalone @task fallback for @{num}(); full compile runs post-pruning apply_autonum_pass."""
+    vals: dict[str, str] = {}
+    diags: list[MacroDiagnostic] = []
+    counters: dict[tuple[str, str], int] = {}
+    for it in req.items:
+        group = str(it.args[0]) if len(it.args) >= 1 else str(it.kwargs.get("group", ""))
+        raw_style = str(it.args[1]) if len(it.args) >= 2 else str(it.kwargs.get("style", ""))
+        if raw_style and raw_style not in VALID_NUM_STYLES:
+            diags.append(
+                MacroDiagnostic(
+                    call_id=it.call_id,
+                    line=it.line,
+                    message=f"Unknown @{{num}} style '{raw_style}'.",
+                    fix_hint="Supported styles: arabic, alpha, ALPHA, roman, ROMAN, greek, GREEK, circled.",
+                )
+            )
+            continue
+        eff_style = raw_style or "arabic"
+        key = (str(it.source_uri), group)
+        nxt = counters.get(key, 0) + 1
+        counters[key] = nxt
+        vals[it.call_id] = format_counter(nxt, eff_style)
+    return MacroEvalResult(values=vals, diagnostics=tuple(diags))
 
 
 def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEvalResult:
@@ -745,6 +819,7 @@ def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroE
     vals: dict[str, str] = {}
     per_target: dict[str, dict[str, str]] = {}
     diags: list[MacroDiagnostic] = []
+    eff_chain = _effective_locale_chain(mctx)
     for it in req.items:
         skill_id = str(it.args[0]) if it.args else str(it.kwargs.get("id", ""))
         raw_flag = bool(it.args[1]) if len(it.args) >= 2 else bool(it.kwargs.get("raw", False))
@@ -763,8 +838,7 @@ def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroE
             vals[it.call_id] = eff_name
             continue
         if not it.active_targets:
-            chain = (mctx.aw_config.language,) if mctx.aw_config.language else ()
-            rendered = mctx.ctx.locale.translate("agent_syntax.skill_trigger", chain=chain, params={"name": eff_name})
+            rendered = mctx.ctx.locale.translate("agent_syntax.skill_trigger", chain=eff_chain, params={"name": eff_name})
             if rendered == "agent_syntax.skill_trigger":
                 rendered = f"/{eff_name}"
             vals[it.call_id] = rendered
@@ -773,7 +847,7 @@ def eval_macro_skill(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroE
         for tid in it.active_targets:
             tspec = mctx.targets.get(tid)
             dialect = tspec.dialect if tspec is not None else ""
-            chain = tuple(seg for seg in (dialect, mctx.aw_config.language) if seg)
+            chain = tuple(dict.fromkeys((dialect, *eff_chain))) if dialect else eff_chain
             rendered = mctx.ctx.locale.translate("agent_syntax.skill_trigger", chain=chain, params={"name": eff_name})
             if rendered == "agent_syntax.skill_trigger":
                 rendered = f"/{eff_name}"
@@ -1021,10 +1095,10 @@ def eval_macro_task(mctx: BuiltinMacroContext, req: MacroEvalRequest) -> MacroEv
 
 def _format_catalog_param(param: str, param_hint: str) -> str:
     if param == "required":
-        return f"必填 (`@{param_hint}`)" if param_hint else "必填"
+        return f"required (`@{param_hint}`)" if param_hint else "required"
     if param == "optional":
-        return f"可選 (`@{param_hint}`)" if param_hint else "可選"
-    return "無"
+        return f"optional (`@{param_hint}`)" if param_hint else "optional"
+    return "none"
 
 
 def _escape_catalog_cell(text: str) -> str:
@@ -1042,9 +1116,9 @@ def eval_macro_workflows_catalog(ctx: TaskContext, req: MacroEvalRequest) -> Mac
     )
 
     wf_lines = [
-        "### 標準工作流 (Workflows)",
+        "### Standard Workflows",
         "",
-        "| Workflow | 參數 | 適用情境 |",
+        "| Workflow | Param | When to Use |",
         "| :--- | :--- | :--- |",
     ]
     for wid in sorted(workflows.keys()):
@@ -1054,9 +1128,9 @@ def eval_macro_workflows_catalog(ctx: TaskContext, req: MacroEvalRequest) -> Mac
         wf_lines.append(f"| `{wid}` | {param_txt} | {desc_txt} |")
 
     step_lines = [
-        "### 獨立步階 (Standalone Steps)",
+        "### Standalone Steps",
         "",
-        "| Step | 參數 | 說明 |",
+        "| Step | Param | Description |",
         "| :--- | :--- | :--- |",
     ]
     for sid in sorted(steps.keys()):

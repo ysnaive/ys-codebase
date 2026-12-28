@@ -45,6 +45,8 @@ _PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(
     r"功能名稱|計畫名稱|計畫目錄名稱|所屬主計畫|主題名稱|需求名稱|路徑|"
     r"文檔路徑或免更|源碼檔案|已更新(?:\s*/\s*免更)?|修訂簡述|待辦描述|Model|"
     r"平台宣告[^\]]*|"
+    r"To be (?:filled|confirmed|completed|determined|added|written)[^\]]*|"
+    r"Fill in[^\]]*|Placeholder[^\]]*|Describe [^\]]*|Insert [^\]]*|"
     r"Pending(?:\s*[—-][^\]]*)?|"
     r"type\(scope\):[^\]]*|"
     r"TBD(?:\b[^\]]*)?|TODO(?:_PLACEHOLDER|[:\s][^\]]*)"
@@ -69,8 +71,12 @@ _KNOWN_VERDICT_TOKENS: Final[frozenset[str]] = frozenset(
         "[測試通過]",
         "[跳過/免測]",
         "[PASS]",
+        "[PASSED]",
         "[FAIL]",
         "[WARN]",
+        "[SKIPPED]",
+        "[SKIPPED/WAIVED]",
+        "[WAIVED]",
     }
 )
 _CJK_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")

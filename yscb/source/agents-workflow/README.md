@@ -6,7 +6,7 @@ Pure-stdlib Tier 0 domain-agnostic AI Agent workflow microkernel providing a 2-s
 
 - **2-Stage Stateless Macro Compiler & 3-Tier Publisher (`aw compile` / `aw release`)**:
   - **Stage 1 (Static Composition)**: Resolves `@{ignore}`, `@{slot}` (15 domain-agnostic base slots), and `@{include}` across installed modules and `config://agents-workflow/contribute.json`.
-  - **Stage 2 (Semantic Rendering)**: Evaluates `@{literal}`, `@{if}`, `@{path}`, `@{locale}`, `@{skill}`, `@{task}`, `@{aw.workflows_catalog}`, and custom macros with static integrity gates, then materializes Tier 3 singletons (`aw.standard://`, `aw.template://`), Tier 2 host skills (17 built-in skills), and Tier 1 injected host entries (`AGENTS.md` / `CLAUDE.md`) with manifest diffing, soft-unmerge, and readonly protection.
+  - **Stage 2 (Semantic Rendering)**: Evaluates `@{literal}`, `@{if}`, `@{path}`, `@{locale}`, `@{lang}`, `@{skill}`, `@{task}`, `@{aw.workflows_catalog}`, post-pruning `@{num}`, and custom macros with static integrity gates, then materializes Tier 3 singletons (`aw.standard://`, `aw.template://` with `{lang}` BCP-47 fallback), Tier 2 host skills (17 built-in skills), and Tier 1 injected host entries (`AGENTS.md` / `CLAUDE.md`) with manifest diffing, soft-unmerge, and readonly protection.
 - **4 Built-in Host Targets (`aw target`)**:
 
 | Target ID | Dialect | Skills Directory | Entry File (`mode: inject`) | Trigger |
@@ -51,7 +51,7 @@ Supports shared defaults in `config.project.json` and developer overrides in `co
 | :--- | :--- | :--- |
 | `release_targets` | `["antigravity"]` | Active host projection target IDs. |
 | `auto_sync` | `true` | Auto re-materialize on workspace reload/config change (failures persist diagnostics and raise). |
-| `language` | `"zh"` | Active locale for compiled standards and skills. |
+| `language` | `"auto"` | Active locale tag or `"auto"` (inherits `core.locale` with BCP-47 fallback ending in `"en"`). |
 | `skill_prefix` / `skill_postfix` | `""` / `""` | Optional kebab-case affixes applied to `apply_affix: true` skills. |
 | `enable_entry_projection` | `true` | Toggle managed block injection into host entry files (`AGENTS.md` / `CLAUDE.md`). |
 | `cli_prefix` | `"auto"` | CLI invocation prefix resolved by `@{task}` macros (`"auto"` detects host launcher). |

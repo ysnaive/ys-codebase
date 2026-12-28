@@ -63,13 +63,16 @@ from .ast_adapter import (
     extract_html_comment_byte_spans,
     query_markdown_regions_chunked,
 )
+from .autonum import apply_autonum_pass
 from .builtins_macros import (
     BuiltinMacroContext,
     eval_macro_if,
     eval_macro_ignore,
     eval_macro_include,
+    eval_macro_lang,
     eval_macro_literal,
     eval_macro_locale,
+    eval_macro_num,
     eval_macro_path,
     eval_macro_skill,
     eval_macro_slot,
@@ -78,6 +81,7 @@ from .builtins_macros import (
     inspect_module_config_live,
 )
 from .frontmatter import has_frontmatter_delimiters, parse_frontmatter, rewrite_frontmatter_name
+from .i18n import resolve_effective_locale_chain, template_candidate_uris
 from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
 
 _MAX_STAGE_PASSES: Final[int] = 8
@@ -302,6 +306,10 @@ def _dispatch_macro_batch(
         return eval_macro_path(mctx, req, known_standards=known_standards, known_templates=known_templates)
     if tid_str == "agents-workflow.macro_locale":
         return eval_macro_locale(mctx, req)
+    if tid_str == "agents-workflow.macro_lang":
+        return eval_macro_lang(mctx, req)
+    if tid_str == "agents-workflow.macro_num":
+        return eval_macro_num(req)
     if tid_str == "agents-workflow.macro_skill":
         return eval_macro_skill(mctx, req)
     if tid_str == "agents-workflow.macro_task":
@@ -310,17 +318,28 @@ def _dispatch_macro_batch(
         return eval_macro_workflows_catalog(mctx.ctx, req)
     if mctx.donor_tasks_index is not None:
         donor_mod_id, donor_idx = mctx.donor_tasks_index
-        if tid_str.startswith(f"{donor_mod_id}.") and not vfs_exists_cached(
-            mctx.ctx, SemanticUri("module", f"{donor_mod_id}/manifest.json")
-        ):
+        if tid_str.startswith(f"{donor_mod_id}."):
             raw_tasks = donor_idx.get("tasks")
-            has_task = isinstance(raw_tasks, (list, tuple)) and any(
+            has_donor_task = isinstance(raw_tasks, (list, tuple)) and any(
                 isinstance(item, Mapping) and item.get("task_id") == tid_str for item in raw_tasks
             )
-            if has_task:
-                return MacroEvalResult(
-                    values={it.call_id: f"[dry-run:{macro_name}]" for it in req.items}
-                )
+            if has_donor_task:
+                inst_has_task = False
+                if vfs_exists_cached(mctx.ctx, SemanticUri("module", f"{donor_mod_id}/manifest.json")):
+                    try:
+                        inst_idx = vfs_read_json_cached(
+                            mctx.ctx, SemanticUri("module", f"{donor_mod_id}/tasks.index.json")
+                        )
+                        inst_tasks = inst_idx.get("tasks") if isinstance(inst_idx, Mapping) else None
+                        inst_has_task = isinstance(inst_tasks, (list, tuple)) and any(
+                            isinstance(item, Mapping) and item.get("task_id") == tid_str for item in inst_tasks
+                        )
+                    except (FileNotFoundError, ValueError, YscbError, OSError):
+                        inst_has_task = False
+                if not inst_has_task:
+                    return MacroEvalResult(
+                        values={it.call_id: f"[dry-run:{macro_name}]" for it in req.items}
+                    )
     ref = TaskRef(task_id=spec.task, input_type=MacroEvalRequest, output_type=MacroEvalResult)
     mark_compile_non_cacheable()
     outcome = mctx.ctx.call(ref, req)
@@ -353,6 +372,8 @@ def _run_stage_batch(
     literal_stash: dict[str, str] = {}
     literal_seq = 0
     cache: dict[str, tuple[SyntaxRegion, ...]] = region_cache if region_cache is not None else {}
+    deferred_num_invs: dict[str, tuple[ParsedMacroInvocation, ...]] = {}
+    cycled_ids: set[str] = set()
 
     for pass_idx in range(_MAX_STAGE_PASSES):
         candidates = [did for did in dirty_ids if "@{" in cur_texts[did]]
@@ -395,14 +416,30 @@ def _run_stage_batch(
                     )
                 )
             if not invs:
+                deferred_num_invs.pop(did, None)
                 continue
-            parsed_by_doc[did] = invs
+            if stage == "stage2":
+                num_invs = tuple(
+                    inv for inv in invs if macro_specs[inv.macro_name].task.value == "agents-workflow.macro_num"
+                )
+                if num_invs:
+                    deferred_num_invs[did] = num_invs
+                else:
+                    deferred_num_invs.pop(did, None)
+                active_invs = tuple(
+                    inv for inv in invs if macro_specs[inv.macro_name].task.value != "agents-workflow.macro_num"
+                )
+                if not active_invs:
+                    continue
+            else:
+                active_invs = invs
+            parsed_by_doc[did] = active_invs
             meta = doc_meta[did]
             need_byte_off = bool(regs)
             is_ascii = text.isascii() if need_byte_off else True
             last_c = 0
             last_b = 0
-            for inv_i, inv in enumerate(invs):
+            for inv_i, inv in enumerate(active_invs):
                 call_id = f"{did}#{pass_idx}:{inv_i}"
                 if need_byte_off:
                     if is_ascii:
@@ -486,6 +523,7 @@ def _run_stage_batch(
             new_text = _apply_char_edits(text, char_edits)
             if new_text != text:
                 cur_texts[did] = new_text
+                deferred_num_invs.pop(did, None)
                 next_dirty.append(did)
         dirty_ids = next_dirty
         if not dirty_ids:
@@ -493,12 +531,21 @@ def _run_stage_batch(
     else:
         for did in dirty_ids:
             if "@{" in cur_texts[did]:
+                cycled_ids.add(did)
                 diags.append(
                     MacroDiagnostic(
                         call_id=f"cycle:{did}",
                         message=f"[{did}] Exceeded max {stage} macro expansion passes ({_MAX_STAGE_PASSES}); possible include/slot cycle.",
                     )
                 )
+
+    if stage == "stage2" and deferred_num_invs:
+        for did, num_invs in deferred_num_invs.items():
+            if did in cycled_ids or not num_invs:
+                continue
+            numbered_txt, num_diags = apply_autonum_pass(did, cur_texts[did], num_invs)
+            cur_texts[did] = numbered_txt
+            diags.extend(num_diags)
 
     if literal_stash:
         for did, txt in list(cur_texts.items()):
@@ -946,6 +993,7 @@ class _BaseStateMemo:
     root_key: str
     target_filter: Optional[str]
     aw_cfg: AwConfig
+    locale_chain: tuple[str, ...]
     base_state: _LoadedPackagingState
     base_key: str
 
@@ -1000,6 +1048,7 @@ def _compute_compile_cache_key(
     root_key: str,
     target_filter: Optional[str],
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
     state: _LoadedPackagingState,
     donor_overlay: Optional[DonorCompileOverlay],
 ) -> str:
@@ -1011,6 +1060,7 @@ def _compute_compile_cache_key(
         root_key,
         repr(target_filter),
         repr(aw_cfg),
+        repr(locale_chain),
         repr(state),
         repr(sorted(steps.items())),
         repr(sorted(workflows.items())),
@@ -1171,6 +1221,8 @@ def _compile_and_store_cached(
     compile_cache: Optional[CompileBundleCache],
     cache_key: str,
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
+    core_config_snapshot: Optional[tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
     state: _LoadedPackagingState,
     target_filter: Optional[str],
     donor_overlay: Optional[DonorCompileOverlay],
@@ -1180,6 +1232,8 @@ def _compile_and_store_cached(
         bundle = _compile_workspace_bundle_uncached(
             ctx,
             aw_cfg=aw_cfg,
+            locale_chain=locale_chain,
+            core_config_snapshot=core_config_snapshot,
             state=state,
             target_filter=target_filter,
             donor_overlay=donor_overlay,
@@ -1204,6 +1258,7 @@ def _resolve_base_state_and_key(
     root_key: str,
     target_filter: Optional[str],
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
     *,
     preloaded_agg: Optional[AggregatedContributes] = None,
 ) -> tuple[_LoadedPackagingState, str]:
@@ -1215,11 +1270,12 @@ def _resolve_base_state_and_key(
                 and memo.root_key == root_key
                 and memo.target_filter == target_filter
                 and memo.aw_cfg == aw_cfg
+                and memo.locale_chain == locale_chain
             ):
                 return (memo.base_state, memo.base_key)
     base_state = _load_packaging_state(ctx, donor_overlay=None)
     base_key = (
-        _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, base_state, None)
+        _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, locale_chain, base_state, None)
         if (compile_cache is not None and root_key)
         else ""
     )
@@ -1227,7 +1283,7 @@ def _resolve_base_state_and_key(
         if len(compile_cache.base_memos) >= _COMPILE_CACHE_MAX_ENTRIES:
             compile_cache.base_memos.pop(0)
         compile_cache.base_memos.append(
-            _BaseStateMemo(agg, root_key, target_filter, aw_cfg, base_state, base_key)
+            _BaseStateMemo(agg, root_key, target_filter, aw_cfg, locale_chain, base_state, base_key)
         )
     return (base_state, base_key)
 
@@ -1248,11 +1304,12 @@ def _lookup_validation_disk_entry(
     compile_cache: CompileBundleCache,
     root_key: str,
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
     base_key: str,
 ) -> tuple[str, Optional[ValidationDiskEntry]]:
-    env_key = (root_key, aw_cfg.language)
+    env_key = (root_key, ",".join(locale_chain))
     if compile_cache.validation_env_key != env_key or not compile_cache.validation_env_fp:
-        compile_cache.validation_env_fp = compute_validation_env_fp(ctx, aw_cfg)
+        compile_cache.validation_env_fp = compute_validation_env_fp(ctx, aw_cfg, locale_chain=locale_chain)
         compile_cache.validation_env_key = env_key
     if not compile_cache.validation_disk_loaded:
         compile_cache.validation_entries.update(load_validation_disk_cache(ctx))
@@ -1292,13 +1349,14 @@ def _persist_validation_disk_entry(
     compile_cache: CompileBundleCache,
     root_key: str,
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
     base_key: str,
     bundle: CompiledWorkspaceBundle,
     deps: CompileDependencyRecorder,
 ) -> None:
     if deps.non_cacheable or not base_key:
         return
-    disk_key, _existing = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+    disk_key, _existing = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, locale_chain, base_key)
     entry = build_validation_disk_entry(
         ctx,
         bundle.diagnostics,
@@ -1325,6 +1383,17 @@ def compile_workspace_bundle(
     """Compile all Tier 1, Tier 2, and Tier 3 workflow assets purely in memory with 9 static gates."""
     with prof_scope(ctx, "Aw/CompileCacheAndState"):
         aw_cfg = ctx.load_config(AwConfig)
+        raw_lang = (aw_cfg.language or "").strip()
+        if not raw_lang or raw_lang.lower() == "auto":
+            core_eff, core_sc = inspect_module_config_live(ctx, "core")
+            locale_chain = resolve_effective_locale_chain(ctx, aw_cfg, core_eff=core_eff)
+            core_config_snapshot: Optional[tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = (
+                core_eff,
+                core_sc,
+            )
+        else:
+            locale_chain = resolve_effective_locale_chain(ctx, aw_cfg)
+            core_config_snapshot = None
         compile_cache = _COMPILE_CACHE_VAR.get()
         root_key = get_active_module_root_key() if compile_cache is not None else ""
         base_state, base_key = _resolve_base_state_and_key(
@@ -1333,6 +1402,7 @@ def compile_workspace_bundle(
             root_key,
             target_filter,
             aw_cfg,
+            locale_chain,
             preloaded_agg=_preloaded_agg,
         )
 
@@ -1349,7 +1419,9 @@ def compile_workspace_bundle(
             ):
                 return base_entry.bundle
         elif diagnostics_only:
-            disk_key, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+            disk_key, val_entry = _lookup_validation_disk_entry(
+                ctx, compile_cache, root_key, aw_cfg, locale_chain, base_key
+            )
             if (
                 val_entry is not None
                 and not val_entry.diagnostics
@@ -1368,11 +1440,15 @@ def compile_workspace_bundle(
                 compile_cache=compile_cache,
                 cache_key=base_key,
                 aw_cfg=aw_cfg,
+                locale_chain=locale_chain,
+                core_config_snapshot=core_config_snapshot,
                 state=base_state,
                 target_filter=target_filter,
                 donor_overlay=None,
             )
-            _persist_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key, base_bundle, base_deps)
+            _persist_validation_disk_entry(
+                ctx, compile_cache, root_key, aw_cfg, locale_chain, base_key, base_bundle, base_deps
+            )
             if not base_bundle.diagnostics and _verify_donor_source_matches_module_deps(
                 ctx, donor_overlay, base_deps
             ):
@@ -1383,6 +1459,8 @@ def compile_workspace_bundle(
                 compile_cache=compile_cache,
                 cache_key=base_key,
                 aw_cfg=aw_cfg,
+                locale_chain=locale_chain,
+                core_config_snapshot=core_config_snapshot,
                 state=base_state,
                 target_filter=target_filter,
                 donor_overlay=None,
@@ -1395,12 +1473,18 @@ def compile_workspace_bundle(
     state = _merge_donor_overlay(base_state, donor_overlay) if donor_overlay is not None else base_state
     cache_key = ""
     if compile_cache is not None and root_key:
-        cache_key = base_key if donor_overlay is None else _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, state, donor_overlay)
+        cache_key = (
+            base_key
+            if donor_overlay is None
+            else _compute_compile_cache_key(ctx, root_key, target_filter, aw_cfg, locale_chain, state, donor_overlay)
+        )
         cached_entry = compile_cache.entries.get(cache_key)
         if cached_entry is not None and _revalidate_compile_entry(ctx, cached_entry):
             return cached_entry.bundle
         if diagnostics_only and donor_overlay is None:
-            disk_key, val_entry = _lookup_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key)
+            disk_key, val_entry = _lookup_validation_disk_entry(
+                ctx, compile_cache, root_key, aw_cfg, locale_chain, base_key
+            )
             if val_entry is not None and _revalidate_disk_entry_with_memo(
                 ctx, compile_cache, root_key, disk_key, val_entry
             ):
@@ -1411,12 +1495,14 @@ def compile_workspace_bundle(
         compile_cache=compile_cache,
         cache_key=cache_key,
         aw_cfg=aw_cfg,
+        locale_chain=locale_chain,
+        core_config_snapshot=core_config_snapshot,
         state=state,
         target_filter=target_filter,
         donor_overlay=donor_overlay,
     )
     if diagnostics_only and donor_overlay is None and compile_cache is not None and root_key:
-        _persist_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, base_key, bundle, dep_rec)
+        _persist_validation_disk_entry(ctx, compile_cache, root_key, aw_cfg, locale_chain, base_key, bundle, dep_rec)
     return bundle
 
 
@@ -1424,6 +1510,8 @@ def _compile_workspace_bundle_uncached(
     ctx: TaskContext,
     *,
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
+    core_config_snapshot: Optional[tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
     state: _LoadedPackagingState,
     target_filter: Optional[str],
     donor_overlay: Optional[DonorCompileOverlay],
@@ -1493,6 +1581,8 @@ def _compile_workspace_bundle_uncached(
     return _compile_all_tiers(
         ctx=ctx,
         aw_cfg=aw_cfg,
+        locale_chain=locale_chain,
+        core_config_snapshot=core_config_snapshot,
         state=state,
         active_targets=active_targets,
         skill_dir_groups=skill_dir_groups,
@@ -1524,6 +1614,8 @@ def _compile_all_tiers(
     *,
     ctx: TaskContext,
     aw_cfg: AwConfig,
+    locale_chain: tuple[str, ...],
+    core_config_snapshot: Optional[tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
     state: _LoadedPackagingState,
     active_targets: tuple[str, ...],
     skill_dir_groups: Sequence[tuple[SemanticUri, tuple[str, ...]]],
@@ -1557,9 +1649,12 @@ def _compile_all_tiers(
         eff_skill_names=eff_names,
         locale_def_keys=def_keys,
         locale_dialect_keys=dialect_keys,
+        locale_chain=locale_chain,
         donor_uri_remap=donor_uri_remap,
         donor_tasks_index=donor_tasks_index,
     )
+    if core_config_snapshot is not None:
+        s1_mctx.config_cache["core"] = core_config_snapshot
 
     skill_s1_docs: list[_DocCompileInput] = []
     skill_doc_info: dict[str, tuple[str, SemanticUri, tuple[str, ...]]] = {}
@@ -1853,15 +1948,23 @@ def _compile_skill_companions_and_other_tiers(
         text_meta[did] = (3, "standard", out_u, "", None)
 
     for aid, aspec in sorted(state.templates.items()):
-        try:
-            raw_tmpl = vfs_read_text_cached(ctx, aspec.source)
-        except FileNotFoundError:
+        resolved_tmpl_u: Optional[SemanticUri] = None
+        raw_tmpl: Optional[str] = None
+        for cand_u in template_candidate_uris(aspec.source, final_mctx.locale_chain):
+            if vfs_exists_cached(ctx, cand_u):
+                try:
+                    raw_tmpl = vfs_read_text_cached(ctx, cand_u)
+                    resolved_tmpl_u = cand_u
+                    break
+                except FileNotFoundError:
+                    continue
+        if resolved_tmpl_u is None or raw_tmpl is None:
             diags.append(MacroDiagnostic(call_id=f"tmpl:{aid}", message=f"Template '{aid}' source not found: '{aspec.source}'."))
             continue
         fname = tmpl_names[aid]
         out_u = SemanticUri("storage.local", f"agents-workflow/published/templates/{fname}")
         did = f"tmpl:{fname}"
-        text_docs.append(_DocCompileInput(did, raw_tmpl, aspec.source, out_u, active_targets))
+        text_docs.append(_DocCompileInput(did, raw_tmpl, resolved_tmpl_u, out_u, active_targets))
         text_meta[did] = (3, "template", out_u, "", None)
 
     if aw_cfg.enable_entry_projection:

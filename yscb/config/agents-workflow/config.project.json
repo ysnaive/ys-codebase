@@ -1,6 +1,6 @@
 {
   "enable_entry_projection": true,
-  "language": "zh",
+  "language": "auto",
   "paths": {
     "archived": "project://plans/archived",
     "plans": "project://plans",

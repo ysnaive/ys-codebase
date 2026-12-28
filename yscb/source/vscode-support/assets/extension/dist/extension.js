@@ -70,8 +70,10 @@ body {
 }
 .breadcrumb > span.bc-txt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .breadcrumb:hover { color: var(--vscode-textLink-foreground); text-decoration: underline; }
-.prog-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; margin-top: 3px; }
+.prog-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11px; margin-top: 3px; min-width: 0; }
 .prog-row.aligned { padding-left: 19px; }
+.prog-lbl { flex: 1 1 auto; min-width: 0; }
+.prog-cnt { flex: 0 0 auto; overflow: visible; text-overflow: clip; }
 .bar-bg { fill: rgba(128,128,128,0.22); }
 .bar-fg { fill: var(--vscode-testing-iconPassed, #3fb950); }
 .bar-fg.tone-blue { fill: var(--vscode-textLink-foreground, #3794ff); }
@@ -560,8 +562,8 @@ function renderView(state) {
     }
     if (hasProg) {
       html += '<div class="prog-row aligned">'
-        + '<span class="mono-sub">' + esc(hc.progress_label || "") + '</span>'
-        + '<span class="mono-sub">' + hc.progress_done + ' / ' + hc.progress_total + '</span>'
+        + '<span class="mono-sub prog-lbl">' + esc(hc.progress_label || "") + '</span>'
+        + '<span class="mono-sub prog-cnt">' + hc.progress_done + ' / ' + hc.progress_total + '</span>'
         + '</div>';
     }
     if (hc.alert_text) {
