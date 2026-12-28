@@ -30,6 +30,7 @@ from agents_workflow.frontmatter import (
     has_frontmatter_delimiters,
     parse_frontmatter,
     rewrite_frontmatter_name,
+    upsert_frontmatter_bool,
 )
 from agents_workflow.macro_parser import parse_macro_invocations
 from agents_workflow.markdown_verifier import _heading_matches
@@ -67,6 +68,19 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
         self.assertTrue(has_frontmatter_delimiters(unexpanded))
         with self.assertRaises(ValueError):
             parse_frontmatter(unexpanded)
+
+        base_fm = "---\nname: demo\ndescription: Explicit demo.\n---\n# Demo\n"
+        injected = upsert_frontmatter_bool(base_fm, "disable-model-invocation", True)
+        self.assertIs(parse_frontmatter(injected).fields["disable-model-invocation"], True)
+        self.assertIn("disable-model-invocation: true\n---", injected)
+        # Idempotent when key already exists (even with different value)
+        self.assertEqual(upsert_frontmatter_bool(injected, "disable-model-invocation", False), injected)
+        # Preserves CRLF line endings
+        crlf_fm = "---\r\nname: demo\r\ndescription: Explicit demo.\r\n---\r\n# Demo\r\n"
+        crlf_inj = upsert_frontmatter_bool(crlf_fm, "disable-model-invocation", True)
+        self.assertIn("disable-model-invocation: true\r\n---", crlf_inj)
+        with self.assertRaises(ValueError):
+            upsert_frontmatter_bool("# No frontmatter\n", "disable-model-invocation", True)
 
     def test_affix_five_step_normalization_and_collision(self) -> None:
         self.assertEqual(normalize_affix_token("yscb", kind="prefix"), "yscb-")

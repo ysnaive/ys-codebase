@@ -79,8 +79,9 @@ Every `@{literal.begin}()@{locale}("...")@{literal.end}()` key MUST exist in `lo
 
 ## @{num}() `contribute.json` & 3-Step Verification Gate
 
-1. **Frontmatter SSOT & Table-Slot Discipline**:
+1. **Frontmatter SSOT, Hard Trigger Lock & Table-Slot Discipline**:
    - Declare `source`, `kind` (`command`/`protocol`/`workflow`/`standard`/`manual`/`how`/`specialist`/`meta`), and `trigger` (`explicit`/`passive`/`hybrid`) in `contribute.json`; `SKILL.md` frontmatter `description` is the sole SSOT (do not duplicate in JSON).
+   - **Host Hard Lock Projection**: Reserve `trigger: "explicit"` strictly for `B-Strict` skills (use `"hybrid"` for `B-Assist` skills allowing explicit natural-language delegation). When every active target sharing a `skills_dir` sets `supports_disable_model_invocation: true` (e.g., `antigravity`, `claude`), the compiler automatically injects `disable-model-invocation: true` into materialized `SKILL.md` frontmatter (omitted conservatively on shared dirs containing targets with `false` such as `codex`).
    - `inserts` targeting Markdown table slots (`AGENTS_SKILL_ROUTING`) **MUST be single-line two-column GFM rows** (``| **Trigger** | `@{literal.begin}()@{skill}("...")@{literal.end}()` |``) with zero blank lines or headings, reserved for native-tool overrides or fail-on-deviation guards.
 2. **3-Step Static Verification Gate (0 Errors / 0 Warnings)**:
    Run in order after any Layer 1 edit:

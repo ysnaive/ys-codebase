@@ -80,7 +80,12 @@ from .builtins_macros import (
     eval_macro_workflows_catalog,
     inspect_module_config_live,
 )
-from .frontmatter import has_frontmatter_delimiters, parse_frontmatter, rewrite_frontmatter_name
+from .frontmatter import (
+    has_frontmatter_delimiters,
+    parse_frontmatter,
+    rewrite_frontmatter_name,
+    upsert_frontmatter_bool,
+)
 from .i18n import resolve_effective_locale_chain, template_candidate_uris
 from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
 
@@ -761,10 +766,16 @@ def _merge_donor_overlay(state: _LoadedPackagingState, overlay: DonorCompileOver
                 entries_t = tuple(ep_list)
             else:
                 entries_t = prev_t.entries if prev_t else ()
+            supports_dmi = (
+                bool(tv["supports_disable_model_invocation"])
+                if "supports_disable_model_invocation" in tv
+                else (prev_t.supports_disable_model_invocation if prev_t else False)
+            )
             targets[str(tk)] = TargetSpec(
                 description=desc,
                 dialect=dialect,
                 skills_dir=sdir,
+                supports_disable_model_invocation=supports_dmi,
                 entries=entries_t,
             )
 
@@ -1753,6 +1764,15 @@ def _compile_all_tiers(
                 continue
             skill_descriptions[sid] = fm_desc.strip()
             rewritten = rewrite_frontmatter_name(out_txt, eff_names[sid]).replace("\r\n", "\n").replace("\r", "\n")
+            if (
+                state.skills[sid].trigger == "explicit"
+                and _g_tids
+                and all(
+                    (ts := state.targets.get(tid)) is not None and ts.supports_disable_model_invocation
+                    for tid in _g_tids
+                )
+            ):
+                rewritten = upsert_frontmatter_bool(rewritten, "disable-model-invocation", True)
         except ValueError as exc:
             diags.append(MacroDiagnostic(call_id=f"fm:{sid}", message=f"Skill '{sid}' invalid Post-Stage-2 YAML frontmatter: {exc}"))
             continue

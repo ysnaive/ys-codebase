@@ -85,7 +85,7 @@ last_updated: "2026-12-28"
 | | `tokens` | `dict[str, TokenSpec]` | `MERGE` | Stage 1 具名靜態插槽錨點 |
 | | `inserts` | `tuple[InsertSpec, ...]` | `EXTEND` | Stage 1 插槽注入（`above`/`replace`/`below`，`uri` 與 `const` 互斥） |
 | | `macros` | `dict[str, MacroSpec]` | `MERGE` | 自貢獻與下游擴充編譯期巨集 |
-| | `targets` | `dict[str, TargetSpec]` | `MERGE` | 多宿主投影目標（`dialect`、`skills_dir`、`entries`） |
+| | `targets` | `dict[str, TargetSpec]` | `MERGE` | 多宿主投影目標（`dialect`、`skills_dir`、`supports_disable_model_invocation`、`entries`） |
 | **計畫層 (3)** | `steps` | `dict[str, StepSpec]` | `MERGE` | 純宣告式步階（`refs`/`outputs`/`auto_refs`/`auto_outputs`/`prepare`/`gates`/`on_resume`） |
 | | `workflows` | `dict[str, WorkflowSpec]` | `MERGE` | 有序工作流容器（`chain` 可巢狀引用步階與子工作流） |
 | | `wires` | `tuple[WireSpec, ...]` | `EXTEND` | 拓撲織入規則（`step`、`after`、`before`、`scope`） |
@@ -113,12 +113,12 @@ last_updated: "2026-12-28"
 
 ### 4 個內建宿主目標（`targets`）
 
-| Target ID | `dialect` | `skills_dir` | `entries` (`mode: inject`) | 技能觸發前綴 |
-| :--- | :--- | :--- | :--- | :---: |
-| `antigravity` *(預設)* | `nouns-antigravity` | `project://.agents/skills` | `project://AGENTS.md` | `/{name}` |
-| `claude` | `nouns-claude` | `project://.claude/skills` | `project://CLAUDE.md` | `/{name}` |
-| `opencode` | `nouns-opencode` | `project://.opencode/skills` | `project://AGENTS.md` | `@{name}` |
-| `codex` | `nouns-codex` | `project://.agents/skills` | `project://AGENTS.md` | `${name}` |
+| Target ID | `dialect` | `skills_dir` | `supports_disable_model_invocation` | `entries` (`mode: inject`) | 技能觸發前綴 |
+| :--- | :--- | :--- | :---: | :--- | :---: |
+| `antigravity` *(預設)* | `nouns-antigravity` | `project://.agents/skills` | `true` | `project://AGENTS.md` | `/{name}` |
+| `claude` | `nouns-claude` | `project://.claude/skills` | `true` | `project://CLAUDE.md` | `/{name}` |
+| `opencode` | `nouns-opencode` | `project://.opencode/skills` | `false` | `project://AGENTS.md` | `@{name}` |
+| `codex` | `nouns-codex` | `project://.agents/skills` | `false` | `project://AGENTS.md` | `${name}` |
 
 ## 5. 插槽總表（15 基座 + 14 軟體研發）與內建資產清冊
 

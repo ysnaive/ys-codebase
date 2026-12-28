@@ -49,8 +49,9 @@ skill-creator checklist:
 
 ### Step 3: Author Layer-1 Assets
 
-- **Flat Path**: Place project assets in `config://agents-workflow/{skills,snippets}/` (**NEVER** nest `assets/`); put 1-level manuals in `./references/<topic>.md` (`## Contents` TOC if `> 100` lines).
-- **Frontmatter & Budget**: Apply Dual-Track `description` (`A1`, `B-Strict`, `B-Assist`) and keep `SKILL.md` concise (recommended `≤ 120` lines, cap `500`) per `SkillDesignStandards.md`, with bottom `## Common Gotchas` when warranted.
+- **Evidence-Backed & Focused**: Author ONLY from verified project contracts, deterministic CLI interfaces, or real traps (NEVER fabricate generic LLM advice; focus on 2–3 tight responsibilities; offload mechanical checks to tools/CLI gates).
+- **Flat Path**: Place project assets in `config://agents-workflow/{skills,snippets}/` (**NEVER** nest `assets/`); put 1-level manuals in `./references/<topic>.md` with conditional read triggers (`## Contents` TOC if `> 100` lines).
+- **Frontmatter, Trigger Lock & Budget**: Follow `agentskills.io` core fields and Dual-Track `description` budgets (`Track A <= 300`, `B-Assist <= 180` with `trigger: "hybrid"`, `B-Strict <= 100` with `trigger: "explicit"` for automatic host `disable-model-invocation: true` projection). Keep `SKILL.md` concise (`≤ 120` lines recommended, `500` hard cap), pass Tier-1 Counterfactual Ablation, and keep bottom `## Common Gotchas` when warranted.
 - **Portable Macros**: Use `./references/<file>.md` for siblings; use `@{literal.begin}()@{path}(...)@{literal.end}()`, `@{literal.begin}()@{locale}(...)@{literal.end}()`, and `@{literal.begin}()@{skill}(...)@{literal.end}()` cross-space; wrap ALL illustrative macros in `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()`.
 
 ### Step 4: Register, Verify & Release

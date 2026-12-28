@@ -66,18 +66,18 @@
   "skills": {
     "plan": { "source": "module://agents-workflow/assets/skills/plan", "kind": "command", "trigger": "hybrid" },
     "auto": { "source": "module://agents-workflow/assets/skills/auto", "kind": "command", "trigger": "explicit" },
-    "pause": { "source": "module://agents-workflow/assets/skills/pause", "kind": "command", "trigger": "explicit" },
-    "continue": { "source": "module://agents-workflow/assets/skills/continue", "kind": "command", "trigger": "explicit" },
-    "context-init": { "source": "module://agents-workflow/assets/skills/context-init", "kind": "command", "trigger": "explicit" },
+    "pause": { "source": "module://agents-workflow/assets/skills/pause", "kind": "command", "trigger": "hybrid" },
+    "continue": { "source": "module://agents-workflow/assets/skills/continue", "kind": "command", "trigger": "hybrid" },
+    "context-init": { "source": "module://agents-workflow/assets/skills/context-init", "kind": "command", "trigger": "hybrid" },
     "todo": { "source": "module://agents-workflow/assets/skills/todo", "kind": "command", "trigger": "hybrid" },
     "roadmap": { "source": "module://agents-workflow/assets/skills/roadmap", "kind": "command", "trigger": "hybrid" },
-    "queue": { "source": "module://agents-workflow/assets/skills/queue", "kind": "command", "trigger": "explicit" },
+    "queue": { "source": "module://agents-workflow/assets/skills/queue", "kind": "command", "trigger": "hybrid" },
     "discuss": { "source": "module://agents-workflow/assets/skills/discuss", "kind": "protocol", "trigger": "hybrid" },
     "manual-yscb-cli": { "source": "module://agents-workflow/assets/skills/manual-yscb-cli", "kind": "manual", "trigger": "passive" },
     "how-to-yscb": {
       "source": "module://agents-workflow/assets/skills/how-to-yscb",
       "kind": "how",
-      "trigger": "explicit",
+      "trigger": "hybrid",
       "references": {
         "workflow-recipes.md": "module://agents-workflow/assets/skills/how-to-yscb/references/workflow-recipes.md"
       }
@@ -85,13 +85,13 @@
     "how-to-config-yscb": {
       "source": "module://agents-workflow/assets/skills/how-to-config-yscb",
       "kind": "how",
-      "trigger": "explicit",
+      "trigger": "hybrid",
       "references": {
         "config-draft-templates.md": "module://agents-workflow/assets/skills/how-to-config-yscb/references/config-draft-templates.md"
       }
     },
-    "blind-subagent": { "source": "module://agents-workflow/assets/skills/blind-subagent", "kind": "specialist", "trigger": "explicit" },
-    "skill-creator": { "source": "module://agents-workflow/assets/skills/skill-creator", "kind": "meta", "trigger": "explicit" },
+    "blind-subagent": { "source": "module://agents-workflow/assets/skills/blind-subagent", "kind": "specialist", "trigger": "hybrid" },
+    "skill-creator": { "source": "module://agents-workflow/assets/skills/skill-creator", "kind": "meta", "trigger": "hybrid" },
     "skill-audit": {
       "source": "module://agents-workflow/assets/skills/skill-audit",
       "kind": "meta",
@@ -234,24 +234,28 @@
       "description": "Google Antigravity IDE / Gemini CLI projection target",
       "dialect": "nouns-antigravity",
       "skills_dir": "project://.agents/skills",
+      "supports_disable_model_invocation": true,
       "entries": [{ "target": "project://AGENTS.md", "source": "aw.standard://AgentsStandards.md", "mode": "inject" }]
     },
     "claude": {
       "description": "Anthropic Claude Code projection target",
       "dialect": "nouns-claude",
       "skills_dir": "project://.claude/skills",
+      "supports_disable_model_invocation": true,
       "entries": [{ "target": "project://CLAUDE.md", "source": "aw.standard://AgentsStandards.md", "mode": "inject" }]
     },
     "opencode": {
       "description": "OpenCode CLI / TUI projection target (@skill trigger)",
       "dialect": "nouns-opencode",
       "skills_dir": "project://.opencode/skills",
+      "supports_disable_model_invocation": false,
       "entries": [{ "target": "project://AGENTS.md", "source": "aw.standard://AgentsStandards.md", "mode": "inject" }]
     },
     "codex": {
       "description": "OpenAI Codex CLI / IDE projection target ($skill trigger)",
       "dialect": "nouns-codex",
       "skills_dir": "project://.agents/skills",
+      "supports_disable_model_invocation": false,
       "entries": [{ "target": "project://AGENTS.md", "source": "aw.standard://AgentsStandards.md", "mode": "inject" }]
     }
   },

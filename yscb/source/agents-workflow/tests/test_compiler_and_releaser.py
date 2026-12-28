@@ -1351,3 +1351,53 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             c_bad = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
             self.assertFalse(c_bad.ok)
             self.assertTrue(any("bad_style" in err for err in c_bad.errors), f"Unexpected errors: {c_bad.errors}")
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_disable_model_invocation_projection_and_shared_dir_guard(self) -> None:
+        """Verify target-aware disable-model-invocation injection for B-Strict explicit skills and shared-dir guard."""
+        from agents_workflow.frontmatter import parse_frontmatter
+
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+
+        # 1. Disjoint skills dirs: claude (supported) vs codex (unsupported)
+        self.set_module_config("agents-workflow", {"release_targets": ["claude", "codex"]}, local=False)
+        with self.client() as cli:
+            r1 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r1.ok, f"Release errors: {r1.errors}")
+
+            cl_auto = parse_frontmatter(
+                (self.sandbox.project_dir / ".claude" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
+            )
+            cx_auto = parse_frontmatter(
+                (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
+            )
+            cl_pause = parse_frontmatter(
+                (self.sandbox.project_dir / ".claude" / "skills" / "pause" / "SKILL.md").read_text(encoding="utf-8")
+            )
+            self.assertIs(cl_auto.fields.get("disable-model-invocation"), True)
+            self.assertNotIn("disable-model-invocation", cx_auto.fields)
+            self.assertNotIn("disable-model-invocation", cl_pause.fields)
+
+        # 2. Shared skills dir: antigravity (supported) + codex (unsupported) -> conservative omit
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity", "codex"]}, local=False)
+        with self.client() as cli:
+            r2 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r2.ok, f"Release errors: {r2.errors}")
+            shared_audit = parse_frontmatter(
+                (self.sandbox.project_dir / ".agents" / "skills" / "skill-audit" / "SKILL.md").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("disable-model-invocation", shared_audit.fields)
+
+        # 3. Single supported target: antigravity -> injects disable-model-invocation: true on B-Strict only
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        with self.client() as cli:
+            r3 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r3.ok, f"Release errors: {r3.errors}")
+            ag_audit = parse_frontmatter(
+                (self.sandbox.project_dir / ".agents" / "skills" / "skill-audit" / "SKILL.md").read_text(encoding="utf-8")
+            )
+            ag_pause = parse_frontmatter(
+                (self.sandbox.project_dir / ".agents" / "skills" / "pause" / "SKILL.md").read_text(encoding="utf-8")
+            )
+            self.assertIs(ag_audit.fields.get("disable-model-invocation"), True)
+            self.assertNotIn("disable-model-invocation", ag_pause.fields)

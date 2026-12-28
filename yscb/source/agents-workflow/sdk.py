@@ -147,6 +147,7 @@ class TargetSpec:
     description: str = ""
     dialect: str = ""
     skills_dir: Optional[SemanticUri] = None
+    supports_disable_model_invocation: bool = False
     entries: Annotated[
         tuple[EntryProjectionSpec, ...],
         ContribField(merge=MergeStrategy.REPLACE),

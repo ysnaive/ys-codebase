@@ -1,27 +1,41 @@
-# A/B Benchmark & Trigger Evaluation Guide (`ab-eval-guide`)
+# Two-Tier Skill Verification: Ablation & A/B Benchmark Guide (`ab-eval-guide`)
 
 ## Contents
 
-- [1. Overview](#1-overview)
-- [2. Step 1: Trigger Eval Suite (trigger_evals.json)](#2-step-1-trigger-eval-suite-trigger_evalsjson)
-- [3. Step 2: 60/40 Split and Anti-Overfitting Loop](#3-step-2-6040-split-and-anti-overfitting-loop)
-- [4. Step 3: Functional A/B Assertions (evals.json)](#4-step-3-functional-ab-assertions-evalsjson)
-- [5. Step 4: Side-by-Side Execution (old_skill vs. with_skill)](#5-step-4-side-by-side-execution-old_skill-vs-with_skill)
-- [6. Step 5: Benchmark Report (benchmark.json)](#6-step-5-benchmark-report-benchmarkjson)
+- [1. Overview & Verification Tiers](#1-overview--verification-tiers)
+- [2. Tier-1: Lightweight Counterfactual Ablation Test (Mandatory)](#2-tier-1-lightweight-counterfactual-ablation-test-mandatory)
+- [3. Tier-2 Step 1: Trigger Eval Suite (trigger_evals.json)](#3-tier-2-step-1-trigger-eval-suite-trigger_evalsjson)
+- [4. Tier-2 Step 2: 60/40 Split and Anti-Overfitting Loop](#4-tier-2-step-2-6040-split-and-anti-overfitting-loop)
+- [5. Tier-2 Step 3: Functional A/B Assertions (evals.json)](#5-tier-2-step-3-functional-ab-assertions-evalsjson)
+- [6. Tier-2 Step 4: Side-by-Side Execution & Benchmark Report](#6-tier-2-step-4-side-by-side-execution--benchmark-report)
 
-Use this guide at the close of refactoring when the developer opts into **A/B benchmark verification** in the `skill-audit` report card.
-
----
-
-## @{num}() Overview
-
-Prove quantitatively that `with_skill` improves over `old_skill` with **zero regression** on two axes:
-1. **Trigger Accuracy**: Fires on positive intents (explicit commands & natural requests) while rejecting keyword-overlapping neighbor prompts (near-misses).
-2. **Quality & Economy**: Higher assertion pass rate, 100% macro/link preservation, and fewer tokens.
+Use **Tier-1** on every skill audit or refactor; opt into **Tier-2** when the developer requests quantitative A/B verification for high-frequency, high-risk, or cross-repo shared skills.
 
 ---
 
-## @{num}() Step 1: Trigger Eval Suite (trigger_evals.json)
+## @{num}() Overview & Verification Tiers
+
+| Tier | Scope | Cost | Goal |
+| :--- | :--- | :---: | :--- |
+| **Tier-1: Counterfactual Ablation** | Every audited, edited, or newly authored skill + `AGENTS.md` | Low (minutes) | Prove every surviving section earns its tokens and prevents a real failure mode |
+| **Tier-2: Quantitative 60/40 A/B** | High-frequency, cross-repo shared, or sensitive skills (opt-in) | High (runner + eval JSONs) | Prove `with_skill` beats or matches `old_skill` on trigger accuracy, pass rate, and token cost |
+
+---
+
+## @{num}() Tier-1: Lightweight Counterfactual Ablation Test (Mandatory)
+
+Run this zero-infrastructure pruning check on every section, table, and rule before sign-off:
+
+1. **Counterfactual Question**: *"If this section/rule were deleted entirely, would a frontier model working in this repository actually make a mistake?"*
+   - **No (generic knowledge / obvious from code)** -> **Delete immediately.**
+   - **Already enforced by a linter, compiler, schema, or CLI gate** -> **Replace with a 1-line tool trigger** (Deterministic-First).
+   - **Yes (non-obvious order, hidden coupling, irreversible risk, or observed bug)** -> **Keep and tighten** into a crisp imperative + 1-sentence technical Why.
+2. **Over-Exploration Check**: Verify no instruction forces unconditional reads of multiple reference files or full-repo scans.
+3. **Budget & Lock Check**: Verify `description` fits its tier budget (`Track A <= 300`, `B-Assist <= 180`, `B-Strict <= 100` chars) and `trigger` (`explicit` vs. `hybrid`) matches hard-lock intent.
+
+---
+
+## @{num}() Tier-2 Step 1: Trigger Eval Suite (trigger_evals.json)
 
 Create `evals/trigger_evals.json` mixing explicit/implicit positives and shared-keyword near-miss negatives:
 
@@ -48,7 +62,7 @@ Create `evals/trigger_evals.json` mixing explicit/implicit positives and shared-
 
 ---
 
-## @{num}() Step 2: 60/40 Split and Anti-Overfitting Loop
+## @{num}() Tier-2 Step 2: 60/40 Split and Anti-Overfitting Loop
 
 1. **60/40 Split**: Tag 60% `"split": "train"` (tuning) and 40% `"split": "validation"` (held-out blind set).
 2. **Trigger Rate Thresholds**: Positives (`should_trigger: true`) pass at `>= 0.67`; negatives (`should_trigger: false`) pass at `<= 0.33`.
@@ -56,7 +70,7 @@ Create `evals/trigger_evals.json` mixing explicit/implicit positives and shared-
 
 ---
 
-## @{num}() Step 3: Functional A/B Assertions (evals.json)
+## @{num}() Tier-2 Step 3: Functional A/B Assertions (evals.json)
 
 Define objective gate/invariant assertions in `evals/evals.json`:
 
@@ -82,15 +96,9 @@ Define objective gate/invariant assertions in `evals/evals.json`:
 
 ---
 
-## @{num}() Step 4: Side-by-Side Execution (old_skill vs. with_skill)
+## @{num}() Tier-2 Step 4: Side-by-Side Execution & Benchmark Report
 
-1. Run static checks and task simulations on `old_skill` vs. `with_skill` via isolated subagents or an eval runner.
-2. Record `pass_rate`, line count, estimated `tokens`, and `macro_and_link_preservation_rate` per case.
-
----
-
-## @{num}() Step 5: Benchmark Report (benchmark.json)
-
-Write `evals/benchmark.json` enforcing two hard gates:
-- **Macro, slot, and guardrail preservation = 100%** (zero regression).
-- **`validation` trigger accuracy and assertion pass rate stay flat or improve**.
+1. Run static checks and task simulations on `old_skill` vs. `with_skill` via isolated subagents or an eval runner, recording `pass_rate`, line count, estimated `tokens`, and `macro_and_link_preservation_rate`.
+2. Write `evals/benchmark.json` enforcing two hard gates:
+   - **Macro, slot, and guardrail preservation = 100%** (zero regression).
+   - **`validation` trigger accuracy and assertion pass rate stay flat or improve**.

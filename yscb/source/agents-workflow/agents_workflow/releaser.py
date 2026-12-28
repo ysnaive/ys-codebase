@@ -229,6 +229,7 @@ def _compute_meta_fingerprint(
         "skills": {
             k: {
                 "source": str(v.source) if v.source is not None else None,
+                "trigger": v.trigger,
                 "apply_affix": v.apply_affix,
                 "references": {rk: str(ru) for rk, ru in sorted(v.references.items())},
                 "scripts": {sk: str(su) for sk, su in sorted(v.scripts.items())},
@@ -259,6 +260,7 @@ def _compute_meta_fingerprint(
                 v.description,
                 v.dialect,
                 str(v.skills_dir) if v.skills_dir is not None else None,
+                v.supports_disable_model_invocation,
                 [(str(e.target), e.source, e.mode, e.marker) for e in v.entries],
             )
             for k, v in sorted(state.targets.items())

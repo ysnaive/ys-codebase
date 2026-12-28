@@ -3,9 +3,9 @@
 ## Contents
 
 - [1. Rewrite Dual-Track description (A1, B-Strict, B-Assist)](#1-rewrite-dual-track-description-a1-b-strict-b-assist)
-- [2. Fix YAML Reserved Chars and Protect Macros](#2-fix-yaml-reserved-chars-and-protect-macros)
-- [3. Strip Common Knowledge and Cross-Skill Duplication](#3-strip-common-knowledge-and-cross-skill-duplication)
-- [4. Single-Level Progressive Disclosure with Load Conditions](#4-single-level-progressive-disclosure-with-load-conditions)
+- [2. Fix YAML Reserved Chars, Core Schema & Protect Macros](#2-fix-yaml-reserved-chars-core-schema--protect-macros)
+- [3. Deterministic-First, Non-Obvious & Ablation Pruning](#3-deterministic-first-non-obvious--ablation-pruning)
+- [4. Anti-Over-Exploration & Single-Level Progressive Disclosure](#4-anti-over-exploration--single-level-progressive-disclosure)
 - [5. Replace Hardcoded Host Tools via locale and Fallback](#5-replace-hardcoded-host-tools-via-locale-and-fallback)
 - [6. Calibrate Freedom and Explain the Why](#6-calibrate-freedom-and-explain-the-why)
 - [7. Add Checklists and Plan-Verify-Execute Gates](#7-add-checklists-and-plan-verify-execute-gates)
@@ -18,54 +18,51 @@ Apply these lossless patterns during downstream refactoring (`aw.revision` or `a
 
 ## @{num}() Rewrite Dual-Track description (A1, B-Strict, B-Assist)
 
-**Before (missing I/O, opaque spec ref, fuzzy boundary)**:
+**Before (missing I/O, bloated `B-Strict` keywords inviting misfires)**:
 ```yaml
-description: Documentation and plan handbook. Follow project rules to handle docs and resume progress.
+description: Comprehensive documentation and release handbook covering dependency DAGs, packaging, archive layout, and version promotion rules.
 ```
 
 **After**:
 ```yaml
-# Track A (A1 positive boundary; never names other skills)
+# Track A (A1 positive boundary; <= 250-300 chars; never names other skills)
 description: Author, organize, and audit system knowledge-base docs (docs/ overviews, topic manuals, DESIGN_NOTES). Trigger when: updating docs/ knowledge-base files or running doc-alignment checks.
 
-# Track B-Strict (explicit-only lock)
-description: Run read-only 5-dimension static audits on existing skills. Trigger ONLY on explicit invocation; NEVER auto-trigger.
+# Track B-Strict (<= 100 chars menu label + explicit lock; pair with trigger: "explicit")
+description: Explicit /release-modules ONLY (NEVER auto-trigger): changeset & official module release.
 
-# Track B-Assist (explicit command or unambiguous request)
-description: Dispatch blind subagents for assumption-free exploration, cold-eye review, and adversarial verification. Trigger ONLY on explicit invocation or an explicit blind-subagent request.
+# Track B-Assist (<= 180 chars; pair with trigger: "hybrid" so hosts do NOT hard-lock)
+description: Dispatch blind subagents for assumption-free exploration or cold-eye review. Trigger ONLY on explicit invocation or an explicit blind-subagent request.
 ```
 
 ---
 
-## @{num}() Fix YAML Reserved Chars and Protect Macros
+## @{num}() Fix YAML Reserved Chars, Core Schema & Protect Macros
 
-**Before (unquoted `[` breaks YAML)**:
+Use only `agentskills.io` core fields (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`) in cross-host source; let target compilation inject `disable-model-invocation: true` for supporting hosts. Quote values starting with reserved YAML chars (`[`, `{`, `*`, `!`, `@`):
+
 ```yaml
 name: example-skill
-description: [!] Gated authorization skill, never auto-trigger!
-```
-
-**After (valid quoted YAML; illustrative macros in body wrapped in `literal`)**:
-```yaml
-name: example-skill
-description: "Gated authorization skill (Example). Trigger ONLY on explicit invocation; NEVER auto-trigger."
+description: "Explicit /example-skill ONLY (NEVER auto-trigger): gated maintenance utility."
+compatibility: Requires python3 >= 3.11
 ```
 
 ---
 
-## @{num}() Strip Common Knowledge and Cross-Skill Duplication
+## @{num}() Deterministic-First, Non-Obvious & Ablation Pruning
 
-- Drop generic language/tool tutorials; keep only project conventions and hard invariants.
-- Replace copied standards prose with single-point links: `@{literal.begin}()@{path}("aw.standard://AgentsStandards.md")@{literal.end}()` or `@{literal.begin}()@{skill}("plan")@{literal.end}()`.
+- **Offload to Tools**: Replace 20-line prose style/schema rules already checked by linters or CLI gates with a 1-line trigger (`Run dev check <mod> --strict before building`).
+- **Delete Directory Snapshots & Generic Tutorials**: Strip repo trees and standard language/git basics; keep only non-obvious invariants backed by real contracts or failure modes.
+- **Deduplicate Central Standards**: Replace copied rules with `@{literal.begin}()@{path}("aw.standard://AgentsStandards.md")@{literal.end}()` or `@{literal.begin}()@{skill}("plan")@{literal.end}()`.
 
 ---
 
-## @{num}() Single-Level Progressive Disclosure with Load Conditions
+## @{num}() Anti-Over-Exploration & Single-Level Progressive Disclosure
 
-Move `> 15`-line tables, templates, or matrices to `./references/<topic>.md` (`## Contents` TOC if `> 100` lines) with an explicit load condition:
+Replace unconditional bulk pre-reads with conditional triggers and narrow-read funnels; move `> 15`-line tables/templates to `./references/<topic>.md` (`## Contents` TOC if `> 100` lines):
 
-**Before**: `This skill includes references/guide.md for reference.`
-**After**: `Before authoring or auditing knowledge-base docs, read [author_guide_and_checklist.md](./references/author_guide_and_checklist.md).`
+**Before**: `Before starting, read all files in references/ and scan the entire repository.`
+**After**: `Read [author_guide_and_checklist.md](./references/author_guide_and_checklist.md) ONLY when authoring or auditing docs/. For broad scans, use index/outline first (isolate in a read-only subagent if enabled; otherwise narrow-read sequentially and persist summaries).`
 
 ---
 
@@ -103,14 +100,14 @@ Add a `- [ ]` checklist for 3+ dependent steps and pair writes/releases with con
 
 ## @{num}() Keep Common Gotchas at the Bottom of SKILL.md
 
-Retain 2–3 high-signal gotchas at the bottom of `SKILL.md` (1–2 sentences: ban + why + right action); never offload to external files.
+Retain 2–5 high-signal gotchas at the bottom of `SKILL.md` for recency salience against Constraint Drift (ban + why + right action); never offload to external files.
 
 ---
 
 ## @{num}() Slot Decoupling and Conditional Compilation
 
 1. **Slot Decoupling**: Extract domain rules into `@{literal.begin}()@{slot}("DOMAIN_TOKEN")@{literal.end}()` injected by domain modules via `inserts`.
-2. **Conditional Compilation**: Wrap optional module, host, or config branches so inactive paths compile out cleanly:
+2. **Conditional Compilation**: Wrap optional module, host, or config branches (including subagent-dependent rules) so inactive paths compile out cleanly:
 
 ```markdown
 @{literal.begin}()@{if.begin}(has_skill="standards-docs")

@@ -179,3 +179,19 @@ def rewrite_frontmatter_name(text: str, new_name: str) -> str:
     old_line = text[start:end]
     eol = "\r\n" if old_line.endswith("\r\n") else ("\n" if old_line.endswith("\n") else "")
     return f"{text[:start]}name: {new_name}{eol}{text[end:]}"
+
+
+def upsert_frontmatter_bool(text: str, key: str, value: bool) -> str:
+    """Insert `key: true|false` at the end of frontmatter if absent; idempotent when already present."""
+    parsed = parse_frontmatter(text)
+    if key in parsed.fields:
+        return text
+    bounds = _find_frontmatter_block(text)
+    if bounds is None:
+        raise ValueError("Missing or unclosed YAML frontmatter '---' delimiters.")
+    c_start, c_end = bounds
+    eol = "\r\n" if "\r\n" in text[:c_end] else "\n"
+    prefix = text[:c_end]
+    sep = "" if (not prefix[c_start:] or prefix.endswith("\n")) else eol
+    bool_lit = "true" if value else "false"
+    return f"{prefix}{sep}{key}: {bool_lit}{eol}{text[c_end:]}"

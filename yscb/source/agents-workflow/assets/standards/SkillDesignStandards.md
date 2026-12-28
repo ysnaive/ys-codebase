@@ -1,59 +1,68 @@
-# AI Agent Skill Structure, Dual-Track Trigger & Progressive Disclosure Standards
+# AI Agent Skill & `AGENTS.md` First-Principles Design Standards
 
-Universal standards for AI Agent skills: YAML frontmatter dual-track 3-tier `description` contracts, 4-element topology, progressive disclosure, conditional guardrails, 3-layer defense-in-depth, and cross-host portability.
-
----
-
-## @{num}() [!] YAML Frontmatter & Dual-Track 3-Tier `description` Contract
-
-`SKILL.md` YAML frontmatter preloads into every turn's system prompt as the **primary routing signal**:
-
-1. **Filename & Metadata Hygiene**:
-   - **Exact Filename**: Entry MUST be `SKILL.md` (NEVER `skill.md` or `SKILL.MD`); **NEVER place a human `README.md` inside a skill directory** (avoids retrieval collision).
-   - **`name` Format**: 1–64 chars, lowercase ASCII (`a-z`), digits (`0-9`), and single hyphens (`-`) only; no leading/trailing or consecutive (`--`) hyphens; MUST match parent directory name.
-   - **YAML Safety**: `description` MUST be `< 1,024` chars and **NEVER contain `<` or `>`** (breaks XML/HTML prompt envelopes). Quote values starting with YAML reserved chars (`[`, `{`, `*`, `!`, `>`, `|`, `&`, `%`, `@`). Allow ONLY `name`, `description`, and host-recognized optional fields.
-2. **Front-Loaded Keywords, Self-Contained I/O & Dual-Track 3-Tier Contract**:
-   - Front-load core verbs and domain nouns (guards against truncation) and state concrete inputs, actions, and deliverables—NEVER cite opaque internal specs.
-
-| Track & Tier | When to Use | Mandatory `description` Formula & Anti-Hijack Rules |
-| :--- | :--- | :--- |
-| **Track A: Passive / Ambient**<br>*(A1 Positive Boundary)* | Natural-language intent, path patterns, or pre-tool interception (workflow SOPs, doc standards, CLI guards, search) | `{Core purpose, scope, deliverable}. Trigger when: {concrete verbs, paths, pre-action timing}.`<br>1. **Pink Elephant Rule**: Omit `Exclude:` by default; separate domains positively via specific verbs/paths.<br>2. **Unnamed Negative Boundary**: Only on same-domain collision, append `Do not use for: {action/artifact}.`—**NEVER name other skills**; defer handoffs to body. |
-| **Track B-Strict: Heavy Explicit Command**<br>*(Strict Command-Locked)* | High token cost, batch edits, refactors, or release side effects—MUST NEVER auto-trigger | `{1-sentence purpose and deliverable}. Trigger ONLY on explicit slash/skill command invocation; NEVER auto-trigger.`<br>*(No "or when asked to..." backdoors.)* |
-| **Track B-Assist: Session / Helper Command**<br>*(Assisted Command)* | Session control, resume, init, coaching, or config audit—explicit command OR unambiguous request | `{1-sentence purpose and deliverable}. Trigger ONLY on explicit invocation or when explicitly asked to {specific delegation verb phrase}.`<br>*(Concrete complete phrase, never a vague single word.)* |
+Universal SSOT for AI Agent skills and project entry files (`AGENTS.md`): `agentskills.io` metadata & always-on budgets, Deterministic-First rule placement, progressive disclosure & anti-over-exploration, trust-tiered security, and two-tier verification.
 
 ---
 
-## @{num}() 4-Element Topology & Progressive Disclosure
+## @{num}() [!] Metadata, `agentskills.io` Schema & Always-On Budget
 
-1. **4-Element Skill Topology**:
-   - **`SKILL.md` (Required — Hub & Decision Tree)**: Hard cap **500 lines (recommended ≤ 120) and ≤ 5,000 tokens**. Pass the **Omission Test**: strip generic LLM knowledge; retain only project decision points, skeletons, and guardrails.
-   - **`references/` (Optional — Single-Level On-Demand Docs)**: Long matrices, templates, or manuals. **Enforce 1-level direct links (`SKILL.md -> ./references/<topic>.md`)**—NEVER chain `ref_a.md -> ref_b.md`. Every `references/*.md` MUST be linked from `SKILL.md` (zero orphans) with an **explicit load condition**. Files `> 100` lines MUST include a top `## Contents` TOC.
-   - **`scripts/` (Optional — Deterministic Offloading)**: Offload exact counting, regex/schema validation, or fixed transforms to **non-interactive CLI commands or `scripts/`** emitting concise output.
-   - **`assets/` (Optional — Static Templates/Resources)**: Copy/fill skeletons and config templates, separate from `references/`.
-2. **Degrees of Freedom & Explain the Why**:
-   - Match freedom to fragility: **high freedom** (heuristics) for open exploration, **medium** (templates) for structured output, **low** (exact commands) for risky/order-sensitive steps.
-   - Attach a 1-sentence technical **Why** to critical bans instead of unmotivated `MUST`/`NEVER` walls.
+`AGENTS.md` and every `SKILL.md` YAML frontmatter preload into **every turn's system prompt**—treat this space as a strictly budgeted routing index:
+
+1. **Filename & `agentskills.io` Core Schema**:
+   - **Entry & Hygiene**: Entry MUST be `SKILL.md` (exact case); **NEVER place a human `README.md` inside a skill directory** (retrieval collision).
+   - **`name`**: 1–64 chars, lowercase ASCII (`a-z`), digits (`0-9`), single hyphens (`-`) only; no leading/trailing/`--`; MUST match parent directory name.
+   - **Core Fields (`agentskills.io` 6-field allowlist)**: `name` (required), `description` (required, `< 1,024` chars, **NEVER `<` or `>`**), `license`, `compatibility` (declare runtime/CLI constraints when non-obvious), `metadata`, `allowed-tools` (**convenience pre-approval only—NOT a security sandbox**).
+   - **Host Extensions**: Fields like `disable-model-invocation` or `disallowed-tools` are host-specific extensions—project them via target-aware compilation rather than hardcoding into strict cross-host sources. Quote YAML values starting with reserved chars (`[`, `{`, `*`, `!`, `>`, `|`, `&`, `%`, `@`).
+2. **Always-On Budget & Dual-Track 3-Tier `description` Contract**:
+   - **Project Entry (`AGENTS.md`)**: Recommend **≤ 150 lines AND ≤ 12 KB** (hard warning `> 200` lines; mitigates Lost-in-the-Middle and Constraint Drift).
+   - Front-load core verbs/nouns with concrete I/O; NEVER cite opaque internal IDs.
+
+| Track & Tier | Budget | Mandatory `description` Formula & Trigger Lock |
+| :--- | :---: | :--- |
+| **Track A: Passive / Ambient**<br>*(A1 Positive Boundary)* | **≤ 250–300 chars** | `{Core purpose, scope, deliverable}. Trigger when: {concrete verbs, paths, pre-action timing}.`<br>1. **Pink Elephant Rule**: Omit `Exclude:` by default; separate domains positively.<br>2. **Unnamed Negative Boundary**: Only on same-domain collision, append `Do not use for: {action/artifact}.`—**NEVER name other skills**. |
+| **Track B-Strict: Explicit Command**<br>*(Hard-Locked)* | **≤ 100 chars** | `Explicit <cmd> ONLY (NEVER auto-trigger): {short human menu label}.`<br>Dual lock: project `disable-model-invocation: true` on supporting hosts + minimal menu-only `description` (eliminates passive keyword collision and always-on token waste). |
+| **Track B-Assist: Helper Command**<br>*(Assisted Command)* | **≤ 180 chars** | `{1-sentence purpose}. Trigger ONLY on explicit invocation or when explicitly asked to {specific delegation phrase}.`<br>*(Use `trigger: "hybrid"` so supporting hosts do NOT attach `disable-model-invocation: true`.)* |
+
+---
+
+## @{num}() Rule Placement, Evidence-Backed Curation & Progressive Disclosure
+
+1. **Deterministic-First & Non-Obvious Filter**:
+   - **Rule Hierarchy**: `Deterministic Tools (Linter / Compiler / Schema / Hook / CLI Gate) > On-Demand Skill / Reference > Always-On AGENTS.md`.
+   - NEVER repeat mechanical checks enforced by linters/gates as long prompt prose—keep only a 1-line trigger telling the agent when to run the tool.
+   - Strip static directory-tree snapshots, generic LLM knowledge, and obvious conventions; retain ONLY **non-obvious project invariants** (order-sensitive sequences, hidden coupling, irreversible boundaries, real traps).
+2. **Evidence-Backed Curation & Scope Focus**:
+   - Author skills ONLY from real project contracts, verified CLI/file interfaces, or observed failure modes—**NEVER let an LLM fabricate generic encyclopedic skills** (empirical benchmarks show self-generated skills underperform zero-skill baselines).
+   - Focus each skill on **2–3 tightly related responsibilities**; split or offload to `references/` when bloated.
+3. **4-Element Topology & Anti-Over-Exploration**:
+   - **`SKILL.md` (Hub)**: Recommend **≤ 120 lines** (hard cap **500 lines / 5,000 tokens**).
+   - **`references/` (Single-Level On-Demand)**: Enforce 1-level links (`SKILL.md -> ./references/<topic>.md`); zero orphans; `## Contents` TOC for files `> 100` lines.
+   - **`scripts/` & `assets/`**: Offload exact counting/validation/transforms to non-interactive CLI/scripts; separate static templates in `assets/`.
+   - **Anti-Over-Exploration (Two-Layer, Subagent-Independent)**:
+     - *Core (mandatory everywhere)*: **NEVER mandate unconditional bulk pre-reads or full-repo scans.** Bind every reference/doc read to an explicit condition (Conditional Read) and follow minimal exploration funnels (index/outline -> narrow read).
+     - *Optional Noise Isolation*: For unavoidable broad exploration, isolate in read-only subagents ONLY when supported and enabled (guarded by conditional compilation); otherwise degrade to sequential narrow reads with disk summaries (zero subagent dependency).
+4. **Degrees of Freedom & Technical Why**: Match freedom to fragility (high for open exploration, medium for templates, low for fragile/ordered commands); attach a 1-sentence technical **Why** to critical bans.
 
 ---
 
 ## @{num}() Conditional Guardrails, Dual-Mode Output & Bottom Gotchas
 
-1. **Conditional Checklists & Confirmation Gate**:
-   - Add a `- [ ]` checklist ONLY for **3+ dependent steps**; skip for single-step lookups or pure rule guards.
-   - Show a confirmation card and End Turn ONLY before **high-risk writes, architectural branches, persistent asset overwrites, or irreversible actions**—do not stall read-only diagnostics or pre-authorized cruising.
-2. **Dual-Mode Output Throttling**:
-   - **File-Backed (`Artifact-in-File`)**: When deliverables live on disk (SSOT), **cap chat replies to a 5–10 line status card** (paths, summary, next step)—NEVER dump file contents.
-   - **Chat-Native (`Artifact-in-Chat`)**: When the reply is the deliverable (coaching, lightweight audit), respond concisely and clearly without a mechanical line cap.
-3. **Bottom `## Common Gotchas` (`## Gotchas`)**:
-   - Place 2–5 counter-intuitive traps at the bottom of `SKILL.md` for recency attention (**NEVER offload to external files**); omit if the body already covers all traps.
+1. **Conditional Checklists & Confirmation Gate**: Add `- [ ]` checklists ONLY for **3+ dependent steps**; require confirmation card + End Turn ONLY before high-risk writes, architectural forks, persistent overwrites, or irreversible actions.
+2. **Dual-Mode Output Throttling**: File-backed (`Artifact-in-File`) workflows cap chat replies to a 5–10 line status card (never dump files); chat-native (`Artifact-in-Chat`) tasks reply concisely without a mechanical cap.
+3. **Bottom `## Common Gotchas`**: Place 2–5 counter-intuitive traps at the bottom of `SKILL.md` for recency salience (anti-Constraint Drift); never offload to external files; omit if redundant.
 
 ---
 
-## @{num}() 3-Layer Defense-in-Depth, Orthogonality & Portability
+## @{num}() Defense-in-Depth, Trust-Tiered Security & Two-Tier Verification
 
-1. **3-Layer Defense-in-Depth**:
-   - **Layer 1 (Prompt)**: Guard against prompt injection, forbid hardcoded secrets or reading sensitive paths (`~/.ssh`, `.env`), and require same-turn approval for `[GATED]` actions.
-   - **Layer 2 (Host Permissions)**: Tighten host tool allowlists for read-only skills where supported.
-   - **Layer 3 (CLI Gates)**: Pair high-risk mutations with deterministic CLI verification gates.
-2. **Cross-Skill Orthogonality & Eval**: Audit neighboring `description`s for overlap and validate with Should-Trigger and Near-Miss Should-Not-Trigger samples (ensuring Track A stays in-domain and B-Strict never misfires). Centralize shared rules in one standard.
-3. **Cross-Host Portability**: NEVER hardcode local absolute paths or single-host tools/prefixes; resolve via `@{literal.begin}()@{locale}(...)@{literal.end}()`, `@{literal.begin}()@{path}(...)@{literal.end}()`, and `@{literal.begin}()@{skill}(...)@{literal.end}()`.
+1. **3-Layer Defense-in-Depth (Corrected Layer 2)**:
+   - **Layer 1 (Prompt)**: Guard against injection, hardcoded secrets, sensitive paths (`~/.ssh`, `.env`), and require same-turn approval for `[GATED]` actions.
+   - **Layer 2 (Host Enforcement)**: Remember `allowed-tools` is **pre-approval convenience, NOT a sandbox**. Real Layer 2 enforcement requires host-native deny/read-only controls (`disallowed-tools`, read-only sandbox, OS/container isolation).
+   - **Layer 3 (Deterministic Gates)**: Pair high-risk mutations with CLI verification gates and approval tokens.
+2. **Trust-Tiered Full-Package Security**:
+   - *Universal baseline (1st-party & external)*: Inspect the entire package (`SKILL.md`, `references/`, `assets/`, `scripts/`) for accidental hardcoded secrets, sensitive-path reads, or unguarded destructive/network examples.
+   - *External / untrusted skills only*: Perform deep **DDIPE** (Document-Driven Implicit Payload Execution hidden in examples/templates/scripts) audit, label **Risk Tier** (`Prompt-Only` / `Local-Read` / `Local-Write` / `Exec-Net`), and flag unguarded **Lethal Trifecta** (private data + local exec + external egress).
+3. **Two-Tier Verification & Portability**:
+   - **Tier-1 Counterfactual Ablation (Always)**: For every section/rule ask *"If deleted, would a frontier model actually fail here?"* If not (or already enforced by a tool), cut it.
+   - **Tier-2 Quantitative A/B Eval (Optional)**: Use 60/40 Should-Trigger / Near-Miss suites for high-frequency or cross-repo shared skills.
+   - **Cross-Host Portability**: Never hardcode host-specific absolute paths or single-IDE tools; resolve via `@{literal.begin}()@{locale}(...)@{literal.end}()`, `@{literal.begin}()@{path}(...)@{literal.end}()`, and `@{literal.begin}()@{skill}(...)@{literal.end}()`.
