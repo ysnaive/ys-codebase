@@ -1,54 +1,43 @@
 ---
 name: roadmap
-description: 管理長期路線圖技術儲備提案（@{path}("aw.roadmap://")），執行成熟度比對推薦、提案入庫與 roadmap promote 物理晉升立項。觸發情境：顯式呼叫或詢問長期規劃與路線圖儲備時。
+description: Manage long-term roadmap proposals (@{path}("aw.roadmap://")): maturity matching, authoring, and roadmap promote. Trigger when: authoring, reviewing, or promoting roadmap proposals.
 ---
 
-# 長期路線圖技術儲備管理 (Roadmap)
+# Long-Term Roadmap Proposal Management (`roadmap`)
 
-本技能管理位於 `@{path}("aw.roadmap://")` 之長期技術儲備庫（`{topic}.md`，不含 `TODO.md` 與 `QUEUE.md`），提供成熟度盤點、抽象提案入庫與 `Consume-on-Promote` 物理晉升立項。
+Manages long-term technical proposals in `@{path}("aw.roadmap://")` (`{topic}.md`, excluding `TODO.md` and `QUEUE.md`) with maturity matching, abstract authoring, and `Consume-on-Promote` physical promotion.
 
-> [!NOTE]
-> **邊界轉交**：近期具體待辦請用 @{skill}("todo")；排程順序請用 @{skill}("queue")；直接開立或編排計畫請用 @{skill}("plan")；續作既有計畫請用 @{skill}("continue")。
+> **Handoffs**: Near-term backlog -> @{skill}("todo") | Execution order -> @{skill}("queue") | Direct planning -> @{skill}("plan") | Resume -> @{skill}("continue").
 
-## 1. 五大核心原則
+## @{num}() Core Principles
 
-1. **時序與顆粒度分流**：凡近期可執行、綁定具體檔案或短期修繕之工作歸入 @{skill}("todo")；`@{path}("aw.roadmap://")` **專責存放中長期跨模組演進與高階架構藍圖**。
-2. **高階抽象敘述、去現況耦合與反陪跑**：撰寫 `{topic}.md` 必須聚焦願景、語意目標、架構不變量與前置解鎖條件（維持討論定調層級抽象）；**嚴禁混入易腐敗之暫態實作現況（如具體行號、暫時旗標或私有實作細節）**，亦**嚴禁硬湊無意義陪跑方案**。
-3. **CLI 優先掃描 (`CLI-First`)**：優先執行 `@{task}("agents-workflow.roadmap_list")` 取得全部提案之主題、狀態與日期摘要，嚴禁盲目逐檔全文翻讀。
-4. **立項即物理遷入 (`Consume-on-Promote`)**：晉升立項一律透過 `@{task}("agents-workflow.roadmap_promote")` 將 `{topic}.md` **物理搬移**為目標計畫內之 `roadmap.md`，使儲備庫永遠維持 100% 純淨未立項狀態。
-5. **只推薦、開發者定奪**：Agent 僅客觀篩選並呈報依據，**嚴禁未經明確授權自行執行 `roadmap promote`**。
+1. **Horizon Separation**: Route near-term file-bound tasks to @{skill}("todo"); reserve `@{path}("aw.roadmap://")` **exclusively for medium/long-term cross-module evolutions and high-level blueprints**.
+2. **High-Level Abstraction & Zero Filler**: Author `{topic}.md` around vision, invariants, and unlock prerequisites (template `@{path}("aw.template://roadmap.tmpl.md")`). **NEVER embed volatile code details (line numbers, temp flags, private internals)** or pad filler options.
+3. **CLI-First Scanning**: Run `@{task}("agents-workflow.roadmap_list")` first for topic/status/date summaries—NEVER blindly read every file in full.
+4. **Physical Move (`Consume-on-Promote`)**: Promote ONLY via `@{task}("agents-workflow.roadmap_promote", detail="usage")`, which **physically moves** `{topic}.md` into the plan dir as `roadmap.md` to prevent zombie proposals.
+5. **Recommend Only**: Present objective maturity matches and **End Turn**; **NEVER run `roadmap promote` without explicit developer approval**.
 
-## 2. 執行檢核表
-
-```markdown
-roadmap 執行檢核表：
-- [ ] 步驟 1：執行 `@{task}("agents-workflow.roadmap_list")` 取得儲備庫清單（若為提案入庫，則依範本撰寫抽象提案檔）
-- [ ] 步驟 2：執行 `@{task}("agents-workflow.plan_status")` 比對現有進度與前置解鎖條件，篩選 1~2 項最佳成熟候選
-- [ ] 步驟 3：呈遞極簡路線圖推薦卡並立即 End Turn 等待開發者授權
-- [ ] 步驟 4：獲授權後執行 `@{task}("agents-workflow.roadmap_promote", detail="usage")`，並於晉升後之計畫目錄原地推進後續步階
-```
-
-### 步驟 1 & 2：盤點比對或新增提案
-- **掃描與成熟度比對**：執行 `@{task}("agents-workflow.roadmap_list")` 與 `@{task}("agents-workflow.plan_status")`，檢視各提案前置依賴與啟動成熟度，篩選出 1~2 項客觀契合當前時機之候選。
-- **新增儲備提案**：讀取範本 `@{path}("aw.template://roadmap.tmpl.md")`，依核心原則 2 撰寫抽象願景、前置成熟度條件與風險輪廓，落檔於 `@{path}("aw.roadmap://")/{topic}.md`。
-
-### 步驟 3：極簡路線圖推薦卡（強制 End Turn）
+## @{num}() Execution Checklist
 
 ```markdown
-### [ROADMAP] 長期路線圖推薦卡
-- **儲備庫現況**：共掃描 `[N]` 項待啟動提案
-- **推薦啟動項**：`{topic}.md`（狀態 / 成熟度依據）
-- **核心價值與時機**：[1~2 行客觀效益與前置條件已成熟之依據]
-- **待確認事項**：請問是否授權執行 `@{task}("agents-workflow.roadmap_promote") {topic}` 立項，或附掛至既有計畫？
+roadmap checklist:
+- [ ] 1. Run `@{task}("agents-workflow.roadmap_list")` (or draft a new abstract proposal from `@{path}("aw.template://roadmap.tmpl.md")` into `@{path}("aw.roadmap://")/{topic}.md`)
+- [ ] 2. Run `@{task}("agents-workflow.plan_status")` to match prerequisites and select 1–2 mature candidates
+- [ ] 3. Output the recommendation card below and End Turn awaiting approval
+- [ ] 4. On approval, run `@{task}("agents-workflow.roadmap_promote", detail="usage")` and add subsequent steps in place per @{skill}("plan") (NEVER create a duplicate plan dir)
 ```
 
-### 步驟 4：物理晉升立項 (`Consume-on-Promote`)
-- **建立全新計畫或附掛至既有計畫／子計畫**：
-  `@{task}("agents-workflow.roadmap_promote", detail="usage")`
-- **原地復用鐵律**：晉升為新計畫後，直接於該已建立之計畫目錄依 @{skill}("plan") 原地擴充步階，**嚴禁另建第二個重複目錄**。
+## @{num}() Recommendation Card (Mandatory End Turn)
 
-## 常見踩坑指南 (Gotchas)
+```markdown
+### [ROADMAP] Long-Term Roadmap Recommendation
+- **Reserve Status**: Scanned `[N]` pending proposals
+- **Recommended Candidate**: `{topic}.md` (status / maturity rationale)
+- **Value & Timing**: [1–2 lines: benefit and why prerequisites are met]
+- **Confirmation Needed**: Authorize `@{task}("agents-workflow.roadmap_promote") {topic}` to create a new plan, or attach to an existing plan?
+```
 
-- **切勿在路線圖檔案內寫死暫態細節或局部瑕疵**：路線圖是遠期藍圖，混入易腐敗之暫態細節會隨日常演進迅速過時；近期微觀事項請改走 @{skill}("todo")。
-- **切勿立項後把 `{topic}.md` 留在儲備庫原地改標記**：必須透過 `roadmap promote` 物理搬移，結案時隨計畫歸檔，徹底杜絕殭屍提案。
-- **切勿對 `TODO.md` 或 `QUEUE.md` 執行 `roadmap promote`**：兩者為保留帳本檔，需分別由 @{skill}("todo") 與 @{skill}("queue") 操作。
+## Common Gotchas
+
+- **NEVER leave `{topic}.md` in the reserve with a manual status tag after promotion**: Always physically move it via `roadmap promote`.
+- **NEVER run `roadmap promote` on `TODO.md` or `QUEUE.md`**: Those reserved ledgers belong to @{skill}("todo") and @{skill}("queue").

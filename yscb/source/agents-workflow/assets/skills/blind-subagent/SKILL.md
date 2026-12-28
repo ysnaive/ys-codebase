@@ -1,63 +1,36 @@
 ---
 name: blind-subagent
-description: 透過盲眼子代理執行無預設假設探索、冷眼靜態審查、反方辯護反向查驗與平行審計。僅於顯式輸入 @{skill}("blind-subagent") 或明確要求透過盲眼子代理執行任務時觸發。
+description: Dispatch blind subagents for assumption-free exploration, cold-eye review, Devil's Advocate checks, or parallel audits. Trigger ONLY on explicit @{skill}("blind-subagent") or an explicit blind-subagent request.
 ---
 
-# 盲眼子代理按需調度與去錨定轉譯 (Blind Subagent)
+# On-Demand Blind Subagent Dispatch & De-Anchoring (`blind-subagent`)
 
-本技能提供「零前提溝通負擔」的盲眼子代理調度機制。觸發後主代理立即切換為**去錨定轉譯器與匯流驗證者**，嚴格依循 `@{path}("aw.standard://BlindSubagentStandards.md")` 將目標淨化為中立命題並派發獨立子代理。
+Eliminates confirmation bias and recency anchoring. Once triggered, act as **de-anchoring translator and verification aggregator** per `@{path}("aw.standard://BlindSubagentStandards.md")` (keep routine single-axis tasks inline).
 
----
-
-## 適用情境與觸發邊界
-
-- **適用情境**：需切斷主視窗確認偏誤（Confirmation Bias）與近期錨定（Recency Anchoring）時，委派盲眼子代理執行四大標準原型。
-- **觸發邊界**：僅於開發者顯式呼叫 @{skill}("blind-subagent") 或明確要求「透過盲眼子代理執行任務」時觸發；日常局部單一任務維持主代理直接執行。
-
----
-
-## 執行步驟（三步去錨定調度檢核表）
+## 3-Step De-Anchoring Checklist
 
 ```markdown
-blind-subagent 三步去錨定調度檢核表：
-- [ ] 步驟 1：精讀 BlindSubagentStandards.md，定錨目標範圍與盲眼原型（①~④）
-- [ ] 步驟 2：剝離主觀立場，組裝中立派發契約並以唯讀隔離優先派發子代理
-- [ ] 步驟 3：核實子代理回報，依所選原型收斂契約（① 根因座標／② Must Fix & Nice to Have／③ `[VERIFIED_SAFE]` & `[REJECTED]`／④ 落檔收據）呈遞報告
+blind-subagent checklist:
+- [ ] 1. Read `@{path}("aw.standard://BlindSubagentStandards.md")` via `@{locale}("agent_tool.view_file")`, then lock target scope and Prototype 1–4 (§5.1)
+- [ ] 2. Strip main-window hypotheses/spoilers, build a neutral dispatch using §5.2 template, and launch read-only isolated subagent(s) (or Prototype 4 authorized report write; degrade to fresh zero-assumption inline audit if subagents are unavailable)
+- [ ] 3. Verify findings firsthand across boundaries and output the convergence report below
 ```
 
-### 步驟 1：載入盲眼標準與目標定錨守門
+- **Target Ambiguity Gate**: If the request already names the target, lock scope and prototype and proceed immediately; if invoked bare, ask briefly for scope and prototype before dispatching.
+- **Zero-Spoiler Purification**: Pass ONLY objective paths, acceptance criteria, and black-box read bans—**NEVER leak main-agent guesses, preferred options, modified-file lists, or leading yes/no questions**.
 
-1. **[!] 強制前置讀取**：透過 `@{locale}("agent_tool.view_file")` 讀取 `@{path}("aw.standard://BlindSubagentStandards.md")`。
-2. **目標明確性守門 (Target Ambiguity Gate)**：
-   - 若指令已明確指出審查／探索標的，直接鎖定目標路徑與下列原型並進入步驟 2（零過度反問）。
-   - 若僅裸觸發技能而未指明標的，先簡短向開發者確認目標範圍與期望原型再派發。
-3. **四大盲眼任務原型（詳見 `@{path}("aw.standard://BlindSubagentStandards.md")`）**：
-   - **① 無假設盲眼探索**：僅提供現象與目錄邊界，獨立歸納現況與根因。
-   - **② 基準對齊冷眼靜態審查**：對照需求邊界與規範獨立揪出結構缺陷、契約缺漏或敷衍修補。
-   - **③ 反方辯護 (Devil's Advocate)**：刻意尋找候選方案之極端失效條件、隱藏假設與翻盤閾值。
-   - **④ 分區隔離平行盲審**：以正交維度或互不重疊之檔案邊界平行派發多組盲審。
-
-### 步驟 2：去錨定淨化與隔離派發
-
-- 僅傳遞客觀檔案路徑、需求邊界、驗證準則與黑盒禁讀範圍；**嚴禁夾帶主代理既定結論、偏好選項或「幫我確認對不對」等誘導語**。
-- 除明確授權之原型 ④ 專屬報告落檔路徑外，一律以**唯讀隔離子代理**派發；若宿主環境不支援子代理則依標準降級為獨立清零視角審計。
-
-### 步驟 3：跨邊界驗證與結構化收斂報告
-
-接收子代理回傳後，由主代理於主視窗核對跨檔案連動與全域約束，並依所選原型對應欄位呈遞精簡報告（原型 ③ 逐條採 `[VERIFIED_SAFE]`／`[REJECTED: <反證座標>]`；無實質硬傷直報 `REVIEW_STATUS: PASSED`）：
+## Convergence Report
 
 ```markdown
-### 盲眼子代理執行收斂報告
-- **採用原型與範圍**：[原型 ①~④ + 檢視路徑邊界]
-- **核心發現 / Must Fix（或 `[REJECTED]` 反證）**：[精確座標 + 結論摘要 / `REVIEW_STATUS: PASSED`]
-- **可選優化 / Nice to Have（或 `[VERIFIED_SAFE]` 項）**：[條列摘要 / 無]
-- **主代理核實與下一步**：[跨邊界複核結論與建議行動]
+### Blind Subagent Convergence Report
+- **Prototype & Scope**: [Prototype 1–4 + inspected path boundary]
+- **Key Findings / Must Fix (or `[REJECTED]` Counter-Evidence)**: [exact coordinates + summary / `REVIEW_STATUS: PASSED`]
+- **Optional Improvements / Nice to Have (or `[VERIFIED_SAFE]` Items)**: [bulleted summary / None]
+- **Main-Agent Verification & Next Step**: [firsthand cross-boundary check & recommended action]
 ```
 
----
+## Common Gotchas
 
-## 常見踩坑指南 (Gotchas)
-
-- **切勿在未讀取 `BlindSubagentStandards.md` 前憑直覺撰寫散文 Prompt**：須先載入標準確保去錨定紀律、讀寫圍欄與回傳契約完整落實。
-- **切勿在開發者未指明標的時盲目派發子代理**：裸觸發未附標的須先短問定錨，避免浪費子代理冷啟動上下文。
-- **切勿不經核實即照單全收破壞性修改建議**：盲眼子代理缺乏主對話完整脈絡，主代理落地修改前須驗證全域約束與跨界影響。
+- **NEVER improvise blind prompts before reading `BlindSubagentStandards.md`**: Load the standard first to enforce de-anchoring, black-box bans, and return contracts.
+- **NEVER dispatch blindly on a bare invocation**: Anchor target scope first to avoid wasting subagent tokens.
+- **NEVER apply destructive recommendations without firsthand verification**: Blind subagents lack session context; verify global invariants first.

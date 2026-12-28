@@ -1,53 +1,46 @@
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)
-# 效能閉環前置自檢與策略契約 (`code.perf-preflight`)
-
-本手冊定義 `code.perf-loop` 首步 `code.perf-preflight` 之三項專案前置自檢、三軸探索與審計策略矩陣、雙出口不變性紅線、長任務暫態目標錨定與開發者啟動簽核門禁。
+# Performance Loop Pre-Flight & Strategy Charter (`code.perf-preflight`)
 
 ```markdown
-code.perf-preflight 執行檢核表：
-- [ ] 1. 實機執行並查驗 §1 三項專案前置自檢（測試防護網、可重現剖析／量測能力、Git 隔離與乾淨工作樹）
-- [ ] 2. 依 perf_charter.tmpl.md 建立 perf_charter.md，向開發者呈遞 §2 三軸策略選項、測試口徑與長任務暫態錨定方案並鎖定
-- [ ] 3. 與開發者對齊 §3 停止條件（至少勾選一項）及 KEEP/REVERT 保留門檻，保留 §4 未勾選 - [ ]
-- [ ] 4. 執行 @{task}("agents-workflow.plan_check") 確認停駐 WAITING_APPROVAL，呈遞自檢與策略摘要卡後立即 End Turn
+code.perf-preflight checklist:
+- [ ] 1. Run real commands to verify all 3 §1 readiness checks (test safety net, reproducible measurement, clean Git isolation)
+- [ ] 2. Author perf_charter.md from perf_charter.tmpl.md; lock §2 3-axis strategies, test policy, and temp goal anchor with developer
+- [ ] 3. Lock §3 stop conditions (>= 1 checked) and KEEP/REVERT thresholds; leave §4 unchecked - [ ]
+- [ ] 4. Run @{task}("agents-workflow.plan_check") -> confirm WAITING_APPROVAL -> output card & End Turn
 ```
 
-## 1. 三項專案前置自檢硬門禁 (Pre-Flight Readiness Audit)
+## @{num}() Three Pre-Flight Readiness Hard Gates
 
-進入多輪自治優化前，**嚴禁憑口頭印象跳過實測**，必須透過 `@{locale}("agent_tool.run_command")` 與 @{skill}("manual-ast")@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)／@{skill}("standards-testing")@{if.end}() 逐項取證並寫入 `perf_charter.md`（範本 `@{path}("aw.template://perf_charter.tmpl.md")`）：
+**NEVER skip real command verification** — collect concrete evidence via `@{locale}("agent_tool.run_command")`, @{skill}("manual-ast"), and @{skill}("standards-testing") into `perf_charter.md` (`@{path}("aw.template://perf_charter.tmpl.md")`):
+1. **Automated Test Safety Net**: run target module regressions and record exact command, case count, and 100% pass rate. **NEVER launch without regression protection**.
+2. **Reproducible Profiling & Benchmarking**: lock build config, warm-up, and multi-run median methodology (include `item_count` throughput for index/scan workloads). Subjective feel or single-run jitter FAILS.
+3. **Clean Git Isolation**: confirm `git status --short` is clean and lock the isolated experiment branch name so any round can `REVERT` cleanly.
 
-1. **測試防護網完備**：確認目標模組具備可重複執行之自動化回歸測試集，實機跑通並記錄指令、案例總數與 100% 通過率；若缺乏核心行為回歸測試保護，**不得啟動閉環**。
-2. **可重現效能分析與量測能力**：確認存在低雜訊、可重現之剖析器（Profiler）或基準量測流程，明確建置組態、預熱與多輪中位數統計口徑（索引／掃描類指標須同步記錄 `item_count` 吞吐量）；僅憑主觀體感或單次抖動數據不得過關。
-3. **Git 隔離與乾淨工作樹**：確認基準分支工作樹乾淨（`git status --short` 無未提交異動），並約定將切出之獨立實驗分支名稱，確保任意輪次皆可零污染 `REVERT`。
+## @{num}() Strategy Matrix, Invariants & Temporary Anchoring
 
-## 2. 三軸策略選項矩陣、不變性紅線與暫態錨定
+Lock all options below with the developer in `perf_charter.md` `§2`:
 
-開跑前必先將以下策略選項呈遞給開發者評估拍板，並明確寫入 `perf_charter.md` `§2`：
-
-| 策略維度 | 可選方案 | 適用情境與選用原則 |
+| Axis | Options | Selection Rule |
 | :--- | :--- | :--- |
-| **探索策略** | **`profiling-hotspot`**（既有 Profiling 抓熱點）<br>**`module-deep-audit`**（錨定特定模組深度審計）<br>**`repo-wave-audit`**（全倉分 Wave 審計） | 明確延遲／吞吐目標選 `profiling-hotspot`；單一核心子系統深挖選 `module-deep-audit`；封版前全面體檢或長任務（如 `/goal`）選 `repo-wave-audit`。 |
-| **探路工具模式** *(防探索閉路)* | **`ast-kdb-fast`**（預設：`ast`/`kdb` 批次快搜與圖譜定位）<br>**`no-ast-kdb`**（**禁用 `ast` 與 `kdb`**，目錄列舉＋原生讀檔／單檔搜尋裸讀）<br>**`hybrid-cross-check`**（快搜為主，@{if.begin}(config="agents-workflow-coding:subagents", value="off")收斂前或關鍵分片改採裸讀抽檢@{if.else}()指定 1 路抽檢或收斂前改採裸讀反查@{if.end}()） | **防範工具自指閉路與檢索盲區**：當優化對象本身為 `ast`/`kdb`/索引核心，或須排查漏索引與跨檔隱性結構時，建議啟用 `no-ast-kdb` 或 `hybrid-cross-check`，@{if.begin}(config="agents-workflow-coding:subagents", value="off")並嚴格遵守裸讀探路紀律@{if.else}()並將禁用約束直接寫入探路 Prompt@{if.end}()。 |
-| **審計維度與測試口徑** | **① 效能優化**（必選）＋可複選：**② Profiling 埋點完善**、**③ BUG 修復**、**④ 程式碼潔淨度**<br>測試口徑：**`tests-readonly`**（純效能預設）vs. **`tests-strengthen-only`**（開 BUG／埋點時須顯式授權：允許新增測試／放嚴斷言，嚴禁放寬或刪除既有有效斷言） | **Profiling 埋點完善**僅針對實測排查暴露之高耗時黑盒瓶頸補齊關閉態零開銷之細粒度 Span（禁熱迴圈盲插樁），併入效能審計軸兼查不額外膨脹節點。 |
-| **執行架構** | **`single-loop`**（輕量單點單熱點迴圈）<br>@{if.begin}(config="agents-workflow-coding:subagents", value="auto")**`wave-subagent`**（多波次五拍 Wave：剖析 → 1～3 路平行盲眼子代理探路 → 獨立盲眼反方假陽性反詰 → 主代理落地 → 波後遙測；見 `@{path}("aw.standard://BlindSubagentStandards.md")`）@{if.elif}(config="agents-workflow-coding:subagents", value="manual")**`wave-inline`** / 按需 **`wave-subagent`**（Wave 預設主代理分軸循序內聯探路與反詰自審；僅開發者顯式指定或呼叫 @{skill}("blind-subagent") 時委派盲眼子代理探路與反方複審）@{if.else}()**`wave-inline`**（純主視窗五拍 Wave：剖析 → 主代理分波分軸循序探路 → 內聯反詰自檢清單濾除假陽性 → 落地 → 波後遙測）@{if.end}() | 短時單點微調選 `single-loop`；中長任務或多維審計優先選多波次 Wave 架構。 |
+| **Exploration** | `profiling-hotspot` \| `module-deep-audit` \| `repo-wave-audit` | Profiler hotspots for specific latency/throughput targets; module audit for one core subsystem; repo waves for pre-release sweeps or long runs (`/goal`). |
+| **Tooling Mode** *(Anti-Self-Loop)* | `ast-kdb-fast` (default) \| **`no-ast-kdb`** (disable `ast`/`kdb`; raw reads only) \| `hybrid-cross-check` (fast + @{if.begin}(config="agents-workflow-coding:subagents", value="off")raw spot-checks@{if.else}()1 raw spot-check track@{if.end}()) | **Prevent self-referential blind spots**: when auditing `ast`/`kdb`/indexing foundations (or unindexed patterns), prefer `no-ast-kdb` or `hybrid-cross-check`@{if.begin}(config="agents-workflow-coding:subagents", value="off") and enforce raw-read discipline@{if.else}() and encode the prohibition in scouting prompts@{if.end}(). |
+| **Audit Axes & Test Policy** | **Performance** (mandatory) + optional: **Profiling instrumentation**, **Bug fixes**, **Code cleanliness**<br>Tests: `tests-readonly` (default) \| `tests-strengthen-only` (explicitly authorized: add tests / tighten assertions ONLY; **NEVER relax or delete existing valid assertions**) | **Profiling instrumentation** adds zero-overhead-when-disabled spans ONLY for measured high-cost black-box phases (NEVER instrument hot inner loops); piggybacked on Perf axis. |
+| **Architecture** | `single-loop` \| @{if.begin}(config="agents-workflow-coding:subagents", value="auto")**`wave-subagent`** (5-beat Wave: profile -> 1–3 parallel blind scout subagents -> independent blind Devil's Advocate -> landing -> telemetry; `@{path}("aw.standard://BlindSubagentStandards.md")`)@{if.elif}(config="agents-workflow-coding:subagents", value="manual")**`wave-inline`** / on-demand **`wave-subagent`** (defaults to main-agent sequential inline; delegate scouting/adversarial review ONLY on explicit request or @{skill}("blind-subagent"))@{if.else}()**`wave-inline`** (main-context 5-beat Wave: profile -> sequential multi-axis scouting -> inline falsification checklist -> landing -> telemetry)@{if.end}() | `single-loop` for quick focused tuning; multi-wave for medium/long runs or multi-axis audits. |
 
-- **雙出口不變性底線**：全程維持外部業務行為與 Public API 簽名契約不變、既有有效測試斷言零放寬。合規內部加速與零開銷剖析埋點走 **Exit A**；凡觸及語意契約、公開介面或須放寬測試者，一律零改碼轉記 `deferred_audit.md`（**Exit B**）。
-- **長任務暫態目標錨定（選配，建議時間上限 $\ge 2$ 小時、多 Wave 或搭配 `/goal` 啟用）**：授權於切出隔離分支後，將 $\le 15$ 行高密度任務目標與硬禁令寫入宿主入口檔（如 `AGENTS.md`）受託管標記 `<!-- === YSCB_AGENTS END === -->` **之後**的 `<!-- === YSCB_TEMP_LOOP_GOAL BEGIN/END === -->` 區段（嚴禁修改託管區塊內部），避免多次 `/compact` 後遺忘策略與停機條件，並於 `code.perf-review` 強制移除。
-- **四項可組合停止條件（§3 至少勾選一項）**：時間上限、輪次上限、連續收斂停機（連續 N 輪／波無收益）、目標達標停機。
-- **`gate_perf_preflight` 硬規則**：
-  - 任一前置自檢未通過或未勾選滿 3 項時，即便勾選 `[授權啟動]` 亦必回傳 `FAIL`（禁帶病強行啟動）。
-  - `§3` 未勾選任何停止條件回傳 `FAIL`。
-  - `§1` 全過且 `§3` 已定、但 `§4` 均未勾選時，停駐 `IN_PROGRESS`（`WAITING_APPROVAL`）靜待開發者拍板。
-  - 開發者選勾 `[自檢未過／中止]` 或同時勾選兩項時回傳 `FAIL`；僅於開發者授權勾選 `[授權啟動]` 後放行進入 `code.perf-run`。
+- **Dual-Exit Invariants**: external behavior, Public APIs, and valid test assertions stay invariant. Compliant speedups & zero-overhead profiling spans take **Exit A**; candidates touching semantics, APIs, or requiring relaxed tests go straight to `deferred_audit.md` (**Exit B**, zero code edits).
+- **Temp Goal Anchor (Optional; recommended for >= 2h / multi-Wave / `/goal`)**: authorizes a `<=15`-line `<!-- === YSCB_TEMP_LOOP_GOAL BEGIN/END === -->` block **after** `<!-- === YSCB_AGENTS END === -->` in host entry files on the isolated branch (NEVER edit inside managed block); MUST be removed in `code.perf-review`.
+- **Stop Conditions (`§3` >= 1 checked)**: time cap, round cap, consecutive-convergence cap, or target metric.
+- **`gate_perf_preflight`**: rejects (`FAIL`) if `< 3` readiness checks pass (even if launch is checked), `§3` has 0 stop conditions, `[PREFLIGHT FAILED/ABORTED]` (`[自檢未過／中止]`) is checked, or both boxes are checked; unchecked `§4` parks at `WAITING_APPROVAL`; ONLY developer-authorized `[LAUNCH AUTHORIZED]` (`[授權啟動]`) advances.
 
 @{slot}("CODE_PERF_LOOP_GUIDES")
 
-## 3. 前置自檢回報卡（強制 End Turn）
+## @{num}() Exit Card (Mandatory End Turn)
 
 ```markdown
-### 🚦 code.perf-preflight 自檢與策略契約備妥（待開發者啟動簽核）
-- **產出文件**：`plans/{plan_name}/perf_charter.md`（帳本：`plan.md`；§4 待簽核）
-- **前置自檢**：測試防護網 `[通過/未過]` / 可重現量測 `[通過/未過]` / Git 乾淨工作樹 `[通過/未過]`
-- **策略與契約**：探索=`[profiling-hotspot|module-deep-audit|repo-wave-audit]`｜工具=`[ast-kdb-fast|no-ast-kdb|hybrid]`｜維度=`[效能/埋點/BUG/潔淨]`｜架構=`[@{if.begin}(config="agents-workflow-coding:subagents", value="auto")wave-subagent|single-loop@{if.elif}(config="agents-workflow-coding:subagents", value="manual")wave-inline|wave-subagent|single-loop@{if.else}()wave-inline|single-loop@{if.end}()]`｜暫態錨定=`[啟用/停用]`｜停止條件=`[已勾選條件]`
-- **待確認事項**：請確認契約與策略選項，是否授權勾選 `[授權啟動]` 進入 `code.perf-run` 閉環實驗，或選 `[自檢未過／中止]`？
+### 🚦 code.perf-preflight Charter Ready (Awaiting Sign-Off)
+- **Artifact**: `plans/{plan_name}/perf_charter.md` (Ledger: `plan.md`; §4 awaiting sign-off)
+- **Readiness**: Tests `[PASS/FAIL]` / Measurement `[PASS/FAIL]` / Clean Git `[PASS/FAIL]`
+- **Charter**: Explore=`[profiling-hotspot|module-deep-audit|repo-wave-audit]` | Tools=`[ast-kdb-fast|no-ast-kdb|hybrid]` | Axes=`[Perf/Profiling/Bugs/Cleanliness]` | Arch=`[@{if.begin}(config="agents-workflow-coding:subagents", value="auto")wave-subagent|single-loop@{if.elif}(config="agents-workflow-coding:subagents", value="manual")wave-inline|wave-subagent|single-loop@{if.else}()wave-inline|single-loop@{if.end}()]` | Temp Anchor=`[On/Off]` | Stop=`[Checked]`
+- **Next Action**: Authorize `[LAUNCH AUTHORIZED]` (`[授權啟動]`) to start `code.perf-run`, or select `[PREFLIGHT FAILED/ABORTED]` (`[自檢未過／中止]`)?
 ```
 @{if.end}()

@@ -1,21 +1,21 @@
 ---
 name: manual-kdb
-description: 透過 knowledge-db 2.0 執行託管／未託管文檔雙表清冊盤點（docs list）、D1-D4 標頭與源碼錨點靜態檢核（docs check）及雙向領域詞典查閱維護（means/lexicon）。觸發情境：盤點受波及託管文檔、檢核 Markdown Frontmatter／死鏈／過時成員引用、或查詢與補錄專案領域專有名詞時。
+description: "knowledge-db 2.0 doc governance and domain lexicon: inventory docs (docs list), run D1-D4 frontmatter/link/symbol checks (docs check), and query/edit terms (means/lexicon). Trigger when listing docs, validating Markdown anchors, or maintaining domain terminology."
 ---
 
-# 知識庫文檔靜態治理與雙向領域詞典 (`manual-kdb`)
+# Knowledge-Base Static Governance & Domain Lexicon (`manual-kdb`)
 
-負責**託管 Markdown 文檔清冊與 `D1`~`D4` 靜態一致性檢核，以及專案雙向領域詞典維護**（文檔分層規範見 @{skill}("standards-docs")@{if.begin}(has_skill="manual-ast")；跨檔關鍵詞與符號搜尋請用 @{skill}("manual-ast")@{if.end}()）。
+Manages **Markdown document inventory, `D1`–`D4` static checks, and the bidirectional domain lexicon** (see @{skill}("standards-docs") for doc layering@{if.begin}(has_skill="manual-ast"); use @{skill}("manual-ast") for cross-file keyword/symbol search@{if.end}()).
 
-## 1. 意圖路由矩陣
+## @{num}() Intent Routing Matrix
 
-| 意圖 | 標準動作（單一反射） | 注意事項 |
+| Intent | Command | Notes |
 | :--- | :--- | :--- |
-| **託管／未託管文檔盤點** | `@{task}("knowledge-db.docs_list") [path_prefix...] [--scope=all\|managed\|unmanaged] [--space=<id>] [--full]` | 超過 30 篇時預設自動按目錄聚合摘要（傳入目錄前綴如 `docs/ModuleA` 可展開單一子樹明細，免傾倒全倉清冊） |
-| **`D1`~`D4` 文檔一致性檢核** | `@{task}("knowledge-db.docs_check") [path_prefix...] [--strict]` | 支援單次傳入多個目錄或檔案前綴批次檢核 Frontmatter、`source_paths`、相對連結與 `` `Type.Member` `` 存活（省略前綴檢核全倉並自動摺疊超長診斷） |
-| **領域詞典查閱與維護** | `@{task}("knowledge-db.means") <term...> [--exact]`｜`@{task}("knowledge-db.lexicon_add") "<term>" -d "<定義>" [--synonyms "a,b"] [--aliases "c,d"] [--related "e,f"]` | `means` 支援多詞批次查詢（未收錄亦回傳退出碼 `0` 不中斷 `&&`）；更新既有詞條用 `@{task}("knowledge-db.lexicon_set")`；嚴禁寫入 `DN-XX`/`DR-XX` |
-| **檢視治理狀態水位** | `@{task}("knowledge-db.status")` | `docs list/check` 內建增量同步；`@{task}("knowledge-db.clean")` 為 `[CONDITIONAL]` 清庫指令 |
+| **Doc Inventory** | `@{task}("knowledge-db.docs_list") [path_prefix...] [--scope=all\|managed\|unmanaged] [--space=<id>] [--full]` | Auto-collapses by dir above 30 docs; pass a prefix (e.g. `docs/ModuleA`) to expand one subtree |
+| **`D1`–`D4` Check** | `@{task}("knowledge-db.docs_check") [path_prefix...] [--strict]` | Batch-checks prefixes for frontmatter, `source_paths`, relative links, and `` `Type.Member` `` liveness (no prefix = full repo, auto-collapsed) |
+| **Lexicon Lookup / Edit** | `@{task}("knowledge-db.means") <term...> [--exact]` \| `@{task}("knowledge-db.lexicon_add") "<term>" -d "<definition>" [--synonyms "a,b"] [--aliases "c,d"] [--related "e,f"]` | `means` batch-queries and exits `0` on missing terms (`&&`-safe); update via `@{task}("knowledge-db.lexicon_set")`; reject `DN-XX`/`DR-XX` |
+| **Status / Reset** | `@{task}("knowledge-db.status")` | `docs list/check` auto-sync incrementally; `@{task}("knowledge-db.clean")` is `[CONDITIONAL]` DB reset |
 
-## 2. 託管分流與 `kdb.sync-docs` 門禁
+## @{num}() Governance & `kdb.sync-docs` Gate
 
-- 託管簽章分流、`D1`~`D4` 檢核細則與 `kdb.sync-docs` 兩段式過關流程詳見 [doc-governance-guide.md](./references/doc-governance-guide.md)。
+- See [doc-governance-guide.md](./references/doc-governance-guide.md) for managed classification, `D1`–`D4` rules, and the two-stage `kdb.sync-docs` gate.

@@ -18,8 +18,8 @@
   },
   "steps": {
     "kdb.sync-docs": {
-      "title": "知識庫文檔同步與連結有效性檢核",
-      "summary": "同步受波及之託管文檔與專案領域詞典，並以 kdb docs check 檢核 D1-D4 連結與錨點有效性。",
+      "title": "Knowledge-Base Doc Sync & Link Validity Gate",
+      "summary": "Sync affected managed docs and domain lexicon, then verify D1-D4 links and anchors via docs check.",
       "standalone": true,
       "refs": {
         "skills": ["standards-docs"],
@@ -40,42 +40,42 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **領域詞典釋義與維護（`kdb means/lexicon`）、託管文檔清冊盤點（`kdb docs list`）或 `D1`~`D4` 文檔連結與錨點檢核（`kdb docs check`）** *(查詢專有名詞定義、盤點受波及託管文檔或檢核 Markdown 標頭／死鏈前)* | `@{skill}(\"manual-kdb\")` |"
+      "const": "| **Domain lexicon (`kdb means/lexicon`), managed doc inventory (`kdb docs list`), or `D1`–`D4` Markdown/link/anchor checks (`kdb docs check`)** *(before term lookup, doc inventory, or header/link checks)* | `@{skill}(\"manual-kdb\")` |"
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "- **領域術語與託管文檔對齊**：收斂方案前遇到專案專有名詞先以 `@{task}(\"knowledge-db.means\")` 核實定義，並以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 掌握既有設計文檔（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **Domain Terms & Managed Docs**: Before converging, verify terms via `@{task}(\"knowledge-db.means\")` and inspect design docs via `@{task}(\"knowledge-db.docs_list\") --scope=managed` (see @{skill}(\"manual-kdb\"))."
     },
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **立項前託管文檔與術語盤點**：涉及跨模組契約或專有名詞時，搭配 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 與 `@{task}(\"knowledge-db.means\")` 核對既有文檔與領域詞典（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **Managed Doc & Term Inventory**: When touching cross-module contracts or domain terms, run `@{task}(\"knowledge-db.docs_list\") --scope=managed` and `@{task}(\"knowledge-db.means\")` (see @{skill}(\"manual-kdb\"))."
     },
     {
       "token": "CODE_P04_GUIDES",
       "mode": "below",
-      "const": "- **受影響託管文檔與領域詞條盤點**：於 P04 定稿文檔衝擊前，執行 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點受波及之託管文檔，並標記本次需補錄至 `storage://knowledge-db/lexicon.json` 之新專有名詞。"
+      "const": "- **Affected Docs & Lexicon**: Before finalizing P04 doc impact, run `@{task}(\"knowledge-db.docs_list\") --scope=managed` and flag new domain terms for `storage://knowledge-db/lexicon.json`."
     },
     {
       "token": "CODE_P06_GUIDES",
       "mode": "below",
-      "const": "- **後續文檔同步門禁預告（`kdb.sync-docs`）**：`code.p06` 簽核過站後將先停靠於 `kdb.sync-docs` 並列出本計畫受波及之託管文檔候選；請先實讀並同步受影響文檔與詞典，再執行 `@{task}(\"agents-workflow.plan_check\")` 檢核連結與錨點 `0 ERROR` 並推進至 `code.p07`。"
+      "const": "- **Next Gate (`kdb.sync-docs`)**: After `code.p06` sign-off, `kdb.sync-docs` stops and lists candidate affected docs; read and sync them plus lexicon, then run `@{task}(\"agents-workflow.plan_check\")` to verify 0 errors and advance to `code.p07`."
     },
     {
       "token": "CODE_P07_GUIDES",
       "mode": "below",
-      "const": "- **承接 `kdb.sync-docs` 與 `D1`–`D4` 邊界提醒**：填寫 `docs/`「免更」前須實讀前置 `kdb.sync-docs` 及 `source_paths` 重疊回報之候選文檔正文；切勿誤信 `@{task}(\"knowledge-db.docs_check\")` 綠燈即免更新（該指令僅檢核 `D1`–`D4` 結構連結與符號存在性，不偵測 prose 陳舊），確認無誤後於 `P07_walkthrough.md` 據實彙整。"
+      "const": "- **`kdb.sync-docs` & `D1`–`D4` Boundary**: Read every candidate doc from `kdb.sync-docs` and `source_paths` overlap before marking `docs/` unchanged — green `@{task}(\"knowledge-db.docs_check\")` validates structure/links/symbols only, not prose staleness. Summarize truthfully in `P07_walkthrough.md`."
     },
     {
       "token": "CODE_ITERATE_GUIDES",
       "mode": "below",
-      "const": "- **迭代流程之 `kdb.sync-docs` 文檔同步門禁**：`code.iterate` 軌道中 `kdb.sync-docs` 將於 `code.p06` 之後、`code.p07` 之前自動掛載執行；迭代完成實作與驗證後須同步更新受波及之託管文檔與詞典，並確認 `@{task}(\"knowledge-db.docs_check\")` 零錯誤（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "- **`kdb.sync-docs` Gate**: In `code.iterate`, `kdb.sync-docs` runs between `code.p06` and `code.p07`; update affected managed docs and lexicon, then verify 0 errors via `@{task}(\"knowledge-db.docs_check\")` (see @{skill}(\"manual-kdb\"))."
     },
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "### 知識庫託管文檔與詞典取證指引（`knowledge-db`）\n- **文檔清冊與術語核實**：以 `@{task}(\"knowledge-db.docs_list\") --scope=managed` 盤點既有受管設計文檔與 `source_paths` 綁定範圍，遇專有名詞以 `@{task}(\"knowledge-db.means\") \"<術語>\"` 核對權威定義（詳閱 @{skill}(\"manual-kdb\")）。"
+      "const": "### Managed Docs & Lexicon Evidence (`knowledge-db`)\n- Run `@{task}(\"knowledge-db.docs_list\") --scope=managed` to inventory design docs and `source_paths`, and verify term definitions via `@{task}(\"knowledge-db.means\") \"<term>\"` (see @{skill}(\"manual-kdb\"))."
     },
     {
       "token": "HOW_TO_YSCB_MODULES",
@@ -90,7 +90,7 @@
     {
       "token": "AGENTS_CLI_GUIDE",
       "mode": "below",
-      "const": "- **知識庫 (`knowledge-db`)**：`@{task}(\"knowledge-db.clean\")` 屬 `[CONDITIONAL]` 清庫指令（`COLD_ONLY`），僅於重設本機索引快取時使用（完整用法見 @{skill}(\"manual-kdb\")）。"
+      "const": "- **Knowledge DB (`knowledge-db`)**: `@{task}(\"knowledge-db.clean\")` is a `[CONDITIONAL]` `COLD_ONLY` index-cache reset command (see @{skill}(\"manual-kdb\"))."
     }
   ]
 }

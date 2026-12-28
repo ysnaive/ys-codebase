@@ -1,26 +1,26 @@
-# 無損重構實施指南與量化驗收表 (Refactoring Playbook)
+# Lossless Refactoring Playbook & Quantitative Acceptance Table
 
-本指南供 @{skill}("code-audit") 結論獲開發者拍板並串接下游交付流（`aw.revision` / `code.full` / `aw.batch`）時按需載入。**`S1~S6` 六大無損法則、20% 差異不變量、DIM 防遞迴、集合唯讀保級與三大免拆守門之唯一真理定義於 `@{path}("aw.standard://CodeQualityStandards.md")` §1 與 §3**，實施前必先精讀該標準。
+Load on demand ONLY when approved @{skill}("code-audit") prescriptions execute in `aw.revision` / `code.full` / `aw.batch`. **SSOT for `S1-S6`, 20% divergence, DIM recursion guard, read-only collections, and the 3 no-split gates lives in `@{path}("aw.standard://CodeQualityStandards.md")` §1 & §3** — MUST read before editing.
 
-## 1. `D1~D5` → `S1~S6` 下游實施核對清單
+## @{num}() `D1-D5` -> `S1-S6` Implementation Checklist
 
-| 策略 | 對應病灶 | 動刀前必核對之不變量與 Mode A/B 處置（詳見 `CodeQualityStandards.md §3`） |
+| Law | Smells | Mandatory Pre-Edit Invariants & Mode A/B Rules (`CodeQualityStandards.md §3`) |
 | :---: | :---: | :--- |
-| **`S1`** | `D1`, `D3` | 提取完整業務階段（約 15~45 行），嚴禁切碎為 3~5 行奈米函式 |
-| **`S2`** | `D1`, `D2` | 剝離純函式後**零殘留 1 行轉發殼**；`Mode A`（及 `Mode B` 之 0 外部引用私有輔助）同步將 `tests/` 呼叫點遷移至純函式或公開 API |
-| **`S3`** | `D3`, `D4` | 逐行核對 **20% 差異分支不變量**並同步更新 `tests/` 內 `Dummy*`/`Mock*` 測試替身；C# DIM / Java `default` 改採介面內 `static` 輔助函式防無窮遞迴 |
-| **`S4`** | `D3` | 衛語句維持縮排 `<= 3` 層，3~4+ 對稱分支轉常數分派表 |
-| **`S5`** | `D4`, `D5` | 團塊封裝為不可變具名結構；集合唯讀保級採 `IReadOnlyList`/`Sequence`/`tuple`，不降級為單次走訪迭代器 |
-| **`S6`** | `D1`, `D2` | 先核過**三大免拆守門**（共享鎖狀態機／單一累加器管線／自指紋或目錄即 Public Namespace）；`Mode A` 直接刪除舊檔／別名、`Mode B` 僅對公開契約留門面重匯出 |
+| **`S1`** | `D1`, `D3` | Extract cohesive stages (~15–45 LOC); NEVER shred into 3–5 LOC nano-functions. |
+| **`S2`** | `D1`, `D2` | **Zero 1-line forwarding shells** post-extraction; in `Mode A` (and 0-external-ref private helpers in `Mode B`), migrate `tests/` call sites in sync. |
+| **`S3`** | `D3`, `D4` | Audit **20% divergence branch invariants** line by line and update `Dummy*`/`Mock*` test doubles in sync; for C# DIM / Java `default`, extract an interface `static` helper to prevent infinite virtual recursion. |
+| **`S4`** | `D3` | Flatten nesting to `<= 3` levels with guard clauses; replace 3–4+ symmetric branches with a constant dispatch map. |
+| **`S5`** | `D4`, `D5` | Encapsulate data clumps into named immutable structures; keep `IReadOnlyList`/`Sequence`/`tuple` (NEVER downgrade to single-pass iterators). |
+| **`S6`** | `D1`, `D2` | Check the **3 no-split gates** first (shared-lock state machine / single-accumulator pipeline / self-fingerprinting or folder-as-Public-Namespace); `Mode A` deletes old aliases outright; `Mode B` keeps facade re-exports for public contracts ONLY. |
 
-## 2. Before / After 結構量化對照表規範
+## @{num}() Before / After Quantitative Comparison Table
 
-完成重構並通過全量回歸後，於結案報告（`P07_walkthrough.md` 或 `revision_log.md`）附上量化對照表：
+Attach to the closure report (`P07_walkthrough.md` or `revision_log.md`) after full regression passes:
 
-| 量化指標 (Metric) | 重構前 (Before) | 重構後 (After) | 變化幅度 (Delta) | 結構改善說明 |
+| Metric | Before | After | Delta | Structural Summary |
 | :--- | :---: | :---: | :---: | :--- |
-| **目標檔案總行數 (LOC)** | `[X]` | `[Y]` | `[±Z%]` | 拆檔、重複樣板與死代碼收斂摘要 |
-| **最大單一函式行數** | `[X]` | `[Y]` | `[-Z%]` | `S1` 主幹管線化成果 |
-| **最大控制流縮排深度** | `[X 層]` | `[Y 層]` | `[-Z 層]` | `S4` 衛語句與分派表扁平化成果 |
-| **剝離無狀態純函式／清除死代碼數** | `0` | `[N]` | `+N` | `S2` 狀態剝離與轉發殼清理成果 |
-| **自動化回歸測試通過率** | `[N/N]` | `[N/N]` | `100% 無損` | 行為與錯誤語意 100% 等價 |
+| **Target File LOC** | `[X]` | `[Y]` | `[±Z%]` | Splits, boilerplate consolidation, dead-code removal |
+| **Max Function LOC** | `[X]` | `[Y]` | `[-Z%]` | `S1` pipeline orchestration |
+| **Max Nesting Depth** | `[X]` | `[Y]` | `[-Z]` | `S4` guard clauses & dispatch maps |
+| **Stateless Extractions / Dead Code Removed** | `0` | `[N]` | `+N` | `S2` extractions & forwarding-shell cleanup |
+| **Automated Regression Pass Rate** | `[N/N]` | `[N/N]` | `100% lossless` | Full behavioral & error-semantics equivalence |

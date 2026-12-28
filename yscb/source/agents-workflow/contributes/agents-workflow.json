@@ -2,11 +2,11 @@
   "standards": {
     "AgentsStandards": {
       "source": "module://agents-workflow/assets/standards/AgentsStandards.md",
-      "description": "Core Agent engineering standards and conditional skill routing matrix"
+      "description": "Core Agent standards and conditional skill routing matrix"
     },
     "SubagentStandards": {
       "source": "module://agents-workflow/assets/standards/SubagentStandards.md",
-      "description": "General subagent delegation and verification standards"
+      "description": "Subagent delegation boundaries and verification standards"
     },
     "BlindSubagentStandards": {
       "source": "module://agents-workflow/assets/standards/BlindSubagentStandards.md",
@@ -14,7 +14,7 @@
     },
     "SkillDesignStandards": {
       "source": "module://agents-workflow/assets/standards/SkillDesignStandards.md",
-      "description": "Agent Skill progressive disclosure and trigger boundary design standards"
+      "description": "Skill progressive-disclosure and trigger-boundary design standards"
     },
     "YscbSkillDesignToolStandards": {
       "source": "module://agents-workflow/assets/standards/YscbSkillDesignToolStandards.md",
@@ -23,43 +23,43 @@
   },
   "templates": {
     "plan": {
-      "source": "module://agents-workflow/assets/templates/plan.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/plan.tmpl.md",
       "description": "Axiom-0 plan timeline and changelog ledger template"
     },
     "discuss": {
-      "source": "module://agents-workflow/assets/templates/discuss.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/discuss.tmpl.md",
       "description": "Discussion and decision records template"
     },
     "RXX_research_report": {
-      "source": "module://agents-workflow/assets/templates/RXX_research_report.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/RXX_research_report.tmpl.md",
       "description": "3-section free-body domain-agnostic research report template"
     },
     "handoff": {
-      "source": "module://agents-workflow/assets/templates/handoff.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/handoff.tmpl.md",
       "description": "Burn-after-reading handoff snapshot template"
     },
     "revision_log": {
-      "source": "module://agents-workflow/assets/templates/revision_log.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/revision_log.tmpl.md",
       "description": "Single-step fast revision log template"
     },
     "roadmap": {
-      "source": "module://agents-workflow/assets/templates/roadmap.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/roadmap.tmpl.md",
       "description": "Long-term roadmap proposal template"
     },
     "todo": {
-      "source": "module://agents-workflow/assets/templates/todo.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/todo.tmpl.md",
       "description": "Monotonic TODO-XX backlog template"
     },
     "batch_blueprint": {
-      "source": "module://agents-workflow/assets/templates/batch_blueprint.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/batch_blueprint.tmpl.md",
       "description": "Batch sub-plan blueprint, waiver authorization, and dual-track triage template"
     },
     "batch_summary": {
-      "source": "module://agents-workflow/assets/templates/batch_summary.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/batch_summary.tmpl.md",
       "description": "Batch final acceptance summary and deferred issues disposition template"
     },
     "deferred_issues": {
-      "source": "module://agents-workflow/assets/templates/deferred_issues.tmpl.md",
+      "source": "module://agents-workflow/assets/templates/en/deferred_issues.tmpl.md",
       "description": "Non-blocking deferred issues log (DI-XX) for aw.batch sub-plan cruising"
     }
   },
@@ -184,6 +184,23 @@
       "allow_kwargs": true,
       "description": "Stage 2 Core 2.0 LocaleCatalog dialect resolver"
     },
+    "lang": {
+      "task": "agents-workflow.macro_lang",
+      "kind": "call",
+      "stage": "stage2",
+      "params": [{ "name": "mode", "type": "str", "required": false, "default": "tag" }],
+      "description": "Stage 2 effective BCP-47 locale tag, interaction language directive, or fallback chain"
+    },
+    "num": {
+      "task": "agents-workflow.macro_num",
+      "kind": "call",
+      "stage": "stage2",
+      "params": [
+        { "name": "group", "type": "str", "required": false, "default": "" },
+        { "name": "style", "type": "str", "required": false, "default": "" }
+      ],
+      "description": "Stage 2 post-pruning compile-time auto-numbering macro for Markdown headings and named groups"
+    },
     "skill": {
       "task": "agents-workflow.macro_skill",
       "kind": "call",
@@ -240,8 +257,8 @@
   },
   "steps": {
     "aw.discuss": {
-      "title": "需求釐清與決策對齊",
-      "summary": "需求對齊、異常歸因或設計決策討論",
+      "title": "Requirement Clarification & Decision Alignment",
+      "summary": "Requirement alignment, root-cause triage, or architecture decision",
       "param": "optional",
       "param_hint": "topic",
       "standalone": true,
@@ -250,8 +267,8 @@
       "gates": ["agents-workflow.check_discuss"]
     },
     "aw.revision": {
-      "title": "變更修訂紀錄",
-      "summary": "邊界明確之單步快速迭代與修訂推進",
+      "title": "Revision Log Entry",
+      "summary": "Scoped single-step fast iteration and revision log",
       "param": "optional",
       "param_hint": "topic",
       "standalone": true,
@@ -260,8 +277,8 @@
       "gates": ["agents-workflow.check_revision"]
     },
     "aw.handoff": {
-      "title": "中斷現場凍結交接",
-      "summary": "跨對話中斷現場凍結與閱後即焚交接",
+      "title": "Context Freeze & Handoff Snapshot",
+      "summary": "Cross-session state freeze and burn-after-reading handoff",
       "param": "none",
       "standalone": true,
       "refs": { "skills": ["pause", "continue"], "docs": ["skill://plan/references/handoff.md"] },
@@ -270,8 +287,8 @@
       "on_resume": "agents-workflow.resume_handoff"
     },
     "aw.todo": {
-      "title": "處理待辦項目",
-      "summary": "追蹤並收斂單筆 TODO-XX 微觀待辦",
+      "title": "Resolve TODO Backlog Item",
+      "summary": "Track and close a single TODO-XX backlog entry",
       "param": "required",
       "param_hint": "TODO-XX",
       "standalone": true,
@@ -280,8 +297,8 @@
       "gates": ["agents-workflow.check_todo"]
     },
     "aw.sub-plan": {
-      "title": "子計畫委派與進度追蹤",
-      "summary": "拆分並追蹤下層 sub_XX 子計畫（最多兩層）",
+      "title": "Sub-Plan Delegation & Tracking",
+      "summary": "Delegate and track a child sub_XX plan (max depth 2)",
       "param": "required",
       "param_hint": "slug",
       "standalone": true,
@@ -290,8 +307,8 @@
       "gates": ["agents-workflow.check_sub_plan"]
     },
     "aw.close": {
-      "title": "計畫結案守門",
-      "summary": "驗證前置步階全數完結且無殘留交接快照以宣告結案",
+      "title": "Plan Closing Gate",
+      "summary": "Verify all prior steps finished with no dangling handoff to close plan",
       "param": "none",
       "standalone": true,
       "refs": { "skills": ["plan"], "docs": [] },
@@ -299,8 +316,8 @@
       "gates": ["agents-workflow.check_close"]
     },
     "aw.research-frame": {
-      "title": "問題界定",
-      "summary": "明確核心命題、範疇邊界、考量維度與（多面向調研時之）分片清單",
+      "title": "Problem Framing",
+      "summary": "Define thesis, constraints, evaluation axes, and multi-axis shard plan",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
@@ -309,8 +326,8 @@
       "gates": ["agents-workflow.check_research_frame"]
     },
     "aw.research-analyze": {
-      "title": "探索、實證剖析與反詰",
-      "summary": "廣域盤點成熟方案與既有先例、深度實證剖析並反向反詰假陽性，自由撰寫 §2",
+      "title": "Exploration, Empirical Analysis & Falsification",
+      "summary": "Survey priors, run empirical analysis, falsify findings, and write free-form §2",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
@@ -318,8 +335,8 @@
       "gates": ["agents-workflow.check_research_analyze"]
     },
     "aw.research-conclude": {
-      "title": "調研收斂",
-      "summary": "收斂最終結論於 §3 並停靠確認後續動作",
+      "title": "Research Conclusion",
+      "summary": "Converge conclusions in §3 and hold for developer sign-off",
       "param": "optional",
       "param_hint": "topic",
       "standalone": false,
@@ -327,8 +344,8 @@
       "gates": ["agents-workflow.check_research_conclude"]
     },
     "aw.batch-plan": {
-      "title": "批次子計畫藍圖與授權契約",
-      "summary": "拆解多項子計畫、依賴拓撲與批次免逐站停靠授權並等待簽核",
+      "title": "Batch Blueprint & Waiver Contract",
+      "summary": "Decompose sub-plans, dependencies, and intermediate-stop waiver awaiting sign-off",
       "param": "none",
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/batch_plan.md"] },
@@ -337,8 +354,8 @@
       "gates": ["agents-workflow.check_batch_plan"]
     },
     "aw.batch-review": {
-      "title": "批次總驗收與延後項裁決",
-      "summary": "彙整全體子計畫交付與非阻斷延後議題清單並進行最終簽核",
+      "title": "Batch Final Acceptance & Deferred Issues",
+      "summary": "Aggregate sub-plan deliverables and deferred issues for unified sign-off",
       "param": "none",
       "standalone": false,
       "refs": { "skills": ["plan"], "docs": ["skill://plan/references/batch_review.md"] },
@@ -348,8 +365,8 @@
   },
   "workflows": {
     "aw.research": {
-      "title": "通用三步調研流",
-      "summary": "以 3 節自由正文 R{NN}_{topic}.md 1:1 對應問題界定、探索剖析與反詰、結論收斂之跨領域調研流",
+      "title": "3-Step Domain-Agnostic Research",
+      "summary": "Maps framing, empirical analysis/falsification, and conclusion 1:1 to 3-section R{NN}_{topic}.md",
       "param": "optional",
       "param_hint": "topic",
       "chain": [
@@ -359,8 +376,8 @@
       ]
     },
     "aw.batch": {
-      "title": "長任務批次自治工作流",
-      "summary": "雙錨點（aw.batch-plan → 動態插隊 aw.sub-plan@... → aw.batch-review）與阻斷／非阻斷雙軌熔斷協議之領域無關長任務批次流",
+      "title": "Autonomous Batch Sub-Plan Workflow",
+      "summary": "Twin-anchor batch workflow (aw.batch-plan -> dynamic aw.sub-plan@... -> aw.batch-review) with dual-track triage",
       "param": "none",
       "chain": [
         "aw.batch-plan",

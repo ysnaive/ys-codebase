@@ -1,61 +1,59 @@
-# AI Agent 技能結構、雙軌觸發契約與漸進式揭露設計標準 (Skill Design Standards)
+# AI Agent Skill Structure, Dual-Track Trigger & Progressive Disclosure Standards
 
-本文件定義 AI Agent 技能的通用結構、YAML Frontmatter 雙軌三級 `description` 觸發契約、四元素目錄拓撲、漸進式揭露上下文經濟、條件式工作流護欄、三層縱深安全控制與跨宿主可攜性標準。
+Universal standards for AI Agent skills: YAML frontmatter dual-track 3-tier `description` contracts, 4-element topology, progressive disclosure, conditional guardrails, 3-layer defense-in-depth, and cross-host portability.
 
 ---
 
-## 1. [!] YAML Frontmatter 與雙軌三級 `description` 觸發契約
+## @{num}() [!] YAML Frontmatter & Dual-Track 3-Tier `description` Contract
 
-`SKILL.md` 頂部 YAML Frontmatter 會在 Agent 啟動時常駐預載入系統提示詞，作為宿主進行技能探索與意圖匹配的**首要預載路由信號（Primary Preloaded Routing Signal）**：
+`SKILL.md` YAML frontmatter preloads into every turn's system prompt as the **primary routing signal**:
 
-1. **檔名與元資料解析防護 (Metadata Hygiene)**：
-   - **入口檔名大小寫**：必須精確為 `SKILL.md`（嚴禁 `skill.md` 或 `SKILL.MD`），且技能目錄內**禁止放置給人類閱讀的 `README.md`**（避免雙重說明檔干擾 Agent 檢索）。
-   - **`name` 格式限制**：長度 1~64 字元，僅允許小寫英文字母（`a-z`）、數字（`0-9`）與單一連字號（`-`），禁止連字號開頭／結尾或連續連字號（`--`），且必須與父資料夾名稱完全一致。
-   - **YAML 保留字元與標籤防護**：`description` 總長須低於 1,024 字元，**嚴禁包含 `<` 或 `>` 角括號**（防止破壞 System Prompt 之 XML/HTML 封裝結構）；若值以 `[`、`{`、`*`、`!`、`>`、`|`、`&`、`%`、`@` 等 YAML 保留字元開頭，必須以雙引號 `"..."` 包裹。頂部僅允許標準 `name`、`description` 與經宿主認可之可選欄位。
-2. **關鍵詞前置、自包含 I/O 與雙軌三級分流契約**：
-   - **關鍵識別詞前置與自包含 I/O**：`description` 須將核心動詞與領域名詞置於前段（防範宿主預載長度截斷），具體陳述「輸入標的、處理動作與輸出交付物」，嚴禁依賴「依循某某內部規範」等外部未知脈絡。
-   - **雙軌三級契約（A1 / B-Strict / B-Assist）**：
+1. **Filename & Metadata Hygiene**:
+   - **Exact Filename**: Entry MUST be `SKILL.md` (NEVER `skill.md` or `SKILL.MD`); **NEVER place a human `README.md` inside a skill directory** (avoids retrieval collision).
+   - **`name` Format**: 1–64 chars, lowercase ASCII (`a-z`), digits (`0-9`), and single hyphens (`-`) only; no leading/trailing or consecutive (`--`) hyphens; MUST match parent directory name.
+   - **YAML Safety**: `description` MUST be `< 1,024` chars and **NEVER contain `<` or `>`** (breaks XML/HTML prompt envelopes). Quote values starting with YAML reserved chars (`[`, `{`, `*`, `!`, `>`, `|`, `&`, `%`, `@`). Allow ONLY `name`, `description`, and host-recognized optional fields.
+2. **Front-Loaded Keywords, Self-Contained I/O & Dual-Track 3-Tier Contract**:
+   - Front-load core verbs and domain nouns (guards against truncation) and state concrete inputs, actions, and deliverables—NEVER cite opaque internal specs.
 
-| 技能類型與分級 | 適用場景 | 強制 `description` 結構公式與防搶路由守則 |
+| Track & Tier | When to Use | Mandatory `description` Formula & Anti-Hijack Rules |
 | :--- | :--- | :--- |
-| **軌跡 A：被動／環境攔截型**<br>*(Ambient / Intent-Driven — A1 正向邊界)* | 仰賴自然語言意圖、特定目錄特徵或原生工具調用前自動攔截觸發（如工作流 SOP、文檔規範、CLI 守門、檢索工具） | **兩段式正向邊界（＋選配無點名負向邊界）**：<br>`{核心用途、處理對象與交付物}。觸發情境：{具體動詞、目標路徑特徵與前置攔截時機}。`<br>1. **粉紅大象效應防呆 (Pink Elephant Rule)**：預設**不寫 `排除情境：`**，改以高特異性動詞與明確路徑從正向切開領域，避免負面詞彙反向激活錯誤路由與網狀耦合。<br>2. **選配負向邊界嚴禁點名**：僅在同領域兩技能極易混淆時，始可補充 `排除情境：{不處理之動作或產物}。`，**嚴禁在 `description` 中點名其他技能名稱**；跨技能轉交一律下沉至 `SKILL.md` 內文。 |
-| **軌跡 B-Strict：重型／授權顯式指令型**<br>*(Strict Command-Locked)* | 具高 Token 消耗、批次修改、結構重構或發布副作用，**絕不允許在一般討論中由模型自行猜測觸發** | **純顯式鎖定契約（關閉自然語言後門）**：<br>`{1 句話核心目的與交付物}。僅於顯式觸發對應技能指令時執行，嚴禁主動觸發。`<br>*(徹底拔除「或明確指示…」自然語言後門，防止日常討論誤啟動重型工作流)* |
-| **軌跡 B-Assist：會話控制／輔助指令型**<br>*(Assisted Command / Session)* | 屬會話狀態切換、斷點接續、上下文初始化、互動教學或組態診斷，允許顯式指令或明確委託語句啟動 | **指令＋明確委託雙通契約**：<br>`{1 句話核心目的與交付物}。僅於顯式觸發或明確要求{具體完整委託動詞片語}時觸發。`<br>*(嚴禁包含大小寫變體或內部步驟；委託片語須具體完整而非單一泛用詞)* |
+| **Track A: Passive / Ambient**<br>*(A1 Positive Boundary)* | Natural-language intent, path patterns, or pre-tool interception (workflow SOPs, doc standards, CLI guards, search) | `{Core purpose, scope, deliverable}. Trigger when: {concrete verbs, paths, pre-action timing}.`<br>1. **Pink Elephant Rule**: Omit `Exclude:` by default; separate domains positively via specific verbs/paths.<br>2. **Unnamed Negative Boundary**: Only on same-domain collision, append `Do not use for: {action/artifact}.`—**NEVER name other skills**; defer handoffs to body. |
+| **Track B-Strict: Heavy Explicit Command**<br>*(Strict Command-Locked)* | High token cost, batch edits, refactors, or release side effects—MUST NEVER auto-trigger | `{1-sentence purpose and deliverable}. Trigger ONLY on explicit slash/skill command invocation; NEVER auto-trigger.`<br>*(No "or when asked to..." backdoors.)* |
+| **Track B-Assist: Session / Helper Command**<br>*(Assisted Command)* | Session control, resume, init, coaching, or config audit—explicit command OR unambiguous request | `{1-sentence purpose and deliverable}. Trigger ONLY on explicit invocation or when explicitly asked to {specific delegation verb phrase}.`<br>*(Concrete complete phrase, never a vague single word.)* |
 
 ---
 
-## 2. 四元素標準目錄拓撲與漸進式揭露 (Topology & Progressive Disclosure)
+## @{num}() 4-Element Topology & Progressive Disclosure
 
-1. **四元素標準目錄拓撲 (4-Element Skill Topology)**：
-   - **`SKILL.md`（必選，核心工作流與決策樹）**：硬上限 **500 行（建議 ≤ 120 行）與 5,000 tokens 以內**；透過**省略測試 (Omission Test)** 剔除基礎模型已知常識，僅保留專案專屬決策點、步驟骨架與防呆紅線。
-   - **`references/`（選配，單層按需靜態知識）**：存放長篇診斷矩陣、規格表、配置範本或專題手冊。**強制維持單層直接引用（1-Level Deep：`SKILL.md -> ./references/<topic>.md`）**，嚴禁 `ref_a.md -> ref_b.md` 多層跳轉；每份 `references/*.md` 必須在所屬 `SKILL.md` 中至少被引用一次（杜絕孤兒檔）且標明**明確按需載入條件**。超過 **100 行**之參考檔頂部須設 `## 目錄 (Contents)` 支援區段精準定位。
-   - **`scripts/`（選配，決定性校驗下沉腳本 — Deterministic Validation Offloading）**：凡涉及精確字數／行數計算、複雜正則／結構檢查、Schema 驗證或固定格式轉換，優先封裝為**非互動式且僅輸出精簡結果**之 CLI 或 `scripts/` 腳本，避免強迫模型以純文字推理模擬機械檢查。
-   - **`assets/`（選配，靜態輸出模板與結構資源）**：存放供複製或填空的報告骨架、組態樣板，與說明性文檔（`references/`）分離。
-2. **自由度校準與因果說明 (Degrees of Freedom & Explain the Why)**：
-   - **依脆弱度校準自由度**：高靈活度探索採**高自由度啟發式原則**；固定產物骨架採**中自由度參數化模板**；高風險或順序敏感操作採**低自由度精確指令**。
-   - **以因果說明取代教條大寫牆 (Explain the Why)**：為關鍵禁令附上 1 句底層技術原因，避免無脈絡堆砌 `MUST` / `NEVER` 引發注意力稀釋（Instruction Dilution）。
-
----
-
-## 3. 條件式工作流護欄、雙模輸出與末置踩坑指南
-
-1. **條件式檢核表與確認守門 (Conditional Checklists & Confirmation Gate)**：
-   - **多步驟檢核表**：僅當技能包含 **3 個以上具相依性之執行步驟**時，於步驟開頭提供 `- [ ]` 進度檢核表；單步查詢或純規則攔截型技能無須強塞檢核表。
-   - **條件式確認守門與 End Turn**：僅涉及**高風險修改、架構分支裁定、覆寫持久化資產或不可逆操作**時，強制先呈遞確認卡並立即結束當輪等待拍板；純唯讀診斷或已授權連續步驟不應無故中斷回合。
-2. **雙模輸出節流 (`Artifact-in-File` vs. `Artifact-in-Chat`)**：
-   - **檔案落盤型 (`Artifact-in-File`)**：產物已寫入實體檔案（SSOT），對話視窗**強制收斂為 5~10 行極簡狀態卡**（僅列路徑、核心摘要與下一步），嚴禁全文傾倒。
-   - **對話直出型 (`Artifact-in-Chat`)**：交付物本身即為對話回應（如互動教練、輕量檢視），應提供結構清晰之精煉解答，不受 5~10 行機械限制。
-3. **反直覺防坑末置 `## 常見踩坑指南 (Gotchas)`**：
-   - 利用首尾注意力優勢（克服 Lost-in-the-Middle），凡存在易誤踩之反直覺陷阱，於 `SKILL.md` 末尾統一設置 `## 常見踩坑指南 (Gotchas)`（2~5 條，**嚴禁外移至外部檔案**）；若正文已完整覆蓋防呆且無額外反直覺陷阱，免為填版重複堆砌。
+1. **4-Element Skill Topology**:
+   - **`SKILL.md` (Required — Hub & Decision Tree)**: Hard cap **500 lines (recommended ≤ 120) and ≤ 5,000 tokens**. Pass the **Omission Test**: strip generic LLM knowledge; retain only project decision points, skeletons, and guardrails.
+   - **`references/` (Optional — Single-Level On-Demand Docs)**: Long matrices, templates, or manuals. **Enforce 1-level direct links (`SKILL.md -> ./references/<topic>.md`)**—NEVER chain `ref_a.md -> ref_b.md`. Every `references/*.md` MUST be linked from `SKILL.md` (zero orphans) with an **explicit load condition**. Files `> 100` lines MUST include a top `## Contents` TOC.
+   - **`scripts/` (Optional — Deterministic Offloading)**: Offload exact counting, regex/schema validation, or fixed transforms to **non-interactive CLI commands or `scripts/`** emitting concise output.
+   - **`assets/` (Optional — Static Templates/Resources)**: Copy/fill skeletons and config templates, separate from `references/`.
+2. **Degrees of Freedom & Explain the Why**:
+   - Match freedom to fragility: **high freedom** (heuristics) for open exploration, **medium** (templates) for structured output, **low** (exact commands) for risky/order-sensitive steps.
+   - Attach a 1-sentence technical **Why** to critical bans instead of unmotivated `MUST`/`NEVER` walls.
 
 ---
 
-## 4. 三層縱深安全控制、跨技能正交與跨宿主可攜性
+## @{num}() Conditional Guardrails, Dual-Mode Output & Bottom Gotchas
 
-1. **三層縱深安全控制 (3-Layer Defense-in-Depth)**：
-   - **第一層（文字契約層 Prompt Guardrails）**：明訂防範提示詞注入、禁止硬編碼憑證與敏感路徑讀取（如 `~/.ssh`、`.env`），並標明 `[GATED]` 操作須當輪顯式授權。
-   - **第二層（宿主工具權限層 Host Tool Permissions）**：文字禁令非硬性安全邊界；在支援權限宣告之宿主環境中，唯讀探索或審查技能應同步收緊工具白名單。
-   - **第三層（執行環境與 CLI 閘門層 Execution Gates）**：改變系統狀態之高風險操作須搭配決定性 CLI 檢核閘門通過後方可放行。
-2. **跨技能正交與路由評測 (Orthogonality & Routing Evaluation)**：
-   - 新增或修改 `description` 後，須盤點相鄰技能避免爭搶同一意圖，並以正樣本（Should-Trigger）與近似負樣本（Near-Miss Should-Not-Trigger，尤須驗證軌跡 A 不跨域誤觸、軌跡 B-Strict 日常討論不偷跑）驗證路由精準度；跨技能共用規則一律抽為中央標準單點引用。
-3. **跨宿主可攜性**：嚴禁硬編碼本機絕對路徑或單一宿主專屬工具名詞／前綴，統一透過 `@{literal.begin}()@{locale}(...)@{literal.end}()`、`@{literal.begin}()@{path}(...)@{literal.end}()` 與 `@{literal.begin}()@{skill}(...)@{literal.end}()` 編譯期解析。
+1. **Conditional Checklists & Confirmation Gate**:
+   - Add a `- [ ]` checklist ONLY for **3+ dependent steps**; skip for single-step lookups or pure rule guards.
+   - Show a confirmation card and End Turn ONLY before **high-risk writes, architectural branches, persistent asset overwrites, or irreversible actions**—do not stall read-only diagnostics or pre-authorized cruising.
+2. **Dual-Mode Output Throttling**:
+   - **File-Backed (`Artifact-in-File`)**: When deliverables live on disk (SSOT), **cap chat replies to a 5–10 line status card** (paths, summary, next step)—NEVER dump file contents.
+   - **Chat-Native (`Artifact-in-Chat`)**: When the reply is the deliverable (coaching, lightweight audit), respond concisely and clearly without a mechanical line cap.
+3. **Bottom `## Common Gotchas` (`## Gotchas`)**:
+   - Place 2–5 counter-intuitive traps at the bottom of `SKILL.md` for recency attention (**NEVER offload to external files**); omit if the body already covers all traps.
+
+---
+
+## @{num}() 3-Layer Defense-in-Depth, Orthogonality & Portability
+
+1. **3-Layer Defense-in-Depth**:
+   - **Layer 1 (Prompt)**: Guard against prompt injection, forbid hardcoded secrets or reading sensitive paths (`~/.ssh`, `.env`), and require same-turn approval for `[GATED]` actions.
+   - **Layer 2 (Host Permissions)**: Tighten host tool allowlists for read-only skills where supported.
+   - **Layer 3 (CLI Gates)**: Pair high-risk mutations with deterministic CLI verification gates.
+2. **Cross-Skill Orthogonality & Eval**: Audit neighboring `description`s for overlap and validate with Should-Trigger and Near-Miss Should-Not-Trigger samples (ensuring Track A stays in-domain and B-Strict never misfires). Centralize shared rules in one standard.
+3. **Cross-Host Portability**: NEVER hardcode local absolute paths or single-host tools/prefixes; resolve via `@{literal.begin}()@{locale}(...)@{literal.end}()`, `@{literal.begin}()@{path}(...)@{literal.end}()`, and `@{literal.begin}()@{skill}(...)@{literal.end}()`.

@@ -1,8 +1,8 @@
 ---
 
-## 3. 專案特化工程規範 (Project Specific Standards)
+## @{num}() Project-Specific Engineering Standards
 
-- **單次寫檔行數上限 (Single-Write Line Limit)**：調用檔案寫入或編輯工具時，**單次寫入或替換嚴禁超過 150 行**；若產物或修改超過 150 行，必須拆分為多次增量寫入／分段追加（`Append=True` 或分段編輯），防止單次過大輸出導致卡頓或超時。
-- **開發基底深度與威脅模型準則 (`Honest-but-Buggy` Baseline)**：
-  - **預設威脅模型（要防什麼）**：本專案定位為本機開發者工具與受信任模組生態系，安全深度一律收斂於 **「防善意但有 Bug 之模組與 AI 誤操作」**——保留入口邊界一次性型別／Schema 校驗、基本路徑防穿越（`..` / Zip Slip / 基本 `is_symlink()`）、原子寫入（`.tmp -> os.replace`）、跨工作區與 `config.local://` / `storage.local://` / `/readonly` 基本隔離、套件 SHA-256 校驗與 `--approve=<token>` / `--allow-bootstrap-mutation` 防誤觸守門。
-  - **過度防禦紅線（明確不防，嚴禁主動增補）**：**嚴禁**預設多租戶敵對沙盒威脅模型或引入不可維護的底層黑魔法（如覆寫全域直譯器／執行緒鉤子、執行期堆疊幀呼叫者攔截、對抗級檔案系統／網路微觀競態防護、系統底層權限黑盒操作、內部受信任路徑重複型別樣板與極端競態重型狀態機）；開發與重構以精簡可讀骨架為先，實戰確有真實缺陷再按需補防禦。
+- **Single-Write Line Limit**: NEVER write or replace `> 150` lines in a single file write/edit call; split larger updates into incremental writes, chunked appends (`Append=True`), or segmented edits.
+- **Threat Model (`Honest-but-Buggy` Baseline)**:
+  - **Defend**: As a local developer tool and trusted module ecosystem, defend against well-intentioned buggy modules and AI mistakes — keep one-time boundary type/schema validation, basic path traversal guards (`..`, Zip Slip, basic `is_symlink()`), atomic writes (`.tmp -> os.replace`), workspace and `config.local://` / `storage.local://` / `/readonly` isolation, package SHA-256 verification, and `--approve=<token>` / `--allow-bootstrap-mutation` gates.
+  - **Over-Defense Red Line (NEVER Add Proactively)**: NEVER assume a multi-tenant adversarial sandbox or add low-level black magic (global interpreter/thread monkey-patching, stack-frame caller interception, adversarial filesystem/network micro-race defenses, opaque OS permission hacks, repetitive type boilerplate on internal trusted paths, or heavy state machines for extreme races); prefer clean architecture and add targeted defenses only for real defects.

@@ -1,43 +1,43 @@
-# 需求釐清與決策討論契約 (`aw.discuss`)
+# Requirement Clarification & Decision Alignment (`aw.discuss`)
 
-本手冊定義通用 `aw.discuss` 步階之角色職責、反詰探針、產物檢核條件與結束卡片格式；完整雙模協議（正向對齊 vs. 遇阻熔斷）見 @{skill}("discuss")。
+Defines carrier, anti-oversight probes, pass gate, and confirmation card for `aw.discuss`. Full dual-mode protocol (pure-chat vs. blocker circuit breaker): @{skill}("discuss").
 
-## 1. 載體與執行檢核表
+## @{num}() Carrier & Checklist
 
-- **載體**：計畫目錄下之 `discuss_{param}.md`（預設 `discuss_init.md`，由 `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")` 帶 `aw.discuss[@<topic>]` 依範本 `@{path}("aw.template://discuss.tmpl.md")` 自動初始化）。
+- **Carrier**: `discuss_{param}.md` (defaults to `discuss_init.md`), scaffolded from `@{path}("aw.template://discuss.tmpl.md")` by `@{task}("agents-workflow.plan_new")` / `@{task}("agents-workflow.plan_add")` / `@{task}("agents-workflow.plan_insert")` with `aw.discuss[@<topic>]`.
 
 ```markdown
-aw.discuss 執行檢核表：
-- [ ] 1. 掃描核心背景、既有資產復用性、預設副作用、生命週期回退、跨切面不變量與顯式排除邊界
-- [ ] 2. 針對存在真實歧義或風險之維度精準提問釐清（依問題性質自由採用開放追問、具體選項或候選對比）
-- [ ] 3. 寫入 discuss_{param}.md（含背景目標、排除邊界與編號化 DR-01..NN），清零所有佔位符與 HTML 註解
-- [ ] 4. 保留待確認框 `- [ ]` 並跑 `@{task}("agents-workflow.plan_check")` 停駐 `[WAITING_APPROVAL]`，輸出極簡確認卡 End Turn；獲開發者拍板後再勾選 `[x]` 並執行 `@{task}("agents-workflow.plan_check")` 過站
+aw.discuss checklist:
+- [ ] 1. Scan context, reuse discovery, default side effects, lifecycle/rollback, cross-cutting invariants, and exclusions
+- [ ] 2. Clarify genuine ambiguities strictly ONE topic/question per turn (open questions, options, or trade-offs; NEVER batch unrelated topics)
+- [ ] 3. Write `discuss_{param}.md` (context, exclusions, numbered Decision Records `DR-01..NN`) with zero placeholders or HTML comments
+- [ ] 4. Keep `- [ ]` unchecked, run `@{task}("agents-workflow.plan_check")` to hold at `[WAITING_APPROVAL]`, present the §4 card, and End Turn; check `[x]` and re-run `plan check` ONLY after sign-off
 ```
 
-## 2. 挑刺審計員角色與防放水原則
+## @{num}() Critical Auditor Role & 5-Axis Probes
 
-- **零臆測防呆**：面對抽象或寬泛目標（如「優化某流程」），嚴禁自行發散腦補需求清單，必須優先反問具體目標與期望邊界；唯有開發者明確要求評估時，方呈遞候選方案對比。
-- **五軸前置防放水探針（僅對有真實風險維度提問）**：
-  1. **既有資產查重與復用**：動手新建前先核對既有資產或機制是否可直接復用或擴充。
-  2. **預設行為與隱性副作用**：評估新預設值或全域變更是否污染無關流程、驗證或隔離環境。
-  3. **生命週期與異常回退**：核對啟用、取消、卸載或失敗時是否具備冪等性與安全清理路徑。
-  4. **全局契約與跨切面不變量**：檢查是否觸及全域識別碼、時序、單位或跨端一致契約。
-  5. **顯式排除邊界 (`Out-of-Scope`)**：明確列出本次不做之相鄰項，杜絕後續執行範疇蔓延。
+- **One-Topic-Per-Turn Hard Rule**: **Ask ONLY ONE topic/question per turn; NEVER batch unrelated topics; wait for confirmation before advancing.** If B depends on A, settle A before raising B.
+- **Zero Speculation**: On broad goals (e.g., "optimize workflow X"), ask to lock concrete goals and boundaries first—NEVER fabricate a requirement wishlist. Present candidate comparisons only when asked to evaluate.
+- **5-Axis Anti-Oversight Probes (raise ONLY dimensions with real risk)**:
+  1. **Reuse Discovery**: Reuse or extend existing assets/mechanisms before building new ones.
+  2. **Defaults & Implicit Side Effects**: Check whether new defaults or global changes pollute unrelated flows, tests, or sandboxes.
+  3. **Lifecycle & Rollback Idempotency**: Ensure enable, cancel, uninstall, and failure paths are idempotent and clean up safely.
+  4. **Global Contracts & Invariants**: Check impacts on global IDs, ordering, units, or cross-component invariants.
+  5. **Explicit Exclusions (`Out-of-Scope`)**: Name excluded adjacent items explicitly to block scope creep.
 
 @{slot}("WORKFLOW_DISCUSS_GUIDES")
 
-## 3. 決策固化與過站門禁
+## @{num}() Persistence & Pass Gate
 
-- 所有經開發者拍板之核心結論須編號紀錄為 `DR-01`、`DR-02`...，作為後續步階之唯一決策溯源基準。
-- `@{task}("agents-workflow.plan_check")` 會驗證 `discuss_{param}.md` 無殘留佔位符、無模板 HTML 註解且所有待確認核取方塊皆已勾選 `[x]`；仍有未勾選項時會回報 `[WAITING_APPROVAL]`（`IN_PROGRESS`）並停留在前沿。
-- 開發者尚未明確拍板前，**嚴禁搶先勾選確認項 `[x]`**。
+- Record every confirmed core decision as `DR-01`, `DR-02`... as the downstream decision baseline.
+- `@{task}("agents-workflow.plan_check")` verifies zero placeholders, zero template HTML comments, and all checkboxes `[x]`; unchecked boxes hold at `[WAITING_APPROVAL]` (`IN_PROGRESS`). **NEVER pre-check `[x]` before explicit developer sign-off**.
 
-## 4. 極簡討論確認卡（強制 End Turn）
+## @{num}() Confirmation Card (Mandatory End Turn)
 
 ```markdown
-### [DISCUSS] aw.discuss 需求對齊與決策確認
-- **產出文件**：`discuss_{param}.md`、`plan.md`
-- **核心共識 / DR**：[1~2 行已拍板目標與關鍵 DR-XX]
-- **顯式排除邊界**：[1 行本次不做之範疇]
-- **待確認事項**：請確認上述目標、決策與後續工作流步階；確認後將勾選結案並推進下一步
+### [DISCUSS] aw.discuss Alignment & Decision Confirmation
+- **Artifacts**: `discuss_{param}.md`, `plan.md`
+- **Core Decisions**: [1–2 lines on confirmed goals & key DRs]
+- **Explicit Exclusions**: [1 line on out-of-scope boundaries]
+- **Confirmation Needed**: Please confirm these goals, decisions, and next steps; upon approval I will check off and advance.
 ```

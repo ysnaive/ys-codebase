@@ -1,50 +1,42 @@
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)---
 name: standards-testing
-description: 規劃、撰寫與審查自動化測試，執行子系統全量回歸與測試品質守門。觸發情境：定稿 P06_test_plan.md、於 tests/ 撰寫或修改測試代碼、或執行單元／整合／邊界回歸驗證前。
+description: Automated testing invariants, 5-category test placement matrix, and P06 hygiene gate. Trigger before finalizing P06_test_plan.md, editing tests/, or running unit/integration/edge regressions.
 ---
 
-# 自動化測試六大鐵律與守門準則 (`standards-testing`)
+# Automated Testing Invariants & Gate Standards (`standards-testing`)
 
-本技能定義專案自動化測試建置必遵的「六大測試鐵律」、五類任務測試策略判定、`code.p06` 測試衛生自檢清單與本專案測試執行規範（`code.p06` 步階流轉遵循 @{skill}("plan")，CLI 執行慣例遵循 @{skill}("manual-yscb-cli")）。
+Defines the Six Core Test Invariants, 5-category test placement matrix, and `code.p06` hygiene gate (`code.p06` transitions follow @{skill}("plan"); CLI rules follow @{skill}("manual-yscb-cli")).
 
-## 1. 六大自動化測試鐵律 (Core Test Invariants)
+## @{num}() Six Core Test Invariants
 
-1. **鐵律 1 — 子系統 1:1 歸戶 (`test_<subsystem>.*`)**：
-   - 新增或修改案例一律依被測子系統職責歸入既有 `test_<subsystem>.*` 擴充；**嚴禁以單次計畫名、Bug 編號或臨時話題新建碎片測試檔**（例：`test_fix_xxx.py`、`test_plan_v2.py`），僅新增全新獨立子系統時例外。
-2. **鐵律 2 — 實質副作用與正負雙向斷言**：
-   - **嚴禁虛假空殼斷言**：禁止 Mock 待測目標函式本體、禁止僅斷言 `assertIsNotNone(res)` 或 `assertIn(rc, (0, 1))`、禁止以 `if found:` 包覆關鍵斷言在缺檔時靜默放行。
-   - 每個案例必須驗證「具體輸入 → 真實邏輯 → 可觀測副作用（回傳值、落盤內容、狀態遷移或底層呼叫參數）」；核心公開 API 除 Happy Path 外須涵蓋**負向錯誤攔截**（非法輸入、損毀資料或越界存取必定拋出預期異常或回傳非零錯誤碼）。
-3. **鐵律 3 — 驗證真實管線產出取代靜態文檔搜尋**：
-   - 驗證程式碼邏輯、CLI、編譯器、驗證器或狀態機時，必須呼叫真實管線驗收結構化產出，**嚴禁以字串 grep 靜態 Markdown 規範檔充當單元測試**（專責檢查文檔格式與 Frontmatter 之 Meta-Linter 測試除外）。
-4. **鐵律 4 — 零歷史墓碑與舊測同步清理**：
-   - 重構或移除舊 API 時必須同步清理或改寫對應舊測；**嚴禁留存僅斷言舊方法已刪除之歷史墓碑**（例：`assertFalse(hasattr(cls, "old_api"))`）或持續測試死代碼之過時檔案。
-5. **鐵律 5 — 100% 沙盒狀態隔離與零殘留**：
-   - 凡涉及檔案系統、組態檔、註冊表或環境變數變動，必須於隔離沙盒或暫存目錄執行，並將清理置於 `tearDown` 或 `try...finally`，確保斷言中途失敗時工作區與 `git status` 仍 100% 零殘留。
-6. **鐵律 6 — 零跨層反向耦合**：
-   - 底層或核心模組之單元測試必須於獨立環境 100% 通過，嚴禁反向匯入、讀取或 `patch` 上層選配業務模組。
+1. **1:1 Subsystem Ownership (`test_<subsystem>.*`)**: place new/updated cases in the matching existing `test_<subsystem>.*`. **NEVER create fragmented test files** named after a plan, bug ticket, or ad-hoc topic (e.g., `test_fix_xxx.py`) unless adding a new standalone subsystem.
+2. **Real Side Effects & Positive/Negative Assertions**: **NEVER mock the target under test**, settle for `assertIsNotNone(res)` / `assertIn(rc, (0, 1))`, or wrap critical assertions in `if found:`. Every test MUST verify concrete input -> real logic -> observable side effects; core Public APIs MUST test both happy paths and negative rejection (exact exception type or non-zero error code).
+3. **Real Pipeline Output Over Doc Grep**: invoke real logic, CLIs, compilers, or validators and assert on structured output. **NEVER grep static Markdown docs as a substitute for unit tests** (except dedicated doc-linter tests).
+4. **Zero Tombstones & Obsolete Tests**: when refactoring or deleting an API, update or delete its legacy tests in sync. **NEVER leave tombstone tests** (e.g., `assertFalse(hasattr(cls, "old_api"))`) or tests targeting dead code.
+5. **100% Sandbox Isolation & Zero Residue**: any test touching files, configs, registries, or env vars MUST run in an isolated sandbox/temp dir with cleanup in `tearDown` / `try...finally`, leaving `git status` 100% clean even on mid-test failure.
+6. **Zero Reverse Cross-Layer Coupling**: lower-layer/core unit tests MUST pass standalone; **NEVER reverse-import, read, or `patch` upper-layer optional modules**.
 
-## 2. 任務類型與測試落點判定（先分類，再按 3 步執行）
+## @{num}() Task Classification & 3-Step Placement Matrix
 
-- **日常增量測試 3 步正向執行鏈**：① 依 `P02`（`code.iterate` 於 `code.p06` 即席標定）定位並**先閱讀對應子系統 1–2 份既有代表測試檔**（核實既有 fixture、helper、CLI／異常斷言慣例與邊界契約）→ ② 依下表補寫新行為／邊界／負向測試（屬既有子系統擴充時優先於既有測試檔追加案例，避免盲建多份孤立新檔鏡像自身假設）→ ③ 執行受影響子系統全量回歸確認 100% Passed（禁止僅跑既有回歸取代補測）。
-- **五類任務測試策略判定表**：
+- **Daily 3-Step Chain**: (1) Read 1–2 existing representative test files in the target subsystem first (per `P02` or `code.p06` classification) to match fixtures, helpers, and assertion patterns -> (2) Add behavior/edge/negative tests per the matrix below (extend existing subsystem files first; do not invent redundant new files) -> (3) Run full regression on all affected subsystems to 100% Passed (**NEVER skip writing new tests by only running legacy regressions**).
 
-| 任務類型（`P02` 或 `code.p06` 標定） | 測試落點與補測規則 |
+| Task Category (`P02` / `code.p06`) | Test Placement & Supplement Rule |
 | :--- | :--- |
-| **既有業務 Bug 修正** | 查既有回歸是否已涵蓋：若原測已涵蓋（原測已紅）則沿用復驗；若屬既有測試漏網之邊界，於既有子系統測試檔補 1 筆最小防回歸案例。 |
-| **既有業務功能擴充** | 查既有子系統測試檔，依職責規模於既有檔擴充或依子系統邊界新建測試檔，覆蓋新增行為與異常邊界。 |
-| **新建業務／子系統** | **必須**建立對應子系統測試檔，覆蓋正向主路徑與關鍵負向邊界。 |
-| **行為等價重構／效能優化** | 跑既有全量回歸守住外部等價，**並針對新引入之內部不變量／容量／驅逐／釋放邊界於既有子系統測試檔補寫防退化測試**（僅純搬移／改名等零邏輯微重構得顯式宣告沿用既有回歸免新增）。 |
-| **純文檔／組態／提示詞資產** | 顯式標註免補單元測試，改走對應結構機檢／編譯／Schema 驗證（防違反鐵律 3 硬湊假測試）。 |
+| **Existing Bug Fix** | Reuse a failing existing test if one covers it; otherwise add 1 minimal regression-guard case to the existing subsystem test file. |
+| **Existing Feature Extension** | Extend the existing subsystem test file (or create a subsystem-aligned file by scope) covering new behaviors and failure boundaries. |
+| **New Feature / Subsystem** | **MUST** create the matching `test_<subsystem>.*` covering happy paths and critical negative boundaries. |
+| **Behavior-Preserving Refactor / Perf** | Run full existing regression for equivalence, **AND add anti-regression cases to the existing subsystem file for any new internal invariants, caps, eviction, or resource-release boundaries** (waive new tests ONLY for pure moves/renames with zero logic change). |
+| **Docs / Config / Prompt Assets Only** | Mark unit-test supplement waived; run structural check / compile / schema validation instead (NEVER fabricate fake tests violating Invariant 3). |
 
-- **存量 `tests/` 六維度體檢與歸戶審計**：請顯式呼叫 @{skill}("test-audit")（嚴禁於一般功能開發中途自動觸發重型測試審計）。
+- **Legacy Suite Audit**: invoke @{skill}("test-audit") explicitly ONLY WHEN requested; NEVER auto-trigger during feature work.
 
-## 3. P06 測試衛生守門清單 (Test Hygiene Gate)
+## @{num}() P06 Test Hygiene Gate
 
-將 `P06_test_plan.md` `§2` 標記為 `Passed` 前，強制逐項自檢：
-- [ ] **已按任務類型落實補測**：`FT/ET` 對應實際新增或修改之測試方法名，`RT` 對應既有子系統回歸（未把全部 `FR/EC` 打包掛在單一既有回歸逃避補測）。
-- [ ] **無碎片測試檔**：全數案例已 1:1 歸戶至 `test_<subsystem>.*`，零 `test_fix_*` 或計畫名碎片檔。
-- [ ] **無虛假空殼斷言**：斷言皆驗實質副作用且涵蓋負向錯誤攔截，無 `assertIsNotNone` 充數或 `if found:` 靜默放行。
-- [ ] **無歷史墓碑與沙盒殘留**：已移除 API 對應之舊測與墓碑已清理，跑測後 `git status` 零污染。
+Self-verify every box before marking `P06_test_plan.md` `§2` `Passed`:
+- [ ] **Supplements match category**: `FT/ET` cite actual new/updated test methods; `RT` cites full subsystem regressions (do not dump all `FR/EC` onto one legacy regression).
+- [ ] **Zero fragment files**: 1:1 mapping to `test_<subsystem>.*` (no `test_fix_*` or plan-named files).
+- [ ] **Zero vacuous assertions**: real side effects and negative rejection verified; no filler `assertIsNotNone` or silent-pass `if found:`.
+- [ ] **Zero tombstones or residue**: obsolete tests removed; `git status` clean post-run.
 
 @{slot}("STANDARDS_TESTING_GUIDES")
 @{if.end}()

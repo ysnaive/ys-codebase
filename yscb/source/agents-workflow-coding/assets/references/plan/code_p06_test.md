@@ -1,55 +1,53 @@
-# Phase 06：自動化測試與實機驗收守門契約 (`code.p06`)
-
-本手冊定義 `code.p06` 雙重驗收守門、完整追溯鏈核驗、增量微觀收斂、支柱三 Pre-UX 冷眼盲審、`§3` 二元簽核及業務測試與表層修訂分界引導。
+# Phase 06: Automated Testing & Acceptance Gate (`code.p06`)
 
 ```markdown
-code.p06 執行檢核表：
-@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- [ ] 1. 遵循 standards-testing 與 CodeQualityStandards.md，補齊新增測試並跑通受影響子系統全量回歸（守門 ①）
-- [ ] 2. 完成測試衛生自檢與增量 git diff 微觀無損收斂（守門 ②：無碎片檔／空殼斷言／墓碑／轉發殼／工單註解／殘留檔）
-- [ ] 3. 填妥 P06_test_plan.md §1（鎖定完整追溯鏈：code.full 為 DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT；code.iterate 為 REV-XX -> FT/ET/RT）與 §2（實機 Passed 紀錄），並完成 Pre-UX 審查
-@{if.else}()- [ ] 1. 遵循 CodeQualityStandards.md 完成建置／靜態檢查（0 錯誤）與增量 git diff 微觀無損收斂（無轉發殼／工單註解／死代碼／殘留檔）
-- [ ] 2. 填妥 P06_test_plan.md §1（建置與手測核對項目）與 §2（建置／靜態檢查實證摘要），並完成 Pre-UX 審查
+code.p06 checklist:
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- [ ] 1. Per standards-testing & CodeQualityStandards.md: complete new tests and run full regression on all affected subsystems (Gate 1)
+- [ ] 2. Pass 4-point test hygiene check & incremental git diff lossless micro-convergence (Gate 2: zero fragments/vacuous assertions/tombstones/forwarding shells/ticket comments/residue)
+- [ ] 3. Fill P06_test_plan.md §1 (100% traceability: DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT for code.full; REV-XX -> FT/ET/RT for code.iterate) and §2 (verbatim Passed log); run Pre-UX review
+@{if.else}()- [ ] 1. Per CodeQualityStandards.md: pass build/static checks (0 errors) and incremental git diff micro-convergence (zero forwarding shells/ticket comments/dead code/residue)
+- [ ] 2. Fill P06_test_plan.md §1 (build/manual checks) and §2 (evidence summary); run Pre-UX review
 @{if.end}()
-- [ ] 4. 保留 §3 未勾選 - [ ]，執行 @{task}("agents-workflow.plan_check") 停靠 WAITING_APPROVAL 並呈遞驗收回報卡後立即 End Turn（獲 `aw.batch-plan` 預授權免逐站人工 UX 停靠之中繼子計畫，於自動化與實機驗證通過後標註 `[跳過/免測]` 過站續行）
+- [ ] 4. Leave §3 unchecked - [ ] -> run @{task}("agents-workflow.plan_check") to park at WAITING_APPROVAL -> output card & End Turn (aw.batch-pre-authorized intermediate sub-plans may check `[SKIPPED/WAIVED]` / `[跳過/免測]` after verification passes and continue)
 ```
 
-## 1. 雙重驗收守門與 `gate_p06` 硬檢核
+## @{num}() Acceptance Gates & `gate_p06` Checks
 
-- **載體**：`P06_test_plan.md`（範本 `@{path}("aw.template://P06_test_plan.tmpl.md")`）。
-@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- **守門 ①（補測與子系統回歸全綠）**：透過 `@{locale}("agent_tool.run_command")` 跑過依測試策略歸類補齊之新增案例（`code.full` 依 `P02` 歸類對齊 `FR/EC/NFR`；`code.iterate` 依實作影響歸類對齊 `REV-XX`）與所有受影響子系統完整回歸測試（100% Passed）；同一錯誤連續 2 次修復失敗或破壞 API 簽名時，**強制停手觸發 @{skill}("discuss")**。
-- **守門 ②（測試衛生與增量 Diff 微觀收斂）**：逐項核對 @{skill}("standards-testing") 四項衛生清單，並在全綠回歸保護傘下檢視本次 `git diff`，清除新增之 `S2` 1 行轉發殼、`S3` 重複骨架、`S4` 深層巢狀與工單編號註解；部署或物化同步後禁無意義重複跑同一套測試。
-- **`gate_p06` 四道剛性檢核**：
-  1. **完整追溯鏈核驗**：`§1` 至少含一項 `FT-XX`、`ET-XX` 或 `RT-XX` 案例，且 100% 覆蓋 `P01` 全部活躍 `FR/EC/NFR` ID（`DR-XX -> FR/EC/NFR -> ADR -> TASK-XX -> FT/ET/RT`）或 `code.iterate-dev` 全部活躍 `REV-XX` ID（`REV-XX -> FT/ET/RT`）；漏列即觸發 `TRACEABILITY` 退件。
-  2. `§2` 實測紀錄狀態欄須至少有一筆 `Passed`/`PASS` 且**零未解決之 `Pending`/`Failed`/`Fail`/`Error`**（否則觸發 `TEST_EXECUTION` 退件）；**實測摘要須原樣貼出每次測試命令末行原文（嚴禁心算合併通過數或隱匿初跑失敗），改動生產碼後若僅跑局部復驗須明註復驗範圍**。
-  3. `§1` 與 `§2` 不可有未勾選項目（`UNCHECKED_ITEM`）。
-  4. `§3` 未勾選 `- [ ]` 時自動停駐 `IN_PROGRESS`（`WAITING_APPROVAL`）等待人工簽核；勾選 `- [x]` 時**同一行必須明載 `[測試通過]` 或 `[跳過/免測]`**（否則觸發 `UX_VERDICT` 退件）。
-@{if.else}()- **無自動化測試模式（`testing: off`）**：完成建置／靜態檢查與 `git diff` 微觀無損收斂（清除新增之 `S2` 轉發殼、`S3` 重複骨架、`S4` 深層巢狀與工單註解）；`gate_p06` 豁免自動化 `FT/ET/RT` 與 `§2 Passed` 檢查，專責守門 `P06` 結構與 `§3` 人工／UX 二元簽核（`[測試通過]` 或 `[跳過/免測]`）。
+- **Carrier**: `P06_test_plan.md` (`@{path}("aw.template://P06_test_plan.tmpl.md")`).
+@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)- **Gate 1 (New Tests & Green Subsystems)**: run via `@{locale}("agent_tool.run_command")` both new category-matched tests (`FR/EC/NFR` or `REV-XX`) AND full regressions for every affected subsystem (100% Passed). On 2 consecutive identical failures or API breakage, **halt and invoke @{skill}("discuss")**.
+- **Gate 2 (Hygiene & Diff Micro-Convergence)**: pass @{skill}("standards-testing")'s 4-point hygiene check and strip newly introduced `S2` 1-line shells, `S3` duplicated skeletons, `S4` deep nesting, and ticket comments from `git diff`. Do NOT pointlessly re-run identical suites solely after deploy/materialization sync.
+- **`gate_p06` Four Hard Checks**:
+  1. **Traceability**: `§1` MUST have >= 1 `FT/ET/RT-XX` ID covering 100% of active `P01` `FR/EC/NFR` IDs or active `code.iterate-dev` `REV-XX` IDs (`TRACEABILITY`).
+  2. **Execution Log**: `§2` status column MUST have >= 1 `Passed`/`PASS` row and **0 unresolved `Pending`/`Failed`/`Fail`/`Error`** (`TEST_EXECUTION`). **MUST quote verbatim summary lines** (NEVER mentally sum counts or hide initial failures; explicitly disclose narrow re-test scope if only a subset ran post-edit).
+  3. **Completion**: 0 unchecked boxes in `§1`/`§2` (`UNCHECKED_ITEM`).
+  4. **Sign-Off**: unchecked `§3` `- [ ]` parks at `WAITING_APPROVAL`; checked `- [x]` **MUST carry `[PASSED]` / `[SKIPPED/WAIVED]` (or `[測試通過]` / `[跳過/免測]`) on the same line** (`UX_VERDICT`).
+@{if.else}()- **Testing Disabled (`testing: off`)**: pass build/static checks and `git diff` micro-convergence; `gate_p06` waives `FT/ET/RT` and `§2 Passed` checks, enforcing `P06` structure and `§3` binary sign-off (`[PASSED]`/`[SKIPPED/WAIVED]` or `[測試通過]`/`[跳過/免測]`).
 @{if.end}()
 
-## 2. 支柱三：Pre-UX 冷眼靜態審查 (Pillar 3 Fresh-Eyes Review)
+## @{num}() Pillar 3: Pre-UX Fresh-Eyes Static Review
 
-向開發者請求人工／UX 驗收前，強制完成三類硬契約檢查（① 敷衍修補@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)／`standards-testing` 六鐵律@{if.end}()／`CodeQualityStandards.md` 紅線、② `P01`/`P03` 或 `REV-XX` 契約遺漏、③ Docstring 與架構契約缺口；禁報主觀命名微調，無硬傷回傳 `REVIEW_STATUS: PASSED`）：
+Verify 3 hard-contract classes before requesting sign-off ((1) shallow hacks@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false) / `standards-testing` Six Invariants@{if.end}() / `CodeQualityStandards.md` red lines, (2) `P01`/`P03` or `REV-XX` gaps, (3) docstring & contract gaps; no subjective naming nitpicks; `REVIEW_STATUS: PASSED` when clean):
 @{if.begin}(config="agents-workflow-coding:subagents", value="auto")
-- **結構影響分流**：全新功能／新建模組或跨模組／跨類別正交變更，優先依 `@{path}("aw.standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 派發**唯讀盲審子代理**靜態審查（嚴禁實機跑測，僅以唯讀工具與 `git status --short` / `git diff HEAD` 核查）；明確局部單軸 Bug 修復由主代理內聯完成三類硬契約自檢。
+- **Routing**: prefer a **read-only blind review subagent** (`@{path}("aw.standard://BlindSubagentStandards.md")`, @{skill}("blind-subagent"); static `git status --short` / `git diff HEAD` ONLY — NEVER run tests inside reviewer) for new features/modules or cross-module changes; run inline for single-axis bug fixes.
 @{if.elif}(config="agents-workflow-coding:subagents", value="manual")
-- **內聯自檢與按需盲審**：預設由主代理內聯完成三類硬契約自檢；若開發者顯式指定或屬高風險跨模組變更，可呼叫 @{skill}("blind-subagent") 靜態審查（見 `@{path}("aw.standard://BlindSubagentStandards.md")`）。
+- **Routing**: run inline by default; invoke @{skill}("blind-subagent") statically ONLY on explicit request or high-risk cross-module work (`@{path}("aw.standard://BlindSubagentStandards.md")`).
 @{if.else}()
-- **內聯冷眼自檢**：由主代理於主視窗對照 `git status --short` 與 `git diff HEAD` 逐項完成上述三類硬契約靜態自檢。
+- **Inline Review**: inspect `git status --short` and `git diff HEAD` statically in the main window against all 3 hard-contract classes.
 @{if.end}()
 
-## 3. §3 二元簽核與「先結案、後修訂」分流引導
+## @{num}() `§3` Binary Sign-Off & "Close First, Polish Later"
 
-- **嚴禁代理自行簽核**：單案預設留 `- [ ] 待驗收`（**勿留 `[Pending]`**，避免被佔位符門禁退件）等待開發者確認；獲回覆後依實情勾選 `- [x]` 並精確標記 **`[測試通過]`**（實機確認符合預期）或 **`[跳過/免測]`**（開發者指示免測或母計畫批次預授權 `aw.batch-plan`），**嚴禁將 `[跳過/免測]` 偽標為 `[測試通過]`**。開發者回覆驗收通過或免測僅代表通過 `code.p06`，絕不包含授權升版或發布之意圖。
-- **表層微調主動分流**：若核心業務行為已無誤，反饋轉向 UI/UX/DX 文案、排版或靜態參數微調，應主動提問是否先依序完成後續結案步階（至 `code.p07`）後，再於計畫進入 `IDLE` 態（`aw.close` 前）以 `@{task}("agents-workflow.plan_add") aw.revision` 處理後續打磨。
+- **NEVER Self-Sign-Off**: default `§3` to `- [ ] Awaiting sign-off` / `- [ ] 待驗收` (**NEVER leave `[Pending]`**). On developer reply, check `- [x]` with **`[PASSED]`** (`[測試通過]`) or **`[SKIPPED/WAIVED]`** (`[跳過/免測]`) truthfully — **NEVER mislabel waived as `[PASSED]`**. Sign-off approves `code.p06` ONLY and NEVER authorizes version bumps or releases.
+- **Cosmetic Follow-Up Routing**: once core logic is solid and feedback shifts to copy/layout/static tweaks, ask whether to finish `code.p07` first and append `@{task}("agents-workflow.plan_add") aw.revision` in `IDLE` (before `aw.close`).
 
 @{slot}("CODE_P06_GUIDES")
 
-## 4. Phase 06 結束 Checkpoint
+## @{num}() Exit Checkpoint
 
 ```markdown
-### 🧪 code.p06 測試驗證回報（待開發者驗收簽核）
-- **產出文件**：`plans/{plan_name}/P06_test_plan.md`（自動化全綠 / §3 待簽核；帳本：`plan.md`）
-- **測試摘要**：單元／邊界 `[N]` 項全綠、子系統回歸 100% Passed、Pre-UX 審查通過
-- **手動／UX 驗收項目**：[條列操作步驟與預期結果；無則填「無」]
-- **待確認事項**：請確認驗收裁定（`[測試通過]`／`[跳過/免測]`／退回修訂）以及 **`code.p07` 完成後是否直接掛載 `aw.close` 結案**（否則維持 `IDLE` 供後續迭代）？
+### 🧪 code.p06 Verification Ready (Awaiting Sign-Off)
+- **Artifact**: `plans/{plan_name}/P06_test_plan.md` (Automated green / §3 awaiting sign-off; Ledger: `plan.md`)
+- **Test Summary**: `[N]` unit/edge cases green, subsystem regression 100% Passed, Pre-UX review passed
+- **Manual / UX Steps**: [Steps & expected outcome; or "None"]
+- **Next Action**: Confirm verdict (`[PASSED]` / `[SKIPPED/WAIVED]` / rework) and whether to **append `aw.close` right after `code.p07`** (else remain `IDLE`)?
 ```

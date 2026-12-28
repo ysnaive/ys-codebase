@@ -1,50 +1,37 @@
 ---
 name: continue
-description: 消費既有計畫之 handoff.md 交接快照或萃取確定性恢復膠囊以無縫恢復進度。僅於顯式輸入 @{skill}("continue") 或明確要求接續既有計畫時觸發。
+description: Consume handoff.md or extract a recovery capsule to resume an existing plan. Trigger ONLY on explicit @{skill}("continue") or an explicit request to resume a plan.
 ---
 
-# 接續開發計畫與恢復現場 (Continue)
+# Resume Plan & Restore Context (`continue`)
 
-本技能用於從 `@{path}("aw.plans://")` 中既有的未結案計畫恢復工作現場，支援 `handoff.md` 閱後即焚與無快照確定性恢復膠囊；後續推進全面遵循 @{skill}("plan")。
+Resumes an unclosed plan (`ACTIVE`, `PAUSED`, `IDLE`, parent, or `sub_<NN>_<slug>`) in `@{path}("aw.plans://")` via burn-after-reading `handoff.md` or deterministic recovery capsules. Subsequent work follows @{skill}("plan") (for new plans/steps use @{skill}("plan"); for multi-step autonomous cruising, confirm the breakpoint first, then switch to @{skill}("auto") on instruction).
 
-## 1. 適用情境與排除邊界
-
-- **適用情境**：`@{path}("aw.plans://")` 中存在進行中、暫停中或 `IDLE` 之計畫（含父計畫與 `sub_<NN>_<slug>` 子計畫）。
-- **排除邊界**：
-  - 建立全新任務計畫或排程新步階請改用 @{skill}("plan")。
-  - 若目標為授權連續跑完多個後續步階，應先恢復現場確認斷點後再依開發者指令切換 @{skill}("auto")。
-
-## 2. 狀態恢復執行檢核表
+## @{num}() State Recovery Checklist
 
 ```markdown
-continue 狀態恢復檢核表：
-- [ ] 步驟 1：執行 `@{task}("agents-workflow.plan_status")` 確認活躍焦點，再執行 `@{task}("agents-workflow.plan_resume", detail="usage")` 消費交接快照或取得恢復膠囊
-- [ ] 步驟 2：若處於無法執行終端指令之唯讀沙盒，啟動 Fallback 手動定位 `handoff.md`、`plan.md` 前沿與關聯之 `sub_<NN>_<slug>/plan.md`
-- [ ] 步驟 3：強制精讀恢復回報指定之前沿參考手冊，輸出極簡接續狀態卡並銜接下一步動作
+continue checklist:
+- [ ] 1. Run `@{task}("agents-workflow.plan_status")` to verify focus, then run `@{task}("agents-workflow.plan_resume", detail="usage")` (with `--model`)
+- [ ] 2. If `@{locale}("agent_tool.run_command")` is unavailable (read-only sandbox), run the Fallback below to inspect `handoff.md` and `plan.md` frontier
+- [ ] 3. Read the CLI-reported frontier `Guide:` / `Reference docs`, output the resume card, and proceed
 ```
 
-### 步驟 1：CLI 優先確定性恢復 (`CLI-First Resume`)
-1. 執行 `@{task}("agents-workflow.plan_status")` 確認當前焦點與進行中計畫清單；若同時存在多個進行中計畫且未鎖定焦點，**嚴禁盲猜**，先向開發者詢問確認目標。欲切換工作區主焦點再跑 `@{task}("agents-workflow.plan_set_active", detail="usage")`；若屬多對話平行接續非主計畫，**嚴禁改動 `active_plan`**，改於 `plan resume` 與後續所有 `plan` 指令全程顯式帶 `-p <plan_rel>`。
-2. 執行 `@{task}("agents-workflow.plan_resume", detail="usage")`（帶入 `--model`），由引擎自動分流消費 `handoff.md`（閱後即焚）或萃取無快照確定性恢復膠囊（雙路徑完整契約見 `@{path}("skill://plan/references/handoff.md")` §3）。
+- **Multi-Plan Focus Safety**: If multiple active plans exist without locked focus, **NEVER guess**—ask the developer. Use `@{task}("agents-workflow.plan_set_active", detail="usage")` to switch workspace focus; for parallel non-primary plans, **NEVER alter `active_plan`**—pass `-p <plan_rel>` on `plan resume` and every subsequent `plan` call. See `@{path}("skill://plan/references/handoff.md")` §3 for the dual-path resume contract.
+- **Read-Only Sandbox Fallback (ONLY without `@{locale}("agent_tool.run_command")`)**: Read `handoff.md` if present (delete it once write access returns), then locate the `[/]` frontier in `plan.md` `## 1. Timeline` (follow `aw.sub-plan@<slug>#<NN>` into `sub_<NN>_<slug>/plan.md`).
+- **Mandatory Pre-Edit Guide Read**: Before editing any frontier artifact, read the `Guide:` / `Reference docs` reported by `plan resume` / `plan check` and the matching node contract in @{skill}("plan").
 
-### 步驟 2：唯讀沙盒 Fallback（僅於無 `@{locale}("agent_tool.run_command")` 權限時）
-1. 檢查目標計畫目錄是否存在 `handoff.md`；若存在則優先精讀其斷點與重啟第 1 步，並於具備寫權限後立即刪除該已消費快照。
-2. 讀取 `plan.md` `## 1. Timeline` 鎖定唯一 `[/]` 前沿步階與其綁定產物；若前沿為 `aw.sub-plan@<slug>#<NN>`，依其相對連結進入對應之 `sub_<NN>_<slug>/plan.md` 定位子計畫前沿。
-
-### 步驟 3：強制前置手冊補讀與極簡接續狀態卡
-- **前置手冊鐵律**：`continue` 僅負責定位與恢復上下文；實際動手修改任何前沿產物前，**強制先精讀** `plan resume` / `plan check` 提示之 `Reference docs` / `Guide:` 與 @{skill}("plan") 對應節點契約。
-- 對話僅呈遞以下極簡接續卡（嚴禁傾倒歷史文件全文）：
+## @{num}() Resume Card (NEVER Dump Historical Docs)
 
 ```markdown
-### [CONTINUE] 計畫現場已恢復
-- **目標計畫**：`<plan_rel>`（`plan.md`）
-- **當前前沿**：[恢復後之 `[/]` 步階與產出檔案]
-- **恢復依據**：[已消費並清除 `handoff.md` / 依確定性恢復膠囊重建]
-- **下一步動作**：[立即展開之 1 項具體行動（中途暫停可呼叫 @{skill}("pause")）]
+### [CONTINUE] Plan Context Restored
+- **Target Plan**: `<plan_rel>` (`plan.md`)
+- **Current Frontier**: [restored `[/]` step & bound artifact]
+- **Recovery Source**: [consumed & deleted `handoff.md` / deterministic recovery capsule]
+- **Next Action**: [1 concrete immediate action (use @{skill}("pause") to freeze midway)]
 ```
 
-## 常見踩坑指南 (Gotchas)
+## Common Gotchas
 
-- **切勿略過 `@{task}("agents-workflow.plan_resume")` 直接全文掃描專案檔案**：交接快照與恢復膠囊已濃縮關鍵斷點、陷阱與未勾選清單，跳過將導致重複踩坑並浪費大量 Token。
-- **切勿在恢復後跳過前沿參考手冊直接開改**：確認斷點後必先補讀該前沿步階之 `Guide:` 契約，確保產物結構一次通過 `@{task}("agents-workflow.plan_check")`。
-- **切勿未經確認就在多計畫環境自行切換焦點**：有多個進行中計畫時必須由開發者指定目標，遵守零臆測公理。
+- **NEVER bypass `@{task}("agents-workflow.plan_resume")` by scanning the repo**: Handoff snapshots and recovery capsules already distill breakpoints, traps, and unchecked items.
+- **NEVER edit frontier files before reading the frontier `Guide:`**: Reading the contract first avoids `@{task}("agents-workflow.plan_check")` failures.
+- **NEVER hijack focus during explicit parallel sessions**: When multiple active plans lack focus or parallel sessions are declared, confirm the target plan and pass `-p <plan_rel>` instead of overwriting `active_plan`.

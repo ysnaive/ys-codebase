@@ -3,7 +3,13 @@
     "manual-yscb-dev": {
       "source": "module://dev/assets/skills/manual-yscb-dev",
       "kind": "manual",
-      "trigger": "passive"
+      "trigger": "passive",
+      "references": {
+        "sdk_and_cli_contract.md": "module://dev/assets/skills/manual-yscb-dev/references/sdk_and_cli_contract.md",
+        "contributes_and_skill_packs.md": "module://dev/assets/skills/manual-yscb-dev/references/contributes_and_skill_packs.md",
+        "testing_and_sandbox.md": "module://dev/assets/skills/manual-yscb-dev/references/testing_and_sandbox.md",
+        "acceptance_and_release.md": "module://dev/assets/skills/manual-yscb-dev/references/acceptance_and_release.md"
+      }
     }
   },
   "inserts": [
@@ -20,7 +26,7 @@
     {
       "token": "AGENTS_CLI_GUIDE",
       "mode": "below",
-      "const": "- **生態系模組開發 (`dev`)**：`@{task}(\"dev.release\")`、`@{task}(\"dev.change.clear\")` 與 `@{task}(\"dev.index_patch\")` 屬 `[GATED]` 紅線；完整 Track A/B 閉環（`dev check/test/build` 與 `@build` 熱部署）詳閱 @{skill}(\"manual-yscb-dev\")。"
+      "const": "- **Module Dev (`dev`)**: `@{task}(\"dev.release\")`, `@{task}(\"dev.change.clear\")`, and `@{task}(\"dev.index_patch\")` are `[GATED]`; see @{skill}(\"manual-yscb-dev\") for Track A/B lifecycle (`dev check/test/build`, `@build` hot-deploy)."
     }
   ]
 }

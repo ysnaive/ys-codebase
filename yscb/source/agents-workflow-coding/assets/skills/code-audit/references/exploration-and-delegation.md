@@ -1,46 +1,43 @@
-# 探索範圍、Mode A/B 雙層查驗與多軌委派指引 (Exploration & Delegation)
+# Scope Matrix, Mode A/B Verification & Delegation (`code-audit`)
 
-本指南定義 @{skill}("code-audit") 在多面向審計階段之包含式範圍矩陣、Mode A/B 雙層契約查驗、死代碼雙重查證守門與多軌子代理委派契約。
+## @{num}() Inclusive Scope Matrix (`Project ⊃ Module ⊃ File`)
 
-## 1. 包含式三層範圍矩陣 (`Project ⊃ Module ⊃ File`)
+Broader scopes MUST include all micro diagnostics of narrower scopes — NEVER inspect only high-level wiring while missing single-file rot:
 
-大範圍完整涵蓋小範圍之微觀結構診斷，絕不只看表層連線而忽略單檔邏輯腐化：
-
-| 選定範圍 | 微觀單檔／類別分析（必含） | 中觀模組／子系統分析 | 宏觀跨模組／全專案分析 |
+| Scope | Micro (File/Class — Mandatory) | Meso (Module/Subsystem) | Macro (Cross-Module/Project) |
 | :--- | :--- | :--- | :--- |
-| **① 特定檔案 (`File`)** | 逐檔執行 `D1~D5` 審查，識別 `S1` 業務階段、`S2` 無狀態方法、`S3` 重複骨架、`S4` 深層巢狀、`S5` 資料團塊與 `S6` 正交軸線。 | 查驗檔案公開符號之入向調用與文字引用。 | N/A |
-| **② 單一模組 (`Module`)** | **完整包含 ① 對模組內各檔案之 `S1~S6` 微觀診斷**。 | 盤點模組內循環依賴（`D2`）、模組內死代碼、跨檔同構樣板／DTO（`S3`/`S5`）、子模組拆分（`S6`）與公開入口收斂。 | 查驗外部模組與測試對本模組匯出符號之入向調用。 |
-| **③ 全專案 (`Project`)** | **完整包含 ① 各模組核心檔案之 `S1~S6` 深度分析**。 | **完整包含 ② 各模組內部跨檔耦合與入口契約治理**。 | 掃描跨模組邊界違規（`D5`）、跨模組死代碼與重複輪子，產出重構優先級熱點矩陣。 |
+| **`File`** | Run `D1-D5` per file (`S1` stages, `S2` stateless methods, `S3` duplicated skeletons, `S4` nesting, `S5` data clumps, `S6` orthogonal axes). | Check inbound callers & lexical refs to public symbols. | N/A |
+| **`Module`** | **Full #1 `S1-S6` micro scan across all module files**. | Intra-module cycles (`D2`), dead code, cross-file boilerplate/DTOs (`S3`/`S5`), submodule splits (`S6`), public entry convergence. | External-module & test inbound callers. |
+| **`Project`** | **Full #1 deep `S1-S6` scan of core files per module**. | **Full #2 intra-module coupling & entry governance**. | Cross-module boundary violations (`D5`), cross-module dead code, duplicated utilities, prioritized hotspot matrix. |
 
-## 2. Mode A / Mode B 雙層嚴格查驗規則
+## @{num}() Mode A / Mode B Verification Rules
 
-生命週期模式 100% 由開發者於步驟 1 拍板（嚴禁代理自行臆測）：
+Lifecycle mode is locked 100% by the developer in Step 1 — NEVER guess:
+- **`Mode A` (Convergence / Breaking Cleanup Allowed)**: locate compat aliases, forwarding shells, obsolete branches, and redundant base classes; gather all callers across production, examples, and `tests/` via @{skill}("manual-ast") (`@{task}("ast.callers")` / `@{task}("ast.refs")`) + full-text search into "Callers to Update in Sync"; update callers in one pass and delete legacy entrypoints.
+- **`Mode B` (Maintenance / Strict Backward Compat — 2 Tiers)**:
+  1. **Tier 1 (Public Contracts & Cross-Module Entrypoints -> Facade Protection)**: keep signature- and exception-compatible facade re-exports for exports in `__all__`, primary facades, public headers, plugin registries, or symbols with cross-module inbound refs.
+  2. **Tier 2 (Pure Internal Utilities -> Direct Convergence)**: symbols NOT exported/registered AND dual-verified (call graph + full-text) to have 0 external cross-module refs collapse directly like `Mode A` with **zero forwarding shells**.
 
-- **`Mode A`（收斂期／允許破壞性清理）**：定位所有相容別名、薄轉發殼、過時相容分支與冗餘抽象基類，透過 @{skill}("manual-ast")（`@{task}("ast.callers")` / `@{task}("ast.refs")`）與全文檢索收集生產碼、範例與 `tests/` 全部調用點座標，列入「需同步改寫之調用方清單」，實作時一次改寫並物理刪除舊入口。
-- **`Mode B`（維護期／嚴守向下相容 — 雙層區分）**：
-  1. **第一層（對外公開契約與跨模組入口 → 門面保護）**：列於公開匯出清單（`__all__`、主門面、Public Header、插件註冊表）或存在跨模組入向引用之符號，重構時以門面重匯出維持 100% 簽名與異常相容。
-  2. **第二層（嚴格查證之純內部工具函式 → 直接破壞性收斂）**：同時滿足「非公開匯出／註冊契約」且「調用圖譜 + 全文檢索雙重確認全空間 0 外部跨模組引用」者，**直接比照 `Mode A` 收斂與刪除轉發殼**，嚴禁在內部殘留轉發垃圾。
+## @{num}() Dead-Code Dual Verification Gate (`Call-Graph + Lexical`)
 
-## 3. 死代碼雙重查證守門 (`Call-Graph + Lexical Search Gate`)
-
-靜態調用圖譜僅追蹤直接函式呼叫邊，`@{task}("ast.query_nodes") --orphans-only` 或 `callers == 0` **絕不等於 0 引用**。將任何符號列入 `D2` 刪除清單前，必須以 `@{task}("ast.refs")` / `@{task}("ast.callers")` 搭配 `@{locale}("agent_tool.grep_search")` 或專案全文索引對生產碼與 `tests/` 執行雙重檢索，明確排除以下五類隱性引用：
-1. **純資料型別（`class`/`struct`/`enum`/`interface`/POCO/DTO）**：作為欄位型別、參數標註或泛型 `<T>` 實參使用。
-2. **多型虛擬分派與模板轉發**：透過基底指標／介面呼叫 `virtual`/`override` 方法。
-3. **靜態／內部欄位與測試探針**：跨檔靜態常數或 `[InternalsVisibleTo]` 暴露給測試讀寫之欄位。
-4. **反射與編譯期代碼生成**：`[Attribute]` / `@Decorator`、序列化契約或 Source Generator 合成呼叫。
-5. **宣告式組態與註冊表引用**：JSON/YAML 清單、入口點字串或插件宣告引用。
+`@{task}("ast.query_nodes") --orphans-only` or `callers == 0` **NEVER proves 0 references**. Before flagging any symbol for `D2` deletion, dual-verify across production and `tests/` with `@{task}("ast.refs")` / `@{task}("ast.callers")` + `@{locale}("agent_tool.grep_search")` to rule out:
+1. **Pure Data Types** (`class`/`struct`/`enum`/`interface`/POCO/DTO) used in field types, annotations, or generic `<T>` args.
+2. **Polymorphic / Template Dispatch**: `virtual`/`override` methods called via base pointers or interfaces.
+3. **Static/Internal Fields & Test Probes**: cross-file constants or `[InternalsVisibleTo]` test hooks.
+4. **Reflection & Codegen**: `[Attribute]` / `@Decorator`, serialization contracts, or Source Generators.
+5. **Declarative Config / Registries**: JSON/YAML manifests, entrypoint strings, or plugin declarations.
 @{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false)
 
-## 4. 唯讀審計多軌委派與回傳契約 (Read-Only Multi-Track Audit Delegation)
+## @{num}() Read-Only Multi-Track Delegation & Return Contracts
 
-| 範圍層級 | 可選執行軌道 | 運作方式（全程純唯讀，不修改生產碼） |
+| Scope | Track Options | Execution (100% Read-Only; Zero Edits) |
 | :--- | :--- | :--- |
-| **單檔 (`File`)** | **`[軌道 1] 主代理內聯`** | 主代理直接以分段讀取 `@{locale}("agent_tool.file_read_range")` 完成五維度診斷與假陽性反詰，零子代理開銷。 |
-| **單模組 (`Module`)** | **`[軌道 2A] 內聯` / `[軌道 2B] 盲眼子代理`** | `2A` 節約 Token；`2B` 依 @{skill}("blind-subagent") 與 `@{path}("aw.standard://BlindSubagentStandards.md")` 委派唯讀掃描與反方查驗。 |
-| **全專案 (`Project`)** | **`[軌道 3A] 序列盤點` / `[軌道 3B] N 路平行唯讀審計`** | `3A` 由主代理逐模組盤點彙整；`3B` 按模組分片每回合上限 3~4 路平行派發唯讀盲審子代理，主代理統整寫入審計報告（下游實施交由開發者確認後之 `aw.batch`／`code.full` 承接）。 |
+| **`File`** | **`[Track 1] Inline`** | Main agent runs `D1-D5` and falsification via ranged reads `@{locale}("agent_tool.file_read_range")`; zero subagent overhead. |
+| **`Module`** | **`[Track 2A] Inline` / `[Track 2B] Blind Subagent`** | `2A` minimizes tokens; `2B` delegates read-only scan & adversarial check per @{skill}("blind-subagent") and `@{path}("aw.standard://BlindSubagentStandards.md")`. |
+| **`Project`** | **`[Track 3A] Sequential` / `[Track 3B] N-Way Parallel`** | `3A` inventories inline; `3B` dispatches <= 3–4 parallel read-only blind subagents/wave by module shard; main agent synthesizes (edits wait for signed-off `aw.batch`/`code.full`). |
 
-選用 `軌道 2B` 或 `軌道 3B` 時，強制遵循 `@{path}("aw.standard://BlindSubagentStandards.md")`（單回合平行上限 3~4 個、零錨定禁讀既有 `plans/` 產物）：
-- **`Mode I`（單報告分片探索 — 純唯讀）**：子代理回傳 $\le 400$ Tokens 摘要（契約邊界清單、`S1/S2` 候選清單、`D1~D5` 病灶座標表、既有測試指令），由主代理彙整寫入 `R{NN}_code-audit.md`。
-- **`Mode II`（外部 `aw.batch` 子計畫獨立審計，非單一 `aw.research@code-audit` 預設）**：若本審計係於已簽核之 `aw.batch` 容器內按子計畫分派，始授權子代理直接落檔 `sub_XX/R{NN}_code-audit.md` 並回傳 $< 50$ Tokens 收據（如 `sub_01 R01 已落檔 | P0:1 P1:4 P2:2`）。
-- **反向證偽查驗**：高風險 `P0` 拆檔、`D2` 刪除或 `S3` 合併建議可派發 Devil's Advocate（原型 ③）反向查核多型分派與 20% 差異不變量，防假陽性處方。
+For `Track 2B` / `3B`, obey `@{path}("aw.standard://BlindSubagentStandards.md")` (max 3–4 parallel/wave; zero anchoring — forbid reading `plans/`):
+- **`Mode I` (Single-Report Sharded Scan — Default)**: subagent returns a `<=400`-token summary (contracts, `S1/S2` candidates, `D1-D5` coordinates, test commands); main agent merges into `R{NN}_code-audit.md`.
+- **`Mode II` (External `aw.batch` Sub-Plan Audit ONLY)**: ONLY inside an approved `aw.batch` container may subagents write `sub_XX/R{NN}_code-audit.md` directly and return a `<50`-token receipt (e.g., `sub_01 R01 written | P0:1 P1:4 P2:2`).
+- **Adversarial Falsification**: dispatch a Devil's Advocate (Archetype 3) on high-risk `P0` splits, `D2` deletions, or `S3` merges to challenge polymorphic dispatch and 20% divergence invariants.
 @{if.end}()

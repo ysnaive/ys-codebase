@@ -1,6 +1,6 @@
-# 盲眼子代理審查與反方查驗規範 (Blind Subagent Standards)
+# Blind Subagent Review & Adversarial Verification Standards
 
-本規範涵蓋通用子代理調度與物理安全圍欄（§1~§3），並於 §4~§5 疊加盲眼認知隔離、去錨定轉譯、誠實收斂與 Devil's Advocate 反方查驗標準。
+Incorporates general subagent delegation and physical guardrails (§1–§3), adding blind cognitive isolation, de-anchoring translation, honest convergence, and Devil's Advocate verification in §4–§5.
 
 ---
 
@@ -8,73 +8,68 @@
 
 ---
 
-## 4. [!] 盲眼隔離紀律與去錨定轉譯協定 (Blind Isolation Protocol & De-Anchoring)
+## @{num}() [!] Blind Isolation Protocol & De-Anchoring Translation
 
-當任務目標為**消除主代理確認偏誤（Confirmation Bias）與近因錨定（Recency Anchoring）**（包含無假設探索、冷眼靜態盲審、跨輪收斂盲測與 Devil's Advocate 反向查驗）時，在完全遵守上方 `§1 ~ §3` 物理與派發契約圍欄的基礎上，**強制疊加以下盲眼隔離紀律**：
+To **eliminate confirmation bias and recency anchoring** (assumption-free exploration, cold-eye static review, cross-round zero-anchor checks, Devil's Advocate falsification), enforce these rules atop §1–§3:
 
-### 4.1 主代理派發前之去錨定轉譯三要點 (3-Point De-Anchoring Translator)
+### @{num}() Main-Agent 3-Point De-Anchoring Translator
 
-主代理在盲眼模式下的核心角色為**去錨定轉譯器**，派發 Prompt 前強制執行三項淨化：
-1. **剝除主視窗假設與失敗嘗試**：**嚴禁**在派發 Prompt 中透露主視窗當前的猜測結論、先前失敗的嘗試方向或主觀偏好選項。
-2. **零劇透 `Pointer-Only` 傳址**：派發實作後審查或跨輪盲審時，**嚴禁預先條列、摘要或劇透本次已修改之檔案清單、新增項目或變更細節**；僅提供目標範圍路徑與客觀驗收基準，由盲眼 Subagent 自行檢索第一手資料獨立發現。
-3. **誘導性是非題轉譯為開放式中立命題**：
-   - ❌ **誘導性提問（禁止）**：「請幫我確認這裡是不是因為 X 原因才異常，這樣改對不對？」
-   - ✅ **去錨定中立命題（強制）**：「請針對某目標範圍在特定條件下觀測到之客觀現象（附客觀輸入與實際表現），獨立追蹤第一手資料並定位所有潛在成因與證據座標。」
+Purify every blind dispatch prompt across three checks:
+1. **Strip Hypotheses & Failed Attempts**: **NEVER** leak main-window guesses, prior failed fixes, or preferences.
+2. **Zero-Spoiler `Pointer-Only` Coordinates**: For post-edit reviews or cross-round audits, **NEVER list or summarize changed files, additions, or diffs**—pass only the target scope and objective acceptance baseline.
+3. **Convert Leading Yes/No Questions into Open Neutral Prompts**:
+   - ❌ **FORBIDDEN**: "Can you confirm this broke because of X, and is this fix right?"
+   - ✅ **MANDATORY**: "Given the observed phenomenon in `<target scope>` under `<conditions>` (objective inputs & behavior), independently trace primary sources and locate all potential root causes with evidence coordinates."
 
-### 4.2 前置脈絡黑盒隔離與 `Untracked (??)` 檔案查核鐵律
+### @{num}() Black-Box Isolation & `Untracked (??)` File Rule
 
-依盲眼任務性質，嚴格管制 Subagent 可讀取的前置脈絡與歷史紀錄範圍：
-1. **無假設盲眼探索與跨輪零錨定盲審（完全黑盒）**：
-   - 嚴格禁止盲眼 Subagent 讀取主視窗之歷史討論紀錄、過程日誌或前輪診斷報告，強制以 **100% 全新視角直接檢視當前工作區第一手目標資產**，根除前輪結論錨定。
-2. **基準對齊冷眼靜態盲審（僅讀基準 + 全量變更查核）**：
-   - 僅允許讀取主代理指定之客觀需求契約或品質標準；若工作區受版本控制，由盲眼 Subagent 自行搭配版本控制狀態（如 `git status --short` 與 `git diff HEAD`）逐一核對變更與新建之 **`Untracked (??)` 檔案**（對新建未追蹤檔案必須直接以唯讀工具檢視全文，杜絕漏審；非版本控制工作區則直接遍歷目標目錄檢視所有檔案）。
+Restrict readable history by task type:
+1. **Assumption-Free Exploration & Cross-Round Zero-Anchor Audit (Full Black-Box)**: Ban reading main-window discussions, logs, or prior-round reports; require **100% fresh inspection of first-hand workspace assets**.
+2. **Baseline-Aligned Cold-Eye Static Audit (Baseline + Full Diff)**: Allow reading ONLY specified contracts/standards. In VCS workspaces, the subagent MUST run `git status --short` and `git diff HEAD` itself to inspect both modified files and newly created **`Untracked (??)` files** (read untracked files in full read-only; in non-VCS workspaces, traverse the target dir directly).
 
-### 4.3 誠實收斂判定與硬傷分流鐵律 (Honest Convergence & Severity Triage)
+### @{num}() Honest Convergence & Severity Triage
 
-為杜絕盲眼 Subagent「為了證明自己有工作而硬湊問題（Finding-by-Force）」之反模式，派發時必須明確賦予以下誠實收斂契約：
-1. **硬傷分流且僅報客觀實質缺失**：
-   - 回報一律區分 **「阻斷性硬傷 (Must Fix)」**（違反客觀規範、規格契約遺漏、邏輯破綻或敷衍修補，附精確證據座標）與 **「可選優化 (Nice to Have)」**。
-   - **嚴禁回報無關緊要的主觀偏好、個人命名習慣或表面排版微調**。
-2. **零硬傷誠實放行（`REVIEW_STATUS: PASSED`）**：
-   - 若經獨立核驗確認目標產物已完全符合基準契約且無實質硬傷，**強制直接回傳 `REVIEW_STATUS: PASSED`**（或於收斂盲審中直接判定零問題結案），嚴禁為填滿表格而強行挑刺。
+Prevent "finding-by-force" nitpicking in every blind dispatch:
+1. **Objective Defects Only**: Split findings strictly into **Blocking Defects (`Must Fix`)** (baseline violations, missing contracts, logic bugs, or hacks with exact coordinates) and **Optional Improvements (`Nice to Have`)**. **NEVER report subjective style tastes or cosmetic nitpicks**.
+2. **Honest Zero-Defect Pass (`REVIEW_STATUS: PASSED`)**: When the target meets the baseline with zero substantive defects, **return `REVIEW_STATUS: PASSED` directly**—NEVER invent nitpicks to fill a table.
 
-### 4.4 Devil's Advocate 反向事實查驗協定
+### @{num}() Devil's Advocate Adversarial Fact-Check Protocol
 
-針對高風險決策或破壞性處置（如刪除疑似冗餘資產、合併近似結構、大規模拆分重組或淘汰候選方案），盲眼 Subagent 扮演 **Devil's Advocate（反方辯護人）**執行反向證偽：
-1. **反向尋找反證與隱性依賴**：不預設主視窗提案正確，主動結合引用關係與全倉檢索尋找隱性跨處引用、間接契約綁定或極端失效條件；只要找到任一合法引用或破壞性反證，即攔截該處置。
-2. **差異邊界不變量核對與標準裁決標籤**：逐一比對擬合併、簡化或拆解項目間的局部差異與邊界不變量（如錯誤語意、狀態同步條件或翻盤閾值），逐條標註 **`[VERIFIED_SAFE]`** 或 **`[REJECTED: <反證座標>]`**。
+Before high-risk decisions or destructive changes (deleting dead assets, merging structures, large splits/reorgs, pruning candidates), run **Devil's Advocate** falsification:
+1. **Hunt Counter-Evidence & Hidden Dependencies**: Use reference graphs and repo-wide search to find hidden cross-refs, implicit bindings, or edge-case failures; any single valid counter-evidence blocks the action.
+2. **Boundary Invariants & Verdict Tags**: Compare edge semantics, state-sync rules, and thresholds across items; tag every item **`[VERIFIED_SAFE]`** or **`[REJECTED: <counter-evidence coordinates>]`**.
 
 ---
 
-## 5. 四大盲眼任務原型速查矩陣與專用派發模板
+## @{num}() Four Blind Prototypes Matrix & Dedicated Dispatch Template
 
-### 5.1 四大盲眼任務原型速查矩陣
+### @{num}() Four Blind Prototypes Quick-Reference
 
-| 原型代號與名稱 | 適用場景 | 前置脈絡與歷史紀錄權限 | 回傳模式與收斂判準 |
+| Prototype | Applicable Scenarios | History Access | Return Mode & Convergence |
 | :--- | :--- | :---: | :--- |
-| **原型 ①：無假設盲眼探索與根因排查** | 未知跨範疇摸底、多主題獨立調研，或同一問題連續試錯卡關需切斷主視窗偏見 | **完全禁讀歷史過程與前輪結論** | `Mode I`（150~400 Tokens 結構化發現與精確證據座標） |
-| **原型 ②：基準對齊冷眼靜態審查** | 交付前品質把關、結案複審，或對當前工作區變更進行無偏見基準核對 | **僅讀驗收基準與規格契約**<br>*(禁主視窗劇透變更明細)* | `Mode I`（區分 Must Fix / Nice to Have；無硬傷直回 `REVIEW_STATUS: PASSED`） |
-| **原型 ③：Devil's Advocate 反向事實查驗** | 動手執行高風險刪除、結構合併、物理拆分或重大方案淘汰前之反向證偽 | **僅讀待查驗之提案條目** | `Mode I`（逐條標註 `[VERIFIED_SAFE]` 或 `[REJECTED: <反證座標>]`） |
-| **原型 ④：分區隔離平行盲審／獨立執行** | 跨多個獨立範疇平行產出無偏見評估報告、或執行跨輪零錨定收斂盲測 | **跨輪盲審禁讀前輪報告**；<br>授權落檔指定目標路徑 | `Mode II`（落檔指定路徑 + 回傳 `< 50` Tokens 收據；允判零問題收斂） |
+| **1. Assumption-Free Exploration & Triage** | Unknown reconnaissance, multi-topic research, breaking bias after repeated failures | **Ban prior logs & conclusions** | `Mode I` (150–400 tokens findings + coordinates) |
+| **2. Baseline-Aligned Cold-Eye Static Review** | Pre-delivery gate, closing review, unbiased diff audit | **Baseline & contracts ONLY**<br>*(zero diff spoilers)* | `Mode I` (`Must Fix` / `Nice to Have`; `REVIEW_STATUS: PASSED` if clean) |
+| **3. Devil's Advocate Fact-Check** | Falsifying deletions, merges, splits, or candidate elimination | **Proposed items ONLY** | `Mode I` (`[VERIFIED_SAFE]` or `[REJECTED: <coords>]` per item) |
+| **4. Partitioned Parallel Blind Audit** | Parallel unbiased evaluations or cross-round convergence checks | **Ban prior reports**;<br>authorized target write path | `Mode II` (write target + `< 50` token receipt; zero-issue allowed) |
 
-### 5.2 主代理 → 盲眼 Subagent 專用派發訊息模板
+### @{num}() Main Agent -> Blind Subagent Dispatch Template
 
-派發盲眼 Subagent 時，以本模板取代 `§3.1` 通用模板，強制顯式注入去錨定命題、黑盒禁讀邊界與誠實收斂判準：
+Use this template instead of §3.1 for all blind dispatches:
 
 ```markdown
-【盲眼任務原型與中立命題】
-- 盲眼原型：[原型 ① 無假設探索 | 原型 ② 冷眼靜態審查 | 原型 ③ Devil's Advocate 反向查驗 | 原型 ④ 分區平行盲審]
-- 開放式命題：[僅陳述客觀觀測現象、待審目標或待證偽提案；0 主視窗猜測、0 誘導性是非題、0 已改檔案劇透]
+[Blind Prototype & Neutral Prompt]
+- Prototype: [1 Assumption-Free Exploration | 2 Cold-Eye Static Review | 3 Devil's Advocate | 4 Partitioned Parallel Blind Audit]
+- Open Prompt: [Objective observations, audit target, or proposal ONLY; zero guesses, zero yes/no questions, zero diff spoilers]
 
-【Pointer-Only 座標與黑盒隔離邊界】
-- 探勘目標：[目標目錄 / 檔案路徑（若工作區受版本控制，審查時由子代理自行透過 `git status --short` 與 `git diff HEAD` 核對變更與 `Untracked (??)` 新檔）]
-- 驗收基準：[允許讀取之規格契約或品質標準路徑；原型 ① 填「無，直接從第一手資產取證」]
-- 黑盒禁讀：[明確列出嚴禁讀取之歷史討論、過程日誌或前輪報告路徑]
+[Pointer-Only Coordinates & Black-Box Isolation]
+- Target Scope: [Target dir/file paths (in VCS workspaces, inspect `git status --short` & `git diff HEAD` yourself, including `Untracked (??)` files)]
+- Acceptance Baseline: [Permitted contract/standard paths; for Prototype 1 write "None — inspect first-hand assets directly"]
+- Black-Box Read Ban: [Explicitly forbidden discussion histories, logs, or prior-round report paths]
 
-【邊界圍欄與誠實收斂判準】
-- 讀寫權限：[唯讀 (Single-Writer，嚴禁修改檔案或啟動全域建置/驗證) | 原型 ④ 授權寫入：`<指定報告路徑>`]
-- 收斂鐵律：僅回報違反客觀基準之實質硬傷（Must Fix）與可選建議（Nice to Have）並附精確座標；若無實質硬傷強制直回 `REVIEW_STATUS: PASSED`；原型 ③ 逐條尋求反證並標註 `[VERIFIED_SAFE]` 或 `[REJECTED: <反證座標>]`。
+[Guardrails & Honest Convergence]
+- Permissions: [Read-only (Single-Writer; NEVER edit files or run global builds/checks) | Prototype 4 authorized write: `<assigned report path>`]
+- Convergence: Report ONLY objective violations (`Must Fix`) and optional ideas (`Nice to Have`) with coordinates; return `REVIEW_STATUS: PASSED` if zero defects; for Prototype 3, tag every item `[VERIFIED_SAFE]` or `[REJECTED: <counter-evidence coordinates>]`.
 
-【回傳契約】
-- 採用模式：[Mode I（150~400 Tokens 濃縮結論與證據座標） | Mode II（落檔指定路徑 + 回傳 < 50 Tokens 收據）]
+[Return Contract]
+- Mode: [Mode I (150–400 token findings & coordinates) | Mode II (write assigned path + < 50 token receipt)]
 ```

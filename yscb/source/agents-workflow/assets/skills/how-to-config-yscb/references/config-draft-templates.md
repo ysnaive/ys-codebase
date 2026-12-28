@@ -1,38 +1,38 @@
-# YSCB 2.0 組態草案範本與雙層分流速查 (Config Draft Templates)
+# YSCB 2.0 Config Draft Templates & Two-Tier Split (`config-draft-templates`)
 
-本手冊供 @{skill}("how-to-config-yscb") 於 Step 2 產出「本體空間對齊草案」與雙層組態修復建議時按需載入。
+Loaded on demand by @{skill}("how-to-config-yscb") during Step 2 to draft first-party alignment and two-tier config fixes.
 
 ---
 
-## 1. 雙層組態寫入邊界與 `.gitignore` 檢核
+## @{num}() Two-Tier Config Write Boundaries & `.gitignore`
 
-| 組態性質 | 建議寫入位置 | 典型設定鍵 | 版本控管 |
+| Config Tier | Target | Typical Keys | Git Tracked |
 | :--- | :--- | :--- | :---: |
-| **團隊共享組態** | `config://<module>/config.project.json` | `paths.{plans,archived,roadmap}`、`skill_prefix`、`skill_postfix` 等模組團隊參數 | 納入 Git |
-| **專案工作流擴充** | `config://agents-workflow/contribute.json` + `snippets/*.md` | `inserts`（`PROJECT_ROLE_AND_BOUNDARIES` 等）、專案自訂 `skills` | 納入 Git |
-| **個人本機偏好** | `config.local/`（經 `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set") ... --local` 寫入，不手改） | `release_targets`（個人慣用 IDE/CLI）、本機埠號與密鑰 | **嚴禁入版控** |
+| **Team-Shared Config** | `config://<module>/config.project.json` | `paths.{plans,archived,roadmap}`, `skill_prefix`, `skill_postfix`, team module params | Commit |
+| **Project Workflow Extensions** | `config://agents-workflow/contribute.json` + `snippets/*.md` | `inserts` (`PROJECT_ROLE_AND_BOUNDARIES`, etc.), custom `skills` | Commit |
+| **Personal Local Preferences** | `config.local/` (via `@{task}("agents-workflow.target_set")` / `@{task}("core.config.set") ... --local`; NEVER hand-edit) | `release_targets`, local ports & secrets | **NEVER Commit** |
 
-> **`.gitignore` 必含項目**：`config.local/`、`storage.local/`、`*.local.json`。
+> **Mandatory `.gitignore`**: `config.local/`, `storage.local/`, `*.local.json`.
 
 ---
 
-## 2. 專案角色與空間邊界草案範本 (`project_role.md`)
+## @{num}() Project Role & Boundaries Draft (`project_role.md`)
 
-存放路徑：`config://agents-workflow/snippets/project_role.md`（建議維持 80–120 Tokens 精簡三要素）：
+Path: `config://agents-workflow/snippets/project_role.md` (~80–120 tokens across 3 bullets):
 
 ```markdown
-- **① 專案角色與核心使命**：你是 `[專案名稱]` 的核心協作人員，本專案核心目標為 `[一句話核心目的]`。
-- **② 本體業務空間 (`First-Party Scope`)**：本體工作空間為 `[第一方核心目錄與文檔路徑清單]`；日常執行、驗證與問題排查 **100% 聚焦於此**。
-- **③ 外部工具包與黑盒依賴 (`External Toolkits`)**：
-  - **運行與第三方黑盒**：`module://`（已安裝模組僅讀隨包 `README.md`）、`config.local/`、`storage.local/`、`.venv/`、`node_modules/`、`vendor/` 預設視為穩定黑盒，嚴禁主動深讀實作或直接修改。
-  - **工作流二層物化唯讀空間**：依各開發者本機執行 `@{task}("agents-workflow.target_list")` 對應之宿主入口檔受託管區塊與技能投影目錄屬編譯產物，嚴禁手動修改（亦勿將個人本機宿主目錄硬編碼入版控）；所有客製化一律走第一層 `config://agents-workflow/` 並經 `@{task}("agents-workflow.compile_cmd")` 與 `@{task}("agents-workflow.release_cmd")` 同步。
+- **1. Role & Mission**: Core engineer/contributor for `[Project Name]`; primary mission: `[1-sentence mission]`.
+- **2. First-Party Scope**: `[core source, test, and docs dirs]`; daily work, verification, and troubleshooting focus **100% here**.
+- **3. External Toolkits & Black Boxes**:
+  - **Runtime & Third-Party**: Treat `module://` (read bundled `README.md` only), `config.local/`, `storage.local/`, `.venv/`, `node_modules/`, and `vendor/` as stable black boxes; NEVER deep-read internals or edit directly.
+  - **Layer-2 Read-Only Projection**: Host managed blocks and skill dirs reported by `@{task}("agents-workflow.target_list")` are compiler outputs—NEVER edit manually or hardcode personal host dirs in Git. Route changes via Layer-1 `config://agents-workflow/` and sync with `@{task}("agents-workflow.compile_cmd")` and `@{task}("agents-workflow.release_cmd")`.
 ```
 
 ---
 
-## 3. Core 2.0 `contribute.json` 最小增量註冊範本
+## @{num}() Minimal `contribute.json` Incremental Template
 
-存放路徑：`config://agents-workflow/contribute.json`（若已存在則保留原有鍵值，僅以最小增量合併 `inserts`）：
+Path: `config://agents-workflow/contribute.json` (preserve existing keys; merge `inserts` minimally):
 
 ```json
 {
@@ -46,4 +46,4 @@
 }
 ```
 
-> 若同時安裝領域模組（如特定領域工作流或語意檢索模組），可於同輪草案一併對齊該模組所宣告之插槽（透過 `@{task}("agents-workflow.list_cmd") slots` 確認實際 Token 名稱）與第一方檢索空間路徑，達成「本體空間一次對齊」。
+> When domain modules are installed, align their declared slots (`@{task}("agents-workflow.list_cmd") slots`) and first-party search spaces in the same draft pass.

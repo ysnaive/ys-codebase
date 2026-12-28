@@ -1,4 +1,4 @@
-- **`ast`（靜態語法樹與確定性符號圖譜）**：
-  - 運作組態 `config://ast/config.project.json`：`default_spaces`（預設 `[]`，零硬編碼）、`auto_sync_max_dirty_files`（預設 `5`，L1 查詢前置透明自動追平門檻）、`max_batch_size`（預設 `256`）、`max_traverse_depth`（預設 `16`）、`max_traverse_nodes`（預設 `2000`）。
-  - 納管空間宣告 `config://ast/contribute.json`：宣告專案自身欲納入索引之空間（如 `{"spaces": ["project/src"]}`）；生態系模組會自動透過各自 `contributes/ast.json` 掛載共享空間（例如 `knowledge-db` 註冊 `/docs`、`agents-workflow` 註冊 `/plans`），免於專案組態重複手填。
-  - 擴充語言與診斷：自訂語言可於 `config://ast/contribute.json` 貢獻 `languages`（Tree-sitter 語法須於模組 `manifest.json` 宣告 `venv_group: "ast"`）；以 `@{task}("ast.status")` 檢視已納管空間、世代水位、髒檔數與已載入語法清單。
+- **`ast` (Static Syntax Tree & Deterministic Symbol Graph)**:
+  - Runtime config `config://ast/config.project.json`: `default_spaces` (`[]`), `auto_sync_max_dirty_files` (`5`, L1 pre-query catch-up threshold), `max_batch_size` (`256`), `max_traverse_depth` (`16`), `max_traverse_nodes` (`2000`).
+  - Spaces `config://ast/contribute.json`: declare project-owned spaces (e.g. `{"spaces": ["project/src"]}`); do not duplicate module-mounted spaces (`knowledge-db` `/docs`, `agents-workflow` `/plans`).
+  - Grammars & diagnostics: contribute custom `languages` via `config://ast/contribute.json` (Tree-sitter grammars require `venv_group: "ast"` in `manifest.json`); inspect spaces, watermarks, dirty counts, and grammars via `@{task}("ast.status")`.

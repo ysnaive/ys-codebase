@@ -1,4 +1,4 @@
-- **`knowledge-db`（文檔靜態治理與雙向領域詞典）**：
-  - 運作組態 `config://knowledge-db/config.project.json`：`paths.docs`（預設 `project://docs`，綁定 `kdb.docs://` 與 `/docs` 空間）、`max_rendered_issues`（預設 `25`，控制 `docs check` 單次展開診斷上限）。
-  - 空間、分類、檢核器與詞典貢獻 `config://knowledge-db/contribute.json`：宣告額外文檔納管 `spaces`（`knowledge-db` 預設 `/docs`、`agents-workflow` 預設 `/plans`）、自訂 `doc_types`（`kdb` 預設 `[]`，採開放標籤模型）、覆寫或停用 `checkers`（例：`{"checkers": {"coding.spec_companion": {"enabled": false}}}`）與團隊唯讀基底 `lexicon`。
-  - 詞典持久化檔案：`storage://knowledge-db/lexicon.json`（納入 Git 版控）；以 `@{task}("knowledge-db.status")` 與 `@{task}("knowledge-db.docs_list")` 檢視雙表水位與同步狀態。
+- **`knowledge-db` (Static Doc Governance & Domain Lexicon)**:
+  - Runtime config `config://knowledge-db/config.project.json`: `paths.docs` (default `project://docs`, binds `kdb.docs://` and `/docs`), `max_rendered_issues` (default `25` per `docs check`).
+  - Contributions `config://knowledge-db/contribute.json`: add managed doc `spaces` (defaults: `knowledge-db` `/docs`, `agents-workflow` `/plans`), custom `doc_types` (default `[]`, open-tag), override/disable `checkers` (e.g. `{"checkers": {"coding.spec_companion": {"enabled": false}}}`), and define read-only team baseline `lexicon` entries.
+  - Lexicon & status: Git-tracked `storage://knowledge-db/lexicon.json`; run `@{task}("knowledge-db.status")` and `@{task}("knowledge-db.docs_list")` to inspect watermarks and sync state.

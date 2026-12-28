@@ -13,7 +13,7 @@
     {
       "token": "AGENTS_CLI_GUIDE",
       "mode": "below",
-      "const": "- **靜態語法樹 (`ast`)**：`@{task}(\"ast.clean\")` 屬 `[CONDITIONAL]` 清庫指令（`COLD_ONLY`），僅於重設本機索引快取時使用。"
+      "const": "- **Static AST (`ast`)**: `@{task}(\"ast.clean\")` is a `[CONDITIONAL]` `COLD_ONLY` index-cache reset command."
     }
   ]
 }

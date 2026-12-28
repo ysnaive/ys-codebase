@@ -1,40 +1,40 @@
-# 通用三步調研手冊 (`aw.research`)
+# Domain-Agnostic 3-Step Research Guide (`aw.research`)
 
-本手冊定義 `aw.research` 之 **3 節自由正文載體**（`R{NN}_{topic}.md`，範本 `@{path}("aw.template://RXX_research_report.tmpl.md")`）、**三步實質章節門禁**、**多面向／分批盲眼探索協定**與零生產變更紀律；所有計畫調度皆遵循 @{skill}("plan")。
+Defines the 3-section free-body carrier (`R{NN}_{topic}.md`, template `@{path}("aw.template://RXX_research_report.tmpl.md")`), 3-step section gates, sharded blind exploration, and zero-mutation discipline for `aw.research`. Scheduling follows @{skill}("plan").
 
-## 1. 零生產異動與受控實驗紀律
+## @{num}() Zero Production Mutation & Controlled Experiments
 
-- **100% 零生產異動紅線**：執行 `aw.research` 期間，**嚴禁修改工作區任何正式生產檔案或持久化組態**；一次性原型、量測腳本或驗證樣本僅限置於計畫目錄下之隔離子目錄 `poc/`。
-- **受控工作區實驗例外**：若調研途中確須對既有工作區檔案執行受控小幅實驗，必先獲開發者許可並透過 `@{task}("agents-workflow.plan_insert") aw.revision@<exp>` 獨立步階留痕，嚴禁在調研步階暗中修改正式資產。
+- **Zero Production Mutation**: NEVER modify production files or persistent configs during `aw.research`. Keep throwaway prototypes, benchmarks, or fixtures strictly inside the plan's `poc/` subdirectory.
+- **Controlled Experiment Exception**: Any small experiment touching workspace files requires developer approval first and isolation in `@{task}("agents-workflow.plan_insert") aw.revision@<exp>`—never edit production files inside a research step.
 
-## 2. 三步實質章節執行指引
+## @{num}() 3-Step Section Execution
 
-三步 1:1 對應 `R{NN}_{topic}.md` 三節（`§1`、`§2`、`§3`）；互動式調研可於 `§1` 或 `§2` 完成後自然停靠對齊，單回合完整調研則於一次 `@{task}("agents-workflow.plan_check")` 連續通過 `frame`、`analyze` 並停靠於 `conclude` `[WAITING_APPROVAL]`：
+Steps map 1:1 to `§1`, `§2`, `§3` of `R{NN}_{topic}.md`. Interactive research may pause after `§1` or `§2`; single-turn complete research passes `frame` and `analyze` in one `@{task}("agents-workflow.plan_check")` and holds at `conclude` `[WAITING_APPROVAL]`:
 
-1. **`aw.research-frame`（問題界定 — 驗 `§1 背景與調研目標`）**：
-   - 明確核心命題、調研目標、邊界約束與考量維度；若需求尚有模糊處，先與開發者循序對齊（或 `plan insert aw.discuss`）。
-   - **多面向／大範圍分片**：若本次調研涵蓋多個正交面向、模組或大量檔案，於 `§1` 明確列出**調研面向／分片清單**與採用的檢核準則。
-2. **`aw.research-analyze`（探索、實證剖析與反詰 — 驗 `§2 核心分析與實證評估`）**：
-   - **① 廣域盤點**：先依下方已掛載之領域取證指引（若有）橫向調研既有設計文檔、公認成熟方案與既有先例／資產全貌，避免過早鑽進單一細節或重造輪子。
-   - **② 深度實證剖析（完全自由排版與反陪跑原則）**：從廣域線索篩選對本次命題真正有用的部分深入實證取證。`§2` 依主題性質自由組織子章節（可為成熟方案剖析、設計／機制分析、靜態審計與處方清單、實測數據或確有必要時之多方案權衡），**嚴禁**為湊格式而虛構無競爭力的假陪跑方案。
-   - **多面向分批盲眼探索**：當分片橫跨多模組或海量資產且需去錨定獨立盤點時，依 `@{path}("aw.standard://BlindSubagentStandards.md")` 與 @{skill}("blind-subagent") 分批派發唯讀盲眼子代理（每波上限 3~4 路，依濃縮摘要契約回報）並彙整寫入 `§2`（無子代理環境則依分片序列執行）。
-   - **③ 反向反詰與動態插隊討論**：由目前結論反向回推是否真正適用本次命題的真實條件與約束、核實假陽性與隱性前提漏洞；若暴露出重大路線取捨或需與開發者共同決策的歧義，執行 `@{task}("agents-workflow.plan_insert") aw.discuss@<topic>` 插入討論收斂後再進入 `§3`。
-3. **`aw.research-conclude`（調研收斂 — 驗 `§3 結論與後續建議`）**：
-   - 撰寫 `§3` 並保留核取方塊 `- [ ]`，執行 `@{task}("agents-workflow.plan_check")` 停靠 `[WAITING_APPROVAL]`，呈遞下方精簡結論卡並 **End Turn** 詢問開發者後續動作。
+1. **`aw.research-frame` (checks `§1 Background & Objectives`)**:
+   - Define thesis, goals, constraints, and evaluation dimensions; clarify ambiguities with the developer (or `plan insert aw.discuss`).
+   - **Multi-Axis Sharding**: For multi-module or large-scope audits, list explicit research axes / shard plan and criteria in `§1`.
+2. **`aw.research-analyze` (checks `§2 Core Analysis & Evaluation`)**:
+   - **1. Broad Prior Survey**: Survey existing design docs, prior art, and workspace assets first (using injected domain guides below) before diving deep.
+   - **2. Deep Empirical Analysis (Free-Form, Zero Filler)**: Focus on high-value candidates. Structure `§2` freely for the topic (prior art, mechanism dissection, static audit & prescriptions, benchmarks, or genuine trade-offs)—**NEVER** pad filler options to fill a table.
+   - **Sharded Blind Exploration**: For multi-module or large-asset shards needing de-anchored inspection, dispatch read-only blind subagents in waves (`≤ 3–4/wave`, condensed summary) per `@{path}("aw.standard://BlindSubagentStandards.md")` and @{skill}("blind-subagent"), then synthesize into `§2` (degrade sequentially if unavailable).
+   - **3. Reverse Falsification & Dynamic Discuss**: Stress-test conclusions against constraints, false positives, and hidden assumptions. On major direction trade-offs, run `@{task}("agents-workflow.plan_insert") aw.discuss@<topic>` before `§3`.
+3. **`aw.research-conclude` (checks `§3 Conclusion & Next Steps`)**:
+   - Write `§3` keeping `- [ ]` unchecked, run `@{task}("agents-workflow.plan_check")` to pause at `[WAITING_APPROVAL]`, present the §3 card, and **End Turn**.
 
 @{slot}("RESEARCH_DOMAIN_GUIDES")
 
-## 3. 極簡調研結論卡（強制 End Turn）
+## @{num}() Conclusion Card (Mandatory End Turn)
 
 ```markdown
-### [RESEARCH] R{NN}_{topic} 調研已完成
-- **產出文件**：`R{NN}_{topic}.md`、`plan.md`
-- **調研命題**：[1 行核心問題]
-- **核心結論**：[1~2 行結論摘要、關鍵依據與適用邊界]
-- **可選後續方向**：[依命題性質簡述可選下一步，如銜接某工作流、延伸討論、登錄待辦／儲備，或直接 `aw.close` 結案]
-- **待確認事項**：請確認上述結論並指示後續動作？
+### [RESEARCH] R{NN}_{topic} Research Complete
+- **Artifacts**: `R{NN}_{topic}.md`, `plan.md`
+- **Thesis**: [1-line core question]
+- **Core Conclusion**: [1–2 lines: conclusion, evidence, applicability bounds]
+- **Next Steps**: [chain workflow, follow-up discuss, log TODO/roadmap, or close via `aw.close`]
+- **Confirmation Needed**: Please confirm conclusions and specify the next action.
 ```
 
-## 4. 確認收尾與自由銜接
+## @{num}() Closure & Continuation
 
-開發者確認結論與後續方向後，補記於 `R{NN}_{topic}.md` `§3` 並勾選 `- [x]`，執行 `@{task}("agents-workflow.plan_check")` 完成 `aw.research-conclude` 過關；隨後依指示自由銜接其他工作流（`plan add <workflow>`）、轉入 @{skill}("roadmap") / @{skill}("todo")，或執行 `@{task}("agents-workflow.plan_add") aw.close` 宣告結案。
+After sign-off, update `§3`, check `- [x]`, and run `@{task}("agents-workflow.plan_check")` to pass `aw.research-conclude`. Then chain `plan add <workflow>`, log to @{skill}("roadmap") / @{skill}("todo"), or close with `@{task}("agents-workflow.plan_add") aw.close`.

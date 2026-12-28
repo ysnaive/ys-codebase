@@ -1,119 +1,119 @@
-# Skill 重構模式與 Core 2.0 巨集優化範本 (Refactoring Patterns)
+# Skill Refactoring Patterns & Macro Optimization (`refactoring-patterns`)
 
-## 目錄 (Contents)
+## Contents
 
-- [模式一：重寫雙軌高精準度 `description`（A1 / B-Strict / B-Assist）](#模式一重寫雙軌高精準度-descriptiona1--b-strict--b-assist)
-- [模式二：修復 YAML 特殊字元崩潰與保護 2.0 巨集](#模式二修復-yaml-特殊字元崩潰與保護-20-巨集)
-- [模式三：剔除模型常識與跨技能重複條文](#模式三剔除模型常識與跨技能重複條文)
-- [模式四：漸進式揭露單層拆分與明確載入條件](#模式四漸進式揭露單層拆分與明確載入條件)
-- [模式五：以 `locale` 巨集解除宿主硬編碼並附唯讀備援](#模式五以-locale-巨集解除宿主硬編碼並附唯讀備援)
-- [模式六：校準控制自由度並補上因果理由 (Explain Why)](#模式六校準控制自由度並補上因果理由-explain-why)
-- [模式七：植入進度檢核表與「規劃-驗證-執行」閉環](#模式七植入進度檢核表與規劃-驗證-執行閉環)
-- [模式八：收斂 `## 常見踩坑指南 (Gotchas)` 至主檔尾部](#模式八收斂-常見踩坑指南-gotchas-至主檔尾部)
-- [模式九：Core 2.0 插槽解耦與條件編譯瘦身](#模式九core-20-插槽解耦與條件編譯瘦身)
+- [1. Rewrite Dual-Track description (A1, B-Strict, B-Assist)](#1-rewrite-dual-track-description-a1-b-strict-b-assist)
+- [2. Fix YAML Reserved Chars and Protect Macros](#2-fix-yaml-reserved-chars-and-protect-macros)
+- [3. Strip Common Knowledge and Cross-Skill Duplication](#3-strip-common-knowledge-and-cross-skill-duplication)
+- [4. Single-Level Progressive Disclosure with Load Conditions](#4-single-level-progressive-disclosure-with-load-conditions)
+- [5. Replace Hardcoded Host Tools via locale and Fallback](#5-replace-hardcoded-host-tools-via-locale-and-fallback)
+- [6. Calibrate Freedom and Explain the Why](#6-calibrate-freedom-and-explain-the-why)
+- [7. Add Checklists and Plan-Verify-Execute Gates](#7-add-checklists-and-plan-verify-execute-gates)
+- [8. Keep Common Gotchas at the Bottom of SKILL.md](#8-keep-common-gotchas-at-the-bottom-of-skillmd)
+- [9. Slot Decoupling and Conditional Compilation](#9-slot-decoupling-and-conditional-compilation)
 
-於 `skill-audit` 審計獲拍板並轉入下游交付流（如 `aw.revision` 或 `aw.batch`）執行無損重構時，依診斷問題套用下列模式（所有巨集示範均已受 `literal` 保護）：
-
----
-
-## 模式一：重寫雙軌高精準度 `description`（A1 / B-Strict / B-Assist）
-
-**修改前（缺輸入輸出標的、依賴隱含外部規範且邊界模糊）**：
-```yaml
-description: 文檔與計畫規範手冊。依循專案規範處理文檔與進度恢復。
-```
-
-**修改後（軌跡 A — A1 正向邊界；軌跡 B — B-Strict / B-Assist 分級鎖定）**：
-```yaml
-# 軌跡 A（被動環境觸發 — 明確標的 + 觸發情境，不點名其他技能）
-description: 撰寫、組織與審校專案系統知識庫文檔（docs/ 之全域總覽、主題手冊與 DESIGN_NOTES）。觸發情境：查閱或更新 docs/ 知識庫文檔，或執行結案知識庫對齊審查前。
-
-# 軌跡 B-Strict（高風險/長流程 — 純顯式觸發）
-description: 針對既有 Skill 執行五維度靜態診斷與漸進式揭露審計。僅於顯式輸入指令時觸發，嚴禁主動觸發。
-
-# 軌跡 B-Assist（會話/輔助指令 — 顯式或明確委託）
-description: 透過盲眼子代理執行無假設探索、冷眼審查與反方查驗。僅於顯式輸入指令或明確要求透過盲眼子代理執行任務時觸發。
-```
+Apply these lossless patterns during downstream refactoring (`aw.revision` or `aw.batch`) after `skill-audit` sign-off (macro examples below use `literal` spans):
 
 ---
 
-## 模式二：修復 YAML 特殊字元崩潰與保護 2.0 巨集
+## @{num}() Rewrite Dual-Track description (A1, B-Strict, B-Assist)
 
-**修改前（保留字元 `[` 未加引號導致 YAML 解析失敗）**：
+**Before (missing I/O, opaque spec ref, fuzzy boundary)**:
 ```yaml
-name: example-skill
-description: [!] 授權守門技能，嚴禁主動觸發！
+description: Documentation and plan handbook. Follow project rules to handle docs and resume progress.
 ```
 
-**修改後（合法 YAML 字串，且內文所有示範巨集均以 `literal` 保護）**：
+**After**:
+```yaml
+# Track A (A1 positive boundary; never names other skills)
+description: Author, organize, and audit system knowledge-base docs (docs/ overviews, topic manuals, DESIGN_NOTES). Trigger when: updating docs/ knowledge-base files or running doc-alignment checks.
+
+# Track B-Strict (explicit-only lock)
+description: Run read-only 5-dimension static audits on existing skills. Trigger ONLY on explicit invocation; NEVER auto-trigger.
+
+# Track B-Assist (explicit command or unambiguous request)
+description: Dispatch blind subagents for assumption-free exploration, cold-eye review, and adversarial verification. Trigger ONLY on explicit invocation or an explicit blind-subagent request.
+```
+
+---
+
+## @{num}() Fix YAML Reserved Chars and Protect Macros
+
+**Before (unquoted `[` breaks YAML)**:
 ```yaml
 name: example-skill
-description: "授權守門技能（Example）。僅於顯式輸入指令時觸發，嚴禁主動觸發。"
+description: [!] Gated authorization skill, never auto-trigger!
+```
+
+**After (valid quoted YAML; illustrative macros in body wrapped in `literal`)**:
+```yaml
+name: example-skill
+description: "Gated authorization skill (Example). Trigger ONLY on explicit invocation; NEVER auto-trigger."
 ```
 
 ---
 
-## 模式三：剔除模型常識與跨技能重複條文
+## @{num}() Strip Common Knowledge and Cross-Skill Duplication
 
-- 刪除基礎語法或常見工具安裝教學，僅留專案專屬慣例與硬約束。
-- 刪除重複抄寫的中央標準條文，改以 `@{literal.begin}()@{path}("aw.standard://AgentsStandards.md")@{literal.end}()` 或 `@{literal.begin}()@{skill}("plan")@{literal.end}()` 單點委派。
-
----
-
-## 模式四：漸進式揭露單層拆分與明確載入條件
-
-將超過 15 行的量表、範本或參數矩陣移至 `./references/<topic>.md`（超過 100 行加 `## 目錄 (Contents)`），於 `SKILL.md` 綁定具體載入條件：
-
-**修改前**：`本技能包含 references/guide.md 供參考。`
-**修改後**：`需要撰寫或審校知識庫文檔前，必須先讀取 [author_guide_and_checklist.md](./references/author_guide_and_checklist.md)。`
+- Drop generic language/tool tutorials; keep only project conventions and hard invariants.
+- Replace copied standards prose with single-point links: `@{literal.begin}()@{path}("aw.standard://AgentsStandards.md")@{literal.end}()` or `@{literal.begin}()@{skill}("plan")@{literal.end}()`.
 
 ---
 
-## 模式五：以 `locale` 巨集解除宿主硬編碼並附唯讀備援
+## @{num}() Single-Level Progressive Disclosure with Load Conditions
 
-**修改前**：`請用 view_file 讀檔，並用 Bash 工具跑狀態查詢 CLI。`
-**修改後**：
+Move `> 15`-line tables, templates, or matrices to `./references/<topic>.md` (`## Contents` TOC if `> 100` lines) with an explicit load condition:
+
+**Before**: `This skill includes references/guide.md for reference.`
+**After**: `Before authoring or auditing knowledge-base docs, read [author_guide_and_checklist.md](./references/author_guide_and_checklist.md).`
+
+---
+
+## @{num}() Replace Hardcoded Host Tools via locale and Fallback
+
+**Before**: `Use view_file to inspect files and the Bash tool to query CLI status.`
+**After**:
 ```markdown
-- **預設方式**：透過 `@{literal.begin}()@{locale}("agent_tool.run_command")@{literal.end}()` 執行 `@{literal.begin}()@{task}("agents-workflow.plan_status")@{literal.end}()`。
-- **唯讀備援**：若處於純唯讀沙盒，改以 `@{literal.begin}()@{locale}("agent_tool.view_file")@{literal.end}()` 檢視目錄大綱。
+- **Default**: Run `@{literal.begin}()@{task}("agents-workflow.plan_status")@{literal.end}()` via `@{literal.begin}()@{locale}("agent_tool.run_command")@{literal.end}()`.
+- **Fallback**: In read-only sandboxes, inspect outlines via `@{literal.begin}()@{locale}("agent_tool.view_file")@{literal.end}()`.
 ```
 
 ---
 
-## 模式六：校準控制自由度並補上因果理由 (Explain Why)
+## @{num}() Calibrate Freedom and Explain the Why
 
-以「精確約束 + 1 句技術原因」取代大寫禁令牆：
+Replace unmotivated all-caps walls with a crisp rule + 1-sentence technical Why:
 ```markdown
-1. **指令單行化**：調用終端工具嚴禁夾帶未轉義換行 `\n`，避免觸發 PTY 次級提示字元導致卡死。
-2. **確認先於寫檔**：先輸出提案卡並 End Turn，因為未經核准即改寫組態容易覆蓋本機環境設定。
+1. **Single-Line Commands**: NEVER embed unescaped `\n` in terminal commands—it triggers secondary PTY prompts and hangs.
+2. **Confirm Before Writing**: Present the proposal card and End Turn first so unapproved edits never overwrite workspace configs.
 ```
 
 ---
 
-## 模式七：植入進度檢核表與「規劃-驗證-執行」閉環
+## @{num}() Add Checklists and Plan-Verify-Execute Gates
 
-在 3 步以上工作流開頭加入可勾選檢核表，並於寫入與發布前設置確認與靜態校驗卡點：
+Add a `- [ ]` checklist for 3+ dependent steps and pair writes/releases with confirmation + static compile gates:
 ```markdown
-- [ ] Step 1：唯讀探勘與診斷
-- [ ] Step 2：呈遞提案卡並 End Turn 等待拍板
-- [ ] Step 3：寫檔並執行 `@{literal.begin}()@{task}("agents-workflow.compile_cmd")@{literal.end}()` -> `@{literal.begin}()@{task}("agents-workflow.release_cmd")@{literal.end}()` 驗證
+- [ ] 1. Read-only discovery and diagnosis
+- [ ] 2. Present proposal card and End Turn awaiting approval
+- [ ] 3. Apply edits and verify via `@{literal.begin}()@{task}("agents-workflow.compile_cmd")@{literal.end}()` -> `@{literal.begin}()@{task}("agents-workflow.release_cmd")@{literal.end}()`
 ```
 
 ---
 
-## 模式八：收斂 `## 常見踩坑指南 (Gotchas)` 至主檔尾部
+## @{num}() Keep Common Gotchas at the Bottom of SKILL.md
 
-於 `SKILL.md` 底部保留 2–3 條高價值防坑條目（每條 1–2 句，涵蓋「禁止動作 + 原因 + 正解」），絕不拆至外部檔。
+Retain 2–3 high-signal gotchas at the bottom of `SKILL.md` (1–2 sentences: ban + why + right action); never offload to external files.
 
 ---
 
-## 模式九：Core 2.0 插槽解耦與條件編譯瘦身
+## @{num}() Slot Decoupling and Conditional Compilation
 
-1. **跨模組插槽解耦**：將領域專屬條文抽離為 `@{literal.begin}()@{slot}("DOMAIN_TOKEN")@{literal.end}()`，由領域模組透過 `inserts` 注入而非硬編於基座技能。
-2. **條件編譯零膨脹**：對選配模組、特定宿主或組態開關才生效之段落，以條件巨集包覆，未啟用時編譯期自動剔除零殘留：
+1. **Slot Decoupling**: Extract domain rules into `@{literal.begin}()@{slot}("DOMAIN_TOKEN")@{literal.end}()` injected by domain modules via `inserts`.
+2. **Conditional Compilation**: Wrap optional module, host, or config branches so inactive paths compile out cleanly:
 
 ```markdown
 @{literal.begin}()@{if.begin}(has_skill="standards-docs")
-- 維護專案知識庫文檔前須遵循 @{skill}("standards-docs")。
+- Follow @{skill}("standards-docs") before editing system knowledge-base docs.
 @{if.end}()@{literal.end}()
 ```

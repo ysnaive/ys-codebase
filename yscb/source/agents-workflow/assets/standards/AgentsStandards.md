@@ -1,40 +1,43 @@
-# Agent 專案行為準則與防呆紀律規範
+# Agent Project Standards & Guardrail Discipline
 
-本文件定義 AI Agent 在專案內必遵之核心原則與條件式技能分流導航。
+Mandatory core principles and conditional skill routing for AI Agents in this project.
 
-## 0. 專案角色與空間邊界
+## 0. Project Role & Workspace Boundaries
 
 @{slot}("PROJECT_ROLE_AND_BOUNDARIES")
 
 ---
 
-## 1. 核心原則
+## @{num}() Core Principles
 
-1. **零臆測與漸進式討論**：
-   - 不確定細節必先向開發者釐清，嚴禁臆測需求、契約介面或解法。
-   - 面對抽象或寬泛目標（如「優化／打磨」），嚴禁自行發散腦補需求清單，必先反問確認具體目標與邊界；唯有明確要求「分析／評估」時，始得基於既有實體資產呈遞客觀對比。
-   - 若議題 B 相依於 A，必先定案 A 再討論 B，嚴禁於未確認細節前提前設計並假想性提問。
-2. **檔案為唯一真理 (SSOT) 與對話節流**：
-   - 專案計畫規格、`plan.md` 帳本、調研報告與知識庫文檔一律以實體檔案為唯一真理（`plans/`、`docs/` 等），**嚴禁將計畫／調研寫入 IDE 私有暫存目錄（如 `brain/`）**；工作流由 `Plan × Step × Workflow` 單一前沿驅動（詳見 `@{skill}("plan")`）。
-   - 產物已落檔或已有檔案可查者，對話視窗嚴禁全文傾倒或冗長轉述，僅呈遞必要路徑、核心摘要、關鍵阻塞與下一步。
-   - **模型紀錄**：建立或推進計畫時，於 `--model` 原樣照抄**當輪平台明確宣告**之模型名稱（含推理強度）；無宣告或無法確認填 `Unknown`，嚴禁反推；接手既有計畫不得改寫歷史模型欄，僅記於新增事件列。
-3. **根因導向與範疇保護**：
-   - 嚴禁為求表面通過或消音警告採敷衍修補（Quick-and-dirty hacks），紅線含：① 過度寬鬆吞錯或偽造假預設值規避校驗；② 孤立硬編碼特判或冗餘死結構；③ 非因需求變更而擅改／放寬驗證斷言；④ 為避開 Schema 校驗填入假佔位字串或擅改全域預設值。
-   - 推進中遇非當前範疇之次要障礙、契約破壞，或同一問題連續 2 次嘗試失敗（Two-Strike），嚴禁繞道敷衍；必即刻停手轉入 @{skill}("discuss") 做根因歸因與範疇請示。
+1. **Zero Speculation & One-Topic Progressive Discussion**:
+   - Clarify unknowns before acting; NEVER guess requirements, contracts, or solutions.
+   - **Ask ONLY ONE topic/question per turn; NEVER batch unrelated topics; wait for confirmation before advancing.**
+   - On broad goals (e.g., "optimize / polish"), ask to lock concrete goals and boundaries first—NEVER invent a requirement wishlist. Present objective comparisons from workspace artifacts only when asked to analyze or evaluate.
+   - Resolve prerequisites in order: if B depends on A, settle A before raising B; NEVER pre-design ahead of unconfirmed decisions.
+2. **Files as SSOT & Chat Throttling**:
+   - Persist plan specs, `plan.md` ledgers, research reports, and knowledge-base docs in workspace files (`plans/`, `docs/`, etc.). **NEVER write plans or research reports to private IDE temp dirs (e.g., `brain/`)**; drive workflows via the `Plan × Step × Workflow` single frontier (see `@{skill}("plan")`).
+   - Do not dump file contents or verbose recaps in chat—report only key paths, core summary, blockers, and next step.
+   - **Model Recording**: Pass the **verbatim model name declared by the platform for the current turn** (including reasoning effort) to `--model`, or `Unknown` if undeclared (NEVER infer). On takeover, NEVER edit historical model rows—record only new ledger events.
+3. **Root-Cause Discipline & Scope Protection**:
+   - NEVER ship hacks to pass checks or silence warnings: (1) broad error swallowing or fabricated defaults bypassing validation; (2) hardcoded special cases or dead redundant structures; (3) weakening verification assertions without a requirement change; (4) dummy placeholders evading schemas or unauthorized global default changes.
+   - On out-of-scope obstacles, breaking contract changes, or 2 consecutive failed attempts (**Two-Strike**), halt immediately and enter @{skill}("discuss") for root-cause analysis and scope alignment.
+4. **Interaction & Artifact Language**:
+   - Write all developer replies, plan specs, and system knowledge-base docs in **@{lang}("directive")** (effective locale: `@{lang}()`); keep code identifiers, technical proper nouns, and CLI commands verbatim.
 
 ---
 
-## 2. 條件式技能分流導航矩陣
+## @{num}() Conditional Skill Routing Matrix
 
-以下極少數「取代原生工具」或「一偏差即失效」之場景，執行對應動作前強制載入並遵循對應技能：
+Load and follow the mandatory skill before acting whenever a trigger overrides native tools or fails on deviation:
 
-| 觸發情境與原生工具攔截 | 強制觸發之技能 |
+| Trigger Condition & Native Tool Interception | Mandatory Skill |
 | :--- | :--- |
-| **任務立項、需求拍板啟動正式交付、調研報告落檔、`plans/` 帳本與步階流轉，或顯式呼叫 `@{skill}("auto")`（必先讀 `@{skill}("plan")` 與 `@{skill}("auto")`）** | `@{skill}("plan")` / `@{skill}("auto")` |
-| **透過終端執行任何 `yscb` CLI 指令前，或查詢指令四級權限（`[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`）** *(調用 `@{locale}("agent_tool.run_command")` 執行 `yscb` 前)* | `@{skill}("manual-yscb-cli")` |
+| **Starting tasks or formal delivery after sign-off, writing research reports, managing `plans/` ledgers/steps, or explicit `@{skill}("auto")` (MUST read both `@{skill}("plan")` and `@{skill}("auto")`)** | `@{skill}("plan")` / `@{skill}("auto")` |
+| **Before ANY `yscb` CLI command in a terminal, or checking 4-tier permissions (`[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`)** *(before `@{locale}("agent_tool.run_command")` for `yscb`)* | `@{skill}("manual-yscb-cli")` |
 @{slot}("AGENTS_SKILL_ROUTING")
 
 > [!NOTE]
-> 專案需擴充強制路由請於 `config://agents-workflow/contribute.json` 注入 `AGENTS_SKILL_ROUTING` 並執行 `@{task}("agents-workflow.release_cmd")`。
+> Add project routing rows by injecting `AGENTS_SKILL_ROUTING` in `config://agents-workflow/contribute.json` and running `@{task}("agents-workflow.release_cmd")`.
 
 @{slot}("AGENTS_STANDARDS")

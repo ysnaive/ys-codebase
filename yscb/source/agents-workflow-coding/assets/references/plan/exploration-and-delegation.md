@@ -1,29 +1,29 @@
 @{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false)
-# 軟體研發探索與子代理委派補充指引 (Exploration & Delegation)
+# Software Engineering Exploration & Subagent Delegation Supplement
 
-本手冊僅於 `agents-workflow-coding:subagents` 非 `"off"` 時物化生效；當設定為 `"off"` 時由編譯器自動剔除不落盤（而 @{skill}("blind-subagent") 仍常駐可供人工顯式呼叫）。
+Materializes ONLY when `agents-workflow-coding:subagents != "off"` (auto-pruned when `"off"`, while @{skill}("blind-subagent") remains available for explicit invocation).
 
-## 1. 組態模式與啟動判準
+## @{num}() Config Modes & Trigger Thresholds
 
-- **`subagents: "auto"`**：跨模組、新建模組或全新功能於 `code.p04`、`code.p05`、`code.p06`（及條件式 `code.p07`）自動依下方門檻調度子代理。
-- **`subagents: "manual"`**：所有階段預設由主代理內聯執行；僅於開發者顯式要求或高風險跨模組節點按需調用 @{skill}("blind-subagent") 或實作子代理。
-- **正交範圍門檻（禁止硬編碼 LOC／檔案數常數）**：
-  - **主代理內聯預設**：明確之局部 Bug 修復、或收斂於單一模組／單一類別群組同一職責軸線之變更，由主代理直接內聯審查與實作，保護 Token 預算。
-  - **建議委派時機**：① 全新功能（`Feature`）或新建獨立模組／組件、② 橫跨多個模組或多個獨立類別（Classes）產生職責正交之結構性影響範圍、③ 跨子系統複雜缺陷需無錨定獨立歸因。
+- **`subagents: "auto"`**: auto-dispatches subagents at `code.p04`, `code.p05`, `code.p06`, and conditional `code.p07` per thresholds below.
+- **`subagents: "manual"`**: defaults to main-agent inline execution; invoke @{skill}("blind-subagent") or implementation subagents ONLY on explicit developer request or high-risk cross-module gates.
+- **Orthogonal Scope Threshold (NEVER Hardcode LOC or File-Count Limits)**:
+  - **Inline Default**: single-axis local bug fixes or edits within one module / class group run inline.
+  - **Delegate When**: (1) brand-new features or standalone modules, (2) structural impact across multiple modules or orthogonal classes, or (3) complex cross-subsystem defects needing unbiased root-cause attribution.
 
-## 2. 軟體研發三大委派原型
+## @{num}() Three Software Delegation Archetypes
 
-所有盲眼審查與平行實作均須遵循 `@{path}("aw.standard://BlindSubagentStandards.md")` 與 `@{path}("aw.standard://SubagentStandards.md")`（單回合平行派發上限 **3~4 個**）：
+Obey `@{path}("aw.standard://BlindSubagentStandards.md")` and `@{path}("aw.standard://SubagentStandards.md")` (max **3–4 parallel** per wave):
 
-| 適用階段 | 委派原型 | 權限與隔離契約 | 回傳與收斂要求 |
+| Phase | Archetype | Permissions & Isolation | Return & Convergence |
 | :--- | :--- | :--- | :--- |
-| **`code.p04` / @{skill}("auto")** | **動刀前憲法盲審**<br>*(Pre-Code Analyze)* | **純唯讀＋零錨定**：僅傳遞計畫目錄與規範路徑，不劇透主視窗設計理由；禁改檔、禁跑測。 | 核查 `DR-XX` 與排除邊界零漏接、既有組件查重、`CodeQualityStandards.md` 紅線；無硬傷直回 `REVIEW_STATUS: PASSED`。 |
-| **`code.p05` / @{skill}("auto")** | **正交知情實作拆派**<br>*(Orthogonal Impl)* | **專屬寫檔所有權**：僅於契約已定稿且檔案邊界無重疊時派發；實作子代理禁各自跑全倉耗時測試或搶共用鎖。 | 完成指派模組源碼與單元測試，若涉及跨模組符號異動附帶變更座標清單，交主代理統一整合與回歸。 |
-| **`code.p06` / 條件 `code.p07`** | **支柱三冷眼盲審**<br>*(Fresh-Eyes Review)* | **純唯讀＋禁實機跑測**：不提供實作敘述，僅提供計畫目錄，由子代理以唯讀工具與 `git status --short` / `git diff HEAD` 靜態檢視。 | 僅回報三類硬缺失（敷衍修補／測試鐵律／品質紅線、`P01`/`P03` 遺漏、Docstring 缺口）；禁報主觀命名微調；通過回 `REVIEW_STATUS: PASSED`。 |
+| **`code.p04` / @{skill}("auto")** | **Pre-Code Constitutional Blind Review** | **Read-only + Zero Anchoring**: pass plan dir & standard paths ONLY (no main-window rationale); forbid edits & test runs. | Audit `DR-XX`/exclusions, reuse, and `CodeQualityStandards.md` red lines; return `REVIEW_STATUS: PASSED` when clean. |
+| **`code.p05` / @{skill}("auto")** | **Orthogonal Informed Implementation** | **Exclusive File Ownership**: dispatch ONLY post-contract with disjoint files; forbid repo-wide test runs or lock races. | Implement assigned code + unit tests; report changed-symbol coords if cross-module symbols shift; main agent integrates & runs full regression. |
+| **`code.p06` / Cond. `code.p07`** | **Pillar 3 Fresh-Eyes Blind Review** | **Read-only + No Test Execution**: pass plan dir ONLY (no narration); static check via read-only tools + `git status --short` / `git diff HEAD`. | Report ONLY 3 hard defect classes (hacks/test invariants/quality red lines, `P01`/`P03` gaps, docstring gaps); forbid subjective naming nitpicks; return `REVIEW_STATUS: PASSED` when clean. |
 
-## 3. 防錨定與節流收斂紀律
+## @{num}() Anti-Anchoring & Throttled Convergence
 
-1. **禁止洩漏主視窗結論**：派發盲審或盲眼排錯子代理時，嚴禁附帶「我覺得問題在 X」或「為了 Y 才這樣寫」等誘導語句，避免錨定偏見。
-2. **控制回條體積**：子代理回報以檔案路徑、行號座標與條列硬缺失為限，嚴禁在回報中傾倒整份原始碼或長篇日誌。
-3. **主代理終審責任**：子代理完成修改或審查後，最終跨模組整合、全量回歸驗證與 `@{task}("agents-workflow.plan_check")` 過站一律由主代理統一把關。
+1. **Zero Rationale Leaks**: NEVER pass leading claims ("I think the bug is X" / "I did Y because Z") to blind reviewers or debuggers.
+2. **Compact Receipts**: report file paths, line coords, and bulleted hard defects ONLY — NEVER dump full files or raw logs.
+3. **Main-Agent Ownership**: main agent ALWAYS owns cross-module integration, full regression, and `@{task}("agents-workflow.plan_check")`.
 @{if.end}()

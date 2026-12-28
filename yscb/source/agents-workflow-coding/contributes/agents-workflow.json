@@ -7,55 +7,55 @@
   },
   "templates": {
     "P01_requirements_spec": {
-      "source": "module://agents-workflow-coding/assets/templates/P01_requirements_spec.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P01_requirements_spec.tmpl.md",
       "description": "Phase 01 requirements specification template"
     },
     "P02_architecture_plan": {
-      "source": "module://agents-workflow-coding/assets/templates/P02_architecture_plan.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P02_architecture_plan.tmpl.md",
       "description": "Phase 02 architecture design plan template"
     },
     "P03_api_spec": {
-      "source": "module://agents-workflow-coding/assets/templates/P03_api_spec.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P03_api_spec.tmpl.md",
       "description": "Phase 03 interface and exception contract template"
     },
     "P04_implementation_plan": {
-      "source": "module://agents-workflow-coding/assets/templates/P04_implementation_plan.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P04_implementation_plan.tmpl.md",
       "description": "Phase 04 implementation plan and 2-tier doc impact template"
     },
     "P05_task": {
-      "source": "module://agents-workflow-coding/assets/templates/P05_task.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P05_task.tmpl.md",
       "description": "Phase 05 task breakdown and deviation log template"
     },
     "P06_test_plan": {
-      "source": "module://agents-workflow-coding/assets/templates/P06_test_plan.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P06_test_plan.tmpl.md",
       "description": "Phase 06 automated test matrix and binary developer sign-off template"
     },
     "P07_walkthrough": {
-      "source": "module://agents-workflow-coding/assets/templates/P07_walkthrough.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/P07_walkthrough.tmpl.md",
       "description": "Phase 07 walkthrough and 2-tier documentation alignment template"
     },
     "PXX-YY_auto": {
-      "source": "module://agents-workflow-coding/assets/templates/PXX-YY_auto.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/PXX-YY_auto.tmpl.md",
       "description": "Generalized P{XX}-{YY}_auto.md consolidated phase template"
     },
     "iterate_revision_log": {
-      "source": "module://agents-workflow-coding/assets/templates/iterate_revision_log.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/iterate_revision_log.tmpl.md",
       "description": "Explicitly authorized high-frequency short-cycle iteration log template"
     },
     "perf_charter": {
-      "source": "module://agents-workflow-coding/assets/templates/perf_charter.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/perf_charter.tmpl.md",
       "description": "Pre-flight readiness audit, invariant boundaries, stop conditions, and developer sign-off charter for code.perf-loop"
     },
     "perf_experiment_log": {
-      "source": "module://agents-workflow-coding/assets/templates/perf_experiment_log.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/perf_experiment_log.tmpl.md",
       "description": "Step 0 baseline, per-round hypothesis/metric/KEEP-REVERT experiment log, and stop declaration for code.perf-loop"
     },
     "perf_deferred_audit": {
-      "source": "module://agents-workflow-coding/assets/templates/perf_deferred_audit.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/perf_deferred_audit.tmpl.md",
       "description": "Exit B deferred audit ledger for optimization candidates touching invariant behavior, API, or tests"
     },
     "perf_summary": {
-      "source": "module://agents-workflow-coding/assets/templates/perf_summary.tmpl.md",
+      "source": "module://agents-workflow-coding/assets/templates/en/perf_summary.tmpl.md",
       "description": "Final regression verification, cumulative performance gains, Exit B disposition, and developer acceptance sign-off"
     }
   },
@@ -150,58 +150,58 @@
     {
       "token": "AGENTS_SKILL_ROUTING",
       "mode": "below",
-      "const": "| **跨檔多字面值／常數／文檔關鍵詞批次搜尋（`ast grep`）、符號定義定位（`ast find`）、大檔結構大綱（`ast outline`）、無損切片與呼叫／引用影響面追蹤** *(跨檔搜尋或調用 `@{locale}(\"agent_tool.view_file\")` 盲讀大檔前；原生 `@{locale}(\"agent_tool.grep_search\")` 僅限單檔局部查證)* | `@{skill}(\"manual-ast\")` |"
+      "const": "| **Cross-file literal/doc scan (`ast grep`), symbol lookup (`ast find`), large-file outline (`ast outline`), lossless slicing (`ast slice`), and caller/ref impact** *(BEFORE cross-file search or `@{locale}(\"agent_tool.view_file\")` on `>150L` files; `@{locale}(\"agent_tool.grep_search\")` is single-file only)* | `@{skill}(\"manual-ast\")` |"
     },
     {
       "token": "RESEARCH_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "### 軟體工程調研取證與反詰指引（`agents-workflow-coding`）\n- **源碼實證**：涉及既有源碼或套件契約時，遵循 @{skill}(\"manual-ast\") 以 `@{task}(\"ast.query_nodes\")`、`@{task}(\"ast.outline\")` 與 `@{task}(\"ast.slice_parts\")` 核實真實符號、簽名與行號，嚴禁憑記憶臆測內外部 API；微原型或量測腳本限置於計畫目錄 `poc/`，零生產源碼污染。\n- **反向核實**：涉及重構、刪碼或架構改動時，以 `@{task}(\"ast.impact\")`、`@{task}(\"ast.refs\")` 與全文搜尋複驗跨模組呼叫端爆炸半徑與隱性引用（泛型／多型／反射／組態），避免假陽性與遺漏橋接層。"
+      "const": "### Software Engineering Evidence & Falsification (`agents-workflow-coding`)\n- **Source Evidence**: follow @{skill}(\"manual-ast\") (`@{task}(\"ast.query_nodes\")`, `@{task}(\"ast.outline\")`, `@{task}(\"ast.slice_parts\")`) to verify real symbols, signatures, and line numbers — NEVER guess APIs from memory; isolate prototypes/benchmarks inside the plan's `poc/` dir.\n- **Impact Falsification**: for refactors, deletions, or architecture shifts, cross-check caller blast radius and implicit refs (generics/polymorphism/reflection/config) with `@{task}(\"ast.impact\")`, `@{task}(\"ast.refs\")`, and full-text search."
     },
     {
       "token": "PLAN_PREFLIGHT_CHECKS",
       "mode": "below",
-      "const": "- **既有符號復用與影響面預檢**：涉及生產源碼變更時，立項前須先遵循 @{skill}(\"manual-ast\") 透過 `@{task}(\"ast.query_nodes\")` / `@{task}(\"ast.outline\")` / `@{task}(\"ast.impact\")` 盤點倉庫可復用組件、公開 API 簽名契約與跨模組／測試呼叫端爆炸半徑。\n- **本體空間邊界確認**：確認所有異動嚴格收斂於專案第一方源碼空間（依 `AGENTS.md` §0 定義），不直接修改第三方依賴或物化產物。"
+      "const": "- **Reuse & Impact Pre-Check**: before creating a source-touching plan, run @{skill}(\"manual-ast\") (`@{task}(\"ast.query_nodes\")` / `@{task}(\"ast.outline\")` / `@{task}(\"ast.impact\")`) to inventory reusable components, public signatures, and cross-module/test callers.\n- **First-Party Scope Lock**: keep edits 100% inside first-party source (`AGENTS.md` §0); NEVER patch third-party deps or compiled outputs."
     },
     {
       "token": "PLAN_SELECTION_HINTS",
       "mode": "below",
-      "const": "- **軟體研發手冊**：`aw.revision`（`<=100 LOC`／0 API）｜`code.iterate`（[高頻迭代](./references/code_iterate_dev.md)）@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)｜`code.perf-loop`（[自檢](./references/code_perf_preflight.md)／[實驗](./references/code_perf_run.md)／[總驗收](./references/code_perf_review.md)）@{if.end}()｜`code.full`（[P01](./references/code_p01_requirements.md)／[P02](./references/code_p02_architecture.md)／[P03](./references/code_p03_api_spec.md)／[P04](./references/code_p04_plan.md)／[P05](./references/code_p05_task.md)／[P06](./references/code_p06_test.md)／[P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false)／[委派](./references/exploration-and-delegation.md)@{if.end}()）；存量審計用 @{skill}(\"code-audit\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)／@{skill}(\"test-audit\")@{if.end}()。"
+      "const": "- **Software Guides**: `aw.revision` (`<=100 LOC` / 0 API) | `code.iterate` ([Iterate](./references/code_iterate_dev.md))@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false) | `code.perf-loop` ([Preflight](./references/code_perf_preflight.md) / [Run](./references/code_perf_run.md) / [Review](./references/code_perf_review.md))@{if.end}() | `code.full` ([P01](./references/code_p01_requirements.md) / [P02](./references/code_p02_architecture.md) / [P03](./references/code_p03_api_spec.md) / [P04](./references/code_p04_plan.md) / [P05](./references/code_p05_task.md) / [P06](./references/code_p06_test.md) / [P07](./references/code_p07_walkthrough.md)@{if.begin}(config=\"agents-workflow-coding:subagents\", value=\"off\", expect=false) / [Delegation](./references/exploration-and-delegation.md)@{if.end}()); audits: @{skill}(\"code-audit\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false) / @{skill}(\"test-audit\")@{if.end}()."
     },
     {
       "token": "WORKFLOW_DISCUSS_GUIDES",
       "mode": "below",
-      "const": "- **軟體工程符號查重探針（涉及源碼或架構變更時生效）**：新增類別或底層服務前先遵循 @{skill}(\"manual-ast\") 以 `@{task}(\"ast.query_nodes\")` 核對現有符號，未附正交差異證明嚴禁平行重造輪子。"
+      "const": "- **Symbol Reuse Probe (Source/Architecture)**: before proposing a new class or service, run @{skill}(\"manual-ast\") (`@{task}(\"ast.query_nodes\")`) to inspect existing symbols; NEVER reinvent parallel utilities without orthogonal justification."
     },
     {
       "token": "WORKFLOW_REVISION_GUIDES",
       "mode": "below",
-      "const": "### 軟體快速迭代四門禁與目標升級對應（涉及源碼變更時生效）\n- **四門禁硬指標**：① 單步可控且原則 `<= 100 LOC`、② Public API 0 新增／0 破壞、③ 0 跨模組新依賴、④ @{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)100% 子系統回歸測試實機留證（遵循 @{skill}(\"standards-testing\")）@{if.else}()建置／靜態檢查與實機手測留證@{if.end}()。\n- **表層微調 vs. 核心邏輯／Bug Fix 分界**：純 UI/UX/DX 文案排版、靜態常數或文檔勘誤適用 `aw.revision`；觸及核心狀態機、多類別重寫或跨模組 Bug 修復須停手請示，依上方強制升級熔斷銜接 `code.full`（若改採 `code.iterate` 則另立計畫避免 `revision_log.md` 格式衝突）。"
+      "const": "### Software Fast-Revision Gates & Escalation (Source Changes)\n- **Four Hard Gates**: (1) single-step controllable, `<= 100 LOC`, (2) 0 new/breaking Public APIs, (3) 0 new cross-module deps, (4) @{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)100% real subsystem regression evidence (@{skill}(\"standards-testing\"))@{if.else}()build/static and manual verification evidence@{if.end}().\n- **Cosmetic vs. Core Boundary**: copy, layout, static constants, or doc errata fit `aw.revision`; core state machines, multi-class edits, or cross-module bug fixes MUST escalate to `code.full` (if switching to `code.iterate`, use a separate plan to avoid `revision_log.md` conflicts)."
     },
     {
       "token": "AUTO_DOMAIN_RULES",
       "mode": "below",
-      "const": "- **軟體研發精實連續推進手冊（必讀）**：`code.full` 或 `aw.sub-plan` 啟動前先完整讀取 [code_auto_fastpath.md](./references/code_auto_fastpath.md)（涵蓋 `P{XX}-{YY}_auto.md` 合併載體、先定位再讀模板落檔@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)、@{skill}(\"standards-testing\") 強制載入@{if.end}()與 `code.p06` `WAITING_APPROVAL` 停靠規則）。"
+      "const": "- **Software Fast-Path (Mandatory)**: before `code.full` or `aw.sub-plan`, read [code_auto_fastpath.md](./references/code_auto_fastpath.md) in full (`P{XX}-{YY}_auto.md` carriers, JIT template authoring@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false), mandatory @{skill}(\"standards-testing\") loading@{if.end}(), and `code.p06` `WAITING_APPROVAL` parking)."
     },
     {
       "token": "STANDARDS_DOCS_DOMAIN_GUIDES",
       "mode": "below",
-      "const": "- **軟體工程 7 類典範文檔類型（`coding.*`）與雙層文檔對齊**：詳閱 [coding-docs.md](./references/coding-docs.md)（`coding.overview` / `coding.architecture` / `coding.spec` / `coding.design` / `coding.reference` / `coding.guide` / `coding.adr`，以及正式模組 `coding.overview` 必備伴生 `coding.spec` 下游規格書規則）。\n- **雙層對齊紅線**：中觀 `@{path}(\"kdb.docs://\")` 嚴禁複製大段實作碼與過程流水帳；微觀維護 Public API Docstrings 與 Why-Driven 動機註解，嚴禁殘留工單或審計編號。"
+      "const": "- **Seven `coding.*` Doc Types & Two-Tier Alignment**: see [coding-docs.md](./references/coding-docs.md) (`coding.overview` / `coding.architecture` / `coding.spec` / `coding.design` / `coding.reference` / `coding.guide` / `coding.adr`, plus formal-module companion `coding.spec`).\n- **Guardrails**: NEVER paste large code dumps or process logs into `@{path}(\"kdb.docs://\")`; keep Public API docstrings & Why-Driven comments free of ticket/audit IDs."
     },
     {
       "token": "HOW_TO_YSCB_MODULES",
       "mode": "below",
-      "const": "### agents-workflow-coding — 軟體研發工作流與品質套組\n- 百行小修 `aw.revision`、顯式授權高頻短循環 `code.iterate`@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)、不變性效能閉環 `code.perf-loop`（須過 3 項專案前置自檢）@{if.end}()、正式研發 `code.full` + @{skill}(\"auto\")、通用調研 `aw.research@<topic>`、結構探索 @{skill}(\"manual-ast\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false)、測試守門 @{skill}(\"standards-testing\")@{if.end}()、存量代碼審計 @{skill}(\"code-audit\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false) / 測試審計 @{skill}(\"test-audit\")@{if.end}()。"
+      "const": "### agents-workflow-coding — Software Workflows & Quality Pack\n- Quick edits `aw.revision` (`<=100 LOC`), authorized iteration `code.iterate`@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false), invariant perf loop `code.perf-loop` (3 pre-flight gates)@{if.end}(), formal delivery `code.full` + @{skill}(\"auto\"), research `aw.research@<topic>`, exploration @{skill}(\"manual-ast\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false), test gating @{skill}(\"standards-testing\")@{if.end}(), code audit @{skill}(\"code-audit\")@{if.begin}(config=\"agents-workflow-coding:testing\", value=\"off\", expect=false) / test audit @{skill}(\"test-audit\")@{if.end}()."
     },
     {
       "token": "HOW_TO_CONFIG_MODULES",
       "mode": "below",
-      "const": "- **`config://agents-workflow-coding`**：核對 `subagents`（`off` / `manual` / `auto`，個人配額可透過 `@{task}(\"core.config.set\") ... --local` 覆寫於本機層 `config.local/`）與 `testing`（`on` / `off`，團隊層寫入 `config://agents-workflow-coding/config.project.json`）。探勘根目錄確認專案是否具備自動化測試架構：有則維持 `testing: \"on\"` 並補齊專案層 `STANDARDS_TESTING_GUIDES`（測試指令與拓撲）；無則建議於團隊層設 `testing: \"off\"`（自動裁剪測試技能並切換 `code.p06` 為人工驗證模式）。"
+      "const": "- **`config://agents-workflow-coding`**: check `subagents` (`off`/`manual`/`auto`; personal overrides in `config.local/` via `@{task}(\"core.config.set\") ... --local`) and `testing` (`on`/`off`; team setting in `config://agents-workflow-coding/config.project.json`). If the workspace has an automated test framework, keep `testing: \"on\"` and populate `STANDARDS_TESTING_GUIDES`; otherwise recommend `testing: \"off\"` (auto-prunes testing skills and switches `code.p06` to manual mode)."
     }
   ],
   "steps": {
     "code.p01": {
-      "title": "需求規格轉譯",
-      "summary": "將討論結論轉譯為可驗證之 FR/EC/NFR 需求規格書",
+      "title": "Requirements Specification",
+      "summary": "Translate confirmed decisions into verifiable FR/EC/NFR requirements",
       "standalone": false,
       "refs": {
         "skills": ["workflow-code-full"],
@@ -216,8 +216,8 @@
       "gates": ["agents-workflow-coding.gate_p01"]
     },
     "code.p02": {
-      "title": "架構設計與影響面盤點",
-      "summary": "設計模組架構、異動檔案清單與架構決策並建立 P06 草案",
+      "title": "Architecture Design & Impact Inventory",
+      "summary": "Design module architecture, changed files list, ADRs, and initialize P06 draft",
       "standalone": false,
       "refs": {
         "skills": ["manual-ast"],
@@ -235,8 +235,8 @@
       "gates": ["agents-workflow-coding.gate_p02"]
     },
     "code.p03": {
-      "title": "介面與例外契約規格",
-      "summary": "定義公開與跨模組介面簽名、DTO 不變量與例外契約",
+      "title": "API & Exception Contract Specification",
+      "summary": "Define public/cross-module signatures, DTO invariants, and exception contracts",
       "standalone": false,
       "refs": { "docs": ["skill://plan/references/code_p03_api_spec.md"] },
       "outputs": [{ "path": "P03_api_spec.md", "template": "aw.template://P03_api_spec.tmpl.md" }],
@@ -248,8 +248,8 @@
       "gates": ["agents-workflow-coding.gate_p03"]
     },
     "code.p04": {
-      "title": "實作步驟與文檔衝擊定稿",
-      "summary": "排定實作拓撲、盤點雙層文檔衝擊並左移測試追溯",
+      "title": "Implementation Plan & Doc Impact",
+      "summary": "Order implementation topology, inventory two-tier doc impact, and left-shift test traceability",
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
@@ -264,8 +264,8 @@
       "gates": ["agents-workflow-coding.gate_p04"]
     },
     "code.p05": {
-      "title": "任務實作與偏差紀錄",
-      "summary": "依任務清單實作源碼並紀錄偏差與必要之 BACKPROP 回寫",
+      "title": "Task Implementation & Deviations",
+      "summary": "Implement source code per task breakdown, log deviations, and back-propagate major changes",
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
@@ -279,8 +279,8 @@
       "gates": ["agents-workflow-coding.gate_p05"]
     },
     "code.p06": {
-      "title": "自動化測試與實機驗收守門",
-      "summary": "核驗需求或短循環追溯覆蓋、自動化實測日誌與開發者簽核",
+      "title": "Automated Testing & Acceptance Gate",
+      "summary": "Verify requirement/iteration traceability, real test logs, and binary developer sign-off",
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
@@ -290,8 +290,8 @@
       "gates": ["agents-workflow-coding.gate_p06"]
     },
     "code.p07": {
-      "title": "完工總結與雙層文檔結案",
-      "summary": "總結交付變更、對齊 docs/ 與 Docstrings 並產出推薦 Commit",
+      "title": "Walkthrough & Two-Tier Doc Closure",
+      "summary": "Summarize deliverables, align docs/ and docstrings, and provide recommended commit message",
       "standalone": false,
       "refs": {
         "skills": ["standards-docs"],
@@ -301,8 +301,8 @@
       "gates": ["agents-workflow-coding.gate_p07"]
     },
     "code.iterate-dev": {
-      "title": "特別授權高頻短循環開發",
-      "summary": "於顯式授權範圍內執行多輪短循環源碼開發並維護 revision_log.md",
+      "title": "Authorized High-Frequency Iteration",
+      "summary": "Execute multi-round short-cycle source development within authorized scope using revision_log.md",
       "standalone": false,
       "refs": {
         "skills": ["manual-ast", "standards-testing"],
@@ -313,8 +313,8 @@
       "gates": ["agents-workflow-coding.gate_iterate_dev"]
     },
     "code.perf-preflight": {
-      "title": "效能閉環前置自檢與契約",
-      "summary": "執行三項專案前置自檢、鎖定雙出口不變性紅線與停止條件並取得開發者啟動簽核",
+      "title": "Perf Loop Pre-Flight & Charter",
+      "summary": "Verify 3 pre-flight readiness checks, lock invariant boundaries & stop conditions, and obtain launch sign-off",
       "standalone": false,
       "refs": {
         "skills": ["manual-ast", "standards-testing"],
@@ -324,8 +324,8 @@
       "gates": ["agents-workflow-coding.gate_perf_preflight"]
     },
     "code.perf-run": {
-      "title": "不變性效能閉環自治實驗",
-      "summary": "於獨立分支執行 Step 0 基線盤點與多輪證據驅動效能實驗（KEEP/REVERT 與 Exit B deferred_audit 分流）",
+      "title": "Invariant Perf Loop Experiment",
+      "summary": "Run Step 0 baseline and evidence-driven optimization rounds on an isolated branch (KEEP/REVERT & Exit B deferred_audit)",
       "standalone": false,
       "refs": {
         "skills": ["manual-ast", "standards-testing"],
@@ -338,8 +338,8 @@
       "gates": ["agents-workflow-coding.gate_perf_run"]
     },
     "code.perf-review": {
-      "title": "效能閉環回歸總驗收與審計處置",
-      "summary": "執行最終全量回歸驗收、彙整累計量化成果與 Exit B 審計處置清單並取得開發者驗收簽核",
+      "title": "Perf Loop Final Regression & Review",
+      "summary": "Run final full regression, summarize cumulative gains & Exit B disposition, and obtain developer acceptance",
       "standalone": false,
       "refs": {
         "skills": ["standards-testing"],
@@ -351,18 +351,18 @@
   },
   "workflows": {
     "code.full": {
-      "title": "標準軟體研發工作流",
-      "summary": "適用於涉及 Public API 變更、跨模組依賴或中大型正式軟體研發",
+      "title": "Standard Software Development Workflow",
+      "summary": "Formal delivery for Public API changes, cross-module deps, or medium/large refactors",
       "chain": ["code.p01", "code.p02", "code.p03", "code.p04", "code.p05", "code.p06", "code.p07"]
     },
     "code.iterate": {
-      "title": "特別授權高頻迭代工作流",
-      "summary": "經開發者顯式授權之高頻短循環源碼開發：豁免 P01~P05 重型前置規格與百行修訂上限，收尾直通 code.p06 與 code.p07 驗收結案",
+      "title": "Explicitly Authorized High-Frequency Iteration",
+      "summary": "Developer-authorized short-cycle iteration waiving P01-P05 specs and 100-LOC cap, closing via code.p06 and code.p07",
       "chain": ["code.iterate-dev", "code.p06", "code.p07"]
     },
     "code.perf-loop": {
-      "title": "不變性效能優化閉環工作流",
-      "summary": "於外部業務行為、Public API 與既有測試三不變前提下，經三項專案前置自檢與契約簽核後執行證據驅動多輪效能實驗（KEEP/REVERT 與 Exit B deferred_audit 分流）並收斂至最終總驗收",
+      "title": "Invariant Performance Optimization Loop",
+      "summary": "Evidence-driven optimization under invariant behavior, Public APIs, and test assertions (pre-flight charter -> KEEP/REVERT & Exit B -> final review)",
       "chain": ["code.perf-preflight", "code.perf-run", "code.perf-review"]
     }
   }
