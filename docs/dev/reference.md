@@ -16,7 +16,7 @@ related_docs:
   - "./spec.md"
   - "./toolchain.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `dev 2.0` 精確查表規格 (`reference`)
@@ -117,6 +117,6 @@ last_updated: "2026-12-26"
 
 - **擴充點 `check_validators`**（`DEV_EXTENSION_POINTS`，`MergeStrategy.EXTEND`）：
   - 下游模組於 `contributes/dev.json` 宣告 `check_validators: [{"task_id": "<mod>.<task>", "trigger_contributes_targets": ["<target>"]}]`（`CheckValidatorContribution`；`trigger_contributes_targets` 留空表示對所有源碼模組觸發）。
-  - `dev check`（非 `--static-only`）以 `CheckValidatorInput(module_id, source_root_uri, contributes_targets)` 呼叫目標任務，消費其回傳 `CheckValidatorOutput(findings: tuple[CheckFinding, ...])` 並套用專案覆寫策略。
+  - `dev check`（非 `--static-only`）以 `CheckValidatorInput(module_id, source_root_uri, contributes_targets, tasks_index=...)` 呼叫目標任務（透傳當輪已編譯之 `tasks_index` 避免外部驗證器重複編譯契約），消費其回傳 `CheckValidatorOutput(findings: tuple[CheckFinding, ...])` 並套用專案覆寫策略。
 - **有序領域事件 `DEV_MODULE_RELEASED_EVENT`**（事件名 `"dev.module_released"`，`ordered=True`）：
   - 載荷 `ModuleReleasedEventPayload` 欄位：`module_id`、`old_version`、`new_version`、`zip_uri`、`index_uri`、`sha256`、`urgency`、`summary`、`pruned_versions`。

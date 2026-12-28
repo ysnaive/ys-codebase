@@ -14,7 +14,7 @@ related_docs:
   - "./reference.md"
   - "./compiler.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # 計畫狀態機、DAG 展平與檢核引擎內部設計 (`plan_engine`)
@@ -57,9 +57,9 @@ flowchart TD
 
 1. **AST 排除區間**：透過 `ast` Markdown 區段查詢取得所有程式碼區塊與行內碼位元組區間（`_collect_excluded_code_spans`），避免將範例內之註解或 `[...]` 誤判為佔位符。
 2. **模板結構與否定詞防誤判對齊**：`_extract_h2_sections` 與 `_extract_template_placeholders` 解析模板章節與佔位符清單；`_heading_matches` 比對語意權杖並特別排除否定詞誤配（`_NEGATION_HEADING_RE`）。章節缺漏比例 `< 50%` 標記 `QUICK_PATCH`，`>= 50%` 標記 `FULL_REWRITE`。
-3. **單區段前綴切片與可攜性掃描**：支援 `section_heading_prefix`（供 `P{XX}-{YY}_auto.md` 僅切檢單一 H2 子樹），按章節彙總 `unchecked_by_section` 與 `section_bodies`，並可選啟用本機絕對路徑可攜性警告（`_PORTABILITY_RE`）。
+3. **區段切片、擴充隔離與可攜性掃描**：支援 `section_heading_prefix`（供 `P{XX}-{YY}_auto.md` 僅切檢單一 H2 子樹）與 `ignore_extra_sections=True`（僅驗檔頭與範本自身宣告之 H2 區段，使共享載體如 `revision_log.md` 上之其他模組擴充 H2 互不可見），按章節彙總 `unchecked_by_section` 與 `section_bodies`，並可選啟用本機絕對路徑可攜性警告（`_PORTABILITY_RE`）。
 
 ## 5. 內建鉤子與儲備排程（`builtins_plan_hooks.py` / `backlog.py`）
 
-- **專用鉤子群**：20 支專用鉤子加上 2 支通用 `run_scaffold_outputs` / `run_check_outputs`，涵蓋 `aw.discuss`、`aw.revision`、`aw.handoff`（閱後即焚清空 `files=()`）、`aw.todo`、`aw.sub-plan`（2 層上限）、`aw.close`（重開自動配號 `#02`）、`aw.research`（3 步共用單檔 `R{NN}_{topic}.md`）與 `aw.batch`（`_inspect_deferred_issues_file` 解析 `DI-XX` 並核驗 `batch_summary.md` 全覆蓋）。
+- **專用鉤子群**：20 支專用鉤子加上 2 支通用 `run_scaffold_outputs` / `run_check_outputs`，涵蓋 `aw.discuss`、`aw.revision`（`run_prepare_revision` 取帳本與 `revision_log.md` 全檔最大 `REV-NN` 共用遞增配號並插入 `§1` 尾端；`run_check_revision` 啟用 `ignore_extra_sections=True` 且區段掃描於下一條 `### [` 或 `## ` 處截斷）、`aw.handoff`（閱後即焚清空 `files=()`）、`aw.todo`、`aw.sub-plan`（2 層上限）、`aw.close`（重開自動配號 `#02`）、`aw.research`（3 步共用單檔 `R{NN}_{topic}.md`）與 `aw.batch`（`_inspect_deferred_issues_file` 解析 `DI-XX` 並核驗 `batch_summary.md` 全覆蓋）。
 - **儲備子引擎（`backlog.py`）**：`roadmap` 以實體搬移避免雙份草案並阻斷保留檔名 `TODO.md`/`QUEUE.md`；`todo` 以單調最大號遞增寫入避免序號回收衝突；`queue` 嚴守零足跡，取空即刪除檔案。

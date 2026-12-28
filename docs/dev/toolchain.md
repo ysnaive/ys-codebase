@@ -25,7 +25,7 @@ related_docs:
   - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "../core/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `dev 2.0` 工具鏈內部設計手冊
@@ -49,7 +49,7 @@ last_updated: "2026-12-26"
 4. **單次 AST 遍歷與專門稽核**：`audit_python_source()` 透過 `_collect_audit_nodes_fast()` 單次收集關注節點，結合 `check_file_syntax()`（`ast.parse` + 純記憶體 `compile` 捕捉 `SyntaxWarning`）、`check_py311_fstring_compat()`（UTF-8 位元組切片檢查 `ast.FormattedValue.value` 反斜線）、`symtable`（未定義／未使用區域變數）與 `tokenize`（`# type: ignore`）完成單檔規則判定。
 5. **非 `--static-only` 契約與擴充驗證**：
    - `contributes/<target>.json` 優先讀取已安裝之 `module://<target>/contributes/_schema.json`；若未安裝但存在於 `module.source://<target>`，則即時呼叫 `core.compile_contracts` 取得 Schema 並套用 `_validate_json_schema_value()` 遞迴驗證。
-   - 透過 `ctx.load_contributes()` 解碼 `check_validators` 擴充點（`CheckValidatorContribution`），按 `trigger_contributes_targets` 篩選並以 `CheckValidatorInput` 呼叫外部驗證任務，回傳之 `CheckFinding` 一併經 `_emit_finding()` 套用專案覆寫策略。
+   - 透過 `ctx.load_contributes()` 解碼 `check_validators` 擴充點（`CheckValidatorContribution`），按 `trigger_contributes_targets` 篩選並以 `CheckValidatorInput`（透傳已編譯之 `tasks_index` 供驗證器直接複用）呼叫外部驗證任務，回傳之 `CheckFinding` 一併經 `_emit_finding()` 套用專案覆寫策略。
 6. **工作區級啟動器守門 (`check_workspace_launcher`)**：僅於 `dev check --all` 透過純 `ScopedVfs` 探測 `yscb.host://yscb.py`（執行完整 `audit_launcher_source()`）與 `project://scripts/bootstrap_cabin.py`（語法與 Python 3.11 f-string 相容性），零模組名硬編碼。
 
 ---

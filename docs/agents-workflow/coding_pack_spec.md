@@ -15,7 +15,7 @@ related_docs:
   - "./coding_pack.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `agents-workflow-coding` 下游使用端行為規格書 (`coding_pack_spec`)
@@ -74,7 +74,7 @@ last_updated: "2026-12-26"
 | **`gate_p05`** | 任務清單全數 `[x]` 且偏差表所有 `Major`/`Critical` 列皆明標 `已回寫`。 | 未勾選 $\to$ `IN_PROGRESS`；漏回寫 $\to$ `FAIL [BACKPROP]`。 |
 | **`gate_p06`** | `testing="on"` 須具 `FT`/`ET`/`RT`、§2 全通過零 `Pending`/`Failed`/`Error`、1:1 對帳 `P01`（或 `code.iterate` 之 `REV-XX`）；§3 勾選行明示 `[測試通過]` 或 `[跳過/免測]`。 | §1/§2 未勾選或漏對帳 $\to$ `FAIL`；§3 未勾選 $\to$ `IN_PROGRESS [WAITING_APPROVAL]`。 |
 | **`gate_p07`** | 完工總結與雙層文檔核對表全數 `[x]`（不檢查根目錄 `CHANGELOG.md`）。 | 未勾選 $\to$ `IN_PROGRESS`。 |
-| **`gate_iterate_dev`** | `revision_log.md` §1 含 $\ge 1$ 節非空 `### [REV-XX]`，且 §2 結束確認已勾選。 | 空欄位 $\to$ `FAIL [EMPTY_FIELD]`；§2 未勾選 $\to$ `IN_PROGRESS [WAITING_APPROVAL]`。 |
+| **`gate_iterate_dev`** | `revision_log.md`（經 `prepare_iterate_dev` 建立或自既有檔原地無痛升級補齊 `§0`/`§2`）§1 含 $\ge 1$ 節非空迭代自有 `### [REV-XX]`（自動排除帳本其他單筆 `#XX` 步階並忽略額外 H2 區段），且 §2 結束確認已勾選。 | 空欄位或僅含他步編號 $\to$ `FAIL`；§2 未勾選 $\to$ `IN_PROGRESS [WAITING_APPROVAL]`。 |
 | **`gate_perf_preflight`** | `testing="on"`、§1 全勾且 $\ge 3$ 項自檢、§3 勾選 $\ge 1$ 項停機條件、§4 勾選 `[授權啟動]`。 | `testing="off"` $\to$ `FAIL [TESTING_DISABLED]`；未簽核 $\to$ `WAITING_APPROVAL`；勾中止 $\to$ `FAIL [PREFLIGHT_ABORTED]`。 |
 | **`gate_perf_run`** | 雙檔 `experiment_log.md` + `deferred_audit.md` 均存在、§0 基線非空、§1 具實證列、§3 已填停機原因。 | 缺任一檔 $\to$ `FAIL [COMPANION]`；§3 仍空／Pending $\to$ `IN_PROGRESS`。 |
 | **`gate_perf_review`** | 宿主入口檔零殘留 `<!-- === YSCB_TEMP_LOOP_GOAL` 暫態註解錨點（一般說明提及詞彙不誤報）、§1 最終全量回歸全綠（正確區分 `0 failed` 與非零失敗）、§2 量化成果非空、§4 勾選 `[驗收通過]`。 | 殘留暫態錨點 $\to$ `FAIL [TEMP_GOAL_RESIDUAL]`；未簽核 $\to$ `WAITING_APPROVAL`；勾退回 $\to$ `FAIL [REVIEW_REJECTED]`。 |

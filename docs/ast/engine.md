@@ -23,7 +23,7 @@ related_docs:
   - "./reference.md"
   - "./DESIGN_NOTES.md"
   - "../core/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `ast 2.0` 引擎內部架構與管線設計 (`engine`)
@@ -104,9 +104,9 @@ flowchart TD
 全倉連結於 `_WorkspaceIndex` 內執行，零啟發式猜測與零語言特判：
 
 1. **Pass 1（`_pass1_folding`）**：依 `partial_modifier` 折疊同語言同 `fqn` 分部型別（子成員最多、平手取 `file_path` 字典序最小為 `is_primary=1`，雙向合成 `MERGES_WITH` 邊）；依 `header_extensions`/`impl_extensions`、同檔幹、同 `fqn`、相容 `arg_count` 與目錄鄰近度配對標頭與實作（合成 `DECLARES` 邊）。
-2. **Pass 2（`_pass2_imports`）**：依已註冊副檔名與 `barrel_filenames` 消歧相對匯入、點號模組與 `#include`（非相對未命中標 `EXTERNAL`，相對或檔內查無目標標 `UNRESOLVED`，同步寫入檔案級 `IMPORTS` 邊）；對 `is_barrel=1` 或 `reexport` 樞紐執行最多 `_MAX_BARREL_ROUNDS = 8` 輪防環定點收斂展開多跳轉匯出。
+2. **Pass 2（`_pass2_imports`）**：依已註冊副檔名與 `barrel_filenames` 消歧相對匯入、點號模組與 `#include`（非相對未命中標 `EXTERNAL`，相對或檔內查無目標標 `UNRESOLVED`，同步寫入檔案級 `IMPORTS` 邊）；於最多 `_MAX_BARREL_ROUNDS = 8` 輪防環定點收斂內，同時展開 `is_barrel=1`／`reexport` 樞紐（含萬用字元轉匯出）與非 `__init__.py` 門面檔（如 `sdk.py`）之具名再匯出鏈（非 barrel 門面檔不外洩萬用字元綁定）。
 3. **Pass 3（`_pass3_type_dag_and_fields`）**：合併 `partial_peers` 基類建立 `direct_bases`，以 `_TypeHierarchyContext.mro_ancestors` 提供防環記憶化左優先 BFS MRO；同步解析 `ValueDetail.type_expr` 建立 `(type_id, field_name) -> target_type_id`。
-4. **Pass 4（`_resolve_single_edge`）**：四階瀑布消歧：① 顯式接收者（`self_aliases` 含 `self.field.m` 二跳欄位派發、`super_aliases` 嚴格查祖先）→ ② 同檔詞法作用域與包圍型別隱式成員 → ③ Pass 2 `import_bindings` 與萬用字元匯入 → ④ 跨檔路徑／`#Symbol` 錨點或全倉唯一 FQN／短名。跨容器 `>= 2` 候選標 `AMBIGUOUS`；同容器多載依已預扣接收者之 `arg_count` 升格 `RESOLVED` 或展開 `OVERLOAD_GROUP`。
+4. **Pass 4（`_resolve_single_edge`）**：四階瀑布消歧：① 顯式接收者（`self_aliases` 含 `self.field.m` 透過 `_lookup_field_type_ids` 沿 `mro_ancestors` 與 `partial_peers` 查找欄位型別再經 `_resolve_member_chain` 多段派發、`super_aliases` 嚴格查祖先）→ ② 同檔詞法作用域與包圍型別隱式成員 → ③ Pass 2 `import_bindings` 與萬用字元匯入 → ④ 跨檔路徑／`#Symbol` 錨點或全倉唯一 FQN／短名。跨容器 `>= 2` 候選標 `AMBIGUOUS`；同容器多載依已預扣接收者之 `arg_count` 升格 `RESOLVED` 或展開 `OVERLOAD_GROUP`。
 
 ### 4.2 增量同步四模式與鎖分層（`sync_engine.py`）
 
@@ -117,7 +117,7 @@ flowchart TD
 | **`contract_relink`** | 有增刪檔或任一 `decl_sig_hash` 變更 | 若 `is_pure_non_code_delta` 為真（純非程式碼異動且無 `imports`/`folded_groups`），僅重連受波及引用者；否則僅解析異動檔，自 SQLite 投影未改檔跑完整 4-Pass 並依 SHA-256 `edge_fingerprint` 差量寫回 |
 | **`rebuild`** | `--rebuild`、冷庫或 `ast_config_hash` 漂移 | 全空間列舉解析，卸載並重建二級索引，重寫全部表與統計快取 |
 
-- **併發鎖拓撲**：`ast.sync` / `ast.clean`（`COLD_ONLY`）持 `ast:db` `PREEMPT`；`ast.catch_up_sync` / `ast.bg_sync_exec`（`skip_scan=True`）持 `ast:db` `SERIALIZE`；`ast.bg_sync`（`DAEMON_ONLY`、`PARALLEL`）與全部 L0 / L1 查詢及 `grep` 皆為 `lock=None`。
+- **併發鎖拓撲與空間快路徑**：`ast.sync` / `ast.clean`（`COLD_ONLY`）持 `ast:db` `PREEMPT`；`ast.catch_up_sync` / `ast.bg_sync_exec`（`skip_scan=True`）持 `ast:db` `SERIALIZE`；`ast.bg_sync`（`DAEMON_ONLY`、`PARALLEL`）與全部 L0 / L1 查詢及 `grep` 皆為 `lock=None`。`sync_index` 與 `execute_space_grep` 列舉空間檔案時均傳遞 `include_hashes=False` 免算雜湊，且增量 `SpaceDiffBatch` 透過 `SpaceClient.resolve_uris` 單次批次解析 URI 消除 N+1 IPC。
 
 ---
 

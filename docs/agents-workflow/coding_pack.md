@@ -14,7 +14,7 @@ related_docs:
   - "./reference.md"
   - "./plan_engine.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # `agents-workflow-coding` 內部設計與門禁實作 (`coding_pack`)
@@ -60,9 +60,9 @@ flowchart TD
   - `run_gate_p05` 透過 `_check_backprop_deviations` 掃描含 `Major`/`Critical` 之偏差列，要求同行明示 `已回寫`。
 - **`code.p06` 與 `code.p07`（`run_gate_p06` / `run_gate_p07`）**：
   - `_verify_p06_sec2_execution_log` 先以 `_strip_fenced_blocks`（狀態機 `_update_fence_state`）過濾範例程式碼區塊，再檢查 `§2` 必含通過標記且零未決 `Pending`/`Failed`/`Error`。
-  - 追溯來源自動分流：檢視 `req.ledger_steps`，若無 `code.p01` 且存在 `code.iterate-dev` 則改以 `_extract_active_rev_ids` 對帳 `revision_log.md` 的 `REV-XX`；否則對帳 `P01` 需求 ID。
+  - 追溯來源自動分流：檢視 `req.ledger_steps`，若無 `code.p01` 且存在 `code.iterate-dev` 則自 `revision_log.md` `§1` 以 `_extract_active_rev_ids` 擷取並扣除 `_claimed_single_rev_ids`（帳本中綁定 `revision_log.md` 之單筆 `#XX` 步階編號）對帳 `REV-XX`；否則對帳 `P01` 需求 ID。
   - `§3` 簽核採逐行比對 `_CHECKED_UX_VERDICT_RE`，要求勾選列明示 `[測試通過]` 或 `[跳過/免測]`（在 `testing="off"` 下仍完整執行）。
-- **`code.iterate-dev`（`run_gate_iterate_dev`）**：`_verify_iterate_rev_sections` 掃描 `§1` 全部 `### [REV-XX]` 區塊，攔截缺節或空白條目（`_EMPTY_FIELD_LINE_RE`），再以 `§2` 勾選狀態區分 `WAITING_APPROVAL` 與 `PASS`。
+- **`code.iterate-dev`（`run_prepare_iterate_dev` / `run_gate_iterate_dev`）**：`run_prepare_iterate_dev` 於既有 `revision_log.md` 上執行原地無痛升級（保留既有 `§1` 紀錄並於前後補齊 `§0`/`§2`）；`run_gate_iterate_dev` 啟用 `ignore_extra_sections=True`，由 `_verify_iterate_rev_sections` 排除 `_claimed_single_rev_ids` 後檢核至少一節迭代自有非空 `### [REV-XX]` 區塊，再以 `§2` 勾選狀態區分 `WAITING_APPROVAL` 與 `PASS`。
 - **`code.perf-loop` 三門禁（`run_gate_perf_preflight` / `run_gate_perf_run` / `run_gate_perf_review`）**：
   - **互斥二元簽核引擎**：`preflight`（`[授權啟動]` vs `[自檢未過／中止]`）與 `review`（`[驗收通過]` vs `[退回重修]`）共用 `_evaluate_dual_verdict_checked_errors` 與 `_finalize_dual_verdict_signoff`，同時攔截雙勾衝突與誤勾無效列。
   - **`experiment_log.md` 與 `deferred_audit.md` 雙載體**：`run_gate_perf_run` 以 `_has_perf_experiment_row` 驗證實證表或全數 Exit B 分流宣告，並以 `_find_h2_section_span` + `_PERF_PENDING_STOP_RE` 判斷 `§3` 停機宣告是否填妥。

@@ -21,7 +21,7 @@ related_docs:
   - "./compiler.md"
   - "./plan_engine.md"
   - "./coding_pack.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-28"
 ---
 
 # `agents-workflow` 與 `agents-workflow-coding` 精確參考手冊 (`reference`)
@@ -46,8 +46,8 @@ last_updated: "2026-12-27"
 | `aw plan search <query> [--dr] [--plan <subpath>] [--limit N]` | `SAFE` | 檢索活躍與封存計畫內容或 `DR-XX` 決策紀錄 |
 | `aw plan archive [plan] [--model <M>]` | `CONDITIONAL` | 驗證母計畫與全體 `sub_XX` 達 `CLOSED` 後按年月搬入 `aw.archived://<YYYY>/<MM>/<plan_rel>` |
 | `aw plan override (--skip [--step <id>] \| --truncate) -m <reason> [-p <plan>] [--model <M>]` | `GATED` | 人工強制標記 `[-]` 或截尾（須當輪授權與理由） |
-| `aw roadmap list` / `aw roadmap promote <topic> [--slug <s>] [-p <plan>] [-s <ref>...] [--model <M>]` | `SAFE` | 列示或實體搬移長期路線圖提案入計畫 |
-| `aw todo add <text> [--tag <t>]` / `list [-a] [--tag <t>]` / `promote <ids...> [--slug <s>] [-p <plan>] [--model <M>]` | `SAFE` | 單調 `TODO-XX` 待辦追加、查詢與晉升 |
+| `aw roadmap list` / `aw roadmap promote <topic> [--slug <s>] [-p <plan>] [-s <ref>...] [--no-active] [--model <M>]` | `SAFE` | 列示或實體搬移長期路線圖提案入計畫 |
+| `aw todo add <text> [--tag <t>]` / `list [-a] [--tag <t>]` / `promote <ids...> [--slug <s>] [-p <plan>] [--no-active] [--model <M>]` | `SAFE` | 單調 `TODO-XX` 待辦追加、查詢與晉升 |
 | `aw queue list\|add <entry>\|insert <entry> [--index N]\|pop\|remove <index>` | `SAFE` | 零足跡選配有序佇列（取空自動刪 `QUEUE.md`） |
 | *(SDK-only)* `agents-workflow.vscode_plans_view` | `SAFE` | 建構唯讀 `Workflow & Plans` 儀表板與文件結構樹（含右鍵動作與離線快照 `cache://agents-workflow/vscode_plans_view.json`） |
 | *(SDK-only)* `agents-workflow.vscode_plan_diagnostics` | `SAFE` | 純唯讀評測 Active Plan 單一前沿步階並回報 VS Code Problems 診斷 |
@@ -148,7 +148,8 @@ last_updated: "2026-12-27"
 | `gate_p05` | 預設 | `code.p05` | `BACKPROP` |
 | `gate_p06` | 預設 | `code.p06` | `TEST_MATRIX`、`EXECUTION_LOG`、`TRACEABILITY`、`SIGN_OFF` |
 | `gate_p07` | 預設 | `code.p07` | 模板結構與核對項 |
-| `gate_iterate_dev` | 預設 | `code.iterate-dev` | `EMPTY_FIELD`、`REV_SECTION` |
+| `prepare_iterate_dev` | 預設 | `code.iterate-dev` (`prepare`) | 新建或原地無痛升級 `revision_log.md`（補齊 `§0`/`§2`） |
+| `gate_iterate_dev` | 預設 | `code.iterate-dev` | `EMPTY_FIELD`、`SECTION_STRUCTURE`、`SIGN_OFF` |
 | `gate_perf_preflight` | 預設 | `code.perf-preflight` | `TESTING_DISABLED`、`PREFLIGHT_READINESS`、`PREFLIGHT_ABORTED` |
 | `gate_perf_run` | 預設 | `code.perf-run` | `COMPANION`、基線／實驗列／停機宣告 |
 | `gate_perf_review` | 預設 | `code.perf-review` | `TEMP_GOAL_RESIDUAL`、回歸實證、`REVIEW_REJECTED` |
