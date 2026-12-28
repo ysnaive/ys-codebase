@@ -385,6 +385,22 @@ def _run_cmd(cmd: Sequence[str], *, cwd: Path, check: bool = True) -> subprocess
 def prepare_deps(repo_root: Path, detect_data: Mapping[str, Any], target_mod: str) -> None:
     """Cold-boot cabin and install transitive dependencies using Strategy II (cloud-first + local pending override)."""
     py = sys.executable
+    # Reset ephemeral CI yscb.config.json before seeding so auto_restore_on_drift
+    # does not attempt to restore unrelated modules whose .zip archives are gitignored.
+    host_cfg_path = repo_root / "yscb.config.json"
+    host_cfg_path.write_text(
+        json.dumps(
+            {
+                "yscb_root": "./yscb",
+                "default_provider": "./yscb/release",
+                "installed_modules": {},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     _run_cmd([py, "scripts/bootstrap_cabin.py", "--force-reseed"], cwd=repo_root)
 
     manifests = _load_local_manifests(repo_root)
