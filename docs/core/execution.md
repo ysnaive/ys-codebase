@@ -13,7 +13,7 @@ related_docs:
   - "./reference.md"
   - "./surface.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # Domain 5：執行、RPC 與常駐調度域（`core.execution`）
@@ -123,7 +123,7 @@ stateDiagram-v2
 ### 5.1 核心模型、傳播上下文與服務注入
 - **唯一執行單元**：所有能力均為 `Task` / `BoundTask`（附強型別 `TaskMetadata` 與 `TaskRouteSpec`），即便兩模組共置於同一 `venv_group`，跨模組呼叫 `ctx.call` 仍經主控端 `RuntimeDispatcher` 協調並執行無環 `call_stack` 檢查。
 - **11 欄位顯式傳播（`CallPropagationContext`）**：涵蓋 `turn_id`、`call_tree_id`、`call_stack`、`lineage`、`is_internal_trigger`、`is_nested_call`、`in_event_chain`、`from_hot_container`、`hot_workspaces`、`cold_shared_workspaces` 與 `profile_mem`。
-- **跨 Tier 對稱服務注入（`ModuleRuntimeServices`）**：透過 `DispatcherHostOptions.module_services_factory` 與 `WorkerBootstrapConfig.host_dir` 對稱注入 `ScopedVfs`、`StructuredLogger`（寫入 `.cache/logs/modules/<module>.jsonl`）、`LocaleCatalog`、`ConfigStore`、`ContributesAggregator` 與 `Profiler`；`TaskContext` 內建 `SpaceClient`（`ctx.spaces`）、`resolve_uri` 與受管子進程 `run_process`。
+- **跨 Tier 對稱服務注入（`ModuleRuntimeServices`）**：透過 `DispatcherHostOptions.module_services_factory` 與 `WorkerBootstrapConfig.host_dir` 對稱注入 `ScopedVfs`、`StructuredLogger`（寫入 `.cache/logs/modules/<module>.jsonl`）、`LocaleCatalog`、`ConfigStore`、`ContributesAggregator` 與 `Profiler`；`TaskContext` 內建 `SpaceClient`（`ctx.spaces`）、`resolve_uri` 與受管子進程 `run_process`。其中同工作區本地 Tier 0 呼叫 `core.space.files`（`output_type == tuple[SpaceFileEntry, ...]`）透過內部直通路徑略過重複 `DataclassCodec` 編解碼（完整保留 `QuiesceWait`、`Stage1Gates` 與呼叫者權限過濾；跨倉／Tier 1／CLI 維持 JSON 編碼）。
 - **6 組強型別系統事件**：`SPACE_UPDATED_EVENT`、`SPACE_REGISTRY_CHANGED_EVENT`、`CONFIG_CHANGED_EVENT`、`MODULE_INSTALLED_EVENT`、`WORKSPACE_RELOADED_EVENT`（以上皆 `UNORDERED`）與 `MODULE_REMOVING_EVENT`（`ORDERED`）。
 
 ### 5.2 並發鎖定、安全邊界與全域 `QUIESCE` 屏障
