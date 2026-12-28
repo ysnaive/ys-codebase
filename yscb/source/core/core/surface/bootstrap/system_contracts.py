@@ -566,6 +566,7 @@ class SpaceFilesInput:
 
     space_id: str
     pattern: Optional[str] = None
+    include_hashes: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -582,6 +583,14 @@ class SpaceResolveUriInput:
 
     space_id: str
     rel_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceResolveUrisInput:
+    """SDK批次轉URI 唯讀DTO"""
+
+    space_id: str
+    rel_paths: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)

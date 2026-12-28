@@ -557,7 +557,7 @@ def sync_index(
                     raise
                 ack_batches.append(batch)
                 space_to_gen[sp_id] = int(batch.to_gen.value)
-                for entry in ctx.spaces.list_files(sp_id):
+                for entry in ctx.spaces.list_files(sp_id, include_hashes=False):
                     rel = str(entry.rel_path).replace("\\", "/")
                     if _is_indexed_path(rel, allowed_exts):
                         added_set.add(rel)
@@ -579,7 +579,7 @@ def sync_index(
                             rows_sp = r_sp.query_all("SELECT file_path FROM file_spaces WHERE space_key = ?", (sp_id,))
                             existing_by_space[sp_id] = {str(r[0]) for r in rows_sp}
                     present_in_space: set[str] = set()
-                    for entry in ctx.spaces.list_files(sp_id):
+                    for entry in ctx.spaces.list_files(sp_id, include_hashes=False):
                         rel = str(entry.rel_path).replace("\\", "/")
                         if _is_indexed_path(rel, allowed_exts):
                             present_in_space.add(rel)
@@ -587,16 +587,29 @@ def sync_index(
                     ghosts = existing_by_space.get(sp_id, set()) - present_in_space
                     if ghosts:
                         deleted_by_space.setdefault(sp_id, set()).update(ghosts)
+                pending_batch_rels: list[tuple[str, object]] = []
                 for p in batch.added:
                     rel = str(p).replace("\\", "/")
                     if _is_indexed_path(rel, allowed_exts):
                         added_set.add(rel)
-                        dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, abs_by_rel.get(rel))))
+                        cached_abs = abs_by_rel.get(rel)
+                        if cached_abs is not None:
+                            dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, cached_abs)))
+                        else:
+                            pending_batch_rels.append((rel, p))
                 for p in batch.modified:
                     rel = str(p).replace("\\", "/")
                     if _is_indexed_path(rel, allowed_exts):
                         modified_set.add(rel)
-                        dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, abs_by_rel.get(rel))))
+                        cached_abs = abs_by_rel.get(rel)
+                        if cached_abs is not None:
+                            dirty_targets.append((sp_id, rel, _resolve_space_file_uri(sp_id, p, cached_abs)))
+                        else:
+                            pending_batch_rels.append((rel, p))
+                if pending_batch_rels:
+                    resolved_uris = ctx.spaces.resolve_uris(sp_id, [p for _, p in pending_batch_rels])
+                    for (rel, _p), resolved_uri in zip(pending_batch_rels, resolved_uris):
+                        dirty_targets.append((sp_id, rel, str(resolved_uri)))
                 for p in batch.deleted:
                     rel = str(p).replace("\\", "/")
                     if _is_indexed_path(rel, allowed_exts):

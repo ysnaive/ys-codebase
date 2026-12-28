@@ -452,14 +452,22 @@ class SpaceClient:
         out = self._ctx.call("core.space.status", {"space_id": sid}, output_type=_space.SpaceStatusSnapshot)
         return _unwrap_space_outcome(out)
 
-    def list_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> tuple[_space.SpaceFileEntry, ...]:
-        """入sid與pattern->列空間檔案->回元組"""
+    def list_files(
+        self,
+        space_id: SpaceId | str,
+        *,
+        pattern: Optional[str] = None,
+        include_hashes: bool = True,
+    ) -> tuple[_space.SpaceFileEntry, ...]:
+        """入sid、pattern與include_hashes->列空間檔案->回元組"""
         sid = _normalize_space_id_str(space_id)
         if pattern is not None:
             require_pure_str(pattern, "pattern", non_empty=True)
+        if type(include_hashes) is not bool:
+            raise ValueError(f"SpaceClient.list_files include_hashes must be bool, got {include_hashes!r}")
         out = self._ctx.call(
             "core.space.files",
-            {"space_id": sid, "pattern": pattern},
+            {"space_id": sid, "pattern": pattern, "include_hashes": include_hashes},
             output_type=tuple[_space.SpaceFileEntry, ...],
         )
         return _unwrap_space_outcome(out)
@@ -557,6 +565,24 @@ class SpaceClient:
             "core.space.resolve_uri",
             {"space_id": sid, "rel_path": str(sp)},
             output_type=SemanticUri,
+        )
+        return _unwrap_space_outcome(out)
+
+    def resolve_uris(self, space_id: SpaceId | str, rel_paths: Sequence[SpacePath | str]) -> tuple[SemanticUri, ...]:
+        """入sid與rel_paths->批次保序解析URI->回SemanticUri元組"""
+        sid = _normalize_space_id_str(space_id)
+        if isinstance(rel_paths, (str, bytes, bytearray)) or not isinstance(rel_paths, Sequence):
+            raise ValueError(f"SpaceClient.resolve_uris rel_paths must be a Sequence of SpacePath or str, got {type(rel_paths).__name__}")
+        norm_paths: list[str] = []
+        for idx, item in enumerate(rel_paths):
+            sp = item if isinstance(item, SpacePath) else SpacePath.parse(require_pure_str(item, f"rel_paths[{idx}]", non_empty=True))
+            norm_paths.append(str(sp))
+        if not norm_paths:
+            return ()
+        out = self._ctx.call(
+            "core.space.resolve_uris",
+            {"space_id": sid, "rel_paths": tuple(norm_paths)},
+            output_type=tuple[SemanticUri, ...],
         )
         return _unwrap_space_outcome(out)
 

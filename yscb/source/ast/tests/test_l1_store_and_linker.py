@@ -230,6 +230,102 @@ class TestLinker4PassLogical(LogicalTestFixture):
             },
         )
 
+    def test_non_barrel_facade_reexport_and_inherited_partial_field_calls(self) -> None:
+        sp = Span(0, 10, 1, 0, 1, 10)
+        reg = GrammarRegistry.from_contributes(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(
+                        extensions=(".py",),
+                        barrel_filenames=("__init__.py",),
+                        receiver_aliases=ReceiverAliasesSpec(self_aliases=("self",), super_aliases=("super",)),
+                    ),
+                    "csharp": LanguageSpec(
+                        extensions=(".cs",),
+                        symbol_folding=SymbolFoldingSpec(partial_modifier="partial"),
+                        receiver_aliases=ReceiverAliasesSpec(self_aliases=("this",), super_aliases=("base",)),
+                    ),
+                }
+            )
+        )
+        files = {
+            "pkg/impl.py": LinkFileRecord(
+                "pkg/impl.py", "/source", "python", True, False, "h1", (), (),
+                (
+                    LinkSymbolHeader("pkg/impl.py::Service", "pkg/impl.py", None, "Service", "Service", (), "class", "python", True, "public", True, False, sp),
+                    LinkSymbolHeader("pkg/impl.py::Service.run", "pkg/impl.py", "pkg/impl.py::Service", "run", "Service.run", (), "method", "python", True, "public", True, False, sp, arg_count=0),
+                ),
+                (),
+            ),
+            # Non-__init__.py 2-hop facade chain: models.py -> sdk.py -> app.py
+            "pkg/models.py": LinkFileRecord(
+                "pkg/models.py", "/source", "python", True, False, "h2", (),
+                (ImportSpec("Service", ".impl.Service", sp, relative_level=1),),
+                (), (),
+            ),
+            "pkg/sdk.py": LinkFileRecord(
+                "pkg/sdk.py", "/source", "python", True, False, "h3", (),
+                (ImportSpec("PubSvc", ".models.Service", sp, relative_level=1),),
+                (), (),
+            ),
+            "pkg/app.py": LinkFileRecord(
+                "pkg/app.py", "/source", "python", True, False, "h4", (),
+                (
+                    ImportSpec("PubSvc", ".sdk.PubSvc", sp, relative_level=1),
+                    ImportSpec("*", ".sdk.*", sp, relative_level=1, flags=("wildcard",)),
+                ),
+                (
+                    LinkSymbolHeader("pkg/app.py::BaseCtrl", "pkg/app.py", None, "BaseCtrl", "BaseCtrl", (), "class", "python", True, "public", True, False, sp),
+                    LinkSymbolHeader("pkg/app.py::BaseCtrl.svc", "pkg/app.py", "pkg/app.py::BaseCtrl", "svc", "BaseCtrl.svc", (), "field", "python", True, "public", True, False, sp, type_expr="PubSvc"),
+                    LinkSymbolHeader("pkg/app.py::ChildCtrl", "pkg/app.py", None, "ChildCtrl", "ChildCtrl", (), "class", "python", True, "public", True, False, sp, bases=("BaseCtrl",)),
+                    LinkSymbolHeader("pkg/app.py::ChildCtrl.go", "pkg/app.py", "pkg/app.py::ChildCtrl", "go", "ChildCtrl.go", (), "method", "python", True, "public", True, False, sp, arg_count=0),
+                ),
+                (
+                    LinkRawEdge(0, "pkg/app.py::ChildCtrl.go", "self.svc.run", EdgeKind.CALLS, True, sp, arg_count=0),
+                ),
+            ),
+            # Partial class peers where field is declared in peer file and called via this.eng.Exec in first file
+            "cs/worker.cs": LinkFileRecord(
+                "cs/worker.cs", "/source", "csharp", True, False, "c1", ("App",), (),
+                (
+                    LinkSymbolHeader("cs/worker.cs::Engine", "cs/worker.cs", None, "Engine", "App.Engine", (), "class", "csharp", True, "public", True, False, sp),
+                    LinkSymbolHeader("cs/worker.cs::Engine.Exec", "cs/worker.cs", "cs/worker.cs::Engine", "Exec", "App.Engine.Exec", (), "method", "csharp", True, "public", True, False, sp, arg_count=0),
+                ),
+                (),
+            ),
+            "cs/host_a.cs": LinkFileRecord(
+                "cs/host_a.cs", "/source", "csharp", True, False, "c2", ("App",), (),
+                (
+                    LinkSymbolHeader("cs/host_a.cs::Host", "cs/host_a.cs", None, "Host", "App.Host", ("partial",), "class", "csharp", True, "public", True, True, sp),
+                    LinkSymbolHeader("cs/host_a.cs::Host.Start", "cs/host_a.cs", "cs/host_a.cs::Host", "Start", "App.Host.Start", (), "method", "csharp", True, "public", True, False, sp, arg_count=0),
+                ),
+                (
+                    LinkRawEdge(0, "cs/host_a.cs::Host.Start", "this.eng.Exec", EdgeKind.CALLS, True, sp, arg_count=0),
+                ),
+            ),
+            "cs/host_b.cs": LinkFileRecord(
+                "cs/host_b.cs", "/source", "csharp", True, False, "c3", ("App",), (),
+                (
+                    LinkSymbolHeader("cs/host_b.cs::Host", "cs/host_b.cs", None, "Host", "App.Host", ("partial",), "class", "csharp", True, "public", True, True, sp),
+                    LinkSymbolHeader("cs/host_b.cs::Host.eng", "cs/host_b.cs", "cs/host_b.cs::Host", "eng", "App.Host.eng", (), "field", "csharp", True, "public", True, False, sp, type_expr="Engine"),
+                ),
+                (),
+            ),
+        }
+        out = run_full_4pass_link(files, reg)
+        app_binds = {b.local_alias: b for b in out.import_bindings if b.source_file == "pkg/app.py"}
+        self.assertEqual(app_binds["PubSvc"].resolution_status, ResolutionStatus.RESOLVED)
+        self.assertEqual(app_binds["PubSvc"].target_ids, ("pkg/impl.py::Service",))
+        # Wildcard import from non-barrel sdk.py must not leak non-reexport bindings
+        wild_bind = next(b for b in out.import_bindings if b.source_file == "pkg/app.py" and b.is_wildcard)
+        self.assertEqual(wild_bind.target_ids, ())
+        # Inherited self.svc.run resolved through MRO + facade-resolved field type
+        py_calls = {e.target_expr: e.target_id for e in out.edges_by_file["pkg/app.py"] if e.edge_kind == EdgeKind.CALLS}
+        self.assertEqual(py_calls["self.svc.run"], "pkg/impl.py::Service.run")
+        # Partial-peer this.eng.Exec resolved across split partial class files
+        cs_calls = {e.target_expr: e.target_id for e in out.edges_by_file["cs/host_a.cs"] if e.edge_kind == EdgeKind.CALLS}
+        self.assertEqual(cs_calls["this.eng.Exec"], "cs/worker.cs::Engine.Exec")
+
 
 class TestL1StoreAndLinkerPerf(LogicalTestFixture):
     """Performance and SQLite chunking regression tests for AST 2.0 linker, store, and traversal."""

@@ -139,7 +139,7 @@ def execute_space_grep(
         for sp_id in target_spaces:
             ctx.cancel_token.raise_if_cancelled()
             try:
-                entries = ctx.spaces.list_files(sp_id)
+                entries = ctx.spaces.list_files(sp_id, include_hashes=False)
             except YscbError as exc:
                 if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
                     continue

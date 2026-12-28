@@ -534,30 +534,43 @@ def _pass2_imports(
                 target_file=target_file, target_ids=tuple(target_ids), resolution_status=status,
             )
 
-    # Multi-hop barrel fixed-point expansion (max 8 rounds, cycle-safe, supports N-hop export *)
-    reexport_hub_files: set[str] = set()
+    # Multi-hop barrel & non-barrel facade fixed-point expansion (max 8 rounds, cycle-safe)
+    barrel_or_reexport_files: set[str] = set()
     for fp, f_map in bindings_by_file.items():
         rec = idx.files.get(fp)
         if (rec is not None and rec.is_barrel) or any(b.is_reexport for b in f_map.values()):
-            reexport_hub_files.add(fp)
+            barrel_or_reexport_files.add(fp)
 
-    if reexport_hub_files:
-        hub_referrers = [
-            (ref_fp, f_map)
-            for ref_fp, f_map in bindings_by_file.items()
-            if any(b.target_file in reexport_hub_files for b in f_map.values())
-        ]
+    hub_referrers = [
+        (ref_fp, f_map)
+        for ref_fp, f_map in bindings_by_file.items()
+        if any(
+            (b.is_wildcard and b.target_file in barrel_or_reexport_files)
+            or (
+                not b.is_wildcard
+                and b.target_file is not None
+                and not (b.resolution_status == ResolutionStatus.RESOLVED and b.target_ids)
+                and bool(bindings_by_file.get(b.target_file))
+            )
+            for b in f_map.values()
+        )
+    ]
+    if hub_referrers:
         for _round in range(_MAX_BARREL_ROUNDS):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             changed = False
             for ref_fp, f_map in hub_referrers:
                 for alias_key, b in list(f_map.items()):
-                    if b.target_file is None or b.target_file not in reexport_hub_files:
+                    if b.target_file is None:
                         continue
-                    tgt_rec = idx.files.get(b.target_file)
-                    tgt_binds = bindings_by_file.get(b.target_file, {})
+                    tgt_binds = bindings_by_file.get(b.target_file)
+                    if not tgt_binds:
+                        continue
                     if b.is_wildcard:
+                        if b.target_file not in barrel_or_reexport_files:
+                            continue
+                        tgt_rec = idx.files.get(b.target_file)
                         expanded: list[str] = list(b.target_ids)
                         for tb in tgt_binds.values():
                             if tb.is_reexport or (tgt_rec is not None and tgt_rec.is_barrel):
@@ -581,7 +594,7 @@ def _pass2_imports(
                     found_ids: list[str] = []
                     if sym_want in tgt_binds and tgt_binds[sym_want].target_ids:
                         found_ids.extend(tgt_binds[sym_want].target_ids)
-                    else:
+                    elif b.target_file in barrel_or_reexport_files:
                         for tb in tgt_binds.values():
                             if not tb.is_wildcard:
                                 continue
@@ -774,6 +787,29 @@ def _lookup_member_on_type(
     return []
 
 
+def _lookup_field_type_ids(
+    type_id: str,
+    field_name: str,
+    hierarchy: _TypeHierarchyContext,
+    partial_peers: Mapping[str, list[str]],
+) -> list[str]:
+    """Resolve typed field target type IDs across MRO ancestors and partial class peers."""
+    for anc_id in hierarchy.mro_ancestors(type_id, include_self=True):
+        found: list[str] = []
+        direct_ft = hierarchy.field_types.get((anc_id, field_name))
+        if direct_ft is not None:
+            found.append(direct_ft)
+        peers = partial_peers.get(anc_id)
+        if peers:
+            for peer_id in peers:
+                p_ft = hierarchy.field_types.get((peer_id, field_name))
+                if p_ft is not None and p_ft not in found:
+                    found.append(p_ft)
+        if found:
+            return found
+    return []
+
+
 def _resolve_member_chain(
     start_type_ids: Sequence[str],
     chain_parts: Sequence[str],
@@ -915,10 +951,10 @@ def _resolve_single_edge(
                 found = _lookup_member_on_type(enc_type, parts[1], idx, hierarchy, partial_peers, include_self=True)
                 if found:
                     return _disambiguate_candidates(found, arg_count)
-            elif len(parts) == 3:
-                f_type = hierarchy.field_types.get((enc_type, parts[1]))
-                if f_type is not None:
-                    found = _lookup_member_on_type(f_type, parts[2], idx, hierarchy, partial_peers, include_self=True)
+            elif len(parts) >= 3:
+                f_types = _lookup_field_type_ids(enc_type, parts[1], hierarchy, partial_peers)
+                if f_types:
+                    found = _resolve_member_chain(f_types, parts[2:], idx, hierarchy, partial_peers)
                     if found:
                         return _disambiguate_candidates(found, arg_count)
         elif head in super_aliases and len(parts) == 2:

@@ -3261,7 +3261,41 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
             isinstance(f_typed, tuple)
             and len(f_typed) == 2
             and all(type(e) is _SFE for e in f_typed)
+            and all(bool(e.content_hash) for e in f_typed)
             and codec_enc_hits == 0
+        )
+        f_no_hash = ctx.spaces.list_files("/source", include_hashes=False)
+        f_no_hash_ok = (
+            isinstance(f_no_hash, tuple)
+            and len(f_no_hash) == 2
+            and [e.rel_path for e in f_no_hash] == [e.rel_path for e in f_typed]
+            and all(e.content_hash == "" for e in f_no_hash)
+        )
+        bad_hash_flag_err = False
+        try:
+            ctx.spaces.list_files("/source", include_hashes=1)  # type: ignore[arg-type]
+        except ValueError:
+            bad_hash_flag_err = True
+        empty_batch_uris = ctx.spaces.resolve_uris("/source", ())
+        rels_for_batch = [e.rel_path for e in f_typed]
+        batch_uris = ctx.spaces.resolve_uris("/source", rels_for_batch)
+        single_uris = tuple(ctx.spaces.resolve_uri("/source", rp) for rp in rels_for_batch)
+        bad_batch_str_err = False
+        try:
+            ctx.spaces.resolve_uris("/source", "mod_a/a.py")  # type: ignore[arg-type]
+        except ValueError:
+            bad_batch_str_err = True
+        denied_batch_code = "ok"
+        try:
+            ctx.spaces.resolve_uris("mod_a/cfg_priv", ["secret.json"])
+        except YscbError as exc:
+            denied_batch_code = exc.detail.code.value
+        resolve_uris_ok = (
+            empty_batch_uris == ()
+            and batch_uris == single_uris
+            and len(batch_uris) == 2
+            and bad_batch_str_err
+            and denied_batch_code == "access_denied"
         )
         denied_files = [
             r.error.code.value if (not r.ok and r.error is not None) else "ok"
@@ -3289,6 +3323,8 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
             "list_ids": list_ids,
             "f_union_ok": f_union.ok and isinstance(f_union.value, list) and len(f_union.value) == 2,
             "f_typed_ok": f_typed_ok,
+            "f_no_hash_ok": f_no_hash_ok and bad_hash_flag_err,
+            "resolve_uris_ok": resolve_uris_ok,
             "f_cfg_pub_ok": f_cfg_pub.ok and isinstance(f_cfg_pub.value, list) and len(f_cfg_pub.value) == 1,
             "denied_files": denied_files,
             "sc_foreign_ok": sc_foreign.ok,
@@ -3353,6 +3389,8 @@ def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
         check(
             rv.get("f_union_ok") is True
             and rv.get("f_typed_ok") is True
+            and rv.get("f_no_hash_ok") is True
+            and rv.get("resolve_uris_ok") is True
             and rv.get("f_cfg_pub_ok") is True
             and rv.get("denied_files") == ["access_denied"] * 5,
             f"A3 space files visibility mismatch: {rv}",

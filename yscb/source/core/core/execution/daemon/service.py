@@ -110,6 +110,7 @@ _READONLY_CORE_RPC_TASKS: Final[frozenset[str]] = frozenset(
         "core.space.files",
         "core.space.diff",
         "core.space.resolve_uri",
+        "core.space.resolve_uris",
         "core.space.match_spaces",
         "core.space.scan",
         "core.fs.spaces",

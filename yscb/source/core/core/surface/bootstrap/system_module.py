@@ -73,6 +73,7 @@ from core.surface.bootstrap.system_contracts import (
     SpaceFilesInput,
     SpaceDiffInput,
     SpaceResolveUriInput,
+    SpaceResolveUrisInput,
     SpaceMatchSpacesInput,
     WatcherTriggerInput,
     ConfigChangedTriggerInput,
@@ -407,7 +408,13 @@ class CoreSystemModule(Module):
             raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller cannot enumerate physical SpaceFileEntry records.")
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         _ = require_visible_space_spec(kernel, req.space_id)
-        raw_entries = list(kernel.space_registry.iter_files(req.space_id, pattern=req.pattern))
+        raw_entries = list(
+            kernel.space_registry.iter_files(
+                req.space_id,
+                pattern=req.pattern,
+                include_hashes=req.include_hashes,
+            )
+        )
         filtered, _cross = filter_caller_space_entries(kernel, req.space_id, raw_entries)
         return tuple(filtered)
 
@@ -446,6 +453,34 @@ class CoreSystemModule(Module):
         resolved_uri = caller_vfs.resolve_caller_uri(str(resolved_hp), ctx.caller_cwd)
         verify_uri_inspection_access(kernel, resolved_uri, resolved_hp, action="resolve")
         return resolved_uri
+
+    @task(
+        name="core.space.resolve_uris",
+        summary="Batch-resolve space-relative SpacePaths into caller-validated SemanticUris via SDK",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def resolve_space_uris(self, req: SpaceResolveUrisInput, ctx: TaskContext) -> tuple[SemanticUri, ...]:
+        """入req,ctx->驗隔離批次轉URI->回保序SemanticUri元組"""
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        _ = require_visible_space_spec(kernel, req.space_id)
+        if not req.rel_paths:
+            return ()
+        caller_mod = resolve_active_caller_module()
+        cross_ws = is_active_cross_workspace_call()
+        caller_vfs = kernel.scoped_vfs_for_module(None if cross_ws else caller_mod)
+        resolved: list[SemanticUri] = []
+        for rel_path in req.rel_paths:
+            resolved_hp = kernel.space_registry.resolve_file_path(req.space_id, rel_path)
+            if not is_space_file_visible_to_caller(kernel, resolved_hp, caller_mod, cross_ws):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Caller is not permitted to resolve reserved path '{rel_path}' in space '{req.space_id}'.",
+                )
+            resolved_uri = caller_vfs.resolve_caller_uri(str(resolved_hp), ctx.caller_cwd)
+            verify_uri_inspection_access(kernel, resolved_uri, resolved_hp, action="resolve")
+            resolved.append(resolved_uri)
+        return tuple(resolved)
 
     @task(
         name="core.space.match_spaces",

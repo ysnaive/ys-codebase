@@ -3177,9 +3177,30 @@ class SpaceRegistry:
         ]
         return (comp, cfg_hash, matched_recs)
 
-    def iter_files(self, space_id: SpaceId | str, *, pattern: Optional[str] = None) -> Iterator[SpaceFileEntry]:
-        """接收空間識別與可選 glob pattern -> 取快照後鎖外剪枝掃描排序，於惰性生成器優先複用 SQLite 雜湊快取（含 racy-clean 防護）並略過消失檔 -> 回傳迭代器，未註冊或壞樣式拋錯。"""
+    def iter_files(
+        self,
+        space_id: SpaceId | str,
+        *,
+        pattern: Optional[str] = None,
+        include_hashes: bool = True,
+    ) -> Iterator[SpaceFileEntry]:
+        """接收空間識別與可選 glob pattern -> 取快照後鎖外剪枝掃描排序，於惰性生成器優先複用 SQLite 雜湊快取（含 racy-clean 防護；include_hashes=False 時跳過雜湊計算填空白）並略過消失檔 -> 回傳迭代器，未註冊或壞樣式拋錯。"""
+        if type(include_hashes) is not bool:
+            raise ValueError(f"SpaceRegistry.iter_files include_hashes must be bool, got {include_hashes!r}")
         comp, cfg_hash, matched_recs = self._iter_matched_file_records(space_id, pattern=pattern)
+        if not include_hashes:
+            def _gen_no_hash() -> Iterator[SpaceFileEntry]:
+                for rec in matched_recs:
+                    yield SpaceFileEntry(
+                        rel_path=rec.rel_path,
+                        abs_path=rec.abs_path,
+                        size_bytes=rec.size_bytes,
+                        mtime_ns=rec.mtime_ns,
+                        content_hash="",
+                    )
+
+            return _gen_no_hash()
+
         updated_at_ns, cached_hashes = (
             _load_cached_space_hashes(self._db, str(comp.spec.space_id), cfg_hash)
             if cfg_hash
