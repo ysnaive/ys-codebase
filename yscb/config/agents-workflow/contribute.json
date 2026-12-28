@@ -9,6 +9,11 @@
       "source": "config://agents-workflow/skills/dev-mod-guardrails",
       "kind": "manual",
       "trigger": "passive"
+    },
+    "eval-ab-benchmark": {
+      "source": "config://agents-workflow/skills/eval-ab-benchmark",
+      "kind": "specialist",
+      "trigger": "explicit"
     }
   },
   "inserts": [

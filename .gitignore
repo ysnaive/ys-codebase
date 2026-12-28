@@ -22,6 +22,7 @@ __pycache__/
 /.agents/skills/continue/
 /.agents/skills/dev-mod-guardrails/
 /.agents/skills/discuss/
+/.agents/skills/eval-ab-benchmark/
 /.agents/skills/gdrive-workspace/
 /.agents/skills/how-to-config-yscb/
 /.agents/skills/how-to-yscb/
