@@ -166,11 +166,24 @@ export interface PerfTimingRow {
   source_uri?: string;
 }
 
+function isLongLivedDaemonPerfEntry(obj: JsonObject): boolean {
+  const taskId = typeof obj.task_id === "string" ? obj.task_id : "";
+  if (taskId !== "core.daemon.start") {
+    return false;
+  }
+  const args = Array.isArray(obj.args) ? obj.args : [];
+  if (args.some((a) => a === "--supervisor" || a === "--console")) {
+    return true;
+  }
+  return typeof obj.duration_ms === "number" && obj.duration_ms > 60_000;
+}
+
 export function mergePerfTimings(
   onlineSummary: JsonObject | null | undefined,
   diskEntries: readonly JsonObject[],
 ): PerfTimingRow[] {
   const seen = new Map<string, PerfTimingRow>();
+  const onlineByTask = new Map<string, string>();
   // 1. Online profiler_summary.by_task (real Core 2.0 ProfilerRingBuffer.summarize() format)
   const byTask = onlineSummary?.by_task;
   if (byTask && typeof byTask === "object" && !Array.isArray(byTask)) {
@@ -183,6 +196,7 @@ export function mergePerfTimings(
       const cnt = typeof st.count === "number" ? st.count : undefined;
       const key = `online:${taskId}`;
       seen.set(key, { turn_id: key, task_id: taskId, duration_ms: avgMs, source: "online", count: cnt });
+      onlineByTask.set(taskId, key);
     }
   }
   // Also accept recent_turns / turns if present in custom summaries
@@ -193,6 +207,9 @@ export function mergePerfTimings(
         continue;
       }
       const obj = item as JsonObject;
+      if (isLongLivedDaemonPerfEntry(obj)) {
+        continue;
+      }
       const tid = typeof obj.trace_id === "string" ? obj.trace_id : typeof obj.turn_id === "string" ? obj.turn_id : "";
       const taskId = typeof obj.task_id === "string" ? obj.task_id : "unknown";
       const dur = typeof obj.duration_ms === "number" ? obj.duration_ms : 0;
@@ -201,17 +218,50 @@ export function mergePerfTimings(
       }
     }
   }
-  // 2. Disk .cache/logs/perf/*.jsonl (newest-first so recent traces appear at the top)
+  // 2. Disk .cache/logs/perf/*.jsonl (newest-first, aggregated per task_id as avg_ms, filtering long-lived daemon proc)
+  const seenDiskTraces = new Set<string>();
+  const diskByTask = new Map<
+    string,
+    { firstTurnId: string; sumMs: number; count: number; latestSourceUri?: string }
+  >();
   for (let i = diskEntries.length - 1; i >= 0; i -= 1) {
     const obj = diskEntries[i];
-    const tid = typeof obj.trace_id === "string" ? obj.trace_id : typeof obj.turn_id === "string" ? obj.turn_id : "";
-    if (!tid || seen.has(tid)) {
+    if (isLongLivedDaemonPerfEntry(obj)) {
       continue;
     }
+    const tid = typeof obj.trace_id === "string" ? obj.trace_id : typeof obj.turn_id === "string" ? obj.turn_id : "";
+    if (!tid || seen.has(tid) || seenDiskTraces.has(tid)) {
+      continue;
+    }
+    seenDiskTraces.add(tid);
     const taskId = typeof obj.task_id === "string" ? obj.task_id : "unknown";
     const dur = typeof obj.duration_ms === "number" ? obj.duration_ms : 0;
     const srcUri = typeof obj._source_uri === "string" ? obj._source_uri : undefined;
-    seen.set(tid, { turn_id: tid, task_id: taskId, duration_ms: dur, source: "disk", source_uri: srcUri });
+    const onlineKey = onlineByTask.get(taskId);
+    if (onlineKey) {
+      const existing = seen.get(onlineKey);
+      if (existing && !existing.source_uri && srcUri) {
+        seen.set(onlineKey, { ...existing, source_uri: srcUri });
+      }
+      continue;
+    }
+    const agg = diskByTask.get(taskId);
+    if (agg) {
+      agg.sumMs += dur;
+      agg.count += 1;
+    } else {
+      diskByTask.set(taskId, { firstTurnId: tid, sumMs: dur, count: 1, latestSourceUri: srcUri });
+    }
+  }
+  for (const [taskId, agg] of diskByTask.entries()) {
+    seen.set(agg.firstTurnId, {
+      turn_id: agg.firstTurnId,
+      task_id: taskId,
+      duration_ms: agg.sumMs / agg.count,
+      source: "disk",
+      count: agg.count,
+      source_uri: agg.latestSourceUri,
+    });
   }
   return Array.from(seen.values());
 }

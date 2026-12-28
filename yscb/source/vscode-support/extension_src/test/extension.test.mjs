@@ -1435,3 +1435,28 @@ test("Wave 2 regressions: setVisible return prevents double-fetch and beginSelfC
   tr.finishSelfCall(true); // consumes preAbsorbedInFlight without double-crediting selfBudget
   assert.equal(tr.observeSnapshot("boot-z", 14), true); // next external task still triggers immediately
 });
+
+test("REV-02 regressions: mergePerfTimings filters daemon supervisor lifetime & aggregates per task_id; Diagnostics & Locks always rendered", () => {
+  const rows = offline.mergePerfTimings({}, [
+    { trace_id: "sup-1", task_id: "core.daemon.start", args: ["daemon", "start", "--supervisor"], duration_ms: 2500000 },
+    { trace_id: "legacy-1", task_id: "core.daemon.start", duration_ms: 900000 },
+    { trace_id: "start-ok", task_id: "core.daemon.start", args: ["daemon", "start"], duration_ms: 120 },
+    { trace_id: "t-old", task_id: "dev.test", duration_ms: 10000, _source_uri: "cache://logs/perf/old.jsonl" },
+    { trace_id: "t-new", task_id: "dev.test", duration_ms: 20000, _source_uri: "cache://logs/perf/new.jsonl" },
+  ]);
+  assert.equal(rows.length, 2);
+  const devRow = rows.find((r) => r.task_id === "dev.test");
+  assert.ok(devRow);
+  assert.equal(devRow.duration_ms, 15000);
+  assert.equal(devRow.count, 2);
+  assert.equal(devRow.turn_id, "t-new");
+  assert.equal(devRow.source_uri, "cache://logs/perf/new.jsonl");
+  const startRow = rows.find((r) => r.task_id === "core.daemon.start");
+  assert.ok(startRow);
+  assert.equal(startRow.duration_ms, 120);
+
+  const pHtml = dashWeb.buildDaemonProfilingHtml("nonce-rev02");
+  assert.ok(pHtml.includes("All clear"));
+  assert.ok(pHtml.includes('"lock"'));
+  assert.ok(!pHtml.includes("if (p.alerts.length > 0)"));
+});

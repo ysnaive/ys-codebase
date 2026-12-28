@@ -19,7 +19,7 @@ export interface DaemonDashboardPayload {
   inFlightCount: number;
   inFlightTask: string;
   inFlightTooltip: string;
-  alerts: Array<{ tone: "red" | "yellow" | "muted"; text: string }>;
+  alerts: Array<{ tone: "red" | "yellow" | "muted"; icon: string; text: string }>;
   workers: Array<{ group: string; meta: string }>;
   schedules: Array<{ taskId: string; enabled: boolean; meta: string }>;
   perfRows: Array<{ taskId: string; avgMs: number; count?: number; sourceUri?: string }>;
@@ -120,20 +120,21 @@ export function buildDaemonDashboardPayload(
   const workerRssTotal = workersRaw.reduce((acc, w) => acc + safeNum((w as JsonObject).rss_mb), 0);
   const memorySub = workersRaw.length > 0 ? `+${workerRssTotal.toFixed(0)}M · ${workersRaw.length}w` : "daemon";
 
-  const alerts: Array<{ tone: "red" | "yellow" | "muted"; text: string }> = [];
-  for (const dm of degraded) alerts.push({ tone: "red", text: `Degraded: ${dm}` });
-  if (quiesce) alerts.push({ tone: "yellow", text: `Quiesce: ${quiesce}` });
+  const alerts: Array<{ tone: "red" | "yellow" | "muted"; icon: string; text: string }> = [];
+  for (const dm of degraded) alerts.push({ tone: "red", icon: "error", text: `Degraded: ${dm}` });
+  if (quiesce) alerts.push({ tone: "yellow", icon: "debug-pause", text: `Quiesce: ${quiesce}` });
   for (const err of bgErrs.slice(0, 5)) {
     const obj = err as JsonObject;
     alerts.push({
       tone: "red",
+      icon: "error",
       text: `${String(obj.code ?? "BG_ERROR")}: ${String(obj.source_task ?? obj.task_id ?? "unknown")} — ${String(obj.message ?? "")}`,
     });
   }
   for (const lk of locks.slice(0, 6)) {
     const obj = lk as JsonObject;
     const line = `Lock ${String(obj.resource_key ?? obj.name ?? "?")} [${String(obj.mode ?? "locked")}]`;
-    alerts.push({ tone: "muted", text: line });
+    alerts.push({ tone: "yellow", icon: "lock", text: line });
   }
 
   const inFlightRows = inFlightRaw.map((item) => {
@@ -408,6 +409,7 @@ const SVG_PATHS = {
   "play-circle": '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6.8 5.6L10.6 8l-3.8 2.4V5.6z" fill="currentColor"/>',
   "pass-filled": '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.5 8.1l1.7 1.7 3.5-3.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>',
   "debug-pause": '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6.5 5.8v4.4M9.5 5.8v4.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>',
+  "lock": '<rect x="3.5" y="7" width="9" height="6.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.2"/>',
   "circle-outline": '<circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.2"/>',
   "gear": '<circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 2.5v1.6M8 11.9v1.6M2.5 8h1.6M11.9 8h1.6M4.1 4.1l1.1 1.1M10.8 10.8l1.1 1.1M11.9 4.1l-1.1 1.1M5.2 10.8l-1.1 1.1" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
   "clock": '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 5v3.2l2.2 1.3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
@@ -622,15 +624,19 @@ function renderProfiling(p) {
     }
     html += '</div></details>';
 
-    if (p.alerts.length > 0) {
-      html += '<details data-key="alerts"' + (isOpen("alerts", false) ? " open" : "") + '>'
-        + '<summary>' + chevSvg() + '<span>Diagnostics &amp; Locks</span><span class="muted ml-auto tabnum">' + p.alerts.length + '</span></summary>'
-        + '<div class="drawer-body">';
+    html += '<details data-key="alerts"' + (isOpen("alerts", false) ? " open" : "") + '>'
+      + '<summary>' + chevSvg() + '<span>Diagnostics &amp; Locks</span><span class="muted ml-auto tabnum">' + p.alerts.length + '</span></summary>'
+      + '<div class="drawer-body">';
+    if (p.alerts.length === 0) {
+      html += '<div class="muted">All clear</div>';
+    } else {
       for (const al of p.alerts) {
-        html += '<div class="alert-bar tone-' + esc(al.tone) + '">' + esc(al.text) + '</div>';
+        html += '<div class="row"><span class="row-left">'
+          + svgIcon(al.icon || "info", al.tone)
+          + '<span class="row-lbl">' + esc(al.text) + '</span></span></div>';
       }
-      html += '</div></details>';
     }
+    html += '</div></details>';
   }
 
   html += '<details data-key="logs"' + (isOpen("logs", !p.online) ? " open" : "") + '>'

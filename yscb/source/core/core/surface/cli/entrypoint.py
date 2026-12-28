@@ -1938,43 +1938,48 @@ def main(
                         ),
                     )
                 )
-                flight_router.record_perf(
-                    _fnd.ExecutionTraceRecord(
-                        ts_utc=out_ts,
-                        epoch_ms=out_ms,
-                        trace_id=trace_id,
-                        daemon_boot_id=eff_boot_id,
-                        pid=os.getpid(),
-                        task_id=task_entry.task_id.value,
-                        args=_fnd.redact_cli_args(argv_tup),
-                        caller_mode=caller_env.mode.value,
-                        caller_cwd=str(eff_cwd),
-                        executed_hot=outcome.executed_hot,
-                        exit_code=exit_code,
-                        ok=outcome.ok,
-                        duration_ms=duration_ms,
-                        rss_kb=rss_after,
-                        rss_delta_kb=rss_after - rss_before,
-                        mem_tracked=eff_profile_mem,
-                        dispatched_tasks=dispatched_tasks,
-                        profiler_tree=snap,
-                        error_code=err_code,
-                        error_detail=(
-                            _redacted_error_detail_dict(err_obj, raw_approve_token=flags.approve_token)
-                            if attach_diag
-                            else None
-                        ),
-                        runtime_snapshot=(
-                            {
-                                "caller_mode": caller_env.mode.value,
-                                "executed_hot": outcome.executed_hot,
-                                "exit_code": exit_code,
-                            }
-                            if attach_diag
-                            else None
-                        ),
-                    )
+                is_long_lived_daemon_proc = (
+                    task_entry.task_id.value == "core.daemon.start"
+                    and any(a in ("--supervisor", "--console") for a in argv_tup)
                 )
+                if not is_long_lived_daemon_proc:
+                    flight_router.record_perf(
+                        _fnd.ExecutionTraceRecord(
+                            ts_utc=out_ts,
+                            epoch_ms=out_ms,
+                            trace_id=trace_id,
+                            daemon_boot_id=eff_boot_id,
+                            pid=os.getpid(),
+                            task_id=task_entry.task_id.value,
+                            args=_fnd.redact_cli_args(argv_tup),
+                            caller_mode=caller_env.mode.value,
+                            caller_cwd=str(eff_cwd),
+                            executed_hot=outcome.executed_hot,
+                            exit_code=exit_code,
+                            ok=outcome.ok,
+                            duration_ms=duration_ms,
+                            rss_kb=rss_after,
+                            rss_delta_kb=rss_after - rss_before,
+                            mem_tracked=eff_profile_mem,
+                            dispatched_tasks=dispatched_tasks,
+                            profiler_tree=snap,
+                            error_code=err_code,
+                            error_detail=(
+                                _redacted_error_detail_dict(err_obj, raw_approve_token=flags.approve_token)
+                                if attach_diag
+                                else None
+                            ),
+                            runtime_snapshot=(
+                                {
+                                    "caller_mode": caller_env.mode.value,
+                                    "executed_hot": outcome.executed_hot,
+                                    "exit_code": exit_code,
+                                }
+                                if attach_diag
+                                else None
+                            ),
+                        )
+                    )
         finally:
             if flight_router is not None:
                 flight_router.close()

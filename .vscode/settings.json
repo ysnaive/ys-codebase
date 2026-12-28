@@ -54,13 +54,6 @@
   },
   "markdown.preview.openMarkdownLinks": "inPreview",
   "markdown.preview.doubleClickToSwitchToEditor": true,
-  "python-envs.pythonProjects": [
-    {
-      "path": "core_v2/_meta",
-      "envManager": "ms-python.python:venv",
-      "packageManager": "ms-python.python:pip"
-    }
-  ],
   "python.analysis.stubPath": "./yscb/.cache/vscode-support/typings",
   "python.analysis.extraPaths": [
     "./yscb/.cache/vscode-support/typings",
@@ -69,6 +62,8 @@
     "./yscb/source/ast",
     "./yscb/source/core",
     "./yscb/source/dev",
+    "./yscb/source/gcp-support",
+    "./yscb/source/gdrive-workspace",
     "./yscb/source/knowledge-db",
     "./yscb/source/vscode-support",
     "./yscb/.venv/ast_py312_86aaabf368b2b23b/lib/python3.12/site-packages"
@@ -101,6 +96,20 @@
         "yscb/config.local/dev/config.local.json"
       ],
       "url": "./.vscode/schemas/config/dev.schema.json"
+    },
+    {
+      "fileMatch": [
+        "yscb/config/gcp-support/config.project.json",
+        "yscb/config.local/gcp-support/config.local.json"
+      ],
+      "url": "./.vscode/schemas/config/gcp-support.schema.json"
+    },
+    {
+      "fileMatch": [
+        "yscb/config/gdrive-workspace/config.project.json",
+        "yscb/config.local/gdrive-workspace/config.local.json"
+      ],
+      "url": "./.vscode/schemas/config/gdrive-workspace.schema.json"
     },
     {
       "fileMatch": [
@@ -150,6 +159,14 @@
     },
     {
       "fileMatch": [
+        "**/source/*/contributes/gcp-support.json",
+        "**/.modules/*/contributes/gcp-support.json",
+        "yscb/config/gcp-support/contribute.json"
+      ],
+      "url": "./.vscode/schemas/contributes/gcp-support.schema.json"
+    },
+    {
+      "fileMatch": [
         "**/source/*/contributes/knowledge-db.json",
         "**/.modules/*/contributes/knowledge-db.json",
         "yscb/config/knowledge-db/contribute.json"
@@ -189,6 +206,8 @@
       "./yscb/source/ast",
       "./yscb/source/core",
       "./yscb/source/dev",
+      "./yscb/source/gcp-support",
+      "./yscb/source/gdrive-workspace",
       "./yscb/source/knowledge-db",
       "./yscb/source/vscode-support",
       "./yscb/.venv/ast_py312_86aaabf368b2b23b/lib/python3.12/site-packages"
@@ -213,12 +232,15 @@
       "./.vscode/schemas/config/agents-workflow.schema.json",
       "./.vscode/schemas/config/ast.schema.json",
       "./.vscode/schemas/config/dev.schema.json",
+      "./.vscode/schemas/config/gcp-support.schema.json",
+      "./.vscode/schemas/config/gdrive-workspace.schema.json",
       "./.vscode/schemas/config/knowledge-db.schema.json",
       "./.vscode/schemas/config/vscode-support.schema.json",
       "./.vscode/schemas/contributes/agents-workflow.schema.json",
       "./.vscode/schemas/contributes/ast.schema.json",
       "./.vscode/schemas/contributes/core.schema.json",
       "./.vscode/schemas/contributes/dev.schema.json",
+      "./.vscode/schemas/contributes/gcp-support.schema.json",
       "./.vscode/schemas/contributes/knowledge-db.schema.json",
       "./.vscode/schemas/contributes/vscode-support.schema.json",
       "./.vscode/schemas/custom/manifest_meta.schema.json",
