@@ -1011,3 +1011,34 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
         live_blocked = self.run_cli(["dev", "bump", "cli_bump_mod"])
         self.assertEqual(live_blocked.returncode, 4, f"Expected GATED exit 4, got {live_blocked.returncode}: {live_blocked.stderr}")
         self.assertIn("--approve=", live_blocked.stderr)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_bump_all_allows_mutual_optional_dependencies(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="opt_a")))
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="opt_b")))
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(name="opt_a", dep_module="opt_b", constraint=">=0.1.0.0", optional=True, hint="mutual opt"),
+                ),
+            )
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_MANIFEST_DEP_REF,
+                    dev_sdk.ManifestDepInput(name="opt_b", dep_module="opt_a", constraint=">=0.1.0.0", optional=True, hint="mutual opt"),
+                ),
+            )
+            for mid in ("opt_a", "opt_b"):
+                assert_outcome_ok(
+                    self,
+                    cli.call(dev_sdk.DEV_CHANGE_ADD_REF, dev_sdk.ChangeAddInput(name=mid, patch=True, summary=f"Bump {mid}")),
+                )
+            rel_out = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_BUMP_REF, dev_sdk.ReleaseModuleInput(all=True, dry_run=True), approval_scope=_GATED_APPROVAL),
+            )
+            self.assertTrue(rel_out.all_ok)
+            self.assertEqual(sorted(r.module_id for r in rel_out.results), ["opt_a", "opt_b"])

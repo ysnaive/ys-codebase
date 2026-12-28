@@ -1,0 +1,19 @@
+{
+  "module_id": "core",
+  "description": "YS-Codebase 2.0 Core Microkernel",
+  "versions": [
+    "2.0.0.0"
+  ],
+  "releases": {
+    "2.0.0.0": {
+      "version": "2.0.0.0",
+      "sha256": "2b5071f0910f931b85010e1fe2c5cb5b412334e74a25d3f707b1c6fd02cf4263",
+      "status": "active",
+      "dependencies": {},
+      "urgency": "recommended",
+      "summary": "YS-Codebase 2.0.0.0 initial release",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:41Z"
+    }
+  }
+}

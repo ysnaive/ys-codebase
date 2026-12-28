@@ -1,0 +1,141 @@
+name: Release Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - core_v2
+  pull_request:
+    branches:
+      - main
+      - core_v2
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PYTHONUTF8: "1"
+  YSCB_CI_APPROVE_GATED: "1"
+  YSCB_NO_UPDATE_CHECK: "1"
+  REMOTE_PROVIDER_URL: "https://dl.ysnaive.com/yscb"
+  GCS_BUCKET_PREFIX: "gs://dl.ysnaive.com/yscb"
+
+jobs:
+  detect:
+    name: Detect Pending Releases
+    runs-on: ubuntu-latest
+    outputs:
+      has_work: ${{ steps.detect.outputs.has_work }}
+      has_verify: ${{ steps.detect.outputs.has_verify }}
+      verify_matrix: ${{ steps.detect.outputs.verify_matrix }}
+      has_publishable: ${{ steps.detect.outputs.has_publishable }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - id: detect
+        name: Compare local ledgers & yscb.py against dl.ysnaive.com
+        run: |
+          python3 scripts/ci_release_pipeline.py detect \
+            --remote-url "$REMOTE_PROVIDER_URL" \
+            --out /tmp/yscb-ci/detect.json
+      - name: Upload detect manifest
+        if: steps.detect.outputs.has_work == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: detect-manifest
+          path: /tmp/yscb-ci/detect.json
+          retention-days: 1
+
+  verify:
+    name: Verify (${{ matrix.target.module_id }})
+    needs: detect
+    if: needs.detect.outputs.has_verify == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.detect.outputs.verify_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download detect manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: detect-manifest
+          path: /tmp/yscb-ci
+      - name: Cold-boot & install dependencies (Strategy II)
+        run: |
+          python3 scripts/ci_release_pipeline.py prepare-deps \
+            --detect /tmp/yscb-ci/detect.json \
+            --module "${{ matrix.target.module_id }}"
+      - name: Check, package, verify SHA-256 & run --all-scopes tests
+        run: |
+          python3 scripts/ci_release_pipeline.py verify-module \
+            --detect /tmp/yscb-ci/detect.json \
+            --module "${{ matrix.target.module_id }}" \
+            --out-dir "/tmp/yscb-ci/verify-${{ matrix.target.module_id }}" \
+            -j 2
+      - name: Upload verification result & release zip
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ matrix.target.module_id }}
+          path: /tmp/yscb-ci/verify-${{ matrix.target.module_id }}
+          if-no-files-found: ignore
+          retention-days: 1
+
+  publish:
+    name: Finalize & Publish Approved Releases
+    needs: [detect, verify]
+    if: always() && needs.detect.result == 'success' && needs.detect.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download detect & verify artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/yscb-ci-artifacts
+      - name: Determine whether to execute GCS publish
+        id: mode
+        run: |
+          if [[ "${{ github.ref }}" == "refs/heads/main" && ( "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "workflow_dispatch" ) ]]; then
+            echo "do_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "do_publish=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate to Google Cloud via WIF
+        if: steps.mode.outputs.do_publish == 'true' && needs.detect.outputs.has_publishable == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_WIF_SERVICE_ACCOUNT }}
+      - name: Set up Cloud SDK
+        if: steps.mode.outputs.do_publish == 'true' && needs.detect.outputs.has_publishable == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Plan cascade hold & publish approved artifacts
+        run: |
+          EXEC_FLAG=""
+          if [[ "${{ steps.mode.outputs.do_publish }}" == "true" ]]; then
+            EXEC_FLAG="--execute"
+          fi
+          python3 scripts/ci_release_pipeline.py plan-publish \
+            --detect /tmp/yscb-ci-artifacts/detect-manifest/detect.json \
+            --artifacts-dir /tmp/yscb-ci-artifacts \
+            --bucket-prefix "$GCS_BUCKET_PREFIX" \
+            $EXEC_FLAG \
+            --out /tmp/yscb-ci-artifacts/publish-plan.json

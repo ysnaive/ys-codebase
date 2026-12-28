@@ -1,65 +1,67 @@
 ---
 name: release-modules
-description: 'Explicit @{skill}("release-modules") ONLY (NEVER auto-trigger): build, test, and release YSCB modules.'
+description: 'Explicit @{skill}("release-modules") ONLY (NEVER auto-trigger): bump, dogfood official local releases, and hand off CI publish to dl.ysnaive.com/yscb.'
 ---
 
 # Project Module Batch Release Workflow (`release-modules`)
 
 > [!CAUTION]
-> **B-Strict Gate: NEVER auto-trigger. Run ONLY on explicit `@{skill}("release-modules")`. Routine dev MUST stay on `@build` hot-deploy (see @{skill}("manual-yscb-dev")).**
+> **B-Strict Gate: NEVER auto-trigger. Run ONLY on explicit `@{skill}("release-modules")`. Routine dev MUST keep ONLY actively edited modules on `@build` hot-deploy (see @{skill}("manual-yscb-dev")).**
 
-Track B release workflow: scans root `yscb.config.json` for `@build` (`.build`) modules, folds versions in dependency DAG order via declarative changesets, publishes official packages to `yscb/release/`, and switches local installs to official versions. Follow @{skill}("manual-yscb-cli") for terminal and `[GATED]` rules.
+Track B release workflow for the `ys-codebase` mother repo (`default_provider: "./yscb/release"`): scans `yscb.config.json` for `.build` modules (plus explicit targets or pending `.changes/`), folds versions in hard-dependency DAG order via `dev bump`, immediately switches local installs from `@build` to the freshly built official packages in `./yscb/release` for genuine dogfooding, and hands off automated `--all-scopes` verification & GCS publishing (`https://dl.ysnaive.com/yscb`) to `.github/workflows/release-pipeline.yml`. Follow @{skill}("manual-yscb-cli") for terminal and `[GATED]` rules.
 
 ```markdown
 @{skill}("release-modules") 5-Step Checklist:
-- [ ] Step 1: Scan yscb.config.json for .build / @build modules and run dev change list
-- [ ] Step 2: Confirm bump level (--revision/--patch/--minor/--major), urgency, and summary for modules missing changesets, then run dev change add
+- [ ] Step 1: Scan yscb.config.json for .build modules (and explicit targets / dev change list) and check yscb.py __version__
+- [ ] Step 2: Confirm bump level (--revision/--patch/--minor/--major), urgency, and summary, then run dev change add
 - [ ] Step 3: Run dev release-check and dev bump --all --dry-run, present Preview Confirmation Card, and End Turn for authorization
-- [ ] Step 4: After approval, run [GATED] dev bump --all [--sync-launcher] with --approve=<token> and install <mods> --force
-- [ ] Step 5: If skill-contributing modules were released, run aw compile && aw release --force and report results
+- [ ] Step 4: After approval, run [GATED] dev bump --all [--sync-launcher] and install <mods> --force (local ./yscb/release official dogfooding)
+- [ ] Step 5: Run aw compile && aw release --force (if needed) + ci_release_pipeline.py detect, then report files to commit & push
 ```
 
 ---
 
 ## Execution Steps
 
-### Step @{num}("step"): Scan `@build` Modules & Pending Changesets
+### Step @{num}("step"): Scan `.build` Modules & Pending Changesets
 
-1. Filter `installed_modules` in root `yscb.config.json` for versions containing `.build` or `@build`; if none, report nothing to release and exit.
-2. Run `@{task}("dev.change.list")` to inspect pending `.changes/*.json` fragments.
+1. Filter `installed_modules` in root `yscb.config.json` for versions containing `.build` or `@build` (combined with explicit targets passed with `@{skill}("release-modules")`, e.g. `core:patch ast:minor`, and `@{task}("dev.change.list")`). If none, report nothing to release and exit.
+2. Check whether root `yscb.py` `__version__` is strictly greater than `https://dl.ysnaive.com/yscb/yscb.py` (CI auto-publishes `yscb.py` + `.sha256` whenever `core` verification passes).
+3. For **retroactive metadata-only fixes** on an already-published version (upper-bound `--dep`, `--yanked`, `--urgency`, `--summary`), skip Steps 2–3 and use `@{task}("dev.index_patch")` (`[GATED]`): CI detects `index-only patch` diffs and syncs `index.json` without rebuilding `.zip`.
 
 ### Step @{num}("step"): Add Declarative Changesets (`dev change add`)
 
-1. Apply any bump levels passed with @{skill}("release-modules") (e.g., `@{skill}("release-modules") core:patch dev:minor`); default to `--revision` for `@build` modules lacking both a specified level and `.changes/` fragments.
-2. For each module missing a changeset, run:
+1. Apply user-specified bump levels (default to `--revision` for `.build` targets lacking both a specified level and `.changes/` fragments).
+2. For each target module missing a changeset, run:
    ```bash
    @{task}("dev.change.add") <mod> --<revision|patch|minor|major> --urgency=<optional|recommended|critical> -m "<one-line release summary>"
    ```
 
 ### Step @{num}("step"): Preflight & Dry-Run Preview (Authorization Gate)
 
-Run read-only precheck and dry-run (pre-allowed by `gated_allow_rules`, no `--approve` needed):
+Run read-only precheck and dry-run (pre-allowed by `gated_allow_rules`, no `--approve` needed; keep exact flag order `--all --dry-run`):
 ```bash
 @{task}("dev.release_check") && @{task}("dev.bump") --all --dry-run
 ```
-Present a **Preview Confirmation Card** (modules, before/after versions, whether `--sync-launcher` is needed) and **End Turn to await explicit approval**.
+Present a **Preview Confirmation Card** (modules, before → after versions, urgency, whether `--sync-launcher` / `CHANGELOG.md` is included) and **End Turn to await explicit approval**.
 
-### Step @{num}("step"): Execute `[GATED]` Release & Official Switch
+### Step @{num}("step"): Execute `[GATED]` Bump & Local Official Dogfooding Switch
 
-After explicit approval in the current turn, execute using the two-step single-use `--approve=<token>`:
-1. Fold, package, and update `yscb/release/<mod>/index.json`:
+After explicit approval in the current turn, execute using single-use `--approve=<token>`:
+1. Fold versions in hard-dependency DAG order (mutual `optional` hints allowed), update `/readonly` `manifest.json`, emit deterministic `<ver>.zip` (`.gitignore`-excluded) + `yscb/release/<mod>/index.json`, and clear `.changes/`:
    ```bash
    @{task}("dev.bump") --all [--sync-launcher]
    ```
-2. Switch local installs from `@build` to official versions:
+2. Immediately switch released modules from `@build` to their newly built official versions in local `./yscb/release` (stop daemon first if `core` is included) so only modules under active development stay `.build`:
    ```bash
    @{task}("core.install") <mod1> <mod2> ... --force
    ```
 
-### Step @{num}("step"): Projection Sync & Report
+### Step @{num}("step"): Projection Sync, CI Pre-Check & Report
 
 1. If any released module contains `contributes/agents-workflow.json`, run `@{task}("agents-workflow.compile_cmd") && @{task}("agents-workflow.release_cmd") --force`.
-2. Output a concise release table (module, prior `@build`, official version, status) and remind the developer to commit only `manifest.json`, `yscb/release/<mod>/index.json`, and `yscb.config.json` (`.zip` files are `.gitignore`-excluded).
+2. Run `python3 scripts/ci_release_pipeline.py detect --remote-url https://dl.ysnaive.com/yscb --out /tmp/yscb-ci-detect.json` to confirm `detect_errors == {}` and exact pending targets.
+3. Output a concise release table (module, prior `@build`, official version, status) and remind the developer to commit `yscb/source/<mod>/manifest.json`, `yscb/release/<mod>/index.json`, `yscb.config.json`, and `CHANGELOG.md` (`.zip` / `yscb/release/yscb.py*` are `.gitignore`-excluded), then push to trigger `.github/workflows/release-pipeline.yml` (non-`main` runs dry-run verification; `main` publishes passing, dependency-satisfied modules to `gs://dl.ysnaive.com/yscb/` via WIF).
 
 ---
 
@@ -67,4 +69,5 @@ After explicit approval in the current turn, execute using the two-step single-u
 
 - **NEVER hand-edit `manifest.json` `version`**: Protected by `/readonly` lock; fold versions solely via `dev change add` + `dev bump`.
 - **NEVER use `update` to replace `@build`**: `update` preserves local `@build` versions; MUST use `install <mod> --force`.
-- **NEVER self-sign `[GATED]` tokens**: When first prompted for `--approve=<token>`, stop and ask the developer — never self-approve in an unauthorized turn.
+- **NEVER mutate historical `index.json` immutable fields (`version`, `sha256`, `released_at`)**: CI `detect` blocks tampered history; use `dev index-patch` for patchable metadata only.
+- **NEVER self-sign `[GATED]` tokens or `git push` unprompted**: Always stop and obtain same-turn developer authorization first.

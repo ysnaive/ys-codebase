@@ -1,0 +1,22 @@
+{
+  "module_id": "knowledge-db",
+  "description": "YS-Codebase 2.0 header-driven Markdown documentation governance and bidirectional domain lexicon engine",
+  "versions": [
+    "2.0.0.0"
+  ],
+  "releases": {
+    "2.0.0.0": {
+      "version": "2.0.0.0",
+      "sha256": "6a4584f20c1b5cce0874d852ca10d1fd10a0c85bf6672d1f01aaf454ee2b881f",
+      "status": "active",
+      "dependencies": {
+        "ast": ">=2.0.0.0",
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "YS-Codebase 2.0.0.0 initial release",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:45Z"
+    }
+  }
+}

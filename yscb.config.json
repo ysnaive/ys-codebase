@@ -3,48 +3,48 @@
   "default_provider": "./yscb/release",
   "installed_modules": {
     "core": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-27T05:57:24Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "dev": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-27T06:25:29Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "ast": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-26T12:36:58Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "agents-workflow": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-26T17:32:34Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "agents-workflow-coding": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-26T13:15:58Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "knowledge-db": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-26T12:36:58Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "vscode-support": {
-      "version": "2.0.0.build",
-      "installed_at": "2026-12-26T17:32:20Z",
+      "version": "2.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "gcp-support": {
-      "version": "0.1.0.build",
-      "installed_at": "2026-12-27T07:14:32Z",
+      "version": "1.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     },
     "gdrive-workspace": {
-      "version": "0.1.0.build",
-      "installed_at": "2026-12-27T08:16:33Z",
+      "version": "1.0.0.0",
+      "installed_at": "2026-12-28T15:40:33Z",
       "provider": "./yscb/release"
     }
   }

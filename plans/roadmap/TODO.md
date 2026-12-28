@@ -12,3 +12,4 @@
 - [x] **TODO-46** `[perf]` 擴充 [dev] CheckValidatorInput 透傳預編譯 'tasks_index'（或支援批次外部驗證），消除 'dev check --all' 時 [agents-workflow] 重複呼叫 'core.compile_contracts' 與基底檢核（再省 32-60ms，源自 perf-loop EB-03）
 - [x] **TODO-47** `[ast]` 增強 [ast] Linker Pass 2 非 '__init__.py' 門面檔（如 'sdk.py'）具名再匯出鏈展開，並於 Tier 2 'self.field.method()' 沿父類繼承鏈與 'partial_peers' 查找欄位型別（源自 perf-loop EB-09）
 - [x] **TODO-48** `[agents-workflow]` 統一 aw.revision 與 code.iterate-dev 載體規格：兩者目前共用 revision_log.md 但使用不同模板 (revision_log.tmpl.md 僅含 §1 vs iterate_revision_log.tmpl.md 含 §0/§1/§2)，同計畫並用易觸發 ANTI_TAMPER 衝突，建議將 code.iterate-dev 獨立載體或整合相容模板
+- [ ] **TODO-49** `[agents-workflow]` 新增 @{dynamic}(task_id) 巨集，呼叫回傳 str 之只讀 task 於編譯期動態填入計數／摘要（例如 '共 {n} 個 task' 之類的敘述），根治文檔與技能計數漂移

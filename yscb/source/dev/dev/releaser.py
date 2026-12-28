@@ -636,18 +636,17 @@ def _collect_known_versions(ctx: TaskContext, mod_id: str) -> set[SemVer4]:
 
 
 def _topological_sort_modules(ctx: TaskContext, target_mods: Sequence[str]) -> tuple[str, ...]:
-    """依 manifest.json dependencies/optional 委派 compile_dag 將目標模組正序排序（遇環拋 BUSINESS_FAILURE）。"""
+    """依 manifest.json 硬依賴 dependencies 委派 compile_dag 將目標模組正序排序（遇環拋 BUSINESS_FAILURE；雙向 optional 軟貢獻不視為硬環）。"""
     target_set = set(target_mods)
     dag_nodes: list[DagNodeSpec[str]] = []
     for mod_id in sorted(target_set):
         mf = _load_manifest_dict(ctx, mod_id)
         deps: list[str] = []
-        for field_key in ("dependencies", "optional"):
-            raw_d = mf.get(field_key)
-            if isinstance(raw_d, Mapping):
-                for dk in raw_d.keys():
-                    if isinstance(dk, str) and dk in target_set and dk != mod_id and dk not in deps:
-                        deps.append(dk)
+        raw_d = mf.get("dependencies")
+        if isinstance(raw_d, Mapping):
+            for dk in raw_d.keys():
+                if isinstance(dk, str) and dk in target_set and dk != mod_id and dk not in deps:
+                    deps.append(dk)
         dag_nodes.append(DagNodeSpec(id=mod_id, after=tuple(sorted(deps))))
     try:
         return compile_dag(dag_nodes, missing_target="error", on_cycle="error").order

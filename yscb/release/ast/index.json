@@ -1,0 +1,21 @@
+{
+  "module_id": "ast",
+  "description": "YS-Codebase 2.0 zero-privilege polyglot syntax tree, L0 region extraction, and deterministic SQLite WAL symbol graph engine",
+  "versions": [
+    "2.0.0.0"
+  ],
+  "releases": {
+    "2.0.0.0": {
+      "version": "2.0.0.0",
+      "sha256": "83b771831332ab868ff49f2e2ffc4c8063aa34d547f66be2e84e2547033661b4",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "YS-Codebase 2.0.0.0 initial release",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:42Z"
+    }
+  }
+}

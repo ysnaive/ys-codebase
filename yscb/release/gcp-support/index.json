@@ -1,0 +1,21 @@
+{
+  "module_id": "gcp-support",
+  "description": "Google OAuth 2.0 User credential governance, incremental scope aggregation, and stateless streaming GCP transport",
+  "versions": [
+    "1.0.0.0"
+  ],
+  "releases": {
+    "1.0.0.0": {
+      "version": "1.0.0.0",
+      "sha256": "81eb62b47a78941710139c972faec1e25ae7d544a1453422a25ab99d597e023a",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "Initial 1.0.0.0 GA release (split from 1.x gdrive-support)",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:44Z"
+    }
+  }
+}

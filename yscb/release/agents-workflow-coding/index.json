@@ -1,0 +1,24 @@
+{
+  "module_id": "agents-workflow-coding",
+  "description": "Software engineering workflow capability pack (code.full, code.iterate, code.perf-loop, 11 pure-SDK gates, and orthogonal quality skills).",
+  "versions": [
+    "2.0.0.0"
+  ],
+  "releases": {
+    "2.0.0.0": {
+      "version": "2.0.0.0",
+      "sha256": "4fae9a4831dc98543483929371ddd266b5f3ce017546944801e6289d58619b9c",
+      "status": "active",
+      "dependencies": {
+        "agents-workflow": ">=2.0.0.0",
+        "ast": ">=2.0.0.0",
+        "core": ">=2.0.0.0",
+        "knowledge-db": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "YS-Codebase 2.0.0.0 initial release",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:46Z"
+    }
+  }
+}

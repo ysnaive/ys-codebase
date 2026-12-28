@@ -4,34 +4,26 @@
 
 ---
 
-## [Unreleased] 2.0.0.0 — 根目錄 2.0 總遷移進行中 (`core_v2`)
+## [2.0.0.0] — 2026-12-28 — YS-Codebase 2.0 正式架構首發
 
-### `2026_12_25_1619_core_v2_grand_migration / sub_03_downstream_ux_docs_and_checker` (Completed)
+YS-Codebase 2.0 完成自 1.x 全面重構與倉庫根目錄切換，以純標準庫微內核 `yscb.py` 與 9 大第一方模組正式於 `https://dl.ysnaive.com/yscb` 首發上架。
 
-- **`dev check` 下游文檔與啟動器靜態守門升級（42 → 46 條規則）**：
-  - 新增 `PY311_FSTRING_BACKSLASH`、`MODULE_README_MISSING`、`DOCS_INTERNAL_TAG_POLLUTION`、`LAUNCHER_STATIC_VIOLATION` 並擴充 `DOCS_PATH_POLLUTION`（涵蓋 `ys_codebase/source/` 與 `_meta/sub_module_design/`）；透過純 `ScopedVfs` 之 `check_workspace_launcher()` 於 `dev check --all` 輸出 `workspace-launcher` 報告（維持 DN-02 零模組硬編碼），並同步 `dev create` 骨架與 `docs/dev/`。
-- **啟動器執行期元稽核內化與 `_meta/` 徹底退役**：
-  - 將 `_meta/verify_repo_meta.py --launcher` 完整遷移至 `yscb/source/core/tests/test_launcher_audit.py`（6 支測試），徹底刪除 `_meta/` 目錄。
-- **2.0 正式根目錄 `README.md` 與六大模組下游隨包手冊齊備**：
-  - 全面重寫根目錄 `README.md` 為 YS-Codebase 2.0 正式入口指南；補齊／重寫全 6 核心模組下游 `README.md`（徹底移除過時 1.x 與 BM25/ONNX 殘留），修正 `ast`/`knowledge-db` `contributes/agents-workflow.json` 清庫權限為 `[CONDITIONAL]` 並完成 `@build` 熱部署與 `aw release --force` 同步。
+### 首次上架模組清單
+- **核心與研發工作流（`2.0.0.0`）**：`core`、`dev`、`ast`、`knowledge-db`、`agents-workflow`、`agents-workflow-coding`、`vscode-support` 與根目錄啟動器 `yscb.py`（`2.0.0.0`）。
+- **雲端憑證與協作同步（`1.0.0.0` GA）**：`gcp-support`、`gdrive-workspace`（承襲 1.x `gdrive-support` 實戰經驗並於 2.0 拆分為獨立 OAuth/Transport 與雙向同步模組）。
 
-### `2026_12_25_1619_core_v2_grand_migration / sub_02_docs_promotion_and_meta_retirement` (Completed)
-
-- **2.0 系統知識庫轉正與詞典播種 (`docs/` + `kdb lexicon`)**：
-  - 依真實源碼去陳轉正建立 25 篇 `knowledge-db` 2.0 託管知識庫文檔（`docs/README.md`、`docs/_project/{OVERVIEW,ARCHITECTURE}.md` 及 `core`/`dev`/`ast`/`knowledge-db`/`agents-workflow` 五大領域手冊與 `DESIGN_NOTES.md`），全數通過 `kdb docs check --strict`（`errors=0, warns=0`）。
-  - 播種 9 筆核心 2.0 領域詞條至 `yscb/storage/knowledge-db/lexicon.json`（與 11 筆模組貢獻詞條合併為 20 筆雙向詞典）。
-- **全倉生產源碼 Docstring 與註解契約審計**：
-  - 針對 `yscb.py` 及 6 大模組（27 支 `.py` 檔）完成公開介面 Docstring 與註解校準，經機械剝除 Docstring 之 `ast.dump` 驗證與 `HEAD` 零邏輯差異，6/6 模組全過 `dev check --all --strict`。
-- **過渡期 `_meta/` 設計稿退休與 `scripts/bootstrap_cabin.py` 歸位**：
-  - 將 Day-0 自舉腳本移置 `scripts/bootstrap_cabin.py`（僅修訂路徑 Docstring），刪除 `_meta/sub_module_design/` 與 5 篇過渡設計稿（留存 `_meta/verify_repo_meta.py` 交由 `sub_03` 內化進 `dev check`）。
-  - 更新 `yscb/config/agents-workflow/snippets/project_role.md` 並執行 `aw compile && aw release --force` 同步 `AGENTS.md`。
-
-### `2026_12_25_1619_core_v2_grand_migration / sub_01_root_cutover` (Completed)
-
-- **倉庫根目錄 2.0 原子總遷移 (`./yscb/` 扶正)**：
-  - 自 `main` 建立 `legacy/1.x` 封檔分支，於 `core_v2` 分支完成 `core_v2/` 至倉庫根目錄之原子切換（引擎工作區統一為 `./yscb/`，清空 1.x `ys_codebase/`、`docs/` 與 `.agents/`）。
-  - 遷移專案特化工程準則（單次寫檔 ≤ 150 行、`Honest-but-Buggy` 基準）與 2.0 Dev Container 執行防呆指引至 `yscb/config/agents-workflow/snippets/`，並新增 2.0 專案發布技能 `/release-modules`（取代 1.x `/bump-revision`）。
-  - 完成根目錄 `yscb.py`、`.gitignore`、`AGENTS.md` 與 `.agents/skills/` 2.0 自給自足物化，保留 `plans/archived/` 開發歷程並盤整 `plans/roadmap/`（納入 `agents-workflow-session-audit`）。
+### 核心架構與平台亮點
+- **微內核與三層隔離（`core 2.0` + `yscb.py`）**：
+  - 內化 `filesystem.space`（14 組標準語意 URI 協議與 `ScopedVfs`）與 `execution.daemon`（常駐熱派發、跨進程排他鎖與四級安全閘門 `[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`）。
+  - 預設發布源與啟動器自更新端點切換至 `https://dl.ysnaive.com/yscb` 與 `https://dl.ysnaive.com/yscb/yscb.py`，支援離線鏡像與確定性 SHA-256 自癒。
+- **開發者工具鏈與雙軌交付（`dev 2.0`）**：
+  - 47 條靜態合規規則（含啟動器 `workspace-launcher` 稽核與下游隨包手冊守門）、隔離沙盒測試執行器（含宿主持續環境變數消毒）、無副作用 `dev build [--release]` 與 `[GATED]` 升版帳本指令 `dev bump`／`dev index-patch`。
+- **結構化靜態分析與知識庫治理（`ast 2.0` + `knowledge-db 2.0`）**：
+  - Tree-sitter 多語言語法樹驅動之跨空間 `grep`／`find`／`outline`／`slice`／`refs`／`impact`，以及零重型向量依賴的 `D1`–`D4` 文檔靜態檢查與雙向領域詞典。
+- **無狀態工作流編譯與多端整合（`agents-workflow`、`agents-workflow-coding`、`vscode-support`）**：
+  - 雙層無狀態編譯器、單一前沿 `Plan × Step × Workflow` 帳本引擎、子計畫批次調度與審計工具，以及 VS Code 側欄監控儀表板與錯誤提示膠囊。
+- **全自動雲端發布基礎設施（Cloudflare + GCS + GitHub Actions WIF）**：
+  - 單一整合發布流水線（`.github/workflows/release-pipeline.yml` + `scripts/ci_release_pipeline.py`）：支援無新版本跳過、`index-only patch` 自動同步、雲端優先＋本輪待發覆蓋依賴裝載、單模組通過即發布與依賴拓撲阻斷保護，並透過 OIDC/WIF 逐檔發布至 `gs://dl.ysnaive.com/yscb/`。
 
 ---
 
@@ -39,5 +31,4 @@
 
 - **YS-Codebase 1.x（`2026-10` ～ `2026-12`，終版分支 `legacy/1.x`）**：
   - 建立純 Python 標準庫微內核 `yscb.py` / `core` 與 `file-space`、`server`、`ast`、`knowledge-db`、`agents-workflow`、`dev`、`vscode-support`、`gdrive-support` 模組生態與 SOP 0~7 研發工作流。
-  - 完成 2.0 架構重構前置驗證（`core 2.0` 內化 `file-space` 與 `server` 為 `filesystem.space` / `execution.daemon`、`dev 2.0` 雙軌沙盒與變更集發布、`ast 2.0` Tree-sitter + `grep`/`find`/`outline`/`slice`/`refs`、`knowledge-db 2.0` 輕量文檔與領域詞典治理、`agents-workflow` + `agents-workflow-coding` 雙層無狀態編譯與 Axiom-0 計畫引擎）。
-  - 完整 1.x 變更日誌與源碼請參閱 `legacy/1.x` 分支之 `CHANGELOG.md`。
+  - 完成 2.0 架構重構前置驗證並封存完整 1.x 歷史與源碼於 `legacy/1.x` 分支。

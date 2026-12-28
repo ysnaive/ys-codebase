@@ -1,0 +1,21 @@
+{
+  "module_id": "dev",
+  "description": "YS-Codebase 2.0 developer toolchain module (scaffold, contract build, static governance, test runner, and release pipeline)",
+  "versions": [
+    "2.0.0.0"
+  ],
+  "releases": {
+    "2.0.0.0": {
+      "version": "2.0.0.0",
+      "sha256": "593bd9099648cb9d804985c26b21f2c644c304c0911d9594e32b5cdc0d55141e",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "YS-Codebase 2.0.0.0 initial release",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:43Z"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "module_id": "agents-workflow",
+  "description": "YS-Codebase 2.0 domain-agnostic AI Agent workflow microkernel (macro compiler, 3-tier multi-host publisher, and Axiom-0 Plan DAG engine)",
+  "versions": [
+    "2.0.0.0"
+  ],
+  "releases": {
+    "2.0.0.0": {
+      "version": "2.0.0.0",
+      "sha256": "6059a1867522f18cb01b456fe124d1bfd8c30621183efc5313c21368ec106376",
+      "status": "active",
+      "dependencies": {
+        "ast": ">=2.0.0.0",
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "YS-Codebase 2.0.0.0 initial release",
+      "yanked": false,
+      "released_at": "2026-12-28T15:30:43Z"
+    }
+  }
+}

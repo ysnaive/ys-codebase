@@ -9,6 +9,6 @@
   "include": [],
   "watch_enabled": false,
   "git_large_file_warn_mb": 50,
-  "default_branch": "core_v2",
+  "default_branch": "main",
   "repo_dir": "repo"
 }

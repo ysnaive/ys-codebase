@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "gcp-support",
-  "version": "0.1.0.0",
+  "version": "1.0.0.0",
   "description": "Google OAuth 2.0 User credential governance, incremental scope aggregation, and stateless streaming GCP transport",
   "entry": "module_entry.py",
   "dependencies": {
