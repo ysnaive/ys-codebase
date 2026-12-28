@@ -126,6 +126,10 @@ _LIST_REF = TaskRef(TaskId("agents-workflow.list_cmd"), _AwListIn, _AwListOut)
 class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
     """Full-chain E2E verification for agents-workflow-coding 2.0 packaging and 10 pure-SDK gates."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.set_module_config("agents-workflow", {"language": "zh-TW"})
+
     @e2e_test
     @test_timeout(120000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
@@ -481,10 +485,16 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 ErrorCode.BUSINESS_FAILURE,
             )
 
-            # 3) Create code.iterate plan -> NOT_STARTED before revision_log.md exists
+            # 3) Create code.iterate plan -> prepare_iterate_dev scaffolds revision_log.md (FAIL on placeholders),
+            #    and removing revision_log.md yields NOT_STARTED on code.iterate-dev
             it_plan = assert_outcome_ok(self, cli.call(_NEW_REF, _PlanNewIn(slug="fast_iter", steps=("code.iterate",))))
             idir = self.sandbox.project_dir / "plans" / it_plan.plan_rel
             self.assertTrue((idir / "plan.md").is_file())
+            self.assertTrue((idir / "revision_log.md").is_file())
+            c_scaffold = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_scaffold.verdict, "FAIL")
+            self.assertEqual(c_scaffold.frontier_step, "code.iterate-dev")
+            (idir / "revision_log.md").unlink()
             c_init = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
             self.assertEqual(c_init.verdict, "NOT_STARTED")
             self.assertEqual(c_init.frontier_step, "code.iterate-dev")
@@ -813,7 +823,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
     def test_testing_off_prunes_skills_across_4_hosts_and_relaxes_p06_blocks_perf_loop(self) -> None:
         self.set_module_config(
             "agents-workflow",
-            {"release_targets": ["antigravity", "claude", "opencode", "codex"]},
+            {"release_targets": ["antigravity", "claude", "opencode", "codex"], "language": "zh-TW"},
             local=False,
         )
         self.set_module_config("agents-workflow-coding", {"testing": "off"}, local=False)
