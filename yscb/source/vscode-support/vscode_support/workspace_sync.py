@@ -85,6 +85,7 @@ class DevCheckValidatorInput:
     module_id: str
     source_root_uri: str
     contributes_targets: tuple[str, ...] = ()
+    tasks_index: Optional[Mapping[str, JsonValue]] = None
 
 
 @dataclass(frozen=True, slots=True)

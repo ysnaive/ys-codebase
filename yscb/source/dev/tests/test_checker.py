@@ -657,6 +657,8 @@ class TestDevChecker(WorkspaceTestFixture):
             '    @task(cli=("validate",), name="ext_val.validate", summary="Validate", security=SecurityTier.SAFE)\n'
             "    def validate(self, req: CheckValidatorInput, ctx: TaskContext) -> CheckValidatorOutput:\n"
             "        _ = ctx\n"
+            '        if req.tasks_index is None or "tasks" not in req.tasks_index:\n'
+            '            return CheckValidatorOutput(findings=(CheckFinding("MISSING_TASKS_INDEX", "CONTRACT", "Expected precompiled tasks_index", 1, "contributes/custom_target.json"),))\n'
             '        if req.module_id == "val_fail_mod":\n'
             '            return CheckValidatorOutput(findings=(CheckFinding("CUSTOM_EXT_RULE", "CONTRACT", "Custom violation", 1, "contributes/custom_target.json"),))\n'
             '        if req.module_id == "val_warn_mod":\n'

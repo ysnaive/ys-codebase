@@ -18,7 +18,7 @@ import time
 from typing import Final, Mapping, Optional, Sequence
 
 from core.surface.sdk import ErrorCode, ProgressEvent, SemanticUri, TaskContext, TaskRef, YscbError
-from core.surface.sdk.advanced import ModuleId, SemVer4, VersionConstraint, VfsStat
+from core.surface.sdk.advanced import JsonValue, ModuleId, SemVer4, VersionConstraint, VfsStat
 
 from ._prof import prof_scope
 
@@ -1075,6 +1075,7 @@ def _run_external_check_validators(
     issues: list[CheckIssue],
     *,
     preloaded_validators: Optional[tuple[CheckValidatorContribution, ...]] = None,
+    precompiled_tasks_index: Optional[Mapping[str, JsonValue]] = None,
 ) -> None:
     if preloaded_validators is not None:
         validators = preloaded_validators
@@ -1111,6 +1112,7 @@ def _run_external_check_validators(
                 module_id=mod_id,
                 source_root_uri=src_root,
                 contributes_targets=sorted_targets,
+                tasks_index=precompiled_tasks_index,
             )
             val_outcome = ctx.call(val_ref, val_req)
         except (ValueError, YscbError) as exc:
@@ -1960,6 +1962,7 @@ def check_single_module(
         own_lazy_disk.flush(ctx)
 
     contract_checked = False
+    compiled_tasks_index: Optional[Mapping[str, JsonValue]] = None
     if not static_only and manifest_info is not None:
         contract_checked = True
         with prof_scope(ctx, "Dev/CheckCompileContracts"):
@@ -1977,7 +1980,8 @@ def check_single_module(
                 issues=issues,
             )
         else:
-            for ob_finding in _validate_onboarding_commands(mod_id, manifest_info.onboarding, outcome.value.tasks_index):
+            compiled_tasks_index = outcome.value.tasks_index
+            for ob_finding in _validate_onboarding_commands(mod_id, manifest_info.onboarding, compiled_tasks_index):
                 _emit_finding(
                     ob_finding,
                     mod_id=mod_id,
@@ -1995,6 +1999,7 @@ def check_single_module(
                 policy,
                 issues,
                 preloaded_validators=preloaded_validators,
+                precompiled_tasks_index=compiled_tasks_index,
             )
 
     fail_count = sum(1 for item in issues if item.severity == CheckSeverity.FAIL.value)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Final, Mapping, Optional
+from typing import Annotated, Final, Mapping, Optional, Sequence, Union
 
 from core.surface.sdk import (
     Arg,
@@ -19,6 +19,8 @@ from core.surface.sdk import (
     TaskRef,
     define_event,
 )
+
+JsonValue = Union[None, bool, int, float, str, Sequence["JsonValue"], Mapping[str, "JsonValue"]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +215,7 @@ class CheckValidatorInput:
     module_id: str
     source_root_uri: str
     contributes_targets: tuple[str, ...] = ()
+    tasks_index: Optional[Mapping[str, JsonValue]] = None
 
 
 @dataclass(frozen=True, slots=True)
