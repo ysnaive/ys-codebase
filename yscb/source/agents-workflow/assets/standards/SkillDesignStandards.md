@@ -12,16 +12,16 @@ Universal SSOT for AI Agent skills and project entry files (`AGENTS.md`): `agent
    - **Entry & Hygiene**: Entry MUST be `SKILL.md` (exact case); **NEVER place a human `README.md` inside a skill directory** (retrieval collision).
    - **`name`**: 1–64 chars, lowercase ASCII (`a-z`), digits (`0-9`), single hyphens (`-`) only; no leading/trailing/`--`; MUST match parent directory name.
    - **Core Fields (`agentskills.io` 6-field allowlist)**: `name` (required), `description` (required, `< 1,024` chars, **NEVER `<` or `>`**), `license`, `compatibility` (declare runtime/CLI constraints when non-obvious), `metadata`, `allowed-tools` (**convenience pre-approval only—NOT a security sandbox**).
-   - **Host Extensions**: Fields like `disable-model-invocation` or `disallowed-tools` are host-specific extensions—project them via target-aware compilation rather than hardcoding into strict cross-host sources. Quote YAML values starting with reserved chars (`[`, `{`, `*`, `!`, `>`, `|`, `&`, `%`, `@`).
+   - **Host Extensions**: Fields like `disable-model-invocation` or `disallowed-tools` are host-specific extensions—project them via target-aware compilation rather than hardcoding into strict cross-host sources. Quote YAML scalar values whenever they start with reserved chars (`[`, `{`, `*`, `!`, `>`, `|`, `&`, `%`, `@`) OR contain inner `: ` or trailing `:` (strict YAML 1.2; prefer single quotes `'...'` when wrapping inner double quotes).
 2. **Always-On Budget & Dual-Track 3-Tier `description` Contract**:
    - **Project Entry (`AGENTS.md`)**: Recommend **≤ 150 lines AND ≤ 12 KB** (hard warning `> 200` lines; mitigates Lost-in-the-Middle and Constraint Drift).
    - Front-load core verbs/nouns with concrete I/O; NEVER cite opaque internal IDs.
 
 | Track & Tier | Budget | Mandatory `description` Formula & Trigger Lock |
 | :--- | :---: | :--- |
-| **Track A: Passive / Ambient**<br>*(A1 Positive Boundary)* | **≤ 250–300 chars** | `{Core purpose, scope, deliverable}. Trigger when: {concrete verbs, paths, pre-action timing}.`<br>1. **Pink Elephant Rule**: Omit `Exclude:` by default; separate domains positively.<br>2. **Unnamed Negative Boundary**: Only on same-domain collision, append `Do not use for: {action/artifact}.`—**NEVER name other skills**. |
-| **Track B-Strict: Explicit Command**<br>*(Hard-Locked)* | **≤ 100 chars** | `Explicit <cmd> ONLY (NEVER auto-trigger): {short human menu label}.`<br>Dual lock: project `disable-model-invocation: true` on supporting hosts + minimal menu-only `description` (eliminates passive keyword collision and always-on token waste). |
-| **Track B-Assist: Helper Command**<br>*(Assisted Command)* | **≤ 180 chars** | `{1-sentence purpose}. Trigger ONLY on explicit invocation or when explicitly asked to {specific delegation phrase}.`<br>*(Use `trigger: "hybrid"` so supporting hosts do NOT attach `disable-model-invocation: true`.)* |
+| **Track A: Passive / Ambient**<br>*(A1 Positive Boundary, `trigger: "passive"`)* | **≤ 300 chars**<br>*(target ≤ 250)* | `{Core purpose, scope, deliverable}. Trigger when: {concrete verbs, paths, pre-action timing}.`<br>1. **Pink Elephant Rule**: Omit `Exclude:` by default; separate domains positively.<br>2. **Unnamed Negative Boundary**: Only on same-domain collision, append `Do not use for: {action/artifact}.`—**NEVER name other skills**. |
+| **Track B-Strict: Explicit Command**<br>*(Hard-Locked, `trigger: "explicit"`)* | **≤ 100 chars** | `Explicit <cmd> ONLY (NEVER auto-trigger): {short human menu label}.`<br>Dual lock: project `disable-model-invocation: true` on supporting hosts + minimal menu-only `description` (eliminates passive keyword collision and always-on token waste). |
+| **Track B-Assist: Helper Command**<br>*(Explicit-Request Helper, `trigger: "hybrid"`)* | **≤ 180 chars** | `{1-sentence purpose}. Trigger ONLY on explicit invocation or when explicitly asked to {specific delegation phrase}.`<br>*(Strict 1:1 mapping: reserve `trigger: "hybrid"` strictly for B-Assist explicit-request helpers so supporting hosts do NOT attach `disable-model-invocation: true`; routine ambient/dual-entry workflows use `trigger: "passive"`.)* |
 
 ---
 

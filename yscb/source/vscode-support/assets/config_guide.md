@@ -1,10 +1,4 @@
-### `vscode-support` Configuration Checklist
-
-- **Config Files**: `config://vscode-support/config.project.json` (project) and `config.local://vscode-support/config.local.json` (local).
-- **Key Fields**:
-  - `auto_sync` (`true`): Set `false` to disable auto-updates to `.vscode/` on reload and run `python yscb.py vscode sync` manually.
-  - `sync_local_extension` (`true`): Override `false` locally in non-VS Code setups to auto-clean `.vscode/extensions/yscb-vscode/`.
-  - `sync_pylance_stubs` (`true`): Existing manual `stubPath` in `pyrightconfig.json`, `pyproject.toml`, or `.vscode/settings.json` triggers a `vscode status` conflict warning and is preserved.
-  - `status_poll_ms` (`2000`, range `500`–`30000`): Tune locally for heartbeat cadence based on machine load.
-  - `hidden_modules` (`[]`): Set locally to hide unneeded module UI/polling with zero reload (preserves Pylance `yscb.<mod>.sdk` completion).
-- **Dev Container**: Set `"init": true` in `devcontainer.json` to reap child processes; run the Daemon on one side (host or container) only.
+- **`vscode-support` (VS Code Workspace Projection & Local Extension)**:
+  - Config files: `config://vscode-support/config.project.json` (team) and `config.local://vscode-support/config.local.json` (local).
+  - Key fields: `auto_sync` (`true`; set `false` to run `@{task}("vscode-support.sync")` manually), `sync_local_extension` (`true`; `false` locally cleans `.vscode/extensions/yscb-vscode/`), `sync_pylance_stubs` (`true`; preserves manual `stubPath` with a `@{task}("vscode-support.status")` warning), `status_poll_ms` (`2000`, `500`–`30000`), `hidden_modules` (`[]`; hides module UI/polling with zero reload while keeping Pylance `yscb.<mod>.sdk` stubs).
+  - Dev Container & diagnostics: set `"init": true` in `devcontainer.json`, run the Daemon on one side (host or container) only, and verify via `@{task}("vscode-support.status")`.

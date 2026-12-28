@@ -1,6 +1,6 @@
 ---
 name: continue
-description: Consume handoff.md or extract a recovery capsule to resume an existing plan. Trigger ONLY on explicit @{skill}("continue") or an explicit request to resume a plan.
+description: 'Consume handoff.md or extract a recovery capsule to resume an existing plan. Trigger ONLY on explicit @{skill}("continue") or an explicit request to resume a plan.'
 ---
 
 # Resume Plan & Restore Context (`continue`)

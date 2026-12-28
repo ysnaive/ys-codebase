@@ -1,6 +1,6 @@
 ---
 name: queue
-description: Manage the zero-footprint task queue (QUEUE.md: list/add/insert/pop/remove; auto-deletes when empty). Trigger ONLY on explicit @{skill}("queue") or an explicit request to manage the queue.
+description: 'Manage the zero-footprint task queue (QUEUE.md: list/add/insert/pop/remove; auto-deletes when empty). Trigger ONLY on explicit @{skill}("queue") or an explicit request to manage the queue.'
 ---
 
 # Zero-Footprint Optional Task Queue (`queue`)
@@ -21,11 +21,9 @@ Manages the execution-order queue at `@{path}("aw.roadmap://")/QUEUE.md` via CLI
 
 ## @{num}() Operational Rules
 
-- **CLI-Only**: NEVER manually create, edit, or delete `QUEUE.md`.
-- **Quote Hygiene**: Inside double-quoted item text, **NEVER embed `"` or backticks `` ` ``**—use `'...'` or `[...]`.
+- **CLI-Only & Quoting**: NEVER manually create, edit, or delete `QUEUE.md`; follow @{skill}("manual-yscb-cli") for CLI quote safety.
 
 ## Common Gotchas
 
-- **NEVER pass 0-based indices to `insert --index` or `remove`**: Indexing starts at `1`; `0` errors.
 - **NEVER store tracked tech debt in `queue`**: Use @{skill}("todo") when durable IDs and closure checks are needed, since `pop` discards items.
 - **NEVER create an empty `QUEUE.md` manually**: Let `add`/`insert` create it on demand and `pop`/`remove` delete it when empty.

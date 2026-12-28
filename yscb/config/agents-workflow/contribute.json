@@ -5,38 +5,8 @@
       "kind": "command",
       "trigger": "explicit"
     },
-    "dev-mod-core": {
-      "source": "config://agents-workflow/skills/dev-mod-core",
-      "kind": "manual",
-      "trigger": "passive"
-    },
-    "dev-mod-dev": {
-      "source": "config://agents-workflow/skills/dev-mod-dev",
-      "kind": "manual",
-      "trigger": "passive"
-    },
-    "dev-mod-ast": {
-      "source": "config://agents-workflow/skills/dev-mod-ast",
-      "kind": "manual",
-      "trigger": "passive"
-    },
-    "dev-mod-kdb": {
-      "source": "config://agents-workflow/skills/dev-mod-kdb",
-      "kind": "manual",
-      "trigger": "passive"
-    },
-    "dev-mod-aw": {
-      "source": "config://agents-workflow/skills/dev-mod-aw",
-      "kind": "manual",
-      "trigger": "passive"
-    },
-    "dev-mod-aw-coding": {
-      "source": "config://agents-workflow/skills/dev-mod-aw-coding",
-      "kind": "manual",
-      "trigger": "passive"
-    },
-    "dev-mod-vscode-support": {
-      "source": "config://agents-workflow/skills/dev-mod-vscode-support",
+    "dev-mod-guardrails": {
+      "source": "config://agents-workflow/skills/dev-mod-guardrails",
       "kind": "manual",
       "trigger": "passive"
     }

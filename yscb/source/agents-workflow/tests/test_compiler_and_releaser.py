@@ -1401,3 +1401,141 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             )
             self.assertIs(ag_audit.fields.get("disable-model-invocation"), True)
             self.assertNotIn("disable-model-invocation", ag_pause.fields)
+
+
+class TestCompilerStrictFrontmatter(WorkspaceTestFixture):
+    """Verify Post-Stage-2 strict YAML scalar, angle-bracket, and length-cap gates in compiler."""
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_stage2_quoted_description_and_if_guard_pass(self) -> None:
+        """File-head @{if} guard + quoted ': ' description with @{skill} passes compile and projects DMI."""
+        from agents_workflow.frontmatter import parse_frontmatter
+
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        skill_dir = cfg_aw / "skills" / "strict-ok"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            '@{if.begin}(target="antigravity")\n'
+            "---\n"
+            "name: strict-ok\n"
+            "description: 'Explicit @{skill}(\"strict-ok\") ONLY (NEVER auto-trigger): quoted colon check.'\n"
+            "---\n"
+            "# Strict OK\n"
+            "@{if.end}()\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps(
+                {
+                    "skills": {
+                        "strict-ok": {
+                            "source": "config://agents-workflow/skills/strict-ok",
+                            "kind": "command",
+                            "trigger": "explicit",
+                        }
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
+        with self.client() as cli:
+            r_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
+            self.assertTrue(r_out.ok, f"Release errors: {r_out.errors}")
+            out_txt = (self.sandbox.project_dir / ".agents" / "skills" / "strict-ok" / "SKILL.md").read_text(
+                encoding="utf-8"
+            )
+            pfm = parse_frontmatter(out_txt)
+            self.assertEqual(
+                pfm.fields.get("description"),
+                "Explicit /strict-ok ONLY (NEVER auto-trigger): quoted colon check.",
+            )
+            self.assertIs(pfm.fields.get("disable-model-invocation"), True)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_unquoted_colon_in_description_fails_compile(self) -> None:
+        """Unquoted ': ' in Post-Stage-2 description blocks compilation with fm:<sid> diagnostic."""
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        skill_dir = cfg_aw / "skills" / "bad-colon"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\n"
+            "name: bad-colon\n"
+            "description: Unquoted description: fails strict YAML.\n"
+            "---\n"
+            "# Bad Colon\n",
+            encoding="utf-8",
+        )
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps(
+                {"skills": {"bad-colon": {"source": "config://agents-workflow/skills/bad-colon"}}},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        cmp_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
+        with self.client() as cli:
+            c_out = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
+            self.assertFalse(c_out.ok)
+            self.assertTrue(
+                any("bad-colon" in err and "quote" in err.lower() for err in c_out.errors),
+                f"Expected quote diagnostic for bad-colon, got: {c_out.errors}",
+            )
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_description_angle_brackets_and_length_cap_rejected(self) -> None:
+        """Descriptions containing '<', '>', or >1024 chars fail Stage-2 compile; 1024 chars passes."""
+        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
+        skill_dir = cfg_aw / "skills" / "desc-guard"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_md = skill_dir / "SKILL.md"
+        (cfg_aw / "contribute.json").write_text(
+            json.dumps(
+                {"skills": {"desc-guard": {"source": "config://agents-workflow/skills/desc-guard"}}},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
+        cmp_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
+
+        with self.client() as cli:
+            # 1. Angle bracket '>' rejected
+            skill_md.write_text(
+                '---\nname: desc-guard\ndescription: "Read large files (>150L)."\n---\n# Guard\n',
+                encoding="utf-8",
+            )
+            c_gt = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
+            self.assertFalse(c_gt.ok)
+            self.assertTrue(any("desc-guard" in e and ">" in e for e in c_gt.errors), f"Errors: {c_gt.errors}")
+
+            # 2. Angle bracket '<' rejected
+            skill_md.write_text(
+                '---\nname: desc-guard\ndescription: "Pass <slug> argument."\n---\n# Guard\n',
+                encoding="utf-8",
+            )
+            c_lt = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
+            self.assertFalse(c_lt.ok)
+            self.assertTrue(any("desc-guard" in e and "<" in e for e in c_lt.errors), f"Errors: {c_lt.errors}")
+
+            # 3. Exceeding 1024 chars rejected
+            too_long = "a" * 1025
+            skill_md.write_text(
+                f'---\nname: desc-guard\ndescription: "{too_long}"\n---\n# Guard\n',
+                encoding="utf-8",
+            )
+            c_len = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
+            self.assertFalse(c_len.ok)
+            self.assertTrue(any("desc-guard" in e and "1024" in e for e in c_len.errors), f"Errors: {c_len.errors}")
+
+            # 4. Exactly 1024 chars passes
+            exact_cap = "b" * 1024
+            skill_md.write_text(
+                f'---\nname: desc-guard\ndescription: "{exact_cap}"\n---\n# Guard\n',
+                encoding="utf-8",
+            )
+            c_ok = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
+            self.assertTrue(c_ok.ok, f"Expected 1024-char description to pass, got errors: {c_ok.errors}")

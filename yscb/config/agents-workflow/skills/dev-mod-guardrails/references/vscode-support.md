@@ -1,12 +1,7 @@
----
-name: dev-mod-vscode-support
-description: vscode-support guardrails (Python/TS bundle_manifest, stubPath anti-yscb.py shadowing, JSONC edit order, null-overlay PTY env, RPC v2 zero TTL, hidden_modules, virtiofs). Trigger when: before editing or debugging yscb/source/vscode-support/ (Python, extension_src/, contributes/, tests/).
----
+# `vscode-support` Module Development Guardrails
 
-# `vscode-support` Module Development Guardrails (`dev-mod-vscode-support`)
-
-Verify all five invariant dimensions below before modifying `yscb/source/vscode-support/` (follow @{skill}("manual-yscb-dev") for the local dev loop).
-KB: [README.md](@{path}("kdb.docs://vscode-support/README.md")) | [spec.md](@{path}("kdb.docs://vscode-support/spec.md")) | [design.md](@{path}("kdb.docs://vscode-support/design.md")) | [reference.md](@{path}("kdb.docs://vscode-support/reference.md")) | [DESIGN_NOTES.md](@{path}("kdb.docs://vscode-support/DESIGN_NOTES.md"))
+Verify all five invariant dimensions below before modifying `yscb/source/vscode-support/` (see hub `SKILL.md` and @{skill}("manual-yscb-dev") for shared lifecycle and `/readonly` contract rules).
+KB: `@{path}("kdb.docs://vscode-support/README.md")` | `@{path}("kdb.docs://vscode-support/spec.md")` | `@{path}("kdb.docs://vscode-support/design.md")` | `@{path}("kdb.docs://vscode-support/reference.md")` | `@{path}("kdb.docs://vscode-support/DESIGN_NOTES.md")`
 
 ## @{num}() Python / TypeScript Dual-Half Sync & Packaging
 
@@ -29,15 +24,20 @@ KB: [README.md](@{path}("kdb.docs://vscode-support/README.md")) | [spec.md](@{pa
 - **PTY Env Sanitization & Zero-`argv` Secrets**: Because `vscode.window.createTerminal({ env })` overlay-merges, `buildSanitizedHumanPtyEnvDelta` MUST assign `null` to all 28 AI/CI keys/prefixes and set `xterm-256color` when `TERM=dumb`; pass secrets ONLY over 127.0.0.1 TCP RPC — NEVER in CLI `argv` or direct Node.js `config.local` reads.
 - **Sandboxed URI & `.jsonl` Reads**: `resolveSandboxedUri` MUST block `..`, unbound `@/`, escaping/dangling symlinks, and the denylist (`config.local`, `daemon.json`, `.env*`, `.git/config`); `readJsonlChunkSafe` MUST locate `0x0A` in raw `Buffer` before UTF-8 decoding.
 
-## @{num}() `Contributes 2.0` & Package Contracts
+## @{num}() `Contributes 2.0` & Materialization Contracts
 
 - **Identifier Allowlist (`CONTRIB_ID_PATTERN`)**: Extension keys and `ViewActionSpec.id` MUST match `^[a-z][a-z0-9_]{0,63}$` (no `-`).
 - **Four-Step Materialization Order (`ext_synthesizer.py`)**: Write strictly in order `SVG → dist/extension.js → yscb-workspace.json → package.json` to align with `extension.ts` hash-drift checks.
-- **Zero-Residue Contracts & `/readonly` Lock**: `manifest.json` is `/readonly`-locked (NEVER hand-edit `version`); NEVER leave `tasks.index.json`, `config.schema.json`, or `contributes/_schema.json` in source.
 
-## @{num}() Build, Test, and Hot-Deploy Order
+## @{num}() Module Verify & Hot-Deploy Specifics
 
 1. **TS Verify**: `cd yscb/source/vscode-support/extension_src && npm run typecheck && npm run build && npm test`
-2. **Python Verify**: `@{task}("dev.check") vscode-support --strict` → `@{task}("dev.test") vscode-support -j 2` (default `Logical + Contract` auto-syncs sandbox, no prior `dev build`; use `--all-scopes` only for major cross-module/core projection changes)
-3. **Hot-Deploy**: `@{task}("dev.build") vscode-support && @{task}("core.install") vscode-support@build --force` (no re-test after install; run `vscode sync` to refresh monorepo projections)
+2. **Python Verify**: `@{task}("dev.check") vscode-support --strict` → `@{task}("dev.test") vscode-support -j 2` (use `--all-scopes` only for major cross-module/core projection changes)
+3. **Hot-Deploy**: `@{task}("dev.build") vscode-support && @{task}("core.install") vscode-support@build --force` (run `@{task}("vscode-support.sync")` to refresh monorepo projections)
 4. **Two-Tier Docs**: Sync `docs/vscode-support/{spec,design,reference,DESIGN_NOTES}.md`, `README.md`, and `assets/{usage_guide,config_guide}.md` on `sdk.py`, config, or extension-point changes.
+
+## Common Gotchas
+
+- **Forgetting TS rebuild after `extension_src/src/*.ts` edits**: Leaves `bundle_manifest.json` SHA-256 stale and fails `dev check` / `test_bundle_sync.py`; always run `npm run typecheck && npm run build && npm test`.
+- **Relying on `extraPaths` without `python.analysis.stubPath`**: Root `./yscb.py` shadows `yscb.<mod>.sdk` in Pylance; keep both `yscb/__init__.py` and `<pkg>/__init__.py` under `cache://@/typings/yscb/`.
+- **Reading `hidden_modules` in `stub_bridge.py` or waking Daemon on status-bar click**: Hiding a module must never strip its Pylance SDK stubs, and passive observation/clicks must never refresh Daemon Idle TTL or spawn the Daemon.

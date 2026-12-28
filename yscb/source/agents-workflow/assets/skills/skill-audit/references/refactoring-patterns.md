@@ -25,21 +25,21 @@ description: Comprehensive documentation and release handbook covering dependenc
 
 **After**:
 ```yaml
-# Track A (A1 positive boundary; <= 250-300 chars; never names other skills)
-description: Author, organize, and audit system knowledge-base docs (docs/ overviews, topic manuals, DESIGN_NOTES). Trigger when: updating docs/ knowledge-base files or running doc-alignment checks.
+# Track A (A1 positive boundary; <= 300 chars, target <= 250; trigger: "passive"; never names other skills)
+description: "Author, organize, and audit system knowledge-base docs (docs/ overviews, topic manuals, DESIGN_NOTES). Trigger when: updating docs/ knowledge-base files or running doc-alignment checks."
 
 # Track B-Strict (<= 100 chars menu label + explicit lock; pair with trigger: "explicit")
-description: Explicit /release-modules ONLY (NEVER auto-trigger): changeset & official module release.
+description: "Explicit /release-modules ONLY (NEVER auto-trigger): changeset & official module release."
 
 # Track B-Assist (<= 180 chars; pair with trigger: "hybrid" so hosts do NOT hard-lock)
-description: Dispatch blind subagents for assumption-free exploration or cold-eye review. Trigger ONLY on explicit invocation or an explicit blind-subagent request.
+description: "Dispatch blind subagents for assumption-free exploration or cold-eye review. Trigger ONLY on explicit invocation or an explicit blind-subagent request."
 ```
 
 ---
 
 ## @{num}() Fix YAML Reserved Chars, Core Schema & Protect Macros
 
-Use only `agentskills.io` core fields (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`) in cross-host source; let target compilation inject `disable-model-invocation: true` for supporting hosts. Quote values starting with reserved YAML chars (`[`, `{`, `*`, `!`, `@`):
+Use only `agentskills.io` core fields (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`) in cross-host source; let target compilation inject `disable-model-invocation: true` for supporting hosts. Quote values starting with reserved YAML chars (`[`, `{`, `*`, `!`, `@`) OR containing inner `: ` / trailing `:` (use single quotes `'...'` around double-quoted macros):
 
 ```yaml
 name: example-skill

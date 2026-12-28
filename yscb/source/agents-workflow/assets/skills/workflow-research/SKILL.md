@@ -1,6 +1,6 @@
 ---
 name: workflow-research
-description: Run 3-step structured research and empirical analysis into a 3-section free-body report (R{NN}_{topic}.md). Trigger when: conducting technical/design research, architecture dissection, feasibility evaluation, or writing a research report.
+description: "Run 3-step structured research and empirical analysis into a 3-section free-body report (R{NN}_{topic}.md). Trigger when: conducting technical/design research, architecture dissection, feasibility evaluation, or writing a research report."
 ---
 
 # Domain-Agnostic 3-Step Research Workflow (`aw.research`)

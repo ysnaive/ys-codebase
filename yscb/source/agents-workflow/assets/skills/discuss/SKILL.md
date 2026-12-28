@@ -1,6 +1,6 @@
 ---
 name: discuss
-description: Run pre-plan clarification and in-plan blocker triage (Two-Strike / Scope Creep / Breaking Change) with 5-Whys and scope protection. Trigger when: clarifying requirements, hitting 2 consecutive failures, or touching unauthorized scope/contracts.
+description: "Run pre-plan clarification and in-plan blocker triage (Two-Strike / Scope Creep / Breaking Change) with 5-Whys and scope protection. Trigger when: clarifying requirements, hitting 2 consecutive failures, or touching unauthorized scope/contracts."
 ---
 
 # Requirement Clarification & Blocker Triage Protocol (`discuss`)
@@ -18,9 +18,8 @@ Governs **Mode A (pure-chat pre-plan clarification)** and **Mode B (blocker circ
 
 ## @{num}() Mode A: Pure-Chat Clarification & Exit Handoff
 
-1. **One-Topic-Per-Turn Hard Rule & 5-Axis Probes**:
-   - **Ask ONLY ONE topic/question per turn; NEVER batch unrelated topics; wait for confirmation before advancing.**
-   - Order by dependency (settle A before raising B). Raise ONLY genuine ambiguities or risks (open follow-ups, options, or trade-offs—no rigid boilerplate). Check the 5 anti-oversight probes in `@{path}("skill://plan/references/discuss.md")` §2 and always lock **explicit exclusions (`Out-of-Scope`)**.
+1. **One-Topic-Per-Turn & 5-Axis Probes**:
+   - Enforce the One-Topic-Per-Turn and dependency-order discipline from `AGENTS.md` (wait for confirmation before advancing). Raise ONLY genuine ambiguities or risks (open follow-ups, options, or trade-offs—no rigid boilerplate). Check the 5 anti-oversight probes in `@{path}("skill://plan/references/discuss.md")` §2 and always lock **explicit exclusions (`Out-of-Scope`)**.
 2. **Hard Stop & Post-Approval Handoff**:
    - NEVER edit workspace business files before explicit approval; **End Turn** immediately after your question.
    - **To Formal Delivery**: On sign-off, **load @{skill}("plan") to create the plan and record Decision Records (`DR-01..NN`) BEFORE editing files** (inside `aw.discuss`, check `[x]`, run `plan check`, then `plan add <workflow>`).
@@ -33,7 +32,7 @@ Governs **Mode A (pure-chat pre-plan clarification)** and **Mode B (blocker circ
 ```markdown
 discuss Mode B checklist:
 - [ ] 1. Halt immediately; if a plan is active, run `@{task}("agents-workflow.plan_insert") aw.discuss@<topic> --model "<Model>"` to log symptoms and 5-Whys
-- [ ] 2. If spanning multiple subsystems or anchored, dispatch read-only blind exploration per `@{path}("aw.standard://BlindSubagentStandards.md")`
+- [ ] 2. If spanning multiple subsystems or anchored, dispatch read-only blind exploration per `@{path}("aw.standard://BlindSubagentStandards.md")` (degrade to zero-assumption narrow inline inspection if subagents are unavailable)
 - [ ] 3. Prepare 2–3 options (incl. 3 scope exits), output §4 triage card, and End Turn
 - [ ] 4. After sign-off, record DRs in `discuss_<topic>.md`, backfill affected upstream artifacts, and run `@{task}("agents-workflow.plan_check", detail="usage")`
 ```

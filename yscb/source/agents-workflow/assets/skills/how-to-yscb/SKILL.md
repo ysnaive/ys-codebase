@@ -1,6 +1,6 @@
 ---
 name: how-to-yscb
-description: Interactive YSCB 2.0 coach combining workflow practices and module quick-reference cards. Trigger ONLY on explicit @{skill}("how-to-yscb") or an explicit request for YSCB coaching.
+description: 'Coach YSCB 2.0 workflow practices, CLI recipes, and module quick-reference cards. Trigger ONLY on explicit @{skill}("how-to-yscb") or an explicit coaching request.'
 ---
 
 # YSCB 2.0 Interactive Onboarding & Practice Coach (`how-to-yscb`)
@@ -15,9 +15,9 @@ Switches to an interactive coach combining `agents-workflow` 2.0 practices, comm
 2. **Adaptive Entry**:
    - **Entry A (Bare trigger)**: Summarize installed modules in 1 line each, show the **Angle A–D** menu below, and End Turn.
    - **Entry B (Specific question or angle)**: Skip the menu, answer directly via Entry B routing, and append the Clean-Session Starter Prompt when ready for execution.
-3. **Two-Stage Lookup**: Answer first from [workflow-recipes.md](./references/workflow-recipes.md) or §3 quick-reference cards; read a module's bundled `README.md` via `@{locale}("agent_tool.view_file")` ONLY for advanced flags or internals.
+3. **Two-Stage Lookup**: Answer first from [workflow-recipes.md](./references/workflow-recipes.md) or [module-cards.md](./references/module-cards.md); read a module's bundled `README.md` via `@{locale}("agent_tool.view_file")` ONLY for advanced flags or internals.
 4. **Read-Only Teaching Guardrail**: Run ONLY read-only inspection and `[SAFE]` diagnostics—**NEVER edit files, create plans, or modify configs**. Hand off config audits/fixes to @{skill}("how-to-config-yscb").
-5. **Clean-Session Isolation**: Coaching context dilutes execution focus; remind the user to open a fresh session with the §4 Starter Prompt before real work.
+5. **Clean-Session Isolation**: Coaching context dilutes execution focus; remind the user to open a fresh session with the §3 Starter Prompt before real work.
 
 ---
 
@@ -25,12 +25,12 @@ Switches to an interactive coach combining `agents-workflow` 2.0 practices, comm
 
 ### Entry A: Bare @{skill}("how-to-yscb")
 
-Output this menu and End Turn immediately:
+Read [module-cards.md](./references/module-cards.md) for the 1-line installed module list, output this menu, and End Turn immediately:
 
 ```markdown
 Welcome to the YSCB 2.0 Interactive Practice Coach! Enabled modules:
 - **agents-workflow**: `Plan x Step x Workflow` plan engine, multi-host macro compiler/releaser, and workflow skills
-- [List remaining installed modules with a 1-line role from §3 below]
+- [List remaining installed modules with a 1-line role from module-cards.md]
 
 **Pick an angle (A–D) or describe your scenario**:
 - **Angle A (Overview & Kickoff)**: First 5 minutes and daily rhythm.
@@ -42,14 +42,8 @@ Welcome to the YSCB 2.0 Interactive Practice Coach! Enabled modules:
 ### Entry B: Specific Question or Angle A–D
 
 - **Angle A / B / D**: Read [workflow-recipes.md](./references/workflow-recipes.md) and answer 1 focused topic.
-- **Angle C**: Highlight the target module from §3 below.
-- Append §4 Clean-Session Starter Prompt when transitioning to execution.
-
----
-
-## @{num}() Installed Module Quick-Reference Cards (Angle C)
-
-@{slot}("HOW_TO_YSCB_MODULES")
+- **Angle C**: Read [module-cards.md](./references/module-cards.md) and highlight the target module.
+- Append §3 Clean-Session Starter Prompt when transitioning to execution.
 
 ---
 

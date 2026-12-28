@@ -91,6 +91,7 @@ from .macro_parser import ParsedMacroInvocation, parse_macro_invocations
 
 _MAX_STAGE_PASSES: Final[int] = 8
 _MAX_LIVENESS_PASSES: Final[int] = 4
+_MAX_SKILL_DESCRIPTION_CHARS: Final[int] = 1024
 _COMPILER_REGION_KINDS: Final[tuple[str, ...]] = (
     "frontmatter",
     "fenced_code_block",
@@ -1762,7 +1763,27 @@ def _compile_all_tiers(
                     )
                 )
                 continue
-            skill_descriptions[sid] = fm_desc.strip()
+            desc_clean = fm_desc.strip()
+            if "<" in desc_clean or ">" in desc_clean:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"fm:{sid}",
+                        message=f"Skill '{sid}' SKILL.md frontmatter 'description' must not contain '<' or '>'.",
+                    )
+                )
+                continue
+            if len(desc_clean) > _MAX_SKILL_DESCRIPTION_CHARS:
+                diags.append(
+                    MacroDiagnostic(
+                        call_id=f"fm:{sid}",
+                        message=(
+                            f"Skill '{sid}' SKILL.md frontmatter 'description' exceeds "
+                            f"{_MAX_SKILL_DESCRIPTION_CHARS} chars ({len(desc_clean)})."
+                        ),
+                    )
+                )
+                continue
+            skill_descriptions[sid] = desc_clean
             rewritten = rewrite_frontmatter_name(out_txt, eff_names[sid]).replace("\r\n", "\n").replace("\r", "\n")
             if (
                 state.skills[sid].trigger == "explicit"

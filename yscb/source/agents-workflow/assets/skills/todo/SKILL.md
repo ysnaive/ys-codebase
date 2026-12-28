@@ -1,6 +1,6 @@
 ---
 name: todo
-description: Manage TODO.md micro tech-debt backlog via blind append (add), filtered list, and plan promote. Trigger when: logging tech debt, listing TODOs, or promoting items to a plan.
+description: "Manage TODO.md micro tech-debt backlog via blind append (add), filtered list, and plan promote. Trigger when: logging tech debt, listing TODOs, or promoting items to a plan."
 ---
 
 # Lightweight TODO & Tech-Debt Backlog (`todo`)
@@ -19,12 +19,11 @@ Manages `@{path}("aw.roadmap://")/TODO.md` via CLI (no template read needed) for
 
 - **Add (Blind Append)**: `@{task}("agents-workflow.todo_add", detail="usage")`
 - **List & Filter**: `@{task}("agents-workflow.todo_list", detail="usage")`
-- **Promote / Append to Plan**: `@{task}("agents-workflow.todo_promote", detail="usage")` (`--slug` creates a new plan with `aw.discuss` + `aw.todo@TODO-XX`, normalized to `aw.todo#TODO-XX`; `--plan` appends to an existing plan)
-- **Quote Safety**: Inside double-quoted text, **NEVER embed `"` or backticks `` ` ``**—use `'...'` or `[...]`.
+- **Promote / Append to Plan**: `@{task}("agents-workflow.todo_promote", detail="usage")` (`--slug` creates a new plan with `aw.discuss` + `aw.todo@TODO-XX`, normalized to `aw.todo#TODO-XX`; `--plan` appends to an existing plan; follow @{skill}("manual-yscb-cli") for quote safety)
 - **Pre-Promote Gate**: After `todo list`, present candidate items, proposed slug, and workflow, then **End Turn awaiting authorization**—NEVER run `todo promote` unprompted.
 - **In-Place Reuse**: After `todo promote ... --slug <slug>` creates a plan, add subsequent steps in place per @{skill}("plan")—NEVER create a duplicate directory.
 
 ## Common Gotchas
 
-- **NEVER re-promote checked `[x]` items or renumber IDs**: The CLI rejects closed items and increments monotonically; hand-renumbering causes ID collisions.
+- **NEVER hand-renumber `TODO-XX` IDs**: Monotonic IDs prevent collisions; let `todo add` assign them.
 - **NEVER forget `- [x] **TODO-XX**` in `TODO.md`**: Leaving it unchecked holds `aw.todo#TODO-XX` in `IN_PROGRESS` during `@{task}("agents-workflow.plan_check")`.

@@ -1,6 +1,6 @@
 ---
 name: plan
-description: Orchestrate Plan x Step x Workflow containers, plans/ directories, and the single-frontier plan.md ledger. Trigger when: creating/continuing a plan, adjusting steps, advancing gates, or running yscb aw plan.
+description: "Orchestrate Plan x Step x Workflow containers, plans/ directories, and the single-frontier plan.md ledger. Trigger when: creating/continuing a plan, adjusting steps, advancing gates, or running yscb aw plan."
 ---
 
 # Plan Orchestration & Execution Hub (`plan`)

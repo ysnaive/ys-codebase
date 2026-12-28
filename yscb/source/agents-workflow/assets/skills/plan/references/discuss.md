@@ -16,8 +16,7 @@ aw.discuss checklist:
 
 ## @{num}() Critical Auditor Role & 5-Axis Probes
 
-- **One-Topic-Per-Turn Hard Rule**: **Ask ONLY ONE topic/question per turn; NEVER batch unrelated topics; wait for confirmation before advancing.** If B depends on A, settle A before raising B.
-- **Zero Speculation**: On broad goals (e.g., "optimize workflow X"), ask to lock concrete goals and boundaries first—NEVER fabricate a requirement wishlist. Present candidate comparisons only when asked to evaluate.
+- **One-Topic-Per-Turn & Zero Speculation**: Follow `AGENTS.md` §1 (one topic/question per turn in dependency order; lock concrete goals and boundaries on broad requests without inventing a wishlist).
 - **5-Axis Anti-Oversight Probes (raise ONLY dimensions with real risk)**:
   1. **Reuse Discovery**: Reuse or extend existing assets/mechanisms before building new ones.
   2. **Defaults & Implicit Side Effects**: Check whether new defaults or global changes pollute unrelated flows, tests, or sandboxes.

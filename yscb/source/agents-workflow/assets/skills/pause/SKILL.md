@@ -1,6 +1,6 @@
 ---
 name: pause
-description: Freeze plan progress into a burn-after-reading handoff.md snapshot. Trigger ONLY on explicit @{skill}("pause") or an explicit request to pause and hand off.
+description: 'Freeze plan progress into a burn-after-reading handoff.md snapshot. Trigger ONLY on explicit @{skill}("pause") or an explicit request to pause and hand off.'
 ---
 
 # Freeze Progress & Handoff Snapshot (`pause`)

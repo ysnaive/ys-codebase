@@ -1,12 +1,7 @@
----
-name: dev-mod-kdb
-description: knowledge-db guardrails (stdlib-only, optional agents-workflow fallback, D1-D4 probe cache, checkers lock=None, dual watermarks, standards-docs purity, deploy order). Trigger when: before editing or debugging yscb/source/knowledge-db/ (source, contributes/, assets/, tests/).
----
+# `knowledge-db` Module Development Guardrails
 
-# `knowledge-db` Module Development Guardrails (`dev-mod-kdb`)
-
-Verify all six invariant dimensions below before modifying `yscb/source/knowledge-db/` (follow @{skill}("manual-yscb-dev") for the local dev loop).
-KB: [README.md](@{path}("kdb.docs://knowledge-db/README.md")) | [spec.md](@{path}("kdb.docs://knowledge-db/spec.md")) | [governance.md](@{path}("kdb.docs://knowledge-db/governance.md")) | [reference.md](@{path}("kdb.docs://knowledge-db/reference.md")) | [DESIGN_NOTES.md](@{path}("kdb.docs://knowledge-db/DESIGN_NOTES.md"))
+Verify all six invariant dimensions below before modifying `yscb/source/knowledge-db/` (see hub `SKILL.md` and @{skill}("manual-yscb-dev") for shared lifecycle and `/readonly` contract rules).
+KB: `@{path}("kdb.docs://knowledge-db/README.md")` | `@{path}("kdb.docs://knowledge-db/spec.md")` | `@{path}("kdb.docs://knowledge-db/governance.md")` | `@{path}("kdb.docs://knowledge-db/reference.md")` | `@{path}("kdb.docs://knowledge-db/DESIGN_NOTES.md")`
 
 ## @{num}() Config, Modes, and Dispatch Switches (`config.py`, `sdk.py`, `module_entry.py`)
 
@@ -41,11 +36,10 @@ KB: [README.md](@{path}("kdb.docs://knowledge-db/README.md")) | [spec.md](@{path
 - **`means` Zero Exit Code**: `MeansOutput` inherits ONLY `HumanRenderable` (NEVER `ExitCodeProvider`) so missing terms exit `0` and preserve `&&` pipelines; only 0 arguments raises `CODEC_VALIDATION_FAILED`.
 - **`checkers` Fail-Closed**: If an enabled checker lacks `task`, raises, or returns non-`ok`, emit a synthetic `CUSTOM_RULE` `ERROR` (`rule_id="checker_error:<id>"`) — NEVER pass silently.
 - **Lexicon & `D4` Boundaries**: `validate_lexicon_term_allowed` rejects whitespace and `DN-XX`/`DR-XX`; `lexicon_remove` protects read-only base entries; `deprecated`/`archived` check `D1` only; `D4` filters `_FILENAME_EXTS`, `#L10-L20`, and cross-dir duplicate same-name types; 64-seed `AST_TRAVERSE_EDGES_REF` degrades to single-seed on `truncated`.
-- **Contracts**: `manifest.json` is `/readonly`-locked (NEVER hand-edit `version`); NEVER write `tasks.index.json`, `config.schema.json`, or `contributes/_schema.json` into source (`STALE_CONTRACT_ARTIFACT`).
 
-## @{num}() Build, Test, and Release Order
+## @{num}() Module Verify & Release Specifics
 
-1. **Verify**: `@{task}("dev.check") knowledge-db --strict` → `@{task}("dev.test") knowledge-db` (`-j 2` on Linux `virtiofs`; built-in sandbox sync, no prior `dev build` needed).
+1. **Verify**: `@{task}("dev.check") knowledge-db --strict` → `@{task}("dev.test") knowledge-db -j 2`.
 2. **Skill/Contribution Deploy**: After editing `assets/skills/`, `assets/*_guide.md`, or `contributes/agents-workflow.json`, run `@{task}("dev.build") knowledge-db && @{task}("core.install") knowledge-db@build --force` BEFORE `@{task}("agents-workflow.compile_cmd")` (0 Errors / 0 Warnings) and `@{task}("agents-workflow.release_cmd")`.
 3. **Atomic Contract Switch**: When changing `sdk.py`, `kdb.docs://`, `DocCheckHookRequest`/`Result`, or `STANDARDS_DOCS_DOMAIN_GUIDES`, build/install `@build` together with `agents-workflow-coding` / `agents-workflow`.
 

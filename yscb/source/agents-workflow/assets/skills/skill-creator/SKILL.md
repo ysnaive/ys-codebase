@@ -1,6 +1,6 @@
 ---
 name: skill-creator
-description: Author Layer-1 skills, slot snippets, or workflow nodes (steps/workflows/wires), then compile and release. Trigger ONLY on explicit @{skill}("skill-creator") or an explicit request to create a skill or workflow extension.
+description: 'Author Layer-1 skills, slot snippets, or workflow nodes, then compile and release. Trigger ONLY on explicit @{skill}("skill-creator") or an extension authoring request.'
 ---
 
 # Skill Authoring & Workflow Extension Guide (`skill-creator`)
@@ -35,7 +35,7 @@ skill-creator checklist:
 ### Step 2: Probe & Blueprint Gate (Mandatory End Turn)
 
 1. Run `[SAFE]` probes (`@{locale}("agent_tool.run_command")`): `@{task}("agents-workflow.list_cmd") slots`, `@{task}("agents-workflow.list_cmd") macros`, `@{task}("agents-workflow.target_list")`, `@{task}("agents-workflow.workflow_list")`.
-2. Read [extension-guide.md](./references/extension-guide.md) for the 15 base slots, `kind`/`trigger` contract, and JSON templates (macro syntax lives in `@{path}("aw.standard://YscbSkillDesignToolStandards.md")` §2).
+2. Read [extension-guide.md](./references/extension-guide.md) for the `kind`/`trigger` contract, slot formatting rules, and JSON templates (macro syntax lives in `@{path}("aw.standard://YscbSkillDesignToolStandards.md")` §2).
 3. Present this card and **End Turn** (write/release ONLY after approval):
 
 ```markdown

@@ -6,22 +6,25 @@ Covers the 47-rule `dev check` constitution, documentation perspective isolation
 
 ## @{num}() Static Compliance (`dev check`) & Overrides
 
-`@{task}("dev.check") [<mod> | --all] [--static-only] [--strict]` enforces **47 universal rules** (`KNOWN_RULE_IDS`) with zero hardcoded module exemptions. All rules default to `FAIL`; `--strict` promotes `WARN` to failure.
+`@{task}("dev.check") [<mod> | --all] [--static-only] [--strict]` enforces 47 universal rules across 6 categories with zero hardcoded module exemptions. All rules default to `FAIL`; `--strict` promotes `WARN` to failure.
 
-| Category | Count | Rules (`KNOWN_RULE_IDS`) |
-| :--- | :---: | :--- |
-| `MANIFEST` | 1 | `MANIFEST_INVALID` (closed 12-key schema, `schema_version: 2`, valid `ModuleId`/`SemVer4`/deps/`venv_group`/entry) |
-| `STRUCTURE` | 10 | `LEGACY_HOOK_FILE`, `STALE_CONTRACT_ARTIFACT` (no `tasks.index.json`/`config.schema.json`/`contributes/_schema.json` in source), `SCATTERED_CONFIG_FILE`, `INVALID_CONFIGURABLE_FILE`, `LEFTOVER_TEMP_FILE`, `TEST_BASE_CLASS_VIOLATION`, `MODULE_README_MISSING`, `DOCS_PATH_POLLUTION`, `DOCS_INTERNAL_TAG_POLLUTION`, `LOCALE_JSON_INVALID` |
-| `IMPORT` | 6 | `FORBIDDEN_CORE_IMPORT`, `INVALID_YSCB_SDK_IMPORT`, `CROSS_MODULE_SOURCE_IMPORT`, `UNDECLARED_THIRD_PARTY_IMPORT`, `FORBIDDEN_PICKLE_IMPORT`, `SDK_PURITY_VIOLATION` |
-| `QUALITY` | 13 | `SYNTAX_ERROR`, `PY311_FSTRING_BACKSLASH` (checked on `tests/*.py` too), `SYMTABLE_UNDEFINED`, `SYMTABLE_UNUSED_LOCAL`, `UNUSED_OR_DUPLICATE_IMPORT`, `DUPLICATE_DEF`, `MUTABLE_DEFAULT_ARG`, `FORBIDDEN_ANY`, `FORBIDDEN_TYPE_IGNORE`, `FORBIDDEN_ASSERT`, `FORBIDDEN_PRINT`, `FORBIDDEN_PROCESS_CACHE`, `FORBIDDEN_DYNAMIC_REFLECTION` |
-| `ISOLATION` | 12 | `FORBIDDEN_IMPLICIT_CWD`, `FORBIDDEN_SYS_PATH_MUTATION`, `FORBIDDEN_OS_ENVIRON`, `FORBIDDEN_RAW_OPEN`, `FORBIDDEN_OS_PATH`, `FORBIDDEN_HOST_PATHLIB`, `FORBIDDEN_SUBPROCESS`, `FORBIDDEN_THREADING_LOCK`, `FORBIDDEN_UNMANAGED_THREAD`, `FORBIDDEN_DAEMON_KILLER`, `FORBIDDEN_GLOBAL_STMT`, `LAUNCHER_STATIC_VIOLATION` |
-| `CONTRACT` | 5 | `CONTRIBUTES_JSON_INVALID`, `CONTRIBUTES_SCHEMA_VIOLATION`, `CONTRACT_COMPILE_FAILED`, `INVALID_ONBOARDING_COMMAND`, `EXTERNAL_VALIDATOR_ERROR` |
-
-- **Flags**: `--static-only` skips `core.compile_contracts` and external `check_validators`; `--all` adds `workspace-launcher` audit when `yscb.host://yscb.py` or `project://scripts/bootstrap_cabin.py` exists.
-- **Declarative Overrides (`config://dev/config.project.json`)**:
+- **6 Rule Categories**:
+  - `MANIFEST`: Closed 12-key v2 schema, `ModuleId`, `SemVer4`, deps, `venv_group`, entry.
+  - `STRUCTURE`: Layout, `README.md`, downstream doc isolation, test fixture inheritance, locale JSON.
+  - `IMPORT`: Pure SDK boundary (no internal `core.*`, sibling internals, undeclared third-party packages, or `pickle`).
+  - `QUALITY`: AST/symtable hygiene, Python 3.11 syntax, and bans on `Any`, `# type: ignore`, `assert`, `print`, and process caches.
+  - `ISOLATION`: Host isolation (no `open`/`os.path`/`pathlib.Path`/`os.environ`/`subprocess`/unmanaged threads/locks/`global`).
+  - `CONTRACT`: Contributes JSON & schema validation, in-memory contract compilation, valid onboarding CLI paths, and external validators.
+- **Non-Obvious Traps**:
+  - `STALE_CONTRACT_ARTIFACT`: NEVER leave `tasks.index.json`, `config.schema.json`, or `contributes/_schema.json` in `module.source://<mod>/`.
+  - `PY311_FSTRING_BACKSLASH`: Checked on `tests/*.py` as well; avoid backslashes inside f-string `{...}` expressions.
+  - `SDK_PURITY_VIOLATION`: `sdk.py` / `sdk/*.py` may import ONLY stdlib, `core.surface.sdk(.advanced)`, and declared `yscb.<dep>.sdk` (zero relative or internal imports).
+  - `TEST_BASE_CLASS_VIOLATION`: Tests MUST inherit `dev.testing` fixtures, never bare `unittest.TestCase`.
+  - **`rule_overrides["dev"]` Full-Replacement Trap**: Defining `check.rule_overrides["dev"]` in `config://dev/config.project.json` replaces the entire built-in `dev` map rather than merging; retain all required bridge exemptions.
+- **Flags & Declarative Overrides (`config://dev/config.project.json`)**:
+  - `--static-only` skips `core.compile_contracts` and external `check_validators`; `--all` adds `workspace-launcher` audit when `yscb.host://yscb.py` or `project://scripts/bootstrap_cabin.py` exists.
   - `check.rule_overrides`: `{ "<mod>": { "<RULE_ID>": ["path/glob.py"] } }` — segment POSIX globs (no `..` or `\`; unknown/reserved IDs raise `CONFIG_INVALID`).
   - `check.rule_severities`: `{ "<RULE_ID>": "FAIL" | "WARN" | "OFF" }`.
-  - **Warning**: Defining `rule_overrides["dev"]` replaces the entire default `dev` map; retain all required bridge exemptions.
 
 ---
 
@@ -52,12 +55,22 @@ Keep repo-exclusive modules permanently on `@build`:
 1. **Changesets (`CONDITIONAL`)**: `@{task}("dev.change.add") <mod> --{major|minor|patch|revision} -m "<summary>" [--urgency critical|recommended|optional]` writes conflict-free JSON under `module.source://<mod>/.changes/`. Preview folded `SemVer4` (max bump, max urgency, deduped summary) via `@{task}("dev.change.list") [<mod>]`.
 2. **4-Gate Pre-Check (`SAFE`)**: `@{task}("dev.release_check") [<mod> | --all] [--with-tests] [--all-scopes]` sorts in DAG order (fails on cycles) and checks: **Gate 1** full `dev check`; **Gate 2** >= 1 valid `.changes/*.json`; **Gate 3** target `SemVer4` strictly exceeds all `module.release://<mod>/index.json` versions and `.zip`s; **Gate 4** *(optional `--with-tests`)* `dev test` (or `--all-scopes`).
 3. **Dry-Run (`CONDITIONAL` allowlisted)**: `@{task}("dev.release") [<mod> | --all] [--all-scopes] --dry-run [--sync-launcher] [--with-tests]` (keep exact flag order for auto-approval).
-4. **Transactional Release (`[GATED]`)**: `@{task}("dev.release") [<mod> | --all] [--with-tests] [--all-scopes] [--sync-launcher]`.
+4. **Mandatory Confirmation Card & End Turn**: Before executing live `@{task}("dev.release")`, `@{task}("dev.change.clear")`, or `@{task}("dev.index_patch")`, present this card and **End Turn** for explicit same-turn approval:
+
+```markdown
+### Track B `[GATED]` Release Confirmation Card
+- **Target Module(s) & Version(s)**: [<mod>@<SemVer4>, ...]
+- **Command**: [exact `dev release` / `dev change clear` / `dev index-patch` command]
+- **Pre-Check & Dry-Run Result**: [PASS summary; `--sync-launcher` / `--with-tests` scope]
+- **Irreversible Effects**: [bumps `manifest.json`, writes `module.release://`, clears `.changes/`]
+```
+
+5. **Transactional Release (`[GATED]`)**: `@{task}("dev.release") [<mod> | --all] [--with-tests] [--all-scopes] [--sync-launcher]`.
    - Per module: tunnels bumped `manifest.json` -> packs pure `<ver>.zip` (excludes `tests/`, `<= 20 MiB`, deterministic Zip `create_system=3`, `2020-01-01`, `0o644`) -> updates `module.release://<mod>/index.json` (applying `release.retention` `max_triplets` × `max_revisions_per_triplet`) -> commits.
    - Pre-commit failure removes partial `.zip`, restores `manifest.json`, and keeps `.changes/`.
    - Post-commit deletes consumed `.changes/`, prunes expired `.zip`s, emits ordered `DEV_MODULE_RELEASED_EVENT`, and (`--sync-launcher`, all succeeded) syncs `module.release://yscb.py` + `yscb.py.sha256`.
    - Under `--all`, upstream failure cascade-skips dependent downstream modules with an error.
-5. **Index Patch (`[GATED]`)**: `@{task}("dev.index_patch") <mod> --ver <SemVer4> [--status active|pruned] [--yanked|--no-yanked] [--urgency ...] [--summary "..."] [--dep mod=constraint]` patches `index.json` in place (`mod=` removes dep; restoring `active` checks `.zip` existence).
+6. **Index Patch (`[GATED]`)**: `@{task}("dev.index_patch") <mod> --ver <SemVer4> [--status active|pruned] [--yanked|--no-yanked] [--urgency ...] [--summary "..."] [--dep mod=constraint]` patches `index.json` in place (`mod=` removes dep; restoring `active` checks `.zip` existence).
 
 ### @{num}() CI Reproducibility
 Deterministic Zip metadata and canonical JSON guarantee bit-identical SHA-256 across Linux and Windows:

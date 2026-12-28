@@ -64,22 +64,23 @@
     }
   },
   "skills": {
-    "plan": { "source": "module://agents-workflow/assets/skills/plan", "kind": "command", "trigger": "hybrid" },
+    "plan": { "source": "module://agents-workflow/assets/skills/plan", "kind": "command", "trigger": "passive" },
     "auto": { "source": "module://agents-workflow/assets/skills/auto", "kind": "command", "trigger": "explicit" },
     "pause": { "source": "module://agents-workflow/assets/skills/pause", "kind": "command", "trigger": "hybrid" },
     "continue": { "source": "module://agents-workflow/assets/skills/continue", "kind": "command", "trigger": "hybrid" },
     "context-init": { "source": "module://agents-workflow/assets/skills/context-init", "kind": "command", "trigger": "hybrid" },
-    "todo": { "source": "module://agents-workflow/assets/skills/todo", "kind": "command", "trigger": "hybrid" },
-    "roadmap": { "source": "module://agents-workflow/assets/skills/roadmap", "kind": "command", "trigger": "hybrid" },
+    "todo": { "source": "module://agents-workflow/assets/skills/todo", "kind": "command", "trigger": "passive" },
+    "roadmap": { "source": "module://agents-workflow/assets/skills/roadmap", "kind": "command", "trigger": "passive" },
     "queue": { "source": "module://agents-workflow/assets/skills/queue", "kind": "command", "trigger": "hybrid" },
-    "discuss": { "source": "module://agents-workflow/assets/skills/discuss", "kind": "protocol", "trigger": "hybrid" },
+    "discuss": { "source": "module://agents-workflow/assets/skills/discuss", "kind": "protocol", "trigger": "passive" },
     "manual-yscb-cli": { "source": "module://agents-workflow/assets/skills/manual-yscb-cli", "kind": "manual", "trigger": "passive" },
     "how-to-yscb": {
       "source": "module://agents-workflow/assets/skills/how-to-yscb",
       "kind": "how",
       "trigger": "hybrid",
       "references": {
-        "workflow-recipes.md": "module://agents-workflow/assets/skills/how-to-yscb/references/workflow-recipes.md"
+        "workflow-recipes.md": "module://agents-workflow/assets/skills/how-to-yscb/references/workflow-recipes.md",
+        "module-cards.md": "module://agents-workflow/assets/skills/how-to-yscb/references/module-cards.md"
       }
     },
     "how-to-config-yscb": {
@@ -87,7 +88,8 @@
       "kind": "how",
       "trigger": "hybrid",
       "references": {
-        "config-draft-templates.md": "module://agents-workflow/assets/skills/how-to-config-yscb/references/config-draft-templates.md"
+        "config-draft-templates.md": "module://agents-workflow/assets/skills/how-to-config-yscb/references/config-draft-templates.md",
+        "module-config-checklists.md": "module://agents-workflow/assets/skills/how-to-config-yscb/references/module-config-checklists.md"
       }
     },
     "blind-subagent": { "source": "module://agents-workflow/assets/skills/blind-subagent", "kind": "specialist", "trigger": "hybrid" },
@@ -102,8 +104,8 @@
         "ab-eval-guide.md": "module://agents-workflow/assets/skills/skill-audit/references/ab-eval-guide.md"
       }
     },
-    "workflow-research": { "source": "module://agents-workflow/assets/skills/workflow-research", "kind": "workflow", "trigger": "hybrid" },
-    "workflow-batch": { "source": "module://agents-workflow/assets/skills/workflow-batch", "kind": "workflow", "trigger": "hybrid" }
+    "workflow-research": { "source": "module://agents-workflow/assets/skills/workflow-research", "kind": "workflow", "trigger": "passive" },
+    "workflow-batch": { "source": "module://agents-workflow/assets/skills/workflow-batch", "kind": "workflow", "trigger": "passive" }
   },
   "tokens": {
     "PROJECT_ROLE_AND_BOUNDARIES": { "description": "Project role and workspace scope boundaries" },

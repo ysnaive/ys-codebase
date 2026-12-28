@@ -1,6 +1,6 @@
 ---
 name: manual-yscb-cli
-description: Enforce yscb CLI rules: single-line/quote safety, daemon warm/cold dispatch, -h introspection, 4-tier gates (SAFE/CONDITIONAL/GATED/CRITICAL), and batching. Trigger when: running any yscb CLI command or checking command tiers.
+description: "Enforce yscb CLI rules: single-line/quote safety, daemon warm/cold dispatch, -h introspection, 4-tier gates (SAFE/CONDITIONAL/GATED/CRITICAL), and batching. Trigger when: running any yscb CLI command or checking command tiers."
 ---
 
 # YSCB 2.0 General CLI Rules & Security Gates (`manual-yscb-cli`)

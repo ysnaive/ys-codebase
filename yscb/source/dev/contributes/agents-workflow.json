@@ -3,13 +3,7 @@
     "manual-yscb-dev": {
       "source": "module://dev/assets/skills/manual-yscb-dev",
       "kind": "manual",
-      "trigger": "passive",
-      "references": {
-        "sdk_and_cli_contract.md": "module://dev/assets/skills/manual-yscb-dev/references/sdk_and_cli_contract.md",
-        "contributes_and_skill_packs.md": "module://dev/assets/skills/manual-yscb-dev/references/contributes_and_skill_packs.md",
-        "testing_and_sandbox.md": "module://dev/assets/skills/manual-yscb-dev/references/testing_and_sandbox.md",
-        "acceptance_and_release.md": "module://dev/assets/skills/manual-yscb-dev/references/acceptance_and_release.md"
-      }
+      "trigger": "passive"
     }
   },
   "inserts": [

@@ -91,7 +91,7 @@
     "workflow-code-full": {
       "source": "module://agents-workflow-coding/assets/skills/workflow-code-full",
       "kind": "workflow",
-      "trigger": "hybrid"
+      "trigger": "passive"
     },
     "workflow-code-iterate": {
       "source": "module://agents-workflow-coding/assets/skills/workflow-code-iterate",
@@ -101,7 +101,7 @@
     "workflow-code-perf-loop": {
       "source": "module://agents-workflow-coding/assets/skills/workflow-code-perf-loop",
       "kind": "workflow",
-      "trigger": "hybrid"
+      "trigger": "passive"
     },
     "plan": {
       "references": {

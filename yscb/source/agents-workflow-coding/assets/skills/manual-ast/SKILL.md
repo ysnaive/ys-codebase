@@ -1,6 +1,7 @@
 ---
 name: manual-ast
-description: AST 2.0 code/doc retrieval: cross-space multi-literal scan (grep), symbol lookup (find), lock-free outline (outline), lossless slicing (slice), and call/ref/impact graphs. Trigger BEFORE native cross-file search or reading large files (>150L), or when locating symbols, signatures, and callers.
+description: "Retrieve code/doc structure via AST 2.0: multi-literal scan (grep), symbol lookup (find), outline, lossless slicing, and call/ref/impact graphs. Trigger BEFORE cross-file search, reading large files (over 150L), or locating symbols and callers."
+compatibility: "Requires installed YSCB ast module (Tier-1 ast venv) for managed spaces."
 ---
 
 # Code Structure, Multi-Literal Scan & Symbol Graph (`manual-ast`)
@@ -24,5 +25,12 @@ Use `ast` 2.0 for cross-space batch retrieval, tiered structural reading, and de
 - **Advanced Graph**: `@{task}("ast.callees") "<sel>"` (downstream) \| `@{task}("ast.hierarchy") "<sel>" [-d both\|in\|out]` (inheritance) \| `@{task}("ast.traverse_edges") "<sel>" [--status-filter unresolved]` (edges) \| `@{task}("ast.query_nodes") --min-lines <N>` / `--orphans-only` (health).
 - **Selectors**: `[kind ] [<path>::]<qualified_name>[(param_types)][#ordinal]`. `<path>::<fqn>` takes the lock-free L0 fast path; prepend `<path>::` on cross-file `[AMBIGUOUS]`.
 - **Spaces & Index**: omit `-s` by default (spans all managed spaces); inspect via `@{task}("ast.status")`; append `--sync` or run `@{task}("ast.sync")` after large edits; `@{task}("ast.clean")` is `[CONDITIONAL]`.
+- **Unmanaged Spaces**: for unindexed files outside managed spaces, fall back to read-only file listing and targeted single-file range reads.
 
 @{slot}("MANUAL_AST_GUIDES")
+
+## Common Gotchas
+
+- **Dash-prefixed literals**: MUST pass `-g "<term>"` in `@{task}("ast.grep")` (e.g., `-g "--all-scopes"`); bare leading dashes are parsed as CLI flags.
+- **No 50L nibbling on edit targets**: for confirmed `>150L` edit targets, read the full `outline` `Lstart-Lend` range in one turn instead of incremental 50L chunks.
+- **Dynamic-string blind spot**: `@{task}("ast.refs")` / `@{task}("ast.callers")` only see static AST edges; always pair with `@{task}("ast.grep")` for reflection, config keys, and string-dispatched hooks.

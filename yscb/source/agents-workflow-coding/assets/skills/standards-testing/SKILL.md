@@ -1,6 +1,6 @@
 @{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false)---
 name: standards-testing
-description: Automated testing invariants, 5-category test placement matrix, and P06 hygiene gate. Trigger before finalizing P06_test_plan.md, editing tests/, or running unit/integration/edge regressions.
+description: "Enforce automated testing invariants, 5-category test placement matrix, and P06 hygiene gate. Trigger before finalizing P06_test_plan.md, editing tests/, or running unit/integration/edge regressions."
 ---
 
 # Automated Testing Invariants & Gate Standards (`standards-testing`)

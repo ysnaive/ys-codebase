@@ -79,7 +79,7 @@ last_updated: "2026-12-28"
 
 | 分層 | 擴充點名稱 | Payload 型別 | 合併策略 | 用途 |
 | :--- | :--- | :--- | :---: | :--- |
-| **打包層 (7)** | `skills` | `dict[str, SkillSpec]` | `MERGE` | 四元素技能與跨模組 `references`/`scripts`/`assets` 掛載 |
+| **打包層 (7)** | `skills` | `dict[str, SkillSpec]` | `MERGE` | 四元素技能與跨模組 `references`/`scripts`/`assets` 掛載（`trigger` 採 1:1 映射：`passive` Track A `≤ 300c`、`hybrid` 明確請求 B-Assist `≤ 180c`、`explicit` 硬鎖 B-Strict `≤ 100c`） |
 | | `standards` | `dict[str, AssetSpec]` | `MERGE` | `aw.standard://` 工作區單例規範 |
 | | `templates` | `dict[str, AssetSpec]` | `MERGE` | `aw.template://` 工作區單例模板 |
 | | `tokens` | `dict[str, TokenSpec]` | `MERGE` | Stage 1 具名靜態插槽錨點 |

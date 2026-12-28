@@ -11,7 +11,7 @@ related_docs:
   - "./OVERVIEW.md"
   - "./ARCHITECTURE.md"
   - "./CLI_SPECIFICATION.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-28"
 ---
 
 # YS-Codebase 2.0 母倉研發與維運操作指南 (`GUIDE`)
@@ -63,7 +63,7 @@ python yscb.py install <mod>@build --force --cold
 
 ## 3. 多宿主 AI 工作流與專案客製擴充發布
 
-本倉透過 `yscb/config/agents-workflow/contribute.json` 統一管理專案層插槽片段（`snippets/`）與母倉專屬技能（`skills/`，含各模組被動攔截手冊 `dev-mod-*`）：
+本倉透過 `yscb/config/agents-workflow/contribute.json` 統一管理專案層插槽片段（`snippets/`）與母倉專屬技能（`skills/`，含單一樞紐被動攔截手冊 `dev-mod-guardrails` ＋ 7 份單層模組 `references/` 與發版技能 `release-modules`）：
 
 ```bash
 # 檢視或切換宿主投影目標（antigravity / claude / opencode / codex）

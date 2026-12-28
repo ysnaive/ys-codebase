@@ -2,8 +2,9 @@
 
 Used in two phases:
 1. Pre-Stage 2: lightweight delimiter check (`has_frontmatter_delimiters`).
-2. Post-Stage 2: strict stdlib YAML-subset parse rejecting duplicate keys, validating
-   `name` / `description`, and rewriting `name:` to the effective affixed skill name.
+2. Post-Stage 2: strict stdlib YAML-subset parse rejecting duplicate keys and unquoted
+   ': ' / trailing ':' scalars, validating `name` / `description`, and rewriting `name:`
+   to the effective affixed skill name.
 """
 
 from __future__ import annotations
@@ -63,6 +64,11 @@ def _parse_scalar(raw: str) -> object:
         raise ValueError(f"Unquoted reserved YAML indicator '@' in scalar: {raw!r}")
     if " #" in s:
         s = s.split(" #", 1)[0].rstrip()
+    if ": " in s or s.endswith(":"):
+        raise ValueError(
+            f"Unquoted YAML scalar contains ': ' or trailing ':' (invalid in strict YAML 1.2): {raw!r}. "
+            "Wrap the scalar value in single or double quotes."
+        )
     low = s.lower()
     if low == "true":
         return True

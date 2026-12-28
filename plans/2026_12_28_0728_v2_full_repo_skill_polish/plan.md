@@ -15,11 +15,14 @@
 - [x] `aw.revision@vscode_umbrella_focus_swap#03` — [revision_log.md](./revision_log.md)
 - [x] `aw.batch-review` — [batch_summary.md](./batch_summary.md)
 - [x] `aw.sub-plan@skill_audit_polish#04` — [sub_04_skill_audit_polish/](./sub_04_skill_audit_polish/plan.md)
+- [x] `aw.sub-plan@full_repo_skill_audit#05` — [sub_05_full_repo_skill_audit/](./sub_05_full_repo_skill_audit/plan.md)
 
 ## 2. Changelog
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-28 10:23 | PASS aw.sub-plan@full_repo_skill_audit#05 | Unknown | 子計畫 sub_05_full_repo_skill_audit 已結案 |
+| 2026-12-28 09:44 | PLAN_ADD | Unknown | 追加步階：aw.sub-plan@full_repo_skill_audit#05 |
 | 2026-12-28 09:44 | PASS aw.sub-plan@skill_audit_polish#04 | Unknown | 子計畫 sub_04_skill_audit_polish 已結案 |
 | 2026-12-28 09:11 | PLAN_ADD | Unknown | 追加步階：aw.sub-plan@skill_audit_polish#04 |
 | 2026-12-28 09:11 | PASS aw.batch-review | Unknown | 完成批次總驗收與延後項裁決 |

@@ -145,15 +145,18 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
 
             # Verify all 4 kind='workflow' skills materialize across hosts with zero unexpanded macros
             sk_list = assert_outcome_ok(self, cli.call(_LIST_REF, _AwListIn(category="skills")))
-            for wf_skill in (
-                "workflow-research",
-                "workflow-code-full",
-                "workflow-code-iterate",
-                "workflow-code-perf-loop",
+            for wf_skill, expected_trigger in (
+                ("workflow-research", "passive"),
+                ("workflow-code-full", "passive"),
+                ("workflow-code-iterate", "hybrid"),
+                ("workflow-code-perf-loop", "passive"),
             ):
                 self.assertTrue(
-                    any(wf_skill in row and "[kind=workflow, trigger=hybrid]" in row for row in sk_list.items),
-                    f"Missing kind=workflow entry for {wf_skill} in {sk_list.items}",
+                    any(
+                        wf_skill in row and f"[kind=workflow, trigger={expected_trigger}]" in row
+                        for row in sk_list.items
+                    ),
+                    f"Missing kind=workflow trigger={expected_trigger} entry for {wf_skill} in {sk_list.items}",
                 )
                 for host_dir in (".agents", ".claude", ".opencode"):
                     wf_path = self.sandbox.project_dir / host_dir / "skills" / wf_skill / "SKILL.md"

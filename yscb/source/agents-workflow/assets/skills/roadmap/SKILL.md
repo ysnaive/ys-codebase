@@ -1,6 +1,6 @@
 ---
 name: roadmap
-description: Manage long-term roadmap proposals (@{path}("aw.roadmap://")): maturity matching, authoring, and roadmap promote. Trigger when: authoring, reviewing, or promoting roadmap proposals.
+description: 'Manage long-term roadmap proposals (@{path}("aw.roadmap://")): maturity matching, authoring, and roadmap promote. Trigger when: authoring, reviewing, or promoting roadmap proposals.'
 ---
 
 # Long-Term Roadmap Proposal Management (`roadmap`)
@@ -39,5 +39,5 @@ roadmap checklist:
 
 ## Common Gotchas
 
-- **NEVER leave `{topic}.md` in the reserve with a manual status tag after promotion**: Always physically move it via `roadmap promote`.
-- **NEVER run `roadmap promote` on `TODO.md` or `QUEUE.md`**: Those reserved ledgers belong to @{skill}("todo") and @{skill}("queue").
+- **NEVER leave `{topic}.md` in the reserve with a manual status tag after promotion**: Always physically move it via `roadmap promote` so zombie proposals never drift.
+- **NEVER embed volatile line numbers or private internals in proposals**: Keep `{topic}.md` focused on stable invariants and unlock prerequisites.

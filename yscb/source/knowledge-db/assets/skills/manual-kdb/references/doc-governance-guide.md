@@ -1,10 +1,8 @@
 # Managed Document Governance & `kdb.sync-docs` Sync Guide
 
-## @{num}() Managed Classification, `D1`–`D4`, and Downstream `checkers`
+## @{num}() Managed Classification & Exemptions
 
-- Any `.md` file with YAML frontmatter containing `doc_type`, `source_paths`, or `related_docs` enters `managed_docs` and is checked by `@{task}("knowledge-db.docs_check")` across **`D1`–`D4`** (header `doc_type`/`status` & schema, `source_paths`, `related_docs`/body links & anchors, AST symbol anchors) plus registered `contributes.knowledge-db.checkers`.
-- **Open-Tag `doc_type`**: `knowledge-db` binds no domain `doc_type` (`doc_types: []`); any non-empty string is valid. Downstream modules or `config://knowledge-db/contribute.json` register standard taxonomies; unregistered values load verbatim as tags (0 ERROR / 0 WARN).
-- `.md` files with only `name`/`description` (e.g. `SKILL.md`) or no frontmatter enter `unmanaged_docs` (searchable, 0 errors).
+- For managed classification, open-tag `doc_type`, and the `D1`–`D4` + downstream `checkers` pipeline (`@{task}("knowledge-db.docs_check")`), see @{skill}("standards-docs").
 - `status: deprecated | archived` checks `D1` only, exempting `D2`–`D4` and downstream checkers.
 
 ## @{num}() Two-Stage `kdb.sync-docs` Gate@{if.begin}(module="agents-workflow-coding") (`code.full` / `code.iterate`: `code.p06` → `kdb.sync-docs` → `code.p07`)@{if.end}()

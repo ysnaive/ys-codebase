@@ -1,6 +1,6 @@
 ---
 name: code-audit
-description: Read-only 5-dimension source audit (D1-D5) and S1-S6 prescriptions written to R{NN}_code-audit.md. Trigger ONLY on explicit @{skill}("code-audit"); NEVER auto-trigger.
+description: 'Explicit @{skill}("code-audit") ONLY (NEVER auto-trigger): read-only source code audit.'
 ---
 
 # Read-Only Legacy Code Audit Preset (`code-audit`)
@@ -15,20 +15,13 @@ Pure read-only code audit built on @{skill}("workflow-research") (`aw.research`)
 
 ## @{num}() Three-Step Audit Flow (`aw.research`)
 
-```markdown
-code-audit 3-step checklist:
-- [ ] frame (§1): Lock scope (File/Module/Project), Mode A/B, and shard list@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false) + execution track@{if.end}(); launch aw.research@code-audit and write §1
-- [ ] analyze (§2): Read diagnostic-matrix.md & exploration-and-delegation.md -> AST hotspot scan & D1-D5 / S1-S6 diagnosis -> dual-verify every D2 dead-code / high-risk split via ast.refs + grep and anti-overengineering falsification
-- [ ] conclude (§3): Summarize P0/P1/P2 prescriptions and delivery tracks (aw.revision / code.full / aw.batch / aw.close, or @{skill}("todo") / @{skill}("roadmap")) in §3; park at WAITING_APPROVAL
-```
-
-1. **Pre-Flight (`aw.research-frame`)**: **MUST confirm with developer first**: (1) inclusive scope (`Project ⊃ Module ⊃ File`), (2) lifecycle mode (`Mode A` breaking cleanup vs. `Mode B` public-facade compat)@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false), and (3) execution track (inline vs. batched blind subagents)@{if.end}() — NEVER guess@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false) or dispatch early@{if.end}(). Launch `@{task}("agents-workflow.plan_new") <slug> -s aw.research@code-audit --model "<Model>"` (or `plan add aw.research@code-audit`) and populate `§1`.
-2. **Analyze & Falsify (`aw.research-analyze`)**: **MUST read** [diagnostic-matrix.md](./references/diagnostic-matrix.md) and [exploration-and-delegation.md](./references/exploration-and-delegation.md). Use @{skill}("manual-ast") (`@{task}("ast.outline")` / `@{task}("ast.query_nodes")`)@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false) with sharded blind review (3–4 parallel/wave for large scopes)@{if.end}() to record `D1-D5` findings and `S1-S6` prescriptions in `§2`. Every `D2` deletion or high-risk `S3`/`S6` split MUST pass **`@{task}("ast.refs")` + `@{locale}("agent_tool.grep_search")` dual verification** across production and tests (ruling out POCOs, generics, polymorphism, `[InternalsVisibleTo]`, and reflection/config refs).
-3. **Conclude (`aw.research-conclude`)**: consolidate `P0/P1/P2` and recommended tracks in `§3`, park at `[WAITING_APPROVAL]`, and End Turn. Approved downstream workflows load [refactoring-playbook.md](./references/refactoring-playbook.md)@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false) and @{skill}("standards-testing")@{if.end}() directly and attach a Before/After table — **do NOT re-run this audit**.
+- [ ] **1. Frame (`aw.research-frame`, `§1`)**: **MUST confirm with developer first**: (1) inclusive scope (`Project ⊃ Module ⊃ File`), (2) lifecycle mode (`Mode A` breaking cleanup vs. `Mode B` public-facade compat)@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false), and (3) execution track (inline vs. batched blind subagents)@{if.end}() — NEVER guess@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false) or dispatch early@{if.end}(). Launch `@{task}("agents-workflow.plan_new") <slug> -s aw.research@code-audit --model "<Model>"` (or `@{task}("agents-workflow.plan_add") aw.research@code-audit --model "<Model>"`) and populate `§1`.
+- [ ] **2. Analyze & Falsify (`aw.research-analyze`, `§2`)**: **MUST read** [diagnostic-matrix.md](./references/diagnostic-matrix.md) and [exploration-and-delegation.md](./references/exploration-and-delegation.md). Run @{skill}("manual-ast") (`@{task}("ast.outline")` / `@{task}("ast.query_nodes")`)@{if.begin}(config="agents-workflow-coding:subagents", value="off", expect=false) with sharded blind review (3–4 parallel/wave for large scopes)@{if.end}() to record `D1-D5` findings and `S1-S6` prescriptions in `§2`. Every `D2` deletion or high-risk `S3`/`S6` split MUST pass **`@{task}("ast.refs")` + `@{task}("ast.grep")` dual verification** (native single-file grep only for unindexed files) across production and tests per the dead-code exclusion gate in `exploration-and-delegation.md` §3.
+- [ ] **3. Conclude (`aw.research-conclude`, `§3`)**: consolidate `P0/P1/P2` totals and recommended delivery tracks (`aw.revision` / `code.full` / `aw.batch` / `aw.close`, or @{skill}("todo") / @{skill}("roadmap")) in `§3`, park at `[WAITING_APPROVAL]`, and End Turn. Approved downstream workflows load [refactoring-playbook.md](./references/refactoring-playbook.md)@{if.begin}(config="agents-workflow-coding:testing", value="off", expect=false) and @{skill}("standards-testing")@{if.end}() directly and attach a Before/After table — **do NOT re-run this audit**.
 
 @{slot}("CODE_AUDIT_STANDARDS")
 
-## Gotchas
+## Common Gotchas
 
 - **NEVER scan before locking scope & `Mode A/B`**: `Mode B` protects public contracts ONLY; pure internal utilities with 0 external refs still collapse directly.
 - **NEVER split cohesive state machines by LOC or invent filler findings**: when `P0=0, P1=0`, recommend closing as-is.

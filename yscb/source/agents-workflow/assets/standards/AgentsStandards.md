@@ -37,7 +37,4 @@ Load and follow the mandatory skill before acting whenever a trigger overrides n
 | **Before ANY `yscb` CLI command in a terminal, or checking 4-tier permissions (`[SAFE]`/`[CONDITIONAL]`/`[GATED]`/`[CRITICAL]`)** *(before `@{locale}("agent_tool.run_command")` for `yscb`)* | `@{skill}("manual-yscb-cli")` |
 @{slot}("AGENTS_SKILL_ROUTING")
 
-> [!NOTE]
-> Add project routing rows by injecting `AGENTS_SKILL_ROUTING` in `config://agents-workflow/contribute.json` and running `@{task}("agents-workflow.release_cmd")`.
-
 @{slot}("AGENTS_STANDARDS")

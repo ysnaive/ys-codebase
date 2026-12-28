@@ -17,10 +17,10 @@
 | Dim | Core Audit Focus | AST / Static Probes | Laws |
 | :---: | :--- | :--- | :---: |
 | **`D1`** | Mixed orthogonal axes (SRP/CCP), SLAP, fake instance methods, scattered `partial` private fields | `@{task}("ast.query_nodes") --min-lines`, `@{task}("ast.outline") [-m]` | `S1`, `S2`, `S5`, `S6` |
-| **`D2`** | Circular deps (ADP), `S2`/`S6` 1-line shells, `Mode A` compat aliases, 0-ref dead code | `@{task}("ast.query_nodes") --orphans-only` + @{skill}("manual-ast") `@{task}("ast.refs")` + `@{locale}("agent_tool.grep_search")` dual check (excluding POCOs/generics/polymorphism/reflection) | `S2`, `S6` |
+| **`D2`** | Circular deps (ADP), `S2`/`S6` 1-line shells, `Mode A` compat aliases, 0-ref dead code | `@{task}("ast.query_nodes") --orphans-only` + @{skill}("manual-ast") `@{task}("ast.refs")` + `@{task}("ast.grep")` dual check (native single-file grep only for unindexed files; apply exclusions in `exploration-and-delegation.md` §3) | `S2`, `S6` |
 | **`D3`** | Nesting `<= 3` levels, long procedures, cross-method duplicated skeletons | `@{task}("ast.outline")` + `@{task}("ast.slice_parts")` | `S1`, `S3`, `S4` |
 | **`D4`** | > 5–6 loose params / raw dict state, error swallowing, lock/handle/subprocess leaks | `@{task}("ast.slice_parts") -p signature` + direct read of error/resource paths | `S3`, `S5` |
-| **`D5`** | Bypassing infrastructure abstractions, magic constants, ticket-ID comments, reverse core deps | Full-text scan for ticket tags (`FR-XX`/`DR-XX`/`D1`) + `CODE_AUDIT_STANDARDS` | `S5`, `S6` |
+| **`D5`** | Bypassing infrastructure abstractions, magic constants, ticket-ID comments, reverse core deps | `@{task}("ast.grep")` scan for ticket/audit ID comments + project-injected audit standards (if present in SKILL.md) | `S5`, `S6` |
 
 ## @{num}() `R{NN}_code-audit.md` Structure (`aw.research@code-audit`)
 

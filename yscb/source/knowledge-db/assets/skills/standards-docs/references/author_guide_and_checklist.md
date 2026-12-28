@@ -1,6 +1,6 @@
 # Knowledge-Base Generic Author Guide & Checklist
 
-Domain-agnostic authoring rules for `@{path}("kdb.docs://")`: relative links, diagram precedence, YAML frontmatter, alerts, and the 5-point self-checklist (see @{skill}("standards-docs") §4 for domain `doc_type` taxonomies and layouts).
+Domain-agnostic authoring rules for `@{path}("kdb.docs://")`: relative links, diagram precedence, YAML frontmatter, and the authoring self-checklist (see @{skill}("standards-docs") §4 for domain `doc_type` taxonomies and layouts).
 
 ---
 
@@ -28,20 +28,12 @@ last_updated: "YYYY-MM-DD"
 ```
 > `doc_type` is required and non-empty. Prefer values registered in `contributes.knowledge-db.doc_types` (see @{skill}("standards-docs") §4); unregistered tags load verbatim.
 
-### @{num}() Alert Severity Matrix
-| Level | Use When |
-| :--- | :--- |
-| `[!CAUTION]` | Severe bugs, data corruption, irreversible side effects, or security risks |
-| `[!WARNING]` | Misuse patterns harming stability, compatibility, or consistency |
-| `[!NOTE]` | Non-obvious design background (Why) |
-| `[!TIP]` | Recommended best practices and operational tips |
-
 ---
 
-## @{num}() 5-Point Self-Checklist
+## @{num}() Authoring Self-Checklist
 
-- [ ] **1. Current-State SSOT**: Objective current facts and contracts only — no debates, ticket IDs, or unlanded future-tense claims.
-- [ ] **2. Taxonomy & Placement**: Correct `doc_type`, audience perspective, and path per @{skill}("standards-docs") §4.
-- [ ] **3. Valid Relative Links**: All body links and `related_docs` are valid relative paths with zero broken anchors or host absolute paths.
-- [ ] **4. Concise & High-Signal**: Use tables, rule matrices, and concise diagrams; avoid pasting large raw code blocks.
-- [ ] **5. Clean Static Checks**: Updated `source_paths`, `related_docs`, and `last_updated`, and ran `@{task}("knowledge-db.docs_check")` with 0 errors across `D1`–`D4` and downstream `checkers`.
+Apply alongside @{skill}("standards-docs") SSOT rules and `@{task}("knowledge-db.docs_check")`:
+
+- [ ] **Taxonomy & Placement**: Correct `doc_type`, audience perspective, and path per @{skill}("standards-docs") §4.
+- [ ] **Valid Relative Links**: All body links and `related_docs` are valid POSIX relative paths with zero broken anchors or host absolute paths.
+- [ ] **Concise & High-Signal**: Prefer tables, rule matrices, and concise diagrams over large raw code blocks; update `source_paths`, `related_docs`, and `last_updated`.

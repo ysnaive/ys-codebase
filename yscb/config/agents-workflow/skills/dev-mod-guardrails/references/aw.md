@@ -1,12 +1,7 @@
----
-name: dev-mod-aw
-description: agents-workflow guardrails (zero domain bias/kdb hard dep, two-stage macros, 4-host projection, template-gate coupling, short-circuit fingerprints, ANTI_TAMPER). Trigger when: before editing or debugging yscb/source/agents-workflow/ (source, assets/, macros, plan engine, contributes/).
----
+# `agents-workflow` Module Development Guardrails
 
-# `agents-workflow` Module Development Guardrails (`dev-mod-aw`)
-
-Verify all six invariant dimensions below before modifying `yscb/source/agents-workflow/`.
-KB: [spec.md](@{path}("kdb.docs://agents-workflow/spec.md")) | [compiler.md](@{path}("kdb.docs://agents-workflow/compiler.md")) | [plan_engine.md](@{path}("kdb.docs://agents-workflow/plan_engine.md")) | [reference.md](@{path}("kdb.docs://agents-workflow/reference.md")) | [DESIGN_NOTES.md](@{path}("kdb.docs://agents-workflow/DESIGN_NOTES.md"))
+Verify all six invariant dimensions below before modifying `yscb/source/agents-workflow/` (see hub `SKILL.md` and @{skill}("manual-yscb-dev") for shared lifecycle and `/readonly` contract rules).
+KB: `@{path}("kdb.docs://agents-workflow/spec.md")` | `@{path}("kdb.docs://agents-workflow/compiler.md")` | `@{path}("kdb.docs://agents-workflow/plan_engine.md")` | `@{path}("kdb.docs://agents-workflow/reference.md")` | `@{path}("kdb.docs://agents-workflow/DESIGN_NOTES.md")`
 
 ## @{num}() Config, Multi-Host Projection, and Switch Matrix
 
@@ -39,13 +34,13 @@ KB: [spec.md](@{path}("kdb.docs://agents-workflow/spec.md")) | [compiler.md](@{p
 - **`ANTI_TAMPER` & `plan override`**: `plan override` (`[GATED]`) supports ONLY `--skip` (`[-]`) and `--truncate` — NEVER add `--pass` (triggers `ANTI_TAMPER` oscillation on next `plan check`); `normalize_single_frontier` MUST keep `is_consumed_on_resume_step` immunity for burn-after-reading `aw.handoff`.
 - **`archive` / `current` / `queue`**: `archive` (`[CONDITIONAL]`) rejects sub-plans and requires parent + all children `CLOSED` with terminal re-verification; `plan current` always returns `EXIT 0`; `queue` is zero-footprint (`list` never creates a file; emptying deletes `QUEUE.md`).
 
-## @{num}() Build, Test, and Release Order
+## @{num}() Module Verify & Release Specifics
 
-- **Hot-Deploy `@build` Before `aw compile/release`**: `aw compile`/`release` reads installed `module://agents-workflow/`, not source. Run in order: `@{task}("dev.check") agents-workflow --strict` → `@{task}("dev.test") agents-workflow -j 2` → `@{task}("dev.build") agents-workflow` → `@{task}("core.install") agents-workflow@build --force` → ONLY THEN `@{task}("agents-workflow.compile_cmd")` and `@{task}("agents-workflow.release_cmd")` (see @{skill}("manual-yscb-dev")).
+- **Hot-Deploy `@build` Before `aw compile/release`**: Run `@{task}("dev.check") agents-workflow --strict` → `@{task}("dev.test") agents-workflow -j 2` → `@{task}("dev.build") agents-workflow && @{task}("core.install") agents-workflow@build --force` → ONLY THEN `@{task}("agents-workflow.compile_cmd")` and `@{task}("agents-workflow.release_cmd")`.
 - **Atomic Contract Switch**: When changing `sdk.py` DTOs, `aw.*` schemes, or extension points, build and switch `@build` together with `agents-workflow-coding` and `knowledge-db`.
 
 ## Common Gotchas
 
 - **Unescaped macros or unguarded `kdb` refs in `assets/`**: Always wrap doc macros in `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()` and guard `kdb` refs with `@{literal.begin}()@{if.begin}(module="knowledge-db")@{literal.end}()`.
-- **No effect after `aw release`**: Releaser reads installed `module://` until `dev build` + `install agents-workflow@build --force` runs.
+- **No effect after `aw release`**: Releaser reads installed `module://` until `@{task}("dev.build") agents-workflow && @{task}("core.install") agents-workflow@build --force` runs.
 - **Breaking `aw.handoff` immunity or adding `--pass`**: Immediately triggers an `ANTI_TAMPER` rejection loop in `plan_ledger.py` / `plan_engine.py`.

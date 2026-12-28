@@ -1,6 +1,6 @@
 ---
 name: standards-docs
-description: "Domain-agnostic standards for kdb.docs:// knowledge-base docs: current-state SSOT, open-tag YAML frontmatter, and D1-D4 governance. Trigger when reading, writing, or reviewing system docs."
+description: "Author, review, and govern repository docs/ knowledge-base files: current-state SSOT, open-tag YAML frontmatter, and D1-D4 static checks. Trigger when: reading, writing, or reviewing system docs."
 ---
 
 # Knowledge-Base Governance & Authoring Standards (`standards-docs`)
@@ -33,7 +33,7 @@ Defines **domain-agnostic** SSOT principles, the open-tag YAML frontmatter contr
 
 - **Read / Search**: List docs via `@{task}("knowledge-db.docs_list") --scope=managed`; check unfamiliar terms via `@{task}("knowledge-db.means")`.
 - **Author / Edit / Closeout Review**:
-  - **[!] Mandatory Pre-Read**: Read [author_guide_and_checklist.md](./references/author_guide_and_checklist.md) before writing to follow relative-link rules, diagram precedence, frontmatter format, and the 5-point checklist.
+  - **[!] Mandatory Pre-Read**: Read [author_guide_and_checklist.md](./references/author_guide_and_checklist.md) before writing to follow relative-link rules, diagram precedence, frontmatter format, and the authoring checklist.
 
 ---
 

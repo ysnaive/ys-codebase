@@ -22,8 +22,7 @@ After explicit approval to check `batch_blueprint.md` §4 `- [x]`:
 2. Insert sub-plans ahead of `aw.batch-review` in §2 order:
    `@{task}("agents-workflow.plan_insert") aw.sub-plan@<s1> aw.sub-plan@<s2> ... --model "<Model>"`
 3. Cruise sub-plans sequentially via @{skill}("auto"):
-   - **Sub-Plan Entry**: At `aw.sub-plan`, the engine JIT-creates empty `IDLE` `sub_<NN>_<slug>/plan.md` (**NEVER run `plan new --parent`**) without changing `active_plan`. Enter via `@{task}("agents-workflow.plan_set_active") <parent>/sub_<NN>_<slug>` (or `-p`), run `@{task}("agents-workflow.plan_add") <workflow> --auto`, complete full verification and `aw.close` until `CLOSED`, then return to parent and run `@{task}("agents-workflow.plan_check")`.
-   - **Max Depth 2**: NEVER add `aw.sub-plan` inside a child sub-plan.
+   - **Sub-Plan Entry**: Follow @{skill}("plan") §1 JIT `aw.sub-plan` entry and max-depth-2 discipline (`plan set-active <parent>/sub_<NN>_<slug>` or `-p`, NEVER `plan new --parent`), run `@{task}("agents-workflow.plan_add") <workflow> --auto`, complete full verification and `aw.close` until `CLOSED`, then return to parent and run `@{task}("agents-workflow.plan_check")`.
    - **Zero Quality Compromise**: Waiving intermediate manual stops NEVER waives internal deliverables, static checks, or real verification.
 
 ## @{num}() Blocking vs. Non-Blocking Dual-Track Triage

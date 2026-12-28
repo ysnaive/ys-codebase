@@ -1,15 +1,11 @@
----
-name: dev-mod-dev
-description: Dev 2.0 toolchain guardrails (manifest.json /readonly, zero-residue contracts, Fail-Closed gated_allow_rules, dev.testing ResourceWarning/virtiofs, audit cache, SDK identity). Trigger when: before editing or debugging yscb/source/dev/ (source, dev/testing/, contributes/, assets/, templates).
----
+# `dev` 2.0 Module Maintenance Guardrails
 
-# `dev` 2.0 Module Maintenance Guardrails (`dev-mod-dev`)
-
-Verify all six invariant dimensions below before modifying `yscb/source/dev/`; see @{skill}("manual-yscb-dev") for the general module dev workflow.
+Verify all six invariant dimensions below before modifying `yscb/source/dev/` (see hub `SKILL.md` and @{skill}("manual-yscb-dev") for shared lifecycle and general module dev workflow).
+KB: `@{path}("kdb.docs://dev/README.md")` | `@{path}("kdb.docs://dev/spec.md")` | `@{path}("kdb.docs://dev/toolchain.md")` | `@{path}("kdb.docs://dev/reference.md")` | `@{path}("kdb.docs://dev/DESIGN_NOTES.md")`
 
 ## @{num}() Config, Modes, and CLI Switch Traps
 
-- **`check.rule_overrides["dev"]` Full-Replacement Risk**: Setting `rule_overrides["dev"]` in `config://dev/config.project.json` replaces all of `sdk.py`'s `_default_check_rule_overrides()`; it MUST keep all 6 bridge rules (incl. `FORBIDDEN_UNMANAGED_THREAD` for `dev/tester.py` and `dev/testing/requirements.py`), or `dev check dev` fails immediately.
+- **`check.rule_overrides["dev"]` Full-Replacement Risk**: Setting `rule_overrides["dev"]` in `config://dev/config.project.json` replaces all of `sdk.py`'s `_default_check_rule_overrides()`; it MUST keep all 6 bridge rules (incl. `FORBIDDEN_UNMANAGED_THREAD` for `dev/tester.py` and `dev/testing/requirements.py`), or `@{task}("dev.check") dev` fails immediately.
 - **`dev check` Switches**: `--static-only` skips `core.compile_contracts` and external `check_validators`; `--strict` promotes `WARN` to non-zero exit; `--all` enables the `workspace-launcher` gate (`yscb.host://yscb.py` and `project://scripts/bootstrap_cabin.py`).
 - **`dev test` Tracks**: Default runs `Logical + Contract`; lone `--e2e`/`--stress`/`--perf`/`--manual` runs ONLY that track; `--full` = `Logical+Contract+E2E+Stress`; `--all-scopes` adds `Performance` (excl. `Manual`). `executed == 0` fails unless `--allow-empty`; `--perf` enforces 0-skip; omitting `--network` injects `YSCB_OFFLINE=1`.
 - **`dev release` Modes**: `--dry-run` writes nothing (pre-allowed via `gated_allow_rules`); `--sync-launcher` tunnels writes to `module.release://yscb.py` and `.sha256` ONLY when not `--dry-run` and all releases succeed.
@@ -37,20 +33,14 @@ Verify all six invariant dimensions below before modifying `yscb/source/dev/`; s
 
 ## @{num}() Silent API & Security Invariants
 
-- **`manifest.json` `/readonly` Lock**: `contributes/core.json` locks `module.source://*/manifest.json` and `module.release://**`; edit non-version fields ONLY via `@{task}("dev.manifest.set")` / `@{task}("dev.manifest.dep")` / `@{task}("dev.manifest.pip")`, NEVER hand-edit `version`.
-- **Zero-Tombstone Contracts**: `tasks.index.json`, `config.schema.json`, and `contributes/_schema.json` compile in memory only; NEVER leave them in `module.source://<mod>/` (`STALE_CONTRACT_ARTIFACT`).
+- **`contributes/core.json` `/readonly` Lock Ownership**: `dev`'s `contributes/core.json` is the source of the `/readonly` lock on `module.source://*/manifest.json` and `module.release://**`; keep non-version edits routed via `@{task}("dev.manifest.set")` / `@{task}("dev.manifest.dep")` / `@{task}("dev.manifest.pip")`.
 - **Fail-Closed `gated_allow_rules` Regexes**: In `contributes/core.json`, NEVER widen `dev.install_local_build` (`^install(?: [a-z0-9_-]+@build)+(?: --force)?(?: --offline)?$`) or `dev.release_dry_run` (`^dev release(?: [a-z0-9_-]+)?(?: --all)?(?: --all-scopes)? --dry-run(?: --sync-launcher)?(?: --with-tests)?$`) to wildcards (protects `--provider`/`--ignore-sha256` and live release gates).
 - **Worker SDK & Anti-Bare-Unittest**: Append `_SandboxSdkMetaFinder` at the tail of `sys.meta_path` (never preempt `ProtectedModuleLoader`); `LogicalTestFixture.setUp()` enforces `YSCB_DEV_TEST_WORKER_CONTEXT_FILE`.
 
-## @{num}() Build, Test, and Release Order
+## @{num}() Module Verify, Hot-Deploy & Release Specifics
 
-- **Track A Loop**: `dev check dev --strict` → `dev test dev -j 2` (auto-syncs `@build`, no prior `dev build` needed; `--no-build` reuses existing bundle) → `dev build dev && install dev@build --force` (no re-test needed after install).
-- **Contributed Assets**: After editing `yscb/source/dev/assets/` or `contributes/`, run `dev build dev && install dev@build --force` BEFORE `aw compile` / `aw release`.
-- **Track B `[GATED]`**: Live `dev release` (non-`--dry-run`), `dev change clear`, and `dev index-patch` are Default-Deny `[GATED]`; NEVER run without explicit same-turn approval.
-
-## @{num}() Knowledge Base (`docs/dev/`)
-
-[README.md](@{path}("kdb.docs://dev/README.md")) | [spec.md](@{path}("kdb.docs://dev/spec.md")) | [toolchain.md](@{path}("kdb.docs://dev/toolchain.md")) | [reference.md](@{path}("kdb.docs://dev/reference.md")) | [DESIGN_NOTES.md](@{path}("kdb.docs://dev/DESIGN_NOTES.md"))
+- **Track A Loop**: `@{task}("dev.check") dev --strict` → `@{task}("dev.test") dev -j 2` (`--no-build` reuses existing bundle) → `@{task}("dev.build") dev && @{task}("core.install") dev@build --force` → if `assets/` or `contributes/` changed, run `@{task}("agents-workflow.compile_cmd")` / `@{task}("agents-workflow.release_cmd")`.
+- **Track B `[GATED]`**: Live `@{task}("dev.release")` (non-`--dry-run`), `@{task}("dev.change.clear")`, and `@{task}("dev.index_patch")` are Default-Deny `[GATED]`; NEVER run without explicit same-turn approval.
 
 ## Common Gotchas
 

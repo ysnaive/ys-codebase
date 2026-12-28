@@ -1489,3 +1489,66 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
             self.assertIn("active_plan switched from '2026_12_28_0100_main_plan'", out_switch.message)
             self.assertIn("--no-active", out_switch.message)
             self.assertIn(out_switch.plan_rel, files[str(active_u)])
+
+
+class TestFrontmatter(LogicalTestFixture):
+    """Strict YAML 1.2 scalar quoting tests for frontmatter._parse_scalar and parse_frontmatter."""
+
+    def test_quoted_colon_space_scalar_passes(self) -> None:
+        double_quoted = (
+            "---\n"
+            "name: demo-dq\n"
+            'description: "Tool manual: alpha, beta. Trigger when: running checks:"\n'
+            "note: plain_ok # comment: allowed after hash\n"
+            "---\n"
+            "# Demo\n"
+        )
+        pfm_dq = parse_frontmatter(double_quoted)
+        self.assertEqual(
+            pfm_dq.fields["description"],
+            "Tool manual: alpha, beta. Trigger when: running checks:",
+        )
+        self.assertEqual(pfm_dq.fields["note"], "plain_ok")
+
+        single_quoted = (
+            "---\n"
+            "name: demo-sq\n"
+            "description: 'Explicit /auto ONLY (NEVER auto-trigger): autonomous cruising.'\n"
+            "---\n"
+            "# Demo\n"
+        )
+        pfm_sq = parse_frontmatter(single_quoted)
+        self.assertEqual(
+            pfm_sq.fields["description"],
+            "Explicit /auto ONLY (NEVER auto-trigger): autonomous cruising.",
+        )
+
+        block_scalar = (
+            "---\n"
+            "name: demo-blk\n"
+            "description: >\n"
+            "  Trigger when: running multi-line\n"
+            "  folded scalar:\n"
+            "---\n"
+            "# Demo\n"
+        )
+        pfm_blk = parse_frontmatter(block_scalar)
+        self.assertEqual(pfm_blk.fields["description"], "Trigger when: running multi-line folded scalar:")
+
+    def test_unquoted_colon_space_and_trailing_colon_rejected(self) -> None:
+        inner_colon = "---\nname: bad1\ndescription: Foo: bar.\n---\n# Bad\n"
+        self.assertTrue(has_frontmatter_delimiters(inner_colon))
+        with self.assertRaisesRegex(ValueError, "quote"):
+            parse_frontmatter(inner_colon)
+
+        trailing_colon = "---\nname: bad2\ndescription: Trailing colon:\n---\n# Bad\n"
+        with self.assertRaisesRegex(ValueError, "quote"):
+            parse_frontmatter(trailing_colon)
+
+        trailing_before_comment = "---\nname: bad3\ndescription: Trailing colon: # inline note\n---\n# Bad\n"
+        with self.assertRaisesRegex(ValueError, "quote"):
+            parse_frontmatter(trailing_before_comment)
+
+        # Stage-1 lightweight delimiter check stays permissive before Stage-2 expansion
+        pre_stage2 = "---\nname: stage1-ok\ndescription: Trigger when: pre-stage2.\n---\n# Body\n"
+        self.assertTrue(has_frontmatter_delimiters(pre_stage2))

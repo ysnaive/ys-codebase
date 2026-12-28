@@ -1,6 +1,6 @@
 ---
 name: skill-audit
-description: Explicit @{skill}("skill-audit") ONLY (NEVER auto-trigger): 5-dimension skill & AGENTS.md audit.
+description: 'Explicit @{skill}("skill-audit") ONLY (NEVER auto-trigger): 5-dimension skill & AGENTS.md audit.'
 ---
 
 # Multi-Axis AI Agent Skill & `AGENTS.md` Audit Preset (`skill-audit`)
@@ -21,7 +21,7 @@ Pure read-only 5-dimension audit of skills (`SKILL.md`, `references/`, `assets/`
 ```markdown
 skill-audit checklist:
 - [ ] frame (§1): Confirm target skill(s), track (Track A fast audit vs. Track B aw.research@skill-audit), and trust scope (1st-party vs. external)
-- [ ] analyze (§2): Measure always-on budget (`AGENTS.md` + `description`s) -> audit (1) Metadata/triggers & `agentskills.io` schema, (2) Context economy, Deterministic-First, Anti-Over-Exploration & progressive disclosure, (3) Freedom & portability, (4) Guardrails & Tier-1 ablation, (5) Full-package trust-tiered security -> falsify so gates, macros (@{literal.begin}()@{slot}/@{path}/@{locale}/@{skill}/@{lang}/@{num}@{literal.end}()), and links stay intact without overfitting
+- [ ] analyze (§2): Measure always-on budget (`AGENTS.md` + `description`s) -> audit (1) Metadata/triggers & `agentskills.io` schema, (2) Context economy, Deterministic-First, Anti-Over-Exploration & progressive disclosure, (3) Freedom & portability, (4) Guardrails & Tier-1 ablation, (5) Full-package trust-tiered security -> falsify so gates, macros (@{literal.begin}()@{slot}/@{path}/@{locale}/@{skill}/@{task}/@{lang}/@{num}@{literal.end}()), and links stay intact without overfitting
 - [ ] conclude (§3): Output the Critical / Warning / Suggestion report card and End Turn
 ```
 

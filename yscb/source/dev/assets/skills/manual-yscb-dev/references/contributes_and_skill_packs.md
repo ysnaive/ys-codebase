@@ -2,9 +2,15 @@
 
 Core 2.0 Host/Donor Contributes architecture, ecosystem host points, and complete blueprint for pure `agents-workflow` Skill Contribution Packs.
 
+## Contents
+
+- [1. Contributes 2.0 Host and Donor](#1-contributes-20-host-and-donor)
+- [2. Built-In Ecosystem Host Points](#2-built-in-ecosystem-host-points)
+- [3. Pure agents-workflow Skill Contribution Packs](#3-pure-agents-workflow-skill-contribution-packs)
+
 ---
 
-## @{num}() Contributes 2.0 (Host & Donor)
+## @{num}() Contributes 2.0 Host and Donor
 
 Python-declared typed extension points compile in memory at build time into `contributes/_schema.json`.
 
@@ -50,27 +56,17 @@ class MyHostModule(Module):
 
 ---
 
-## @{num}() Pure `agents-workflow` Skill Contribution Packs
+## @{num}() Pure agents-workflow Skill Contribution Packs
 
 Ship domain skills, standards, workflows, and bilingual templates as a lightweight **Pure Skill Pack** module (e.g., `yslib-skills`) with minimal Python.
 
-### @{num}() Directory Layout
+### @{num}() Skill Pack Delta Layout
 
-```text
-module.source://<pack_id>/
-├── manifest.json                         # schema_version: 2; deps: core + agents-workflow
-├── README.md                             # Downstream pack guide
-├── module_entry.py                       # Minimal pure-SDK Module (~15 lines)
-├── configurable/config.project.json.tmpl # {}
-├── contributes/agents-workflow.json      # skills, inserts, standards, templates, workflows
-├── assets/
-│   ├── skills/<skill-id>/
-│   │   ├── SKILL.md                      # Frontmatter: name == <skill-id>, description
-│   │   └── references/*.md               # 1-level refs (auto-discovered; MUST be linked)
-│   ├── snippets/*.md                     # Slot insert fragments
-│   └── templates/{en,zh-TW}/my_doc.tmpl.md # Required en/ fallback + optional BCP-47 locales
-└── tests/__init__.py                     # Validated automatically by Auto-Contract 2.0
-```
+Scaffold the base module via `@{task}("dev.create") <pack_id>`, then add only the skill-pack delta:
+- `contributes/agents-workflow.json` — registers `skills`, `inserts`, `standards`, `templates`, and `workflows`.
+- `assets/skills/<skill-id>/SKILL.md` (+ optional 1-level `references/*.md`, auto-discovered and MUST be linked).
+- `assets/snippets/*.md` — optional slot insert fragments.
+- `assets/templates/{en,<lang>}/*.tmpl.md` — required `en/` fallback plus optional BCP-47 locales.
 
 ### @{num}() Minimal `manifest.json` & `module_entry.py`
 Scaffold via `@{task}("dev.create") <pack_id>`, then add dependency via `@{task}("dev.manifest.dep") <pack_id> agents-workflow ">=2.0.0.0"`. Keep `module_entry.py` minimal (single `status` task or metadata-only `Module`; clear `onboarding` via `@{task}("dev.manifest.set")` if exposing no CLI task):
@@ -138,24 +134,9 @@ class YslibSkillsModule(Module):
 - **BCP-47 Template Fallback**: Use `{lang}` (or `en/...`) under `assets/templates/`. Compiler resolves `aw.language` (inherits `core.locale` on `"auto"`) progressively (`zh-TW -> zh -> en -> flat`). Always ship `en/`.
 - **Workflows**: Declare `steps` (`<ns>.<kebab-name>`, optional `prepare`/`gates`/`on_resume`), `workflows` (`chain`), and `wires` (`step`, `after`, `before`, `scope`). Legacy `actions`/`composites` fail `AW_WORKFLOW_INVALID`.
 
-### @{num}() Compile-Time Macro Catalog
+### @{num}() Compile-Time Macros
 
-Wrap literal macro examples in `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()` to preserve them across both compile stages:
-
-@{literal.begin}()
-| Macro | Stage | Purpose & Syntax |
-| :--- | :---: | :--- |
-| `@{slot}("TOKEN")` | 1 | Expands `inserts` in `above -> replace -> below` order |
-| `@{include}("module://...")` | 1 | Inlines a VFS Markdown fragment |
-| `@{ignore.begin}()...@{ignore.end}()` | 1 | Strips maintainer-only comments |
-| `@{num}()` / `@{num}("grp", "style")` | 2 | Post-pruning auto-numbering (`#` headings or named groups: `arabic`, `alpha`, `ALPHA`, `roman`, `ROMAN`, `greek`, `GREEK`, `circled`) |
-| `@{lang}("tag"\|"directive"\|"chain")` | 2 | Emits effective BCP-47 tag, agent language directive, or fallback chain |
-| `@{task}("<mod>.<task>", detail=...)` | 2 | Renders verified CLI syntax (`cmd`/`usage`/`brief`/`full`) from `tasks.index.json` |
-| `@{skill}("<skill-id>")` | 2 | Resolves affixed skill name/trigger (guard optional skills with `@{if}`) |
-| `@{path}("skill://..."\|"aw.template://...")` | 2 | Resolves verified POSIX relative path for skills, standards, templates, or VFS URIs |
-| `@{locale}("<key>")` | 2 | Resolves host dialect vocabulary from `locales/definition.json` |
-| `@{if.begin}(...)...@{if.elif}(...)...@{if.else}()...@{if.end}()` | 2 | Conditional pruning by `target`, `module`, `has_skill`, or `config="<mod>:<dotted.key>"` (`value`, `expect`) |
-@{literal.end}()
+See `@{path}("aw.standard://YscbSkillDesignToolStandards.md")` for the complete Stage-1 and Stage-2 compile-time macro catalog (`@{literal.begin}()@{slot}, @{include}, @{ignore}, @{num}, @{lang}, @{task}, @{skill}, @{path}, @{locale}, @{if}@{literal.end}()`). Wrap illustrative macro syntax in `@{literal.begin}()@{literal.begin}()...@{literal.end}()@{literal.end}()` to preserve it across both compile stages.
 
 ### @{num}() Skill Pack Verification Loop
 1. `@{task}("dev.check") <pack_id> --strict` — Runs `agents-workflow` dry-run validator (catches dead `@{literal.begin}()@{task}/@{skill}/@{path}@{literal.end}()`, bad frontmatter, cycles, `AW_ORPHAN_REFERENCE`).

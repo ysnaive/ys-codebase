@@ -1,7 +1,1 @@
-| **Before modifying or debugging `yscb/source/core/` or root `yscb.py`** *(6-domain DAG, config switches, `SemanticUri`, `virtiofs`/WAL, locks, Fail-Closed, `/readonly`)* | `@{skill}("dev-mod-core")` |
-| **Before modifying or debugging `yscb/source/dev/`** *(`manifest.json` `/readonly`, zero-residue contracts, `gated_allow_rules`, `dev.testing`, `-W error::ResourceWarning`)* | `@{skill}("dev-mod-dev")` |
-| **Before modifying or debugging `yscb/source/ast/`** *(Tier 1 `venv_group: ast`, `.scm`, L0/L1 locks, `AST_INDEX_UPDATED_EVENT`, `scanned_spaces`)* | `@{skill}("dev-mod-ast")` |
-| **Before modifying or debugging `yscb/source/knowledge-db/`** *(stdlib-only, optional `agents-workflow`, `means` exit-0, probe cache/`checkers` `lock=None`, dual watermarks, `standards-docs` purity)* | `@{skill}("dev-mod-kdb")` |
-| **Before modifying or debugging `yscb/source/agents-workflow/`** *(zero `kdb` hard dep, two-stage macros, `aw.*` schemes, `ANTI_TAMPER`, `@build` deploy order)* | `@{skill}("dev-mod-aw")` |
-| **Before modifying or debugging `yscb/source/agents-workflow-coding/`** *(tri-state `subagents`/dual-state `testing` macros, pure SDK, `lock=None` `check_coding_docs`, `YSCB_TEMP_LOOP_GOAL`)* | `@{skill}("dev-mod-aw-coding")` |
-| **Before modifying or debugging `yscb/source/vscode-support/`** *(Python/TS `bundle_manifest`, `stubPath`, JSONC edit order, `null`-overlay PTY env, RPC v2 zero TTL, `hidden_modules`)* | `@{skill}("dev-mod-vscode-support")` |
+| **Before editing or debugging any first-party module under `yscb/source/{core,dev,ast,agents-workflow,agents-workflow-coding,knowledge-db,vscode-support}/` or root `yscb.py`** *(read ONLY the matching module reference)* | `@{skill}("dev-mod-guardrails")` |

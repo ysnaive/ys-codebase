@@ -1,6 +1,6 @@
 ---
 name: blind-subagent
-description: Dispatch blind subagents for assumption-free exploration, cold-eye review, Devil's Advocate checks, or parallel audits. Trigger ONLY on explicit @{skill}("blind-subagent") or an explicit blind-subagent request.
+description: 'Dispatch blind subagents for assumption-free exploration, adversarial review, or parallel audits. Trigger ONLY on explicit @{skill}("blind-subagent") or explicit request.'
 ---
 
 # On-Demand Blind Subagent Dispatch & De-Anchoring (`blind-subagent`)

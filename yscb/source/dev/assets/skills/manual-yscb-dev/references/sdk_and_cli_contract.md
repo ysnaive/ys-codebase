@@ -2,9 +2,18 @@
 
 Pure-SDK contract for Core 2.0 modules: scaffolding, manifest tunneling, declarative `Module`/`TaskGroup`/`@task`, frozen DTOs, `sdk.py`, `ScopedVfs`/`SemanticUri`, typed `Config`, and Tier 0/1 dependencies.
 
+## Contents
+
+- [1. Bootstrapping and Manifest Tunneling](#1-bootstrapping-and-manifest-tunneling)
+- [2. Pure-SDK Entry and Declarative Task DSL](#2-pure-sdk-entry-and-declarative-task-dsl)
+- [3. Frozen Dataclass DTOs and CLI Binding](#3-frozen-dataclass-dtos-and-cli-binding)
+- [4. Public Cross-Module Boundary (sdk.py)](#4-public-cross-module-boundary-sdkpy)
+- [5. ScopedVfs, SemanticUri, and Typed Config](#5-scopedvfs-semanticuri-and-typed-config)
+- [6. Dependency Tiers (Tier 0 vs Tier 1)](#6-dependency-tiers-tier-0-vs-tier-1)
+
 ---
 
-## @{num}() Bootstrapping & Manifest Tunneling
+## @{num}() Bootstrapping and Manifest Tunneling
 
 ### @{num}() Scaffolding (`dev create`)
 Run `@{task}("dev.create") <name> [--desc "..."]` to scaffold `module.source://<name>/`.
@@ -24,7 +33,7 @@ Run `@{task}("dev.create") <name> [--desc "..."]` to scaffold `module.source://<
 
 ---
 
-## @{num}() Pure-SDK Entry & Declarative `@task` DSL
+## @{num}() Pure-SDK Entry and Declarative Task DSL
 
 ### @{num}() Import Boundary & Lifecycle
 - **Allowed Imports**: Python 3.11+ stdlib, `core.surface.sdk` (60-symbol facade) / `core.surface.sdk.advanced`, and declared `yscb.<dep>.sdk`. NEVER import internal `core.*` or sibling internals (`FORBIDDEN_CORE_IMPORT`, `CROSS_MODULE_SOURCE_IMPORT`).
@@ -43,7 +52,7 @@ Handlers MUST be synchronous methods (`async def` fails at class creation) with 
 
 ---
 
-## @{num}() Frozen Dataclass DTOs & CLI Binding
+## @{num}() Frozen Dataclass DTOs and CLI Binding
 
 All request, response, config, and event DTOs MUST use `@dataclass(frozen=True, slots=True)` with zero `Any` annotations (`FORBIDDEN_ANY`).
 
@@ -94,7 +103,7 @@ Expose shared DTOs, `TaskRef`s, `Config`, `ExtensionPointSpec`s, and `EventMetad
 
 ---
 
-## @{num}() `ScopedVfs`, `SemanticUri` & Typed `Config`
+## @{num}() ScopedVfs, SemanticUri, and Typed Config
 
 ### @{num}() Host Isolation (`ScopedVfs`)
 `open()`, `os.path`, `pathlib.Path`, `os.environ`, `os.getcwd()`, and `subprocess` are blocked (`ISOLATION` rules). Route all I/O through `ctx.vfs` and `ctx.run_process(...)`:

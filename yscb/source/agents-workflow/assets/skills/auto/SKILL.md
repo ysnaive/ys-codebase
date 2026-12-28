@@ -1,6 +1,6 @@
 ---
 name: auto
-description: Autonomously cruise steps and sub-plans of a confirmed plan until a stop gate or completion. Trigger ONLY on explicit @{skill}("auto"); NEVER auto-trigger.
+description: 'Explicit @{skill}("auto") ONLY (NEVER auto-trigger): autonomous plan & sub-plan cruising.'
 ---
 
 # Autonomous Continuous Cruising Engine (`auto`)
@@ -33,7 +33,7 @@ Continuously advances decision-confirmed tasks along `plan.md` (and authorized `
 auto cruising checklist:
 - [ ] 1. Run `@{task}("agents-workflow.plan_status")`, execute §1 entry action (with `--auto`), and read §4 domain manual
 - [ ] 2. At each frontier, read CLI (`--auto`) `Guide:`/`Skills:` (or §4 authorized merged fast track), write artifacts, and run real verification
-- [ ] 3. At `aw.sub-plan`, NEVER run `plan new --parent` (JIT-created `IDLE` child without switching `active_plan`); switch via `plan set-active <parent>/sub_<NN>_<slug>` (or `-p`), run `plan add <workflow> --auto`, close child via `aw.close`, then return to parent to pass
+- [ ] 3. At `aw.sub-plan`, follow @{skill}("plan") sub-plan entry (NEVER `plan new --parent`; enter JIT child, run `plan add <workflow> --auto`, close via `aw.close`, then return to parent to pass)
 - [ ] 4. Finish with `@{task}("agents-workflow.plan_check", detail="usage")` (`--auto`, `--model`), output §5 card, and End Turn
 ```
 

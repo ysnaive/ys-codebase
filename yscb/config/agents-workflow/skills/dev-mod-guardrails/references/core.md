@@ -1,11 +1,6 @@
----
-name: dev-mod-core
-description: Core microkernel guardrails (6-domain DAG, config switches, SemanticUri, virtiofs/WAL, lock ordering, Fail-Closed, /readonly, build/test order). Trigger when: before editing, refactoring, or debugging yscb/source/core/ or root yscb.py.
----
+# `core` Microkernel Development Guardrails
 
-# `core` Microkernel Development Guardrails (`dev-mod-core`)
-
-Verify all six architectural dimensions below before modifying `yscb/source/core/` or root `yscb.py`; consult `kdb.docs://core/` on demand (NEVER guess from memory).
+Verify all six architectural dimensions below before modifying `yscb/source/core/` or root `yscb.py` (see hub `SKILL.md` and @{skill}("manual-yscb-dev") for shared lifecycle and `/readonly` contract rules); consult `kdb.docs://core/` on demand (NEVER guess from memory).
 
 ## @{num}() Modes, Config, and Env Switches
 
@@ -50,15 +45,16 @@ Cross-domain wiring uses consumer-defined Ports wired only in `core.surface.boot
 - **`SemanticUri(scheme, rel_path)` Two-Arg Pitfall**: Passing `"project://foo"` raises `ValueError`; parse strings via `SemanticUri.parse("project://foo")`, and pass two args only when already split.
 - **`SecurityTier` / `gated_allow_rules` Fail-Closed (`DN-05`)**: Corrupt JSON, wrong types, invalid regexes, or symlinks in any `yscb.config*.json` or `config{,.local}/core/config.*.json` clear all allowlists, disable non-interactive/CI approvals, and downgrade `HUMAN_TTY` to `NON_TTY`; `CRITICAL` burns `--approve` and rejects, ignoring all allowlists.
 - **Storage & Codec**: `ModuleDatabase`/`BlobVault` persist ONLY under `storage.local://@/` (forbid `GIT_TRACKED`/transient spaces); SQLite `set_authorizer` blocks `_yscb_*` writes; `DataclassCodec` forbids `typing.Any` and calls `evict_module_prefix` on hot unload.
-- **`dev` `/readonly` & Contracts**: `yscb/source/core/manifest.json` is `/readonly`-locked (NEVER hand-edit `version`); NEVER commit generated contracts (`tasks.index.json`/`config.schema.json`/`contributes/_schema.json` -> `STALE_CONTRACT_ARTIFACT`).
 
-## @{num}() Build, Test, and Release Order
+## @{num}() Module Verify, Hot-Deploy & Release Specifics
 
-1. **Verify** (@{skill}("manual-yscb-dev")): `python yscb.py dev check core --strict` → `python yscb.py dev test core -j 2` (`-j 2` on `virtiofs`; sandbox enforces `-W error::ResourceWarning`).
-2. **Track A Hot-Deploy**: `python yscb.py dev build core` → `python yscb.py install core@build --force` (atomically switch affected downstream modules if shared SDK/URI/extension contracts changed); running Daemon drains and respawns on next call.
-3. **Track B Release**: `dev change add core` + `dev release core` (append `--sync-launcher` if `yscb.py` changed).
+1. **Verify**: `@{task}("dev.check") core --strict` → `@{task}("dev.test") core -j 2` (`-j 2` on `virtiofs`; sandbox enforces `-W error::ResourceWarning`).
+2. **Track A Hot-Deploy**: `@{task}("dev.build") core && @{task}("core.install") core@build --force` (atomically switch affected downstream modules if shared SDK/URI/extension contracts changed); running Daemon drains and respawns on next call.
+3. **Track B Release**: `@{task}("dev.change.add") core` + `@{task}("dev.release") core` (append `--sync-launcher` if `yscb.py` changed).
+- **KB (`kdb.docs://core/`)**: `@{path}("kdb.docs://core/spec.md")` | `@{path}("kdb.docs://core/reference.md")` | `@{path}("kdb.docs://core/guide.md")` | `@{path}("kdb.docs://core/DESIGN_NOTES.md")` (`DN-01`–`DN-11`) | Six-domain: `@{path}("kdb.docs://core/foundation.md")` | `@{path}("kdb.docs://core/filesystem.md")` | `@{path}("kdb.docs://core/metadata.md")` | `@{path}("kdb.docs://core/packaging.md")` | `@{path}("kdb.docs://core/execution.md")` | `@{path}("kdb.docs://core/surface.md")`
 
-## On-Demand Knowledge Base (`kdb.docs://core/`)
+## Common Gotchas
 
-- Specs & lookup: [spec.md](@{path}("kdb.docs://core/spec.md")) | [reference.md](@{path}("kdb.docs://core/reference.md")) | [guide.md](@{path}("kdb.docs://core/guide.md")) | Gotchas (`DN-01`–`DN-11`): [DESIGN_NOTES.md](@{path}("kdb.docs://core/DESIGN_NOTES.md"))
-- Six-domain design: [foundation.md](@{path}("kdb.docs://core/foundation.md")) | [filesystem.md](@{path}("kdb.docs://core/filesystem.md")) | [metadata.md](@{path}("kdb.docs://core/metadata.md")) | [packaging.md](@{path}("kdb.docs://core/packaging.md")) | [execution.md](@{path}("kdb.docs://core/execution.md")) | [surface.md](@{path}("kdb.docs://core/surface.md"))
+- **`SemanticUri("project://foo")` single-arg crash**: `SemanticUri(scheme, rel_path)` expects pre-split args; always call `SemanticUri.parse("project://foo")` for full URI strings.
+- **Altering `format_canonical_cli_command` output**: Silently breaks `core.restore_default` and downstream `gated_allow_rules` regexes (e.g., `dev.install_local_build`, `dev.release_dry_run`).
+- **Swapping bare `os.replace` or dropping `PRAGMA query_only = ON` on `virtiofs`**: Causes Windows directory-lock failures or FUSE/`virtiofs` SQLite `SIGBUS` crashes; preserve `AtomicPackageDeployer` and `?mode=rw` + `PRAGMA query_only = ON`.

@@ -106,13 +106,14 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
 
             # Verify aw list skills reports [kind=..., trigger=...] metadata
             sk_list = assert_outcome_ok(self, cli.call(list_ref, AwListInput(category="skills")))
-            self.assertTrue(any("plan" in r and "[kind=command, trigger=hybrid]" in r for r in sk_list.items))
-            self.assertTrue(any("discuss" in r and "[kind=protocol, trigger=hybrid]" in r for r in sk_list.items))
+            self.assertTrue(any("plan" in r and "[kind=command, trigger=passive]" in r for r in sk_list.items))
+            self.assertTrue(any("discuss" in r and "[kind=protocol, trigger=passive]" in r for r in sk_list.items))
             self.assertFalse(any("standards-docs" in r for r in sk_list.items))
             self.assertTrue(any("manual-yscb-cli" in r and "[kind=manual, trigger=passive]" in r for r in sk_list.items))
+            self.assertTrue(any("pause" in r and "[kind=command, trigger=hybrid]" in r for r in sk_list.items))
             self.assertTrue(any("auto" in r and "[kind=command, trigger=explicit]" in r for r in sk_list.items))
-            self.assertTrue(any("workflow-research" in r and "[kind=workflow, trigger=hybrid]" in r for r in sk_list.items))
-            self.assertTrue(any("workflow-batch" in r and "[kind=workflow, trigger=hybrid]" in r for r in sk_list.items))
+            self.assertTrue(any("workflow-research" in r and "[kind=workflow, trigger=passive]" in r for r in sk_list.items))
+            self.assertTrue(any("workflow-batch" in r and "[kind=workflow, trigger=passive]" in r for r in sk_list.items))
             self.assertTrue(any("skill-audit" in r and "[kind=meta, trigger=explicit]" in r for r in sk_list.items))
             self.assertTrue(any("manual-yscb-dev" in r and "[kind=manual, trigger=passive]" in r for r in sk_list.items))
 
@@ -124,6 +125,20 @@ class TestBaseAssetsAndMultiHostE2E(WorkspaceTestFixture):
                     self.assertNotIn("@{slot}(", sk_txt)
                     self.assertNotIn("@{task}(", sk_txt)
                     self.assertNotIn("@{skill}(", sk_txt)
+                # Verify offloaded slot references materialize cleanly without residual macros
+                cards_ref = self.sandbox.project_dir / host_dir / "skills" / "how-to-yscb" / "references" / "module-cards.md"
+                cfg_ref = (
+                    self.sandbox.project_dir
+                    / host_dir
+                    / "skills"
+                    / "how-to-config-yscb"
+                    / "references"
+                    / "module-config-checklists.md"
+                )
+                self.assertTrue(cards_ref.is_file(), f"Missing {cards_ref}")
+                self.assertTrue(cfg_ref.is_file(), f"Missing {cfg_ref}")
+                self.assertNotIn("@{slot}(", cards_ref.read_text(encoding="utf-8"))
+                self.assertNotIn("@{slot}(", cfg_ref.read_text(encoding="utf-8"))
 
             r_noop = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
             self.assertEqual(r_noop.written, ())

@@ -1,12 +1,7 @@
----
-name: dev-mod-aw-coding
-description: agents-workflow-coding guardrails (tri-state subagents/dual-state testing macros, pure SDK, lock=None no-posixpath check_coding_docs, PXX-YY_auto, YSCB_TEMP_LOOP_GOAL). Trigger when: before editing or debugging yscb/source/agents-workflow-coding/ (gates, checkers, assets/, contributes/).
----
+# `agents-workflow-coding` Module Development Guardrails
 
-# `agents-workflow-coding` Module Development Guardrails (`dev-mod-aw-coding`)
-
-Verify all six invariant dimensions below before modifying `yscb/source/agents-workflow-coding/`.
-KB: [coding_pack_spec.md](@{path}("kdb.docs://agents-workflow/coding_pack_spec.md")) | [coding_pack.md](@{path}("kdb.docs://agents-workflow/coding_pack.md")) | [reference.md](@{path}("kdb.docs://agents-workflow/reference.md")) | [DESIGN_NOTES.md](@{path}("kdb.docs://agents-workflow/DESIGN_NOTES.md"))
+Verify all six invariant dimensions below before modifying `yscb/source/agents-workflow-coding/` (see hub `SKILL.md` and @{skill}("manual-yscb-dev") for shared lifecycle and `/readonly` contract rules).
+KB: `@{path}("kdb.docs://agents-workflow/coding_pack_spec.md")` | `@{path}("kdb.docs://agents-workflow/coding_pack.md")` | `@{path}("kdb.docs://agents-workflow/reference.md")` | `@{path}("kdb.docs://agents-workflow/DESIGN_NOTES.md")`
 
 ## @{num}() Dual Config Switches & Four-Host Red Lines (Highest Priority)
 
@@ -47,9 +42,9 @@ KB: [coding_pack_spec.md](@{path}("kdb.docs://agents-workflow/coding_pack_spec.m
 - **`gate_perf_review` `YSCB_TEMP_LOOP_GOAL`**: Keep residual scans on `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` (`FAIL [TEMP_GOAL_RESIDUAL]`) and `_PERF_ZERO_FAIL_RE` matching valid `0 failed` output.
 - **`code.p06` Dual-Track & `check_coding_docs` Exclusions**: Without `code.p01` + with `code.iterate-dev`, reconcile against `REV-XX`; `check_coding_docs` MUST exclude root `README.md` and `_project/` (`WARN` default, `ERROR` under `--strict`).
 
-## @{num}() Build, Test, and Release Order
+## @{num}() Module Verify & Release Specifics
 
-- **Hot-Deploy `@build` Before `aw compile/release`**: Run in order: `@{task}("dev.check") agents-workflow-coding --strict` → `@{task}("dev.test") agents-workflow-coding -j 2` → `@{task}("dev.build") agents-workflow-coding` → `@{task}("core.install") agents-workflow-coding@build --force` → ONLY THEN `@{task}("agents-workflow.compile_cmd")` and `@{task}("agents-workflow.release_cmd")` (see @{skill}("manual-yscb-dev")).
+- **Hot-Deploy `@build` Before `aw compile/release`**: Run `@{task}("dev.check") agents-workflow-coding --strict` → `@{task}("dev.test") agents-workflow-coding -j 2` → `@{task}("dev.build") agents-workflow-coding && @{task}("core.install") agents-workflow-coding@build --force` → ONLY THEN `@{task}("agents-workflow.compile_cmd")` and `@{task}("agents-workflow.release_cmd")`.
 - **Upstream First**: If modifying `agents-workflow` or `knowledge-db` SDK concurrently, build/install upstream `@build` before testing this module.
 
 ## Common Gotchas

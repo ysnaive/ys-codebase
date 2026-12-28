@@ -80,4 +80,4 @@ last_updated: "2026-12-27"
 - **盤點託管清冊**：`python yscb.py kdb docs list --scope=managed --full --cold`
 - **執行嚴格靜態檢核（`D1`–`D4` + `coding.missing_spec`）**：`python yscb.py kdb docs check --strict --cold`
 - **查詢雙向領域詞典**：`python yscb.py kdb means <term...>`
-- **母倉改碼前置攔截**：修改任一 `yscb/source/<mod>/` 前，依 `AGENTS.md` §2 路由載入對應 `dev-mod-*` 技能並核對該模組 `spec.md` 與 `DESIGN_NOTES.md`。
+- **母倉改碼前置攔截**：修改任一 `yscb/source/<mod>/` 或根目錄 `yscb.py` 前，依 `AGENTS.md` §2 路由載入 `dev-mod-guardrails` 樞紐並僅讀取對應 `./references/<mod>.md`，同時核對該模組 `spec.md` 與 `DESIGN_NOTES.md`。
