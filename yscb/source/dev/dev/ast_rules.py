@@ -37,7 +37,9 @@ _FORBIDDEN_CACHE_NAMES: Final[frozenset[str]] = frozenset({"lru_cache", "cache"}
 _SYS_PATH_MUTATORS: Final[frozenset[str]] = frozenset({"append", "insert", "extend", "pop", "remove", "clear", "sort", "reverse"})
 _COMP_SCOPE_NAMES: Final[frozenset[str]] = frozenset({"listcomp", "setcomp", "dictcomp", "genexpr"})
 _MUTABLE_DEFAULT_CTORS: Final[frozenset[str]] = frozenset({"list", "dict", "set", "bytearray"})
-_STDLIB_TOP_NAMES: Final[frozenset[str]] = frozenset(sys.stdlib_module_names) | frozenset({"__future__"})
+_STDLIB_TOP_NAMES: Final[frozenset[str]] = frozenset(sys.stdlib_module_names) | frozenset(
+    {"__future__", "annotationlib"}
+)
 _BUILTIN_SYMBOL_NAMES: Final[frozenset[str]] = frozenset(
     k for k, _ in inspect.getmembers_static(builtins)
 ) | frozenset(
@@ -274,8 +276,9 @@ def _check_symtable(
             if table_type == "class"
             else ((*enclosing_chain, defined) if defined else enclosing_chain)
         )
+        ann_child_enc = (*enclosing_chain, defined) if defined else enclosing_chain
         for child in table.get_children():
-            _walk(child, child_enc)
+            _walk(child, ann_child_enc if (table_type == "class" and child.get_type() == "annotation") else child_enc)
 
     _walk(root_table, ())
 

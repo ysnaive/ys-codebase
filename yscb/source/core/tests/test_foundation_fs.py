@@ -2766,6 +2766,154 @@ class TestFoundationFs(LogicalTestFixture):
     def test_watcher_dir_pruner_and_worker_pool_hot_fast_path(self) -> None:
         _verify_watcher_dir_pruner_and_worker_pool_hot_fast_path(self.temp_dir)
 
+    def test_py314_jsonvalue_typealias_and_pep649_annotations(self) -> None:
+        _verify_py314_jsonvalue_typealias_and_pep649_annotations()
+
+
+def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
+    import types as _types
+    from typing import get_type_hints
+    from core.execution.runtime import TaskRef
+    from core.foundation import (
+        DagSortKey,
+        JsonValue,
+        MutableJsonObject,
+        SchemaExporter,
+        is_valid_type_annotation,
+        resolve_dataclass_init_hints,
+    )
+    from core.foundation import codec as codec_mod
+    from core.surface.bootstrap.system_contracts import SystemResultView
+    from core.surface.cli.index_compiler import _extract_choices_and_type_name
+    from core.surface.sdk.declarative import _check_cli_choice_homogeneity_and_is_bool
+
+    # 1. Cross-module get_type_hints without importing JsonValue (exact downstream Python 3.14 repro)
+    consumer_name = "_yscb_test_json_consumer_mod"
+    consumer_mod = _types.ModuleType(consumer_name)
+    sys.modules[consumer_name] = consumer_mod
+    try:
+        exec(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from core.foundation import JsonObject, MutableJsonObject\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class ConsumerView:\n"
+            "    data: JsonObject\n"
+            "    mut: MutableJsonObject\n",
+            consumer_mod.__dict__,
+        )
+        consumer_cls = consumer_mod.ConsumerView
+        check("JsonValue" not in consumer_mod.__dict__, "Consumer module must not define JsonValue")
+        h_default = get_type_hints(consumer_cls, include_extras=True)
+        h_explicit = get_type_hints(consumer_cls, globalns=consumer_mod.__dict__, localns={}, include_extras=True)
+        check(h_default["data"] == JsonObject and h_explicit["data"] == JsonObject, f"Unexpected data hint: {h_explicit}")
+        check(h_default["mut"] == MutableJsonObject and h_explicit["mut"] == MutableJsonObject, f"Unexpected mut hint: {h_explicit}")
+        inst = consumer_cls(data={"a": [1, True, None, {"b": "ok"}]}, mut={"x": 2})
+        enc = DataclassCodec.encode_typed(consumer_cls, inst)
+        dec = DataclassCodec.decode(consumer_cls, enc)
+        check(dec.data["a"][3]["b"] == "ok" and dec.mut["x"] == 2, f"ConsumerView round-trip mismatch: {dec}")
+        exp = SchemaExporter.export(consumer_cls)
+        check("properties" in exp and "data" in exp["properties"], f"SchemaExporter failed on ConsumerView: {exp}")
+    finally:
+        sys.modules.pop(consumer_name, None)
+        DataclassCodec.evict_module_prefix(consumer_name)
+
+    # 2. SystemResultView direct resolution & round-trip
+    srv_hints = get_type_hints(SystemResultView, include_extras=True)
+    check(srv_hints["data"] == JsonObject, f"SystemResultView.data hint mismatch: {srv_hints}")
+    srv_init = resolve_dataclass_init_hints(SystemResultView)
+    check(srv_init["data"] == JsonObject, f"resolve_dataclass_init_hints mismatch: {srv_init}")
+    srv = SystemResultView(summary="ok", data={"items": [1, {"k": "v"}]}, code=0)
+    srv_dec = DataclassCodec.decode(SystemResultView, DataclassCodec.encode_typed(SystemResultView, srv))
+    check(
+        srv_dec.summary == "ok" and srv_dec.code == 0 and srv_dec.data["items"][1]["k"] == "v",
+        f"SystemResultView round-trip mismatch: {srv_dec}",
+    )
+
+    # 3. is_valid_type_annotation, TaskRef/EventMetadata, TypeVar bound, CLI rejection, and DagSortKey
+    check(is_valid_type_annotation(JsonValue) is True, "is_valid_type_annotation must accept JsonValue")
+    check(is_valid_type_annotation(DagSortKey) is True, "is_valid_type_annotation must accept DagSortKey")
+    check(is_valid_type_annotation(True) is False and is_valid_type_annotation(123) is False, "Non-type values must be rejected")
+    ref = TaskRef("demo.json_echo", JsonValue, JsonValue)
+    check(ref.input_type is JsonValue and ref.output_type is JsonValue, "TaskRef must accept JsonValue")
+    evt = EventMetadata(EventId("demo.json_evt"), payload_type=JsonValue)
+    check(evt.payload_type is JsonValue, "EventMetadata must accept JsonValue")
+    check(codec_mod._type_satisfies_bound(int, JsonValue) is True, "int must satisfy JsonValue bound")
+    check(codec_mod._type_satisfies_bound(JsonValue, JsonValue) is True, "JsonValue must satisfy JsonValue bound")
+    check(codec_mod._type_satisfies_bound(bytes, JsonValue) is False, "bytes must not satisfy JsonValue bound")
+
+    for bad_fn in (
+        lambda: _check_cli_choice_homogeneity_and_is_bool(JsonValue),
+        lambda: _extract_choices_and_type_name(JsonValue),
+    ):
+        try:
+            bad_fn()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("CLI field validation must reject JsonValue instead of degrading to str")
+
+    # 4. DagSortKey cross-module resolution & TypeAliasType module eviction on Python 3.12+
+    if sys.version_info >= (3, 12):
+        from typing import TypeAliasType
+
+        dag_mod_name = "_yscb_test_dag_consumer_mod"
+        dag_mod = _types.ModuleType(dag_mod_name)
+        sys.modules[dag_mod_name] = dag_mod
+        try:
+            exec(
+                "from __future__ import annotations\n"
+                "from core.foundation import DagSortKey\n"
+                "class Holder:\n"
+                "    key: tuple[DagSortKey, ...]\n",
+                dag_mod.__dict__,
+            )
+            dag_hints = get_type_hints(dag_mod.Holder, include_extras=True)
+            check(dag_hints["key"] == tuple[DagSortKey, ...], f"DagSortKey hint mismatch: {dag_hints}")
+        finally:
+            sys.modules.pop(dag_mod_name, None)
+
+        alias_mod_name = "_yscb_test_hot_alias_mod"
+        alias_mod = _types.ModuleType(alias_mod_name)
+        sys.modules[alias_mod_name] = alias_mod
+        try:
+            exec(
+                "from typing import TypeAliasType\n"
+                "HotInt = TypeAliasType('HotInt', int)\n",
+                alias_mod.__dict__,
+            )
+            hot_alias = alias_mod.HotInt
+            check(isinstance(hot_alias, TypeAliasType), "Expected TypeAliasType instance")
+            check(
+                codec_mod._node_mentions_module_prefix(hot_alias, alias_mod_name, f"{alias_mod_name}.") is True,
+                "Module-owned TypeAliasType must be matched for hot-unload eviction",
+            )
+        finally:
+            sys.modules.pop(alias_mod_name, None)
+
+    # 5. Own-annotations helper on eager (non-__future__) dataclass inheritance
+    eager_name = "_yscb_test_eager_ann_mod"
+    eager_mod = _types.ModuleType(eager_name)
+    sys.modules[eager_name] = eager_mod
+    try:
+        exec(
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class BaseDto:\n"
+            "    base_x: int\n"
+            "@dataclass(frozen=True)\n"
+            "class ChildDto(BaseDto):\n"
+            "    child_y: str\n",
+            eager_mod.__dict__,
+        )
+        child_own = codec_mod._get_own_annotations(eager_mod.ChildDto)
+        check(set(child_own.keys()) == {"child_y"}, f"Expected only own annotations, got {child_own}")
+        resolved_child = resolve_dataclass_init_hints(eager_mod.ChildDto)
+        check(resolved_child == {"base_x": int, "child_y": str}, f"Unexpected child hints: {resolved_child}")
+    finally:
+        sys.modules.pop(eager_name, None)
+        DataclassCodec.evict_module_prefix(eager_name)
+
 
 def _verify_task04_proc_memory_agent_model_and_vfs_executable(base_root: Path) -> None:
     from core.execution.runtime.cli_contracts import _ALLOWED_ENV_EXACT, sanitize_caller_env

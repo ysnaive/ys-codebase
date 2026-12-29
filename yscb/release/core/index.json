@@ -2,7 +2,8 @@
   "module_id": "core",
   "description": "YS-Codebase 2.0 Core Microkernel",
   "versions": [
-    "2.0.0.0"
+    "2.0.0.0",
+    "2.0.0.1"
   ],
   "releases": {
     "2.0.0.0": {
@@ -14,6 +15,16 @@
       "summary": "YS-Codebase 2.0.0.0 initial release",
       "yanked": false,
       "released_at": "2026-12-28T15:30:41Z"
+    },
+    "2.0.0.1": {
+      "version": "2.0.0.1",
+      "sha256": "a7e8e5aa397efc1bd2e5c14e682c51620af5f788f9d3943e47676772bd1b8317",
+      "status": "active",
+      "dependencies": {},
+      "urgency": "recommended",
+      "summary": "Fix Python 3.14 JsonValue/DagSortKey TypeAliasType resolution and PEP 649 codec annotations",
+      "yanked": false,
+      "released_at": "2026-12-29T16:44:44Z"
     }
   }
 }

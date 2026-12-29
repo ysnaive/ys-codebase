@@ -9,6 +9,9 @@ from pathlib import Path
 import sys
 
 from core.surface.sdk import ErrorCode
+from core.surface.sdk.advanced import JsonValue as CoreJsonValue
+import types as _types
+from typing import get_type_hints
 
 import dev.models as dev_models
 from dev.testing import (
@@ -44,8 +47,28 @@ class TestDevSdkPureContract(LogicalTestFixture):
         self.assertEqual(str(dev_sdk.DEV_TEST_REF.task_id), "dev.test")
         for sym_name in dev_sdk.__all__:
             self.assertTrue(hasattr(dev_sdk, sym_name), f"Missing exported SDK symbol: {sym_name}")
+        self.assertIs(dev_sdk.JsonValue, CoreJsonValue)
+        hints = get_type_hints(dev_sdk.CheckValidatorInput, include_extras=True)
+        self.assertIn("tasks_index", hints)
+        # Cross-module consumer importing only CheckValidatorInput (without JsonValue)
+        cmod_name = "_yscb_test_dev_sdk_consumer"
+        cmod = _types.ModuleType(cmod_name)
+        sys.modules[cmod_name] = cmod
+        try:
+            exec(
+                "from __future__ import annotations\n"
+                "from yscb.dev.sdk import CheckValidatorInput\n"
+                "class Wrapper:\n"
+                "    req: CheckValidatorInput\n",
+                cmod.__dict__,
+            )
+            self.assertNotIn("JsonValue", cmod.__dict__)
+            w_hints = get_type_hints(cmod.Wrapper, include_extras=True)
+            self.assertIs(w_hints["req"], dev_sdk.CheckValidatorInput)
+        finally:
+            sys.modules.pop(cmod_name, None)
 
-    def test_sdk_source_has_zero_private_or_advanced_imports(self) -> None:
+    def test_sdk_source_has_zero_private_imports(self) -> None:
         sdk_path = Path(inspect.getfile(dev_sdk))
         tree = ast.parse(sdk_path.read_text(encoding="utf-8"), filename=str(sdk_path))
         allowed_roots = {"__future__", "dataclasses", "enum", "typing", "core"}
@@ -60,10 +83,10 @@ class TestDevSdkPureContract(LogicalTestFixture):
                 top = mod_name.split(".", 1)[0]
                 self.assertIn(top, allowed_roots, f"Unexpected from-import in sdk.py: {mod_name}")
                 if top == "core":
-                    self.assertEqual(
+                    self.assertIn(
                         mod_name,
-                        "core.surface.sdk",
-                        f"sdk.py must only import core.surface.sdk, got {mod_name}",
+                        {"core.surface.sdk", "core.surface.sdk.advanced"},
+                        f"sdk.py must only import core.surface.sdk(.advanced), got {mod_name}",
                     )
 
     def test_worker_sdk_shim_rejects_missing_module_cleanly(self) -> None:

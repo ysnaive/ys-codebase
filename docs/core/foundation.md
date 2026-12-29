@@ -11,7 +11,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-29"
 ---
 
 # `core.foundation`：零依賴底座、編解碼、可觀測性與進程原語
@@ -75,8 +75,9 @@ flowchart TD
 - **`HostPath`**：
   - 建構時拒絕空路徑、相對半限定路徑與 Windows 裝置前綴（`\\.\` / `\\?\`）；保留 `.venv/bin/python` 頂層啟動器符號連結本身，避免破壞同層 `pyvenv.cfg` 解析。
   - 透過平台正規化 `comparison_key` 提供跨平台決定性相等與雜湊。
-- **嚴格 JSON 邊界**：
+- **嚴格 JSON 邊界與跨版本遞迴型別別名**：
   - `strict_parse_json_object`、`clone_strict_json_object` 與 `validate_wire_json_object` 嚴格分離 `bool` 與 `int`、限制 int64 範圍（`INT64_MIN`..`INT64_MAX`）、拒絕 `NaN`/`Infinity`、消毒孤立 UTF-16 Surrogate，並強制巢狀深度上限（使用者負載 `MAX_USER_JSON_DEPTH = 128`、信封 `MAX_ENVELOPE_JSON_DEPTH = 134`、解析 `MAX_PARSE_JSON_DEPTH = 136`）。
+  - `JsonValue`（及 `dag.py` 的 `DagSortKey`）於 Python 3.12+ 採 PEP 695 `typing.TypeAliasType`（Python 3.11 維持 `__forward_module__` 回退），使跨模組 `get_type_hints()` 在 Python 3.14（PEP 649 / `annotationlib`）下亦不會於消費端作用域求值內嵌前向參照；`is_valid_type_annotation` 同步支援 `TypeAliasType`。
 
 ### 2.2 環境變數命名與存取邊界
 
@@ -100,7 +101,8 @@ flowchart TD
 - **雙向強型別編解碼**：`DataclassCodec` 原生支援 `@dataclass`、基礎泛型參數替換、遞迴型別、宣告序 `Union` 解碼、`Enum`、`Literal` 與 `primitives.py` 全系列值物件（`ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`）。
 - **防禦與記憶體安全不變量**：
   - 靜態 Schema 預檢封鎖 `typing.Any`、`ClassVar` 與非法映射鍵型別；解碼拒絕未知欄位與重複鍵碰撞；編碼偵測執行期循環參照。
-  - 全域中繼快取以 `WeakKeyDictionary` / `WeakSet` 實作，涉及 `.<locals>.` 或外部 `localns` 之型別不寫入全域快取；模組熱卸載時可透過 `DataclassCodec.evict_module_prefix` 連同標準庫 `typing` 內部泛型快取一併釋放。
+  - 全域中繼快取以 `WeakKeyDictionary` / `WeakSet` 實作，涉及 `.<locals>.` 或外部 `localns` 之型別不寫入全域快取；模組熱卸載時可透過 `DataclassCodec.evict_module_prefix` 連同標準庫 `typing` 內部泛型快取及模組所屬 `TypeAliasType` 一併釋放。
+  - **Python 3.14（PEP 649）註記解析**：`resolve_dataclass_init_hints` 與 `infer_sequence_element_dataclass` 於 Python 3.14+ 經 `annotationlib.get_annotations` 依 `Format.FORWARDREF` / `Format.STRING` 讀取目標自身註記（舊版經 `inspect.get_annotations`），避免未啟用 `from __future__ import annotations` 類別遺失自身註記或觸發未包裝 `NameError`；`TypeVar` 上界檢查（`_type_satisfies_bound`）亦展開 `TypeAliasType`。
 - **JSON Schema 導出**：`SchemaExporter.export` 產出標準 JSON Schema Draft 2020-12（`$defs` 展開、物件預設 `additionalProperties: false`、`Annotated` 描述萃取），並自動將 `secret_field`（`SECRET_FIELD_METADATA_KEY = "yscb_secret"`）標記欄位之非空預設值隱匿。
 
 ### 3.3 確定性偏序 DAG（`dag.py`）

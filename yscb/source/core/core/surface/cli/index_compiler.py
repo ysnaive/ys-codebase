@@ -8,9 +8,11 @@ from __future__ import annotations
 import collections.abc as cabc
 import dataclasses
 from enum import Enum
+import sys
 import types
 from typing import (
     Annotated,
+    Final,
     Generic,
     Literal,
     Mapping,
@@ -57,6 +59,13 @@ from core.surface.cli.index import (
     classify_cli_bool_choices,
 )
 from core.surface.sdk import Arg, Empty, ExitCodeProvider, HumanRenderable, Module, Option
+
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+
+    _CLI_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
+else:
+    _CLI_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
 
 _CLI_SCALAR_VO_TYPES: frozenset[type[object]] = frozenset(
     {
@@ -137,9 +146,21 @@ def _classify_choice_values(raw_vals: Sequence[object]) -> tuple[str, Optional[t
 
 
 def _extract_choices_and_type_name(tp: object) -> tuple[str, Optional[tuple[str, ...]], bool]:
-    """入Python型別標註 -> 剝除Annotated與Optional並解析Literal候選值、基礎純量或list容器型別名 -> 回(型別名, 候選元組, 是否選填)。"""
-    while get_origin(tp) is Annotated:
-        tp = get_args(tp)[0]
+    """入Python型別標註 -> 剝除Annotated、TypeAliasType與Optional並解析Literal候選值、基礎純量或list容器型別名 -> 回(型別名, 候選元組, 是否選填)。"""
+    seen_aliases: set[int] = set()
+    while True:
+        while get_origin(tp) is Annotated:
+            tp = get_args(tp)[0]
+        if tp is JsonValue:
+            raise ValueError(f"Multi-type Union CLI field annotation is unsupported: {tp!r}")
+        if _CLI_TYPE_ALIAS_TYPES and isinstance(tp, _CLI_TYPE_ALIAS_TYPES):
+            aid = id(tp)
+            if aid in seen_aliases:
+                raise ValueError(f"Recursive TypeAlias CLI field annotation is unsupported: {tp!r}")
+            seen_aliases.add(aid)
+            tp = tp.__value__
+            continue
+        break
     origin = get_origin(tp)
     if origin in (Union, types.UnionType):
         non_none = [a for a in get_args(tp) if a is not type(None)]

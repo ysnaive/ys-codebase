@@ -17,6 +17,7 @@ _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
         "frozenset",
         "tuple",
         "TypeVar",
+        "TypeAliasType",
         "NewType",
         "compile",
         "ModuleId",
@@ -50,7 +51,7 @@ _BOOT_DELEGATE_FNS: Final[frozenset[str]] = frozenset(
     {"_delegate_to_microkernel", "_lazy_open_kernel_session", "_lazy_builtin_indices"}
 )
 _PLATFORM_CONDITIONAL_STDLIB_IMPORTS: Final[frozenset[str]] = frozenset(
-    {"ctypes", "msvcrt", "fcntl", "resource", "winreg", "termios"}
+    {"ctypes", "msvcrt", "fcntl", "resource", "winreg", "termios", "typing", "annotationlib"}
 )
 
 
@@ -102,7 +103,7 @@ def _is_type_checking_guard(test_expr: ast.expr) -> bool:
 
 def _is_platform_guard_expr(test_expr: ast.expr) -> bool:
     unparsed = ast.unparse(test_expr)
-    return any(tok in unparsed for tok in ("IS_WINDOWS", "os.name", "sys.platform", "O_NOFOLLOW"))
+    return any(tok in unparsed for tok in ("IS_WINDOWS", "os.name", "sys.platform", "sys.version_info", "O_NOFOLLOW"))
 
 
 def _iter_control_flow_child_blocks(stmt: ast.stmt) -> list[list[ast.stmt]]:

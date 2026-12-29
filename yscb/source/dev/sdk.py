@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Final, Mapping, Optional, Sequence, Union
+from typing import Annotated, Final, Mapping, Optional
 
 from core.surface.sdk import (
     Arg,
@@ -19,8 +19,7 @@ from core.surface.sdk import (
     TaskRef,
     define_event,
 )
-
-JsonValue = Union[None, bool, int, float, str, Sequence["JsonValue"], Mapping[str, "JsonValue"]]
+from core.surface.sdk.advanced import JsonValue
 
 
 @dataclass(frozen=True, slots=True)

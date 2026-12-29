@@ -127,7 +127,7 @@ def _verify_symtable_clean(src: str, rel_name: str) -> None:
             ):
                 check(name in desc_used, lambda: f"Unused local variable '{name}' in {rel_name}:{table.get_name()}")
         for child in table.get_children():
-            _walk(child, child_enc)
+            _walk(child, visible if (table.get_type() == "class" and child.get_type() == "annotation") else child_enc)
 
     _walk(st, set())
 

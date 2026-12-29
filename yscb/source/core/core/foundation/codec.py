@@ -54,12 +54,16 @@ from typing import (
 )
 import weakref
 
+if sys.version_info >= (3, 14):
+    import annotationlib
+
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
     IS_WINDOWS,
     MAX_USER_JSON_DEPTH,
+    _TYPE_ALIAS_TYPES,
     EnvHash,
     EventId,
     HostPath,
@@ -627,7 +631,7 @@ def infer_sequence_element_dataclass(fn: object, *, strict_unresolved: bool) -> 
     try:
         hints = get_type_hints(target_fn, localns=localns)
     except (NameError, TypeError, AttributeError) as exc:
-        if strict_unresolved and param_name in target_fn.__annotations__:
+        if strict_unresolved and param_name in _get_own_annotations(target_fn, as_string=True):
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unresolvable mapper hint: {safe_exception_summary(exc)}") from exc
         return (False, None)
     inferred: Optional[object] = None
@@ -667,18 +671,32 @@ def _type_tree_any(tp: object, pred: cabc.Callable[[object], bool], seen: Option
     return (origin is not None and pred(origin)) or any(_type_tree_any(a, pred, walk_seen) for a in get_args(tp))
 
 
+def _get_own_annotations(owner: object, *, as_string: bool = False) -> Mapping[str, object]:
+    """輸入前提：`owner` 為類別或可呼叫物件，`as_string` 決定是否要求純字串格式。核心轉換：Python 3.14+ 經 `annotationlib.get_annotations` 依 PEP 649 安全讀取目標自身註記（不觸發 `Format.VALUE` 提前求值與 MRO 繼承）；舊版經 `inspect.get_annotations` 讀取目標自身註記。回傳保證與拋錯條件：回傳註記映射，無註記時回傳空字典。"""
+    if sys.version_info >= (3, 14):
+        fmt = annotationlib.Format.STRING if as_string else annotationlib.Format.FORWARDREF
+        anns = annotationlib.get_annotations(owner, format=fmt)
+        return anns if isinstance(anns, Mapping) else {}
+    anns = inspect.get_annotations(owner)
+    return anns if isinstance(anns, Mapping) else {}
+
+
 def _obj_in_module_prefix(obj: object, prefix: str, dot_pkg: str) -> bool:
-    """輸入前提：`obj` 為類別、函式、`TypeVar` 或實例，`prefix` 為模組前綴，`dot_pkg` 為帶尾隨點號前綴。核心轉換：檢查所屬 `__module__` 是否等於 `prefix` 或以 `dot_pkg` 開頭。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
-    mod_nm = obj.__module__ if isinstance(obj, (type, types.FunctionType, TypeVar)) else type(obj).__module__
+    """輸入前提：`obj` 為類別、函式、`TypeVar`、`TypeAliasType` 或實例，`prefix` 為模組前綴，`dot_pkg` 為帶尾隨點號前綴。核心轉換：檢查所屬 `__module__` 是否等於 `prefix` 或以 `dot_pkg` 開頭。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
+    mod_nm = (
+        obj.__module__
+        if isinstance(obj, (type, types.FunctionType, TypeVar, *_TYPE_ALIAS_TYPES))
+        else type(obj).__module__
+    )
     return isinstance(mod_nm, str) and (mod_nm == prefix or mod_nm.startswith(dot_pkg))
 
 
 def _node_mentions_module_prefix(node: object, prefix: str, dot_pkg: str) -> bool:
-    """輸入前提：`node` 為型別樹節點，`prefix` 與 `dot_pkg` 為前綴字串。核心轉換：檢查 `ForwardRef`、`type`、`Enum`、`TypeVar` 或非內建物件是否隸屬指定模組前綴（未綁定模組之 `ForwardRef` 保守視為命中以確保熱卸載乾淨）。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
+    """輸入前提：`node` 為型別樹節點，`prefix` 與 `dot_pkg` 為前綴字串。核心轉換：檢查 `ForwardRef`、`type`、`Enum`、`TypeVar`、`TypeAliasType` 或非內建物件是否隸屬指定模組前綴（未綁定模組之 `ForwardRef` 保守視為命中以確保熱卸載乾淨）。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
     if isinstance(node, ForwardRef):
         fmod = node.__forward_module__
         return fmod is None or fmod == prefix or fmod.startswith(dot_pkg)
-    if isinstance(node, (type, Enum, TypeVar)):
+    if isinstance(node, (type, Enum, TypeVar, *_TYPE_ALIAS_TYPES)):
         return _obj_in_module_prefix(node, prefix, dot_pkg)
     return type(node).__module__ not in ("builtins", "typing", "types") and _obj_in_module_prefix(node, prefix, dot_pkg)
 
@@ -817,8 +835,10 @@ def _resolve_single_class_hints(
     out: dict[str, object] = {}
     mro_envs = _build_mro_generic_tv_envs(dc_cls)
     for cls in reversed(dc_cls.__mro__):
-        own_anns = cls.__dict__.get("__annotations__")
-        if cls is object or not isinstance(own_anns, Mapping) or not own_anns:
+        if cls is object:
+            continue
+        own_anns = _get_own_annotations(cls)
+        if not own_anns:
             continue
         field_anns = {k: v for k, v in own_anns.items() if k in init_names}
         if not field_anns:
@@ -924,21 +944,29 @@ def _get_dc_meta(dc_cls: type[object], localns: Optional[Mapping[str, object]]) 
 
 
 # 靜態 Schema 合法性預檢（封鎖 typing.Any、ClassVar 與非法映射鍵型別）
-def _type_satisfies_bound(arg: object, bound: object) -> bool:
-    """輸入前提：`arg` 為實際型別參數，`bound` 為 `TypeVar` 上界或約束型別。核心轉換：剝離 `Annotated` 後遞迴檢驗 `object` 萬用上界、`TypeVar` 傳遞、`Union` 分支與 `issubclass` 子類別相容性。回傳保證與拋錯條件：相容回傳 `True`，否則回傳 `False`；不拋出例外。"""
+def _type_satisfies_bound(arg: object, bound: object, _seen: frozenset[tuple[int, int]] = frozenset()) -> bool:
+    """輸入前提：`arg` 為實際型別參數，`bound` 為 `TypeVar` 上界或約束型別。核心轉換：剝離 `Annotated` 後遞迴檢驗 `object` 萬用上界、`TypeAliasType` 展開、`TypeVar` 傳遞、`Union` 分支與 `issubclass` 子類別相容性。回傳保證與拋錯條件：相容回傳 `True`，否則回傳 `False`；不拋出例外。"""
     arg_u, bound_u = _unwrap_annotated(arg), _unwrap_annotated(bound)
     if _is_untyped_wildcard(bound_u):
         return True
-    if isinstance(arg_u, TypeVar):
-        if arg_u.__bound__ is not None:
-            return _type_satisfies_bound(arg_u.__bound__, bound_u)
-        return bool(arg_u.__constraints__) and all(_type_satisfies_bound(c, bound_u) for c in arg_u.__constraints__)
-    if get_origin(bound_u) in (Union, UnionType):
-        return any(_type_satisfies_bound(arg_u, b) for b in get_args(bound_u))
-    if get_origin(arg_u) in (Union, UnionType):
-        return all(_type_satisfies_bound(a, bound_u) for a in get_args(arg_u))
     if arg_u == bound_u:
         return True
+    pair = (id(arg_u), id(bound_u))
+    if pair in _seen:
+        return False
+    next_seen = _seen | {pair}
+    if _TYPE_ALIAS_TYPES and isinstance(bound_u, _TYPE_ALIAS_TYPES):
+        return _type_satisfies_bound(arg_u, bound_u.__value__, next_seen)
+    if _TYPE_ALIAS_TYPES and isinstance(arg_u, _TYPE_ALIAS_TYPES):
+        return _type_satisfies_bound(arg_u.__value__, bound_u, next_seen)
+    if isinstance(arg_u, TypeVar):
+        if arg_u.__bound__ is not None:
+            return _type_satisfies_bound(arg_u.__bound__, bound_u, next_seen)
+        return bool(arg_u.__constraints__) and all(_type_satisfies_bound(c, bound_u, next_seen) for c in arg_u.__constraints__)
+    if get_origin(bound_u) in (Union, UnionType):
+        return any(_type_satisfies_bound(arg_u, b, next_seen) for b in get_args(bound_u))
+    if get_origin(arg_u) in (Union, UnionType):
+        return all(_type_satisfies_bound(a, bound_u, next_seen) for a in get_args(arg_u))
     arg_cls = get_origin(arg_u) if get_origin(arg_u) is not None else arg_u
     return isinstance(arg_cls, type) and isinstance(bound_u, type) and issubclass(arg_cls, bound_u)
 

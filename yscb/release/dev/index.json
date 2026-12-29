@@ -2,7 +2,8 @@
   "module_id": "dev",
   "description": "YS-Codebase 2.0 developer toolchain module (scaffold, contract build, static governance, test runner, and release pipeline)",
   "versions": [
-    "2.0.0.0"
+    "2.0.0.0",
+    "2.0.0.1"
   ],
   "releases": {
     "2.0.0.0": {
@@ -16,6 +17,18 @@
       "summary": "YS-Codebase 2.0.0.0 initial release",
       "yanked": false,
       "released_at": "2026-12-28T16:07:52Z"
+    },
+    "2.0.0.1": {
+      "version": "2.0.0.1",
+      "sha256": "a8bc07cfd643868d5377e002d7bae2430d0ecc359f884045d314684b82122c2b",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "Import canonical JsonValue from core.surface.sdk.advanced and support Python 3.14 annotationlib/annotation scopes",
+      "yanked": false,
+      "released_at": "2026-12-29T16:44:44Z"
     }
   }
 }

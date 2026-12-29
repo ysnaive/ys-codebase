@@ -11,18 +11,35 @@ from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import heapq
+import sys
 from types import MappingProxyType
-from typing import Generic, Literal, Optional, TypeAlias, TypeVar
+from typing import Generic, Literal, Optional, TYPE_CHECKING, TypeAlias, TypeVar
 
 from core.foundation.primitives import require_pure_bool
 
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+
 TDagKey = TypeVar("TDagKey", bound=Hashable)
 
-DagSortKey: TypeAlias = int | str | tuple["DagSortKey", ...]
+# Python 3.12+ 使用 TypeAliasType 避免跨模組 get_type_hints 解析遞迴前向參照失敗
+if TYPE_CHECKING:
+    DagSortKey: TypeAlias = int | str | tuple["DagSortKey", ...]
+    _TaggedSortAtom: TypeAlias = tuple[int, int] | tuple[int, str] | tuple[int, tuple["_TaggedSortAtom", ...]]
+else:
+    if sys.version_info >= (3, 12):
+        DagSortKey = TypeAliasType("DagSortKey", int | str | tuple["DagSortKey", ...])
+        _TaggedSortAtom = TypeAliasType(
+            "_TaggedSortAtom",
+            tuple[int, int] | tuple[int, str] | tuple[int, tuple["_TaggedSortAtom", ...]],
+        )
+    else:
+        DagSortKey: TypeAlias = int | str | tuple["DagSortKey", ...]
+        _TaggedSortAtom: TypeAlias = tuple[int, int] | tuple[int, str] | tuple[int, tuple["_TaggedSortAtom", ...]]
+
 DagMissingTargetPolicy: TypeAlias = Literal["error", "ignore"]
 DagCyclePolicy: TypeAlias = Literal["error", "append_remaining"]
 
-_TaggedSortAtom: TypeAlias = tuple[int, int] | tuple[int, str] | tuple[int, tuple["_TaggedSortAtom", ...]]
 _HeapTieKey: TypeAlias = tuple[_TaggedSortAtom, str, str, int]
 
 

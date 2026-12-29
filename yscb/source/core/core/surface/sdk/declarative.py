@@ -11,6 +11,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 import inspect
+import sys
 import threading
 import types
 from types import MappingProxyType
@@ -33,6 +34,13 @@ from typing import (
     overload,
 )
 import weakref
+
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+
+    _DECL_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
+else:
+    _DECL_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
 
 from core.execution.event import EventMetadata, EventOrdering, EventSubscriptionSpec, normalize_payload_filter
 from core.execution.lifecycle import LifoResourceStack
@@ -546,8 +554,20 @@ def _unwrap_cli_dto_field(raw_tp: object) -> tuple[object, object, bool]:
 def _check_cli_choice_homogeneity_and_is_bool(inner_tp: object) -> tuple[bool, bool]:
     """入tp->驗序列與同質枚舉->回雙bool|拋錯"""
     cur = inner_tp
-    while get_origin(cur) is Annotated:
-        cur = get_args(cur)[0]
+    seen_aliases: set[int] = set()
+    while True:
+        while get_origin(cur) is Annotated:
+            cur = get_args(cur)[0]
+        if cur is JsonValue:
+            raise ValueError(f"Multi-type Union CLI field annotation is unsupported: {cur!r}")
+        if _DECL_TYPE_ALIAS_TYPES and isinstance(cur, _DECL_TYPE_ALIAS_TYPES):
+            aid = id(cur)
+            if aid in seen_aliases:
+                raise ValueError(f"Recursive TypeAlias CLI field annotation is unsupported: {cur!r}")
+            seen_aliases.add(aid)
+            cur = cur.__value__
+            continue
+        break
     origin = get_origin(cur)
     if origin in (Union, types.UnionType):
         non_none = [a for a in get_args(cur) if a is not type(None)]

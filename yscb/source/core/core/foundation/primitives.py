@@ -34,6 +34,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    TYPE_CHECKING,
     TypeAlias,
     TypeVar,
     cast,
@@ -42,10 +43,35 @@ from typing import (
     overload,
 )
 
+if sys.version_info >= (3, 12):
+    from typing import TypeAliasType
+
+    _TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
+else:
+    _TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
+
 # 定義嚴格 JSON 遞迴型別別名、跨平台旗標與公開／工具鏈環境變數白名單
-JsonPrimitive: TypeAlias = None | bool | int | float | str
-JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
-JsonObject: TypeAlias = Mapping[str, JsonValue]
+# Python 3.12+ 使用 PEP 695 TypeAliasType 作為不可展開葉節點，避免 Python 3.14 PEP 649 get_type_hints 在消費端模組作用域求值內嵌 ForwardRef("JsonValue")
+if TYPE_CHECKING:
+    JsonPrimitive: TypeAlias = None | bool | int | float | str
+    JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
+    JsonObject: TypeAlias = Mapping[str, JsonValue]
+    MutableJsonObject: TypeAlias = dict[str, JsonValue]
+else:
+    JsonPrimitive: TypeAlias = None | bool | int | float | str
+    if sys.version_info >= (3, 12):
+        JsonValue = TypeAliasType(
+            "JsonValue",
+            JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"],
+        )
+    else:
+        JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
+        for _json_branch in get_args(JsonValue):
+            for _json_arg in get_args(_json_branch):
+                if isinstance(_json_arg, ForwardRef):
+                    object.__setattr__(_json_arg, "__forward_module__", __name__)
+    JsonObject: TypeAlias = Mapping[str, JsonValue]
+    MutableJsonObject: TypeAlias = dict[str, JsonValue]
 IS_WINDOWS: Final[bool] = sys.platform == "win32"
 PRIVATE_ENV_PREFIX: Final[str] = "_YSCB_"
 TREE_ID_ENV_KEY: Final[str] = "_YSCB_TREE_ID"
@@ -142,18 +168,11 @@ def extract_toolchain_env(raw_env: Mapping[str, str]) -> dict[str, str]:
                 out[k] = v
     return out
 _POSIX_SYS_ROOT_LINKS: Final[frozenset[str]] = frozenset({"tmp", "var", "etc", "run"})
-MutableJsonObject: TypeAlias = dict[str, JsonValue]
 # JSON 巢狀深度護欄與跨平台（含 Windows 保留裝置名與重解析點）路徑區段驗證原語
 MAX_USER_JSON_DEPTH: Final[int] = 128
 MAX_ENVELOPE_JSON_DEPTH: Final[int] = MAX_USER_JSON_DEPTH + 6
 MAX_PARSE_JSON_DEPTH: Final[int] = MAX_ENVELOPE_JSON_DEPTH + 2
 _T = TypeVar("_T")
-
-
-for _json_branch in get_args(JsonValue):
-    for _json_arg in get_args(_json_branch):
-        if isinstance(_json_arg, ForwardRef):
-            object.__setattr__(_json_arg, "__forward_module__", __name__)
 
 _WIN_RESERVED_DEVICE_STEMS: Final[frozenset[str]] = frozenset(
     {
@@ -1254,8 +1273,12 @@ def require_typed_frozenset(items: object, elem_type: type[_T], label: str = "it
 
 
 def is_valid_type_annotation(tp_val: object) -> bool:
-    """輸入前提：`tp_val` 為任意執行期物件。核心轉換／檢查：排除 `bool` 後，判定是否為具名 `type` 或具備泛型 `get_origin` 之合法型別標記。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
-    return not isinstance(tp_val, bool) and (isinstance(tp_val, type) or get_origin(tp_val) is not None)
+    """輸入前提：`tp_val` 為任意執行期物件。核心轉換／檢查：排除 `bool` 後，判定是否為具名 `type`、具備泛型 `get_origin` 或 PEP 695 `TypeAliasType` 之合法型別標記。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
+    return not isinstance(tp_val, bool) and (
+        isinstance(tp_val, type)
+        or get_origin(tp_val) is not None
+        or isinstance(tp_val, _TYPE_ALIAS_TYPES)
+    )
 
 
 def _check_strict_json_scalar(val: object, *, label: str) -> JsonPrimitive:
