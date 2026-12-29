@@ -2771,8 +2771,9 @@ class TestFoundationFs(LogicalTestFixture):
 
 
 def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
+    import collections.abc as _cabc
     import types as _types
-    from typing import get_type_hints
+    from typing import get_args, get_origin, get_type_hints
     from core.execution.runtime import TaskRef
     from core.foundation import (
         DagSortKey,
@@ -2786,6 +2787,16 @@ def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
     from core.surface.bootstrap.system_contracts import SystemResultView
     from core.surface.cli.index_compiler import _extract_choices_and_type_name
     from core.surface.sdk.declarative import _check_cli_choice_homogeneity_and_is_bool
+
+    def _is_resolved_json_object(tp: object) -> bool:
+        if sys.version_info >= (3, 12):
+            return tp == JsonObject
+        return get_origin(tp) in (_cabc.Mapping, Mapping) and len(get_args(tp)) == 2 and get_args(tp)[0] is str
+
+    def _is_resolved_mutable_json_object(tp: object) -> bool:
+        if sys.version_info >= (3, 12):
+            return tp == MutableJsonObject
+        return get_origin(tp) is dict and len(get_args(tp)) == 2 and get_args(tp)[0] is str
 
     # 1. Cross-module get_type_hints without importing JsonValue (exact downstream Python 3.14 repro)
     consumer_name = "_yscb_test_json_consumer_mod"
@@ -2806,8 +2817,14 @@ def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
         check("JsonValue" not in consumer_mod.__dict__, "Consumer module must not define JsonValue")
         h_default = get_type_hints(consumer_cls, include_extras=True)
         h_explicit = get_type_hints(consumer_cls, globalns=consumer_mod.__dict__, localns={}, include_extras=True)
-        check(h_default["data"] == JsonObject and h_explicit["data"] == JsonObject, f"Unexpected data hint: {h_explicit}")
-        check(h_default["mut"] == MutableJsonObject and h_explicit["mut"] == MutableJsonObject, f"Unexpected mut hint: {h_explicit}")
+        check(
+            _is_resolved_json_object(h_default["data"]) and _is_resolved_json_object(h_explicit["data"]),
+            f"Unexpected data hint: {h_explicit}",
+        )
+        check(
+            _is_resolved_mutable_json_object(h_default["mut"]) and _is_resolved_mutable_json_object(h_explicit["mut"]),
+            f"Unexpected mut hint: {h_explicit}",
+        )
         inst = consumer_cls(data={"a": [1, True, None, {"b": "ok"}]}, mut={"x": 2})
         enc = DataclassCodec.encode_typed(consumer_cls, inst)
         dec = DataclassCodec.decode(consumer_cls, enc)
@@ -2820,9 +2837,9 @@ def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
 
     # 2. SystemResultView direct resolution & round-trip
     srv_hints = get_type_hints(SystemResultView, include_extras=True)
-    check(srv_hints["data"] == JsonObject, f"SystemResultView.data hint mismatch: {srv_hints}")
+    check(_is_resolved_json_object(srv_hints["data"]), f"SystemResultView.data hint mismatch: {srv_hints}")
     srv_init = resolve_dataclass_init_hints(SystemResultView)
-    check(srv_init["data"] == JsonObject, f"resolve_dataclass_init_hints mismatch: {srv_init}")
+    check(_is_resolved_json_object(srv_init["data"]), f"resolve_dataclass_init_hints mismatch: {srv_init}")
     srv = SystemResultView(summary="ok", data={"items": [1, {"k": "v"}]}, code=0)
     srv_dec = DataclassCodec.decode(SystemResultView, DataclassCodec.encode_typed(SystemResultView, srv))
     check(

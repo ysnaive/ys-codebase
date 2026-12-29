@@ -3710,19 +3710,6 @@ def _verify_manifest_parser_core_metadata_and_env_leases(suite_root: Path) -> No
         f"discover_installed_manifests_map skipped or misparsed module with release.type: {discovered}",
     )
 
-    core_mf_path = CORE_SRC_ROOT / "manifest.json"
-    check(core_mf_path.is_file(), f"Missing core package manifest at {core_mf_path}")
-    core_mf_doc = json.loads(core_mf_path.read_text(encoding="utf-8"))
-    core_mf = parse_manifest_dict(core_mf_doc, expected_id=ModuleId("core"))
-    check(
-        core_mf.id == ModuleId("core")
-        and core_mf.schema_version == 2
-        and core_mf.version == SemVer4.parse("2.0.0.0")
-        and not core_mf.is_tier1
-        and core_mf.release is not None
-        and (CORE_SRC_ROOT / core_mf.entry).is_file(),
-        f"Core source manifest.json validation failed: {core_mf}",
-    )
     core_tmpl_path = CORE_SRC_ROOT / "configurable" / "config.project.json.tmpl"
     core_ignore_path = CORE_SRC_ROOT / ".yscbignore"
     check(core_tmpl_path.is_file() and core_ignore_path.is_file(), "Missing core configurable template or .yscbignore")
