@@ -336,6 +336,24 @@ class TestMacroParserLogic(LogicalTestFixture):
         class _PathCtx:
             vfs = _PathVfs()
 
+            def call(self, ref: object, req: object) -> object:
+                from types import SimpleNamespace
+
+                tid = str(getattr(ref, "task_id", ""))
+                if tid == "core.config.inspect":
+                    return SimpleNamespace(ok=True, value=SimpleNamespace(data={"effective": {}, "schema": None}))
+                if tid == "core.compile_contracts":
+                    return SimpleNamespace(
+                        ok=True,
+                        value=SimpleNamespace(
+                            config_schema={
+                                "type": "object",
+                                "properties": {"testing": {"type": "boolean", "default": True}},
+                            }
+                        ),
+                    )
+                return SimpleNamespace(ok=False, value=None)
+
         d_root = SemanticUri("module.source", "fresh")
         mctx = BuiltinMacroContext(
             ctx=_PathCtx(),  # type: ignore[arg-type]
@@ -352,6 +370,11 @@ class TestMacroParserLogic(LogicalTestFixture):
         )
         self.assertTrue(_is_module_installed(mctx, "fresh"))
         self.assertFalse(_is_module_installed(mctx, "not-installed"))
+        from agents_workflow.builtins_macros import _inspect_module_config
+
+        fresh_eff, fresh_sc = _inspect_module_config(mctx, "fresh")
+        self.assertIsNotNone(fresh_sc)
+        self.assertEqual(fresh_eff, {"testing": True})
         req = MacroEvalRequest(
             macro_name="path",
             stage="stage2",

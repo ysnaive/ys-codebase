@@ -3,7 +3,8 @@
   "description": "YS-Codebase 2.0 domain-agnostic AI Agent workflow microkernel (macro compiler, 3-tier multi-host publisher, and Axiom-0 Plan DAG engine)",
   "versions": [
     "2.0.0.0",
-    "2.0.1.0"
+    "2.0.1.0",
+    "2.0.1.1"
   ],
   "releases": {
     "2.0.0.0": {
@@ -31,6 +32,19 @@
       "summary": "Fix 10 concurrency/cache/path/frontmatter/archive P0 bugs, break 3-way dependency cycle, add shared CommonMark fence SDK helpers, remove unused VerifyMarkdownInput.is_sub_plan, and optimize compile/health_check caching",
       "yanked": false,
       "released_at": "2026-12-31T07:11:29Z"
+    },
+    "2.0.1.1": {
+      "version": "2.0.1.1",
+      "sha256": "bafbb52a1cbc18bb8d8d8cbfe02a3fdb0dba8a2e2bf35f748040c30dc4bac590",
+      "status": "active",
+      "dependencies": {
+        "ast": ">=2.0.0.0",
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "Compile config_schema from module.source:// when validating uninstalled donor overlays in dev check",
+      "yanked": false,
+      "released_at": "2026-12-31T07:38:50Z"
     }
   }
 }

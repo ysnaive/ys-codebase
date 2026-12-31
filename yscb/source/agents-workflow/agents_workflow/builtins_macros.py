@@ -25,7 +25,7 @@ from yscb.agents_workflow.sdk import (
     WorkflowSpec,
 )
 
-from ._config_inspect import inspect_module_config_live
+from ._config_inspect import inspect_donor_source_config, inspect_module_config_live
 from ._vfs_cache import vfs_exists_cached, vfs_read_text_cached, vfs_try_phys_cached
 from .autonum import VALID_NUM_STYLES, format_counter
 from .i18n import format_language_directive, resolve_effective_locale_chain
@@ -89,7 +89,15 @@ def _inspect_module_config(
     cached = mctx.config_cache.get(mod_id)
     if cached is not None:
         return cached
-    res = inspect_module_config_live(mctx.ctx, mod_id)
+    eff_map, schema_map = inspect_module_config_live(mctx.ctx, mod_id)
+    if schema_map is None and mctx.donor_uri_remap is not None and mod_id == mctx.donor_uri_remap[0]:
+        eff_map, schema_map = inspect_donor_source_config(
+            mctx.ctx,
+            mod_id,
+            str(mctx.donor_uri_remap[1]),
+            existing_effective=eff_map,
+        )
+    res = (eff_map, schema_map)
     mctx.config_cache[mod_id] = res
     return res
 
