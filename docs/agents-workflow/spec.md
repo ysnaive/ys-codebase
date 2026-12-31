@@ -18,7 +18,7 @@ related_docs:
   - "./plan_engine.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `agents-workflow` 下游使用端行為規格書 (`spec`)
@@ -70,7 +70,7 @@ last_updated: "2026-12-28"
 
 - **前置防偽重驗（`ANTI_TAMPER`）**：每次 `plan check` 先重驗前沿前全體 `[x]` 步階（跳過 `[-]` 與已消費之 `on_resume` 步階）；任一歷史步階重驗非 `PASS` 時，強制退回該步為唯一前沿 `[/]`、後續重置 `[ ]`、寫入 `ANTI_TAMPER` 審計列並回 `EXIT 1`。
 - **`plan override`（`[GATED]`）**：僅提供互斥二元 `--skip`（標記 `[-]`，可搭 `--step <instance_id>`）與 `--truncate`（截除前沿與尾巴），並強制必填 `-m "<理由>"`；**絕不提供**強制打勾 `[x]` 的選項。
-- **`plan archive`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（傳子計畫報錯）；必須確認母計畫與全體 `sub_XX` 均為 `CLOSED` 且通過終局防偽重驗，清理殘留 `handoff.md` 後按年月分層搬移至 `aw.archived://<YYYY>/<MM>/<plan_rel>`（優先解析 `<plan_rel>` 的 `YYYY_MM_` 前綴，非日期前綴退回歸檔當下 UTC 年月；若搬移或刪除來源失敗則原子回滾 `dst` 與來源 `plan.md`）並按需清空失效本機焦點。
+- **`plan archive`（`[CONDITIONAL]`）**：僅接受頂層計畫選擇器（傳子計畫報錯）；必須確認母計畫與全體 `sub_XX` 均為 `CLOSED` 且通過終局防偽重驗，按年月分層複製至 `aw.archived://<YYYY>/<MM>/<plan_rel>`（優先解析 `<plan_rel>` 的 `YYYY_MM_` 前綴，非日期前綴退回歸檔當下 UTC 年月；複製階段略過 `handoff.md` 並驗證目標 `plan.md` 落盤後才刪除來源目錄，若複製或刪除來源失敗則以 `BaseException` 原子回滾 `dst` 與來源 `plan.md` 並保留來源 `handoff.md`）並按需清空失效本機焦點。
 - **`plan search <query>`（`[SAFE]`）**：跨活躍與封存計畫不分大小寫檢索，支援 `--include-archived` / `--no-include-archived`（預設 `true`）、`--dr` 僅篩選決策列、`--plan` 路徑子字串篩選與 `--limit`（預設 `50`）。
 
 ## 5. `--auto`、內建工作流與儲備排程契約

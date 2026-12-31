@@ -29,7 +29,6 @@ from core.foundation.proc import is_process_alive
 from core.packaging.env.pool import (
     ImmutableVenvPool,
     env_extract_dirname_tail_hash,
-    env_resolve_venv_root,
     env_try_acquire_gc_locks_nonblocking,
 )
 from core.packaging.env.spec import (
@@ -195,7 +194,7 @@ class EnvGarbageCollector:
         active_tup = require_typed_tuple(active_specs, EnvSpec, "active_specs")
         require_pure_bool(force_all, "force_all")
         try:
-            venv_root = env_resolve_venv_root(self._pool)
+            venv_root = self._pool.venv_root
         except (OSError, ValueError, YscbError):
             return EnvGcResult()
         if not os.path.isdir(str(venv_root)) or is_symlink_or_reparse(str(venv_root)):

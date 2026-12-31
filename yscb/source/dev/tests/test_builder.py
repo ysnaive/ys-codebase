@@ -8,7 +8,7 @@ import zipfile
 
 from core.metadata.contributes import ContributesSchemaBundle
 from core.surface.bootstrap import WorkspaceKernelFactory
-from core.surface.sdk import ErrorCode, HostPath
+from core.surface.sdk import ErrorCode, HostPath, ProgressEvent
 from core.surface.sdk.advanced import ModuleId
 
 from dev.testing import (
@@ -195,9 +195,6 @@ class TestDevBuilder(WorkspaceTestFixture):
             self.assertTrue(built.all_ok)
 
         res = self.run_cli(["install", "dog_mod@build", "--force"])
-        if res.returncode == 4 and "--approve=" in res.stderr:
-            token = res.stderr.split("--approve=", 1)[1].split()[0].strip()
-            res = self.run_cli(["install", "dog_mod@build", "--force", f"--approve={token}"])
         self.assertEqual(res.returncode, 0, f"install dog_mod@build failed: {res.stderr}\n{res.stdout}")
         installed_dir = self.sandbox.yscb_root / ".modules" / "dog_mod"
         self.assertTrue((installed_dir / "tasks.index.json").is_file())
@@ -296,13 +293,13 @@ class TestDevBuilder(WorkspaceTestFixture):
                 self.assertFalse(any(n.startswith("tests/") for n in names))
                 self.assertFalse(any(n.startswith(".changes/") for n in names))
 
-            # EC-01 & zero state mutation: index.json, old zip, manifest.json, and .changes/ untouched
+            # Zero state mutation: index.json, old zip, manifest.json, and .changes/ untouched
             self.assertEqual(sentinel_index.read_text(encoding="utf-8"), '{"versions":["0.0.1.0"]}\n')
             self.assertEqual(sentinel_old_zip.read_bytes(), b"historic-zip-bytes")
             self.assertEqual((mod_dir / "manifest.json").read_text(encoding="utf-8"), orig_manifest)
             self.assertTrue(pending_frag.is_file())
 
-            # EC-02: deterministic repeat build and exact sha256 parity with dev bump
+            # Deterministic repeat build and exact sha256 parity with dev bump
             out2 = assert_outcome_ok(self, cli.call(DEV_BUILD_REF, BuildModuleInput(name="rel_build_mod", release=True)))
             self.assertEqual(out1.results[0].sha256, out2.results[0].sha256)
 
@@ -336,3 +333,36 @@ class TestDevBuilder(WorkspaceTestFixture):
             bad_rec = next(r for r in bad_out.results if r.module_id == "bad_rel_mod")
             self.assertFalse(bad_rec.ok)
             self.assertFalse((self.sandbox.yscb_root / "release" / "bad_rel_mod" / "0.1.0.0.zip").exists())
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_dev_build_emits_structured_progress(self) -> None:
+        self.create_mock_source_module("prog_a")
+        self.create_mock_source_module("prog_b")
+
+        with self.client() as cli:
+            single_events: list[ProgressEvent] = []
+            single_out = assert_outcome_ok(
+                self,
+                cli.call(DEV_BUILD_REF, BuildModuleInput(name="prog_a"), on_progress=single_events.append),
+            )
+            self.assertTrue(single_out.all_ok)
+            self.assertEqual(len(single_out.results), 1)
+            self.assertEqual(single_out.results[0].module_id, "prog_a")
+            single_phases = [ev.phase for ev in single_events]
+            for expected_phase in ("build", "check", "contracts", "pack"):
+                self.assertIn(expected_phase, single_phases)
+            self.assertTrue(all(0 <= ev.completed <= ev.total for ev in single_events))
+            self.assertEqual(single_events[-1].phase, "build")
+            self.assertEqual((single_events[-1].completed, single_events[-1].total), (1, 1))
+
+            all_build_events: list[ProgressEvent] = []
+            all_build_out = assert_outcome_ok(
+                self,
+                cli.call(DEV_BUILD_REF, BuildModuleInput(all=True), on_progress=all_build_events.append),
+            )
+            self.assertTrue(all_build_out.all_ok)
+            self.assertEqual(len(all_build_out.results), 2)
+            build_evs = [ev for ev in all_build_events if ev.phase == "build"]
+            self.assertGreaterEqual(len(build_evs), 3)
+            self.assertTrue(all(0 <= ev.completed <= ev.total == 2 for ev in build_evs))
+            self.assertEqual(build_evs[-1].completed, 2)

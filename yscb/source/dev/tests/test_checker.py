@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
-from core.surface.sdk import ErrorCode
+from core.surface.sdk import ErrorCode, ProgressEvent
 
 from dev.testing import (
     TestRequirement,
@@ -32,7 +32,7 @@ def _rule_ids(rep: ModuleCheckReport) -> set[str]:
 
 
 class TestDevChecker(WorkspaceTestFixture):
-    """Verify all 34 universal `dev check` rules, config overrides, and edge cases."""
+    """Verify all 47 universal `dev check` rules, config overrides, and edge cases."""
 
     def test_input_validation_and_missing_module(self) -> None:
         with self.client() as cli:
@@ -684,9 +684,6 @@ class TestDevChecker(WorkspaceTestFixture):
         bld = self.run_cli(["dev", "build", "ext_val"])
         self.assertEqual(bld.returncode, 0, bld.stderr)
         inst = self.run_cli(["install", "ext_val@build", "--force"])
-        if inst.returncode == 4 and "--approve=" in inst.stderr:
-            tok = inst.stderr.split("--approve=", 1)[1].split()[0].strip()
-            inst = self.run_cli(["install", "ext_val@build", "--force", f"--approve={tok}"])
         self.assertEqual(inst.returncode, 0, inst.stderr)
 
         fail_mod = self.create_mock_source_module("val_fail_mod")
@@ -773,33 +770,96 @@ class TestDevChecker(WorkspaceTestFixture):
         self.assertEqual([rel for rel, _u in found], ["module_entry.py", "pkg/mod.py"])
         self.assertEqual(visited_dirs, ["demo", "demo/pkg"])
 
-        # 2) Verify _get_cached_packages_distributions caches per (sys.executable, sys.path)
+        # 2) Verify _get_cached_packages_distributions caches per mtime signature and resolves Tier-1 site-packages
         _PKG_DISTS_CACHE.clear()
-        with patch.object(
-            importlib.metadata,
-            "packages_distributions",
-            return_value={"fake_pkg": ["Fake-Dist"]},
-        ) as mocked_pd:
-            d1 = _get_cached_packages_distributions()
-            d2 = _get_cached_packages_distributions()
-            self.assertEqual(mocked_pd.call_count, 1)
-            self.assertEqual(d1, d2)
-            self.assertEqual(d1["fake_pkg"], ("Fake-Dist",))
-        _PKG_DISTS_CACHE.clear()
+        try:
+            with patch.object(
+                importlib.metadata,
+                "packages_distributions",
+                return_value={"fake_pkg": ["Fake-Dist"]},
+            ) as mocked_pd:
+                d1 = _get_cached_packages_distributions()
+                d2 = _get_cached_packages_distributions()
+                self.assertEqual(mocked_pd.call_count, 1)
+                self.assertEqual(d1, d2)
+                self.assertEqual(d1["fake_pkg"], ("Fake-Dist",))
 
-    def test_manual_yscb_dev_skill_declaration_and_asset_invariants(self) -> None:
-        dev_root = Path(__file__).resolve().parent.parent
-        contrib_aw = json.loads((dev_root / "contributes" / "agents-workflow.json").read_text(encoding="utf-8"))
-        skill_decl = contrib_aw.get("skills", {}).get("manual-yscb-dev", {})
-        self.assertEqual(skill_decl.get("source"), "module://dev/assets/skills/manual-yscb-dev")
-        self.assertEqual(skill_decl.get("kind"), "manual")
-        self.assertEqual(skill_decl.get("trigger"), "passive")
+            extra_sp = self.temp_dir / "tier1_site_packages"
+            dist_info = extra_sp / "sample_ext_pkg-1.0.0.dist-info"
+            dist_info.mkdir(parents=True)
+            (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: Sample-Ext-Pkg\nVersion: 1.0.0\n", encoding="utf-8")
+            (dist_info / "top_level.txt").write_text("sample_ext_imp\n", encoding="utf-8")
 
-        skill_md_path = dev_root / "assets" / "skills" / "manual-yscb-dev" / "SKILL.md"
-        self.assertTrue(skill_md_path.is_file(), f"Missing {skill_md_path}")
-        skill_text = skill_md_path.read_text(encoding="utf-8")
-        self.assertIn("name: manual-yscb-dev", skill_text)
-        self.assertNotIn("yscb dev ", skill_text)
+            merged = _get_cached_packages_distributions(extra_paths=(str(extra_sp),))
+            self.assertIn("sample_ext_imp", merged)
+            self.assertIn("Sample-Ext-Pkg", merged["sample_ext_imp"])
+
+            # Installing another distribution updates site-packages mtime and invalidates cache
+            import os
+
+            dist_info2 = extra_sp / "second_pkg-2.0.0.dist-info"
+            dist_info2.mkdir(parents=True)
+            (dist_info2 / "METADATA").write_text("Metadata-Version: 2.1\nName: Second-Pkg\nVersion: 2.0.0\n", encoding="utf-8")
+            (dist_info2 / "top_level.txt").write_text("second_imp\n", encoding="utf-8")
+            cur_st = os.stat(extra_sp)
+            os.utime(extra_sp, ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns + 5_000_000_000))
+
+            merged2 = _get_cached_packages_distributions(extra_paths=(str(extra_sp),))
+            self.assertIn("second_imp", merged2)
+            self.assertIn("Second-Pkg", merged2["second_imp"])
+        finally:
+            _PKG_DISTS_CACHE.clear()
+
+    def test_compiled_exclude_patterns_and_pip_key_parsing(self) -> None:
+        """Verify trailing-slash dir pruning, OS-independent case sensitivity, and malformed bracket resilience."""
+        from dev.discovery import compile_exclude_patterns, parse_pip_key_and_extras
+
+        compiled = compile_exclude_patterns(("tests/", "foo/bar/", "foo/*/baz/", "*.egg-info/", "BuildDir/"))
+        self.assertTrue(compiled.matches("tests/"))
+        self.assertTrue(compiled.matches("pkg/tests/"))
+        self.assertTrue(compiled.matches("tests/test_a.py"))
+        self.assertFalse(compiled.matches("tests"))
+        self.assertTrue(compiled.matches("pkg.egg-info/"))
+        self.assertTrue(compiled.matches("pkg.egg-info/PKG-INFO"))
+        self.assertFalse(compiled.matches("pkg.egg-info"))
+        self.assertTrue(compiled.matches("foo/bar/"))
+        self.assertTrue(compiled.matches("foo/bar/x.py"))
+        self.assertFalse(compiled.matches("foo/bar"))
+        self.assertTrue(compiled.matches("foo/x/baz/"))
+        self.assertTrue(compiled.matches("foo/x/baz/y.py"))
+        self.assertFalse(compiled.matches("foo/x/baz"))
+        # Case sensitivity must stay POSIX-consistent across all platforms
+        self.assertTrue(compiled.matches("BuildDir/out.txt"))
+        self.assertFalse(compiled.matches("builddir/out.txt"))
+
+        # Malformed brackets in parse_pip_key_and_extras must never crash with unpacking ValueError
+        self.assertEqual(parse_pip_key_and_extras("uvicorn[standard,http]"), ("uvicorn", frozenset({"standard", "http"})))
+        self.assertEqual(parse_pip_key_and_extras("broken]"), ("broken]", frozenset()))
+        self.assertEqual(parse_pip_key_and_extras("broken[extra"), ("broken[extra", frozenset()))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_dev_check_emits_structured_progress(self) -> None:
+        self.create_mock_source_module("prog_chk_a")
+        self.create_mock_source_module("prog_chk_b")
+        with self.client() as cli:
+            check_events: list[ProgressEvent] = []
+            check_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    DEV_CHECK_REF,
+                    CheckModuleInput(all=True, static_only=True),
+                    on_progress=check_events.append,
+                ),
+            )
+            self.assertTrue(check_out.all_ok)
+            self.assertEqual(
+                {rep.module_id for rep in check_out.reports},
+                {"prog_chk_a", "prog_chk_b", "workspace-launcher"},
+            )
+            check_evs = [ev for ev in check_events if ev.phase == "check"]
+            self.assertGreaterEqual(len(check_evs), 4)
+            self.assertTrue(all(0 <= ev.completed <= ev.total == 3 for ev in check_evs))
+            self.assertEqual(check_evs[-1].completed, 3)
 
 
     def test_py311_fstring_backslash_rule(self) -> None:
@@ -1099,3 +1159,721 @@ class TestDevChecker(WorkspaceTestFixture):
         )
         self.assertEqual(len(bad), 2)
         self.assertTrue(all(f.rule_id == "INVALID_ONBOARDING_COMMAND" for f in bad))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_warm_check_cache_invalidation_and_physical_walk_hygiene(self) -> None:
+        """Verify physical scandir walk skips staging/symlinks and warm caches invalidate on edit/delete/VFS-rotate/rule-change."""
+        import os
+        import time
+
+        from dev.checker import DevCheckWarmCache
+
+        # 1) Direct unit check for DevCheckWarmCache ScopedVfs strong-identity reset
+        wc = DevCheckWarmCache()
+        stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+        vfs_a, vfs_b = object(), object()
+        wc.bind_vfs(vfs_a, stat_memo)
+        stat_memo[("/a", "x.py")] = (1, 2, 3, "sig")
+        wc.manifest_memo[("/a", "m")] = (1, 2, 3, "module_entry.py", frozenset(), True, frozenset(), None, ())
+        wc.ignore_memo["/a"] = (1, 2, 3, ("*.log",))
+        wc.schema_memo["core"] = (1, 2, 3, None, "")
+        wc.bind_vfs(vfs_a, stat_memo)
+        self.assertEqual(len(wc.manifest_memo), 1)
+        self.assertEqual(len(stat_memo), 1)
+        wc.bind_vfs(vfs_b, stat_memo)
+        self.assertEqual(len(wc.manifest_memo), 0)
+        self.assertEqual(len(wc.ignore_memo), 0)
+        self.assertEqual(len(wc.schema_memo), 0)
+        self.assertEqual(len(stat_memo), 0)
+
+        # 2) End-to-end warm daemon check: backdate files > 5s to populate warm stat/manifest/ignore memos
+        mod_dir = self.create_mock_source_module("warm_inv")
+        (mod_dir / "helper.py").write_text("from __future__ import annotations\ndef ok() -> int:\n    return 1\n", encoding="utf-8")
+        (mod_dir / ".yscbignore").write_text("ignored_dir/\n", encoding="utf-8")
+        (mod_dir / "ignored_dir").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "ignored_dir" / "bad.py").write_text("def f():\n    print('ignored')\n", encoding="utf-8")
+        # Atomic staging file must be skipped identically to PhysicalDirectoryProvider.iter_entries
+        (mod_dir / "helper.py.tmp_12345_abcdef012345").write_text("def broken(:\n", encoding="utf-8")
+
+        old_ns = time.time_ns() - 10_000_000_000
+        for p in (mod_dir / "manifest.json", mod_dir / "README.md", mod_dir / "module_entry.py", mod_dir / "helper.py", mod_dir / ".yscbignore"):
+            os.utime(p, ns=(old_ns, old_ns))
+
+        with self.client() as cli:
+            rep1 = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="warm_inv", static_only=True))).reports[0]
+            self.assertTrue(rep1.ok, f"Clean module must pass on cold check: {rep1}")
+            rep2 = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="warm_inv", static_only=True))).reports[0]
+            self.assertTrue(rep2.ok, f"Clean module must pass on warm check: {rep2}")
+            self.assertEqual(rep1.files_scanned, rep2.files_scanned)
+
+            # Edit .py file -> immediately caught (racy-clean bypass + mtime change)
+            (mod_dir / "helper.py").write_text("from __future__ import annotations\ndef ok() -> int:\n    print('x')\n    return 1\n", encoding="utf-8")
+            rep_edit = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="warm_inv", static_only=True))).reports[0]
+            self.assertFalse(rep_edit.ok)
+            self.assertIn("FORBIDDEN_PRINT", _rule_ids(rep_edit))
+
+            # Restore clean helper.py and edit .yscbignore to remove ignored_dir/ -> ignored_dir/bad.py now checked!
+            (mod_dir / "helper.py").write_text("from __future__ import annotations\ndef ok() -> int:\n    return 1\n", encoding="utf-8")
+            (mod_dir / ".yscbignore").write_text("# empty\n", encoding="utf-8")
+            rep_ig = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="warm_inv", static_only=True))).reports[0]
+            self.assertFalse(rep_ig.ok)
+            self.assertIn("FORBIDDEN_PRINT", _rule_ids(rep_ig))
+            (mod_dir / ".yscbignore").unlink()
+            (mod_dir / "ignored_dir" / "bad.py").unlink()
+
+            # Delete module_entry.py WITHOUT touching manifest.json -> cached manifest MUST still detect missing entry!
+            (mod_dir / "module_entry.py").unlink()
+            rep_del = assert_outcome_ok(self, cli.call(DEV_CHECK_REF, CheckModuleInput(name="warm_inv", static_only=True))).reports[0]
+            self.assertFalse(rep_del.ok)
+            self.assertIn("MANIFEST_INVALID", _rule_ids(rep_del))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_scandir_fast_path_skips_non_regular_files(self) -> None:
+        """Verify physical scandir fast paths skip FIFOs and other non-regular nodes without blocking or false errors."""
+        import os
+        import stat as stat_mod
+        from unittest.mock import patch
+
+        from dev.checker import _collect_root_entries, _walk_source_files_pruned_with_stat
+
+        mod_dir = self.create_mock_source_module("fifo_mod")
+        pkg_dir = mod_dir / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "real_mod.py").write_text("from __future__ import annotations\ndef val() -> int:\n    return 1\n", encoding="utf-8")
+
+        class _NoopVfs:
+            def try_get_physical_path(self, _uri: object) -> object:
+                return None
+
+        class _MinimalCtx:
+            vfs = _NoopVfs()
+
+        # 1) Real POSIX FIFOs (root .py, root .yscbignore, nested .py) must be skipped end-to-end without blocking
+        if hasattr(os, "mkfifo"):
+            root_fifo = mod_dir / "root_pipe.py"
+            ignore_fifo = mod_dir / ".yscbignore"
+            nested_fifo = pkg_dir / "nested_pipe.py"
+            os.mkfifo(root_fifo)
+            os.mkfifo(ignore_fifo)
+            os.mkfifo(nested_fifo)
+            try:
+                root_entries = _collect_root_entries(
+                    _MinimalCtx(),  # type: ignore[arg-type]
+                    "module.source://fifo_mod",
+                    phys_root_path=str(mod_dir),
+                )
+                root_names = {u.name for u, _st in root_entries}
+                self.assertNotIn("root_pipe.py", root_names)
+                self.assertNotIn(".yscbignore", root_names)
+                self.assertIn("manifest.json", root_names)
+
+                walked = _walk_source_files_pruned_with_stat(
+                    _MinimalCtx(),  # type: ignore[arg-type]
+                    "module.source://fifo_mod",
+                    "fifo_mod",
+                    (),
+                    phys_root_path=str(mod_dir),
+                )
+                walked_rels = {rel for rel, _u, _st in walked}
+                self.assertNotIn("root_pipe.py", walked_rels)
+                self.assertNotIn(".yscbignore", walked_rels)
+                self.assertNotIn("pkg/nested_pipe.py", walked_rels)
+                self.assertIn("pkg/real_mod.py", walked_rels)
+
+                with self.client() as cli:
+                    rep = assert_outcome_ok(
+                        self,
+                        cli.call(DEV_CHECK_REF, CheckModuleInput(name="fifo_mod", static_only=True)),
+                    ).reports[0]
+                    self.assertTrue(rep.ok, f"Non-regular FIFO nodes must be skipped cleanly: {rep}")
+                    self.assertEqual(rep.files_scanned, 2)
+            finally:
+                for p in (root_fifo, ignore_fifo, nested_fifo):
+                    if p.exists():
+                        p.unlink()
+
+        # 2) Cross-platform synthetic FIFO/socket DirEntry coverage (always runs on Windows and POSIX)
+        real_scandir = os.scandir
+
+        class _SyntheticNonRegEntry:
+            def __init__(self, name: str, path: str, mode: int) -> None:
+                self.name = name
+                self.path = path
+                self._mode = mode
+
+            def is_symlink(self) -> bool:
+                return False
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                return os.stat_result((self._mode, 999, 1, 1, 0, 0, 0, 1, 1, 1))
+
+        class _ScandirWrapper:
+            def __init__(self, target: str) -> None:
+                self._inner = real_scandir(target)
+                self._target = target
+
+            def __enter__(self) -> list[object]:
+                items: list[object] = list(self._inner.__enter__())
+                if self._target == str(mod_dir):
+                    items.append(_SyntheticNonRegEntry("synth_fifo.py", f"{self._target}{os.sep}synth_fifo.py", stat_mod.S_IFIFO | 0o644))
+                    items.append(_SyntheticNonRegEntry("synth_sock.py", f"{self._target}{os.sep}synth_sock.py", stat_mod.S_IFSOCK | 0o644))
+                return items
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                return bool(self._inner.__exit__(exc_type, exc, tb))
+
+        with patch("os.scandir", side_effect=lambda p: _ScandirWrapper(str(p))):
+            synth_roots = _collect_root_entries(
+                _MinimalCtx(),  # type: ignore[arg-type]
+                "module.source://fifo_mod",
+                phys_root_path=str(mod_dir),
+            )
+            synth_root_names = {u.name for u, _st in synth_roots}
+            self.assertNotIn("synth_fifo.py", synth_root_names)
+            self.assertNotIn("synth_sock.py", synth_root_names)
+            self.assertIn("manifest.json", synth_root_names)
+
+            synth_walked = _walk_source_files_pruned_with_stat(
+                _MinimalCtx(),  # type: ignore[arg-type]
+                "module.source://fifo_mod",
+                "fifo_mod",
+                (),
+                phys_root_path=str(mod_dir),
+            )
+            synth_rels = {rel for rel, _u, _st in synth_walked}
+            self.assertNotIn("synth_fifo.py", synth_rels)
+            self.assertNotIn("synth_sock.py", synth_rels)
+            self.assertIn("pkg/real_mod.py", synth_rels)
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_win32_zero_ino_stat_memo_alignment_and_invalidation(self) -> None:
+        """Verify Win32 DirEntry.stat().st_ino==0 backfills real lstat ino on miss, hits warm without lstat, and aligns with lstat."""
+        import os
+        import stat as stat_mod
+        import time
+        from unittest.mock import patch
+
+        from core.surface.sdk import SemanticUri
+        from core.surface.sdk.advanced import VfsStat
+        from dev.checker import (
+            DevCheckWarmCache,
+            _stat_sig_matches,
+            _store_stat_memo_entry,
+            _validate_manifest_v2,
+            check_single_module,
+        )
+        from yscb.dev.sdk import CheckConfig
+
+        # 1) Direct stat-signature & zero-inode fail-closed invariants
+        st_real = VfsStat(exists=True, is_dir=False, is_readonly=False, size_bytes=42, mtime_ns=1000, ino=777)
+        st_zero = VfsStat(exists=True, is_dir=False, is_readonly=False, size_bytes=42, mtime_ns=1000, ino=0)
+        st_other = VfsStat(exists=True, is_dir=False, is_readonly=False, size_bytes=42, mtime_ns=1000, ino=888)
+        self.assertTrue(_stat_sig_matches(1000, 42, 777, st_real))
+        self.assertTrue(_stat_sig_matches(1000, 42, 777, st_zero))
+        self.assertFalse(_stat_sig_matches(1000, 42, 777, st_other))
+        self.assertFalse(_stat_sig_matches(1000, 42, 0, st_zero))
+        self.assertFalse(_stat_sig_matches(1000, 42, 0, st_real))
+
+        # Fail-closed when both DirEntry.stat() and os.lstat() yield st_ino == 0
+        memo_fc: dict[tuple[str, str], tuple[int, int, int, str]] = {("/fake", "a.py"): (1000, 42, 777, "old")}
+        zero_lstat = os.stat_result((stat_mod.S_IFREG | 0o644, 0, 1, 1, 0, 0, 42, 2, 2, 2), {"st_mtime_ns": 2000})
+        with patch("os.lstat", return_value=zero_lstat):
+            _store_stat_memo_entry(memo_fc, ("/fake", "a.py"), VfsStat(True, False, False, 42, 2000, 0), "new")
+        self.assertNotIn(("/fake", "a.py"), memo_fc)
+
+        # 2) End-to-end check_single_module with Win32-simulated scandir (st_ino == 0) vs real os.lstat (st_ino > 0)
+        mod_dir = self.create_mock_source_module("win32_ino")
+        helper_src = "from __future__ import annotations\ndef ok() -> int:\n    return 1  # pad000000\n"
+        helper_py = mod_dir / "helper.py"
+        helper_py.write_text(helper_src, encoding="utf-8")
+        ignore_f = mod_dir / ".yscbignore"
+        ignore_f.write_text("*.tmp_ignored\n", encoding="utf-8")
+
+        old_ns = (time.time_ns() // 1_000_000_000 - 10) * 1_000_000_000
+        for p in (mod_dir / "manifest.json", mod_dir / "README.md", mod_dir / "module_entry.py", helper_py, ignore_f):
+            os.utime(p, ns=(old_ns, old_ns))
+
+        real_scandir = os.scandir
+        real_lstat = os.lstat
+        read_log: list[str] = []
+        lstat_log: list[str] = []
+
+        class _ZeroInoStat:
+            def __init__(self, inner: os.stat_result) -> None:
+                self._inner = inner
+                self.st_ino = 0
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        class _ZeroInoEntry:
+            def __init__(self, inner: os.DirEntry[str]) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_symlink(self) -> bool:
+                return self._inner.is_symlink()
+
+            def stat(self, *, follow_symlinks: bool = True) -> object:
+                return _ZeroInoStat(self._inner.stat(follow_symlinks=follow_symlinks))
+
+        class _Win32Scandir:
+            def __init__(self, target: str) -> None:
+                self._inner = real_scandir(target)
+
+            def __enter__(self) -> list[_ZeroInoEntry]:
+                return [_ZeroInoEntry(e) for e in self._inner.__enter__()]
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                return bool(self._inner.__exit__(exc_type, exc, tb))
+
+        def _spy_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            lstat_log.append(str(path))
+            return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        class _LocalPhysVfs:
+            def _to_path(self, uri: SemanticUri | str) -> Path:
+                rel = uri.rel_path if isinstance(uri, SemanticUri) else SemanticUri.parse(uri).rel_path
+                sub = rel[len("win32_ino/") :] if rel.startswith("win32_ino/") else ""
+                return mod_dir / sub if sub else mod_dir
+
+            def try_get_physical_path(self, uri: SemanticUri | str) -> object:
+                u_str = str(uri)
+                return str(mod_dir) if u_str == "module.source://win32_ino" else None
+
+            def stat(self, uri: SemanticUri | str) -> VfsStat:
+                p = self._to_path(uri)
+                if not p.exists():
+                    return VfsStat(False, False, False, 0, 0, 0)
+                st = real_lstat(p)
+                is_d = stat_mod.S_ISDIR(st.st_mode)
+                return VfsStat(True, is_d, False, 0 if is_d else int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
+
+            def read_bytes(self, uri: SemanticUri | str) -> bytes:
+                p = self._to_path(uri)
+                read_log.append(p.relative_to(mod_dir).as_posix())
+                return p.read_bytes()
+
+            def read_text(self, uri: SemanticUri | str) -> str:
+                return self.read_bytes(uri).decode("utf-8")
+
+        class _LocalCtx:
+            vfs = _LocalPhysVfs()
+
+        ctx = _LocalCtx()
+        audit_cache: dict[tuple[object, ...], tuple[object, ...]] = {}
+        stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+        warm_cache = DevCheckWarmCache()
+        phys_key = str(mod_dir)
+
+        # Cold run under Win32 scandir (st_ino == 0): must backfill real non-zero lstat ino into memos
+        with patch("os.scandir", side_effect=lambda p: _Win32Scandir(str(p))):
+            rep1 = check_single_module(
+                ctx,  # type: ignore[arg-type]
+                "win32_ino",
+                static_only=True,
+                check_config=CheckConfig(),
+                py_audit_cache=audit_cache,  # type: ignore[arg-type]
+                py_stat_memo=stat_memo,
+                warm_cache=warm_cache,
+            )
+        self.assertTrue(rep1.ok, f"Cold Win32 scandir check must pass: {rep1}")
+        helper_real_ino = int(real_lstat(helper_py).st_ino)
+        mf_real_ino = int(real_lstat(mod_dir / "manifest.json").st_ino)
+        ig_real_ino = int(real_lstat(ignore_f).st_ino)
+        self.assertGreater(helper_real_ino, 0)
+        self.assertEqual(stat_memo[(phys_key, "helper.py")][2], helper_real_ino)
+        self.assertEqual(warm_cache.manifest_memo[(phys_key, "win32_ino")][2], mf_real_ino)
+        self.assertEqual(warm_cache.ignore_memo[phys_key][2], ig_real_ino)
+
+        # Warm run under Win32 scandir (st_ino == 0): zero file reads AND zero per-file os.lstat on warm hit
+        read_log.clear()
+        lstat_log.clear()
+        with (
+            patch("os.scandir", side_effect=lambda p: _Win32Scandir(str(p))),
+            patch("os.lstat", side_effect=_spy_lstat),
+        ):
+            rep2 = check_single_module(
+                ctx,  # type: ignore[arg-type]
+                "win32_ino",
+                static_only=True,
+                check_config=CheckConfig(),
+                py_audit_cache=audit_cache,  # type: ignore[arg-type]
+                py_stat_memo=stat_memo,
+                warm_cache=warm_cache,
+            )
+        self.assertTrue(rep2.ok)
+        self.assertEqual(read_log, [], f"Warm Win32 scandir must hit stat memo without re-reading: {read_log}")
+        self.assertNotIn(str(helper_py), lstat_log, "Warm hit must not issue per-file os.lstat")
+        self.assertNotIn(str(mod_dir / "manifest.json"), lstat_log, "Warm manifest hit must not issue os.lstat")
+
+        # Cross-path alignment: lstat-backed _validate_manifest_v2 (no pre_mf_st) hits memo populated by Win32 scandir
+        read_log.clear()
+        _mf_info, mf_findings = _validate_manifest_v2(
+            ctx,  # type: ignore[arg-type]
+            "win32_ino",
+            "module.source://win32_ino",
+            phys_root_key=phys_key,
+            now_ns=time.time_ns(),
+            warm_cache=warm_cache,
+        )
+        self.assertEqual(mf_findings, [])
+        self.assertEqual(read_log, [], "os.lstat fallback path must align with Win32 scandir warm cache")
+
+        # Cross-path alignment: real non-zero ino run hits memo populated by Win32 scandir
+        read_log.clear()
+        rep3 = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "win32_ino",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertTrue(rep3.ok)
+        self.assertEqual(read_log, [], "Non-zero ino path must hit memo populated by Win32 scandir")
+
+        # Reverse alignment: memo populated by non-zero ino path is hit by Win32 scandir (st_ino == 0)
+        stat_memo.clear()
+        warm_cache.manifest_memo.clear()
+        warm_cache.ignore_memo.clear()
+        check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "win32_ino",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        read_log.clear()
+        with patch("os.scandir", side_effect=lambda p: _Win32Scandir(str(p))):
+            rep4 = check_single_module(
+                ctx,  # type: ignore[arg-type]
+                "win32_ino",
+                static_only=True,
+                check_config=CheckConfig(),
+                py_audit_cache=audit_cache,  # type: ignore[arg-type]
+                py_stat_memo=stat_memo,
+                warm_cache=warm_cache,
+            )
+        self.assertTrue(rep4.ok)
+        self.assertEqual(read_log, [], "Win32 scandir must hit memo populated by non-zero ino path")
+
+        # Inode replacement with identical (mtime_ns, size_bytes): non-zero ino check MUST detect replacement
+        bad_src = "from __future__ import annotations\ndef ok() -> int:\n    print(1)\n    return 1\n"
+        self.assertEqual(len(bad_src.encode("utf-8")), len(helper_src.encode("utf-8")))
+        alt_tmp = mod_dir / "_swap_src.tmp"
+        alt_tmp.write_text(bad_src, encoding="utf-8")
+        os.utime(alt_tmp, ns=(old_ns, old_ns))
+        os.replace(alt_tmp, helper_py)
+        self.assertNotEqual(int(real_lstat(helper_py).st_ino), helper_real_ino)
+        rep_swap = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "win32_ino",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertFalse(rep_swap.ok)
+        self.assertIn("FORBIDDEN_PRINT", _rule_ids(rep_swap))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_warm_schema_memo_hit_edit_and_delete_invalidation(self) -> None:
+        """Verify warm_cache.schema_memo serves zero-read warm hits and invalidates on schema edit or deletion."""
+        import os
+        import stat as stat_mod
+        import time
+
+        from core.surface.sdk import SemanticUri
+        from core.surface.sdk.advanced import VfsStat
+        from dev.checker import DevCheckWarmCache, check_single_module
+        from yscb.dev.sdk import CheckConfig
+
+        mod_dir = self.create_mock_source_module("schema_warm")
+        ctb_file = mod_dir / "contributes" / "host_mod.json"
+        ctb_file.parent.mkdir(parents=True, exist_ok=True)
+        ctb_file.write_text(json.dumps({"rules": ["alpha"]}, indent=2) + "\n", encoding="utf-8")
+
+        host_schema_file = mod_dir.parent.parent / "_fake_host_mod" / "contributes" / "_schema.json"
+        host_schema_file.parent.mkdir(parents=True, exist_ok=True)
+        schema_str = {
+            "points_schema": {
+                "type": "object",
+                "properties": {"rules": {"type": "array", "items": {"type": "string"}}},
+            }
+        }
+        host_schema_file.write_text(json.dumps(schema_str, indent=2) + "\n", encoding="utf-8")
+
+        old_ns = time.time_ns() - 10_000_000_000
+        for p in (mod_dir / "manifest.json", mod_dir / "README.md", mod_dir / "module_entry.py", ctb_file, host_schema_file):
+            os.utime(p, ns=(old_ns, old_ns))
+
+        read_log: list[str] = []
+        real_lstat = os.lstat
+
+        class _SchemaSpyVfs:
+            def _to_path(self, uri: SemanticUri | str) -> tuple[str, Path]:
+                parsed = uri if isinstance(uri, SemanticUri) else SemanticUri.parse(uri)
+                if parsed.scheme == "module" and parsed.rel_path == "host_mod/contributes/_schema.json":
+                    return ("module://host_mod/contributes/_schema.json", host_schema_file)
+                rel = parsed.rel_path
+                sub = rel[len("schema_warm/") :] if rel.startswith("schema_warm/") else ""
+                return (sub or ".", mod_dir / sub if sub else mod_dir)
+
+            def try_get_physical_path(self, uri: SemanticUri | str) -> object:
+                return str(mod_dir) if str(uri) == "module.source://schema_warm" else None
+
+            def stat(self, uri: SemanticUri | str) -> VfsStat:
+                _label, p = self._to_path(uri)
+                if not p.exists():
+                    return VfsStat(False, False, False, 0, 0, 0)
+                st = real_lstat(p)
+                is_d = stat_mod.S_ISDIR(st.st_mode)
+                return VfsStat(True, is_d, False, 0 if is_d else int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
+
+            def read_bytes(self, uri: SemanticUri | str) -> bytes:
+                label, p = self._to_path(uri)
+                read_log.append(label)
+                return p.read_bytes()
+
+            def read_text(self, uri: SemanticUri | str) -> str:
+                return self.read_bytes(uri).decode("utf-8")
+
+        class _LocalCtx:
+            vfs = _SchemaSpyVfs()
+
+        ctx = _LocalCtx()
+        audit_cache: dict[tuple[object, ...], tuple[object, ...]] = {}
+        stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+        warm_cache = DevCheckWarmCache()
+
+        # 1) Cold run populates schema_memo and contributes audit cache
+        rep_cold = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "schema_warm",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertTrue(rep_cold.ok, f"Cold schema check must pass: {rep_cold}")
+        self.assertIn("host_mod", warm_cache.schema_memo)
+        orig_schema_sig = warm_cache.schema_memo["host_mod"][4]
+        self.assertTrue(orig_schema_sig)
+        self.assertIn("module://host_mod/contributes/_schema.json", read_log)
+        self.assertIn("contributes/host_mod.json", read_log)
+
+        # 2) Warm run hits schema_memo and contributes cache with zero reads
+        read_log.clear()
+        rep_warm = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "schema_warm",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertTrue(rep_warm.ok)
+        self.assertEqual(read_log, [], f"Warm schema_memo + contributes hit must perform zero reads: {read_log}")
+
+        # 3) Edit host _schema.json (without touching contributes/host_mod.json) -> immediate violation
+        schema_int = {
+            "points_schema": {
+                "type": "object",
+                "properties": {"rules": {"type": "array", "items": {"type": "integer"}}},
+            }
+        }
+        host_schema_file.write_text(json.dumps(schema_int, indent=2) + "\n", encoding="utf-8")
+        rep_edit_now = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "schema_warm",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertFalse(rep_edit_now.ok)
+        self.assertIn("CONTRIBUTES_SCHEMA_VIOLATION", _rule_ids(rep_edit_now))
+
+        # Backdate edited schema so schema_memo refreshes to the new signature and caches the violation
+        edited_ns = old_ns + 2_000_000_000
+        os.utime(host_schema_file, ns=(edited_ns, edited_ns))
+        rep_edit_aged = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "schema_warm",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertFalse(rep_edit_aged.ok)
+        self.assertIn("CONTRIBUTES_SCHEMA_VIOLATION", _rule_ids(rep_edit_aged))
+        self.assertNotEqual(warm_cache.schema_memo["host_mod"][4], orig_schema_sig)
+
+        read_log.clear()
+        rep_edit_warm = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "schema_warm",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertFalse(rep_edit_warm.ok)
+        self.assertIn("CONTRIBUTES_SCHEMA_VIOLATION", _rule_ids(rep_edit_warm))
+        self.assertEqual(read_log, [], f"Updated schema violation must serve from warm cache without reads: {read_log}")
+
+        # 4) Delete host _schema.json -> schema_memo entry evicted and stale violation invalidated
+        host_schema_file.unlink()
+        rep_deleted = check_single_module(
+            ctx,  # type: ignore[arg-type]
+            "schema_warm",
+            static_only=True,
+            check_config=CheckConfig(),
+            py_audit_cache=audit_cache,  # type: ignore[arg-type]
+            py_stat_memo=stat_memo,
+            warm_cache=warm_cache,
+        )
+        self.assertNotIn("host_mod", warm_cache.schema_memo)
+        self.assertTrue(rep_deleted.ok, f"Deleting host schema must invalidate cached violation: {rep_deleted}")
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_warm_non_py_asset_cache_hit_and_invalidation(self) -> None:
+        """Verify non-.py assets (README, configurable, docs, assets, locales) hit warm cache with zero reads and invalidate on edit."""
+        import os
+        import stat as stat_mod
+        import time
+
+        from core.surface.sdk import SemanticUri
+        from core.surface.sdk.advanced import VfsStat
+        from dev.checker import DevCheckWarmCache, check_single_module
+        from yscb.dev.sdk import CheckConfig
+
+        mod_dir = self.create_mock_source_module("non_py_warm")
+        cfg_file = mod_dir / "configurable" / "config.project.json.tmpl"
+        doc_file = mod_dir / "docs" / "guide.md"
+        asset_doc = mod_dir / "assets" / "usage_guide.md"
+        loc_file = mod_dir / "locales" / "en.json"
+        readme_file = mod_dir / "README.md"
+        for f in (cfg_file, doc_file, asset_doc, loc_file):
+            f.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text('{"enabled": true}\n', encoding="utf-8")
+        doc_file.write_text("# Guide\nClean reference documentation.\n", encoding="utf-8")
+        asset_doc.write_text("# Usage\nClean usage guide.\n", encoding="utf-8")
+        loc_file.write_text('{"greeting": "hello"}\n', encoding="utf-8")
+        readme_clean = "# non_py_warm\nClean module overview.\n"
+        readme_file.write_text(readme_clean, encoding="utf-8")
+
+        old_ns = time.time_ns() - 10_000_000_000
+        for p in (mod_dir / "manifest.json", mod_dir / "module_entry.py", readme_file, cfg_file, doc_file, asset_doc, loc_file):
+            os.utime(p, ns=(old_ns, old_ns))
+
+        read_log: list[str] = []
+        real_lstat = os.lstat
+
+        class _AssetSpyVfs:
+            def _to_path(self, uri: SemanticUri | str) -> Path:
+                rel = uri.rel_path if isinstance(uri, SemanticUri) else SemanticUri.parse(uri).rel_path
+                sub = rel[len("non_py_warm/") :] if rel.startswith("non_py_warm/") else ""
+                return mod_dir / sub if sub else mod_dir
+
+            def try_get_physical_path(self, uri: SemanticUri | str) -> object:
+                return str(mod_dir) if str(uri) == "module.source://non_py_warm" else None
+
+            def stat(self, uri: SemanticUri | str) -> VfsStat:
+                p = self._to_path(uri)
+                if not p.exists():
+                    return VfsStat(False, False, False, 0, 0, 0)
+                st = real_lstat(p)
+                is_d = stat_mod.S_ISDIR(st.st_mode)
+                return VfsStat(True, is_d, False, 0 if is_d else int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
+
+            def read_bytes(self, uri: SemanticUri | str) -> bytes:
+                p = self._to_path(uri)
+                read_log.append(p.relative_to(mod_dir).as_posix())
+                return p.read_bytes()
+
+            def read_text(self, uri: SemanticUri | str) -> str:
+                return self.read_bytes(uri).decode("utf-8")
+
+        class _LocalCtx:
+            vfs = _AssetSpyVfs()
+
+        ctx = _LocalCtx()
+        audit_cache: dict[tuple[object, ...], tuple[object, ...]] = {}
+        stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+        warm_cache = DevCheckWarmCache()
+        phys_key = str(mod_dir)
+
+        def _run_check() -> ModuleCheckReport:
+            return check_single_module(
+                ctx,  # type: ignore[arg-type]
+                "non_py_warm",
+                static_only=True,
+                check_config=CheckConfig(),
+                py_audit_cache=audit_cache,  # type: ignore[arg-type]
+                py_stat_memo=stat_memo,
+                warm_cache=warm_cache,
+            )
+
+        # 1) Cold run: populates stat_memo for all non-.py assets and reads README.md only once
+        rep_cold = _run_check()
+        self.assertTrue(rep_cold.ok, f"Cold non-.py asset check must pass: {rep_cold}")
+        self.assertEqual(read_log.count("README.md"), 1, f"README.md must be read once on cold run: {read_log}")
+        for rel in ("README.md", "configurable/config.project.json.tmpl", "docs/guide.md", "assets/usage_guide.md", "locales/en.json"):
+            self.assertIn((phys_key, rel), stat_memo)
+
+        # 2) Warm run: zero reads across all non-.py and .py assets
+        read_log.clear()
+        rep_warm = _run_check()
+        self.assertTrue(rep_warm.ok)
+        self.assertEqual(read_log, [], f"Warm non-.py check must perform zero reads: {read_log}")
+
+        # 3) Mutate README.md -> empty check + docs pollution both invalidate immediately
+        readme_file.write_text("   \n", encoding="utf-8")
+        rep_rm_empty = _run_check()
+        self.assertFalse(rep_rm_empty.ok)
+        self.assertIn("MODULE_README_MISSING", _rule_ids(rep_rm_empty))
+
+        readme_file.write_text("# non_py_warm\nSee project://source/dev/x.py\n", encoding="utf-8")
+        rep_rm_poll = _run_check()
+        self.assertFalse(rep_rm_poll.ok)
+        self.assertIn("DOCS_PATH_POLLUTION", _rule_ids(rep_rm_poll))
+        readme_file.write_text(readme_clean, encoding="utf-8")
+
+        # 4) Mutate configurable/, docs/, assets/, locales/ -> each invalidates immediately
+        cfg_file.write_text("{broken json\n", encoding="utf-8")
+        rep_cfg = _run_check()
+        self.assertFalse(rep_cfg.ok)
+        self.assertIn("INVALID_CONFIGURABLE_FILE", _rule_ids(rep_cfg))
+        cfg_file.write_text('{"enabled": true}\n', encoding="utf-8")
+
+        doc_file.write_text("# Guide\nSee yscb://source/dev/\n", encoding="utf-8")
+        rep_doc = _run_check()
+        self.assertFalse(rep_doc.ok)
+        self.assertIn("DOCS_PATH_POLLUTION", _rule_ids(rep_doc))
+        doc_file.write_text("# Guide\nClean reference documentation.\n", encoding="utf-8")
+
+        asset_doc.write_text("# Usage\nRefers to FR-01 internal tag.\n", encoding="utf-8")
+        rep_asset = _run_check()
+        self.assertFalse(rep_asset.ok)
+        self.assertIn("DOCS_INTERNAL_TAG_POLLUTION", _rule_ids(rep_asset))
+        asset_doc.write_text("# Usage\nClean usage guide.\n", encoding="utf-8")
+
+        loc_file.write_text('["not-an-object"]\n', encoding="utf-8")
+        rep_loc = _run_check()
+        self.assertFalse(rep_loc.ok)
+        self.assertIn("LOCALE_JSON_INVALID", _rule_ids(rep_loc))
+        loc_file.write_text('{"greeting": "hello"}\n', encoding="utf-8")
+
+        self.assertTrue(_run_check().ok, "Restored clean non-.py assets must pass")

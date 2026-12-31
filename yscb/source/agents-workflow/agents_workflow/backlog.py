@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Final, Optional
+from typing import Final
 
 from core.surface.sdk import (
     ErrorCode,
@@ -14,35 +14,39 @@ from core.surface.sdk import (
 from yscb.agents_workflow.sdk import AwConfig
 
 from ._cli_dtos import (
-    QueueAddInput as QueueAddInput,
-    QueueItemInput as QueueItemInput,
-    QueueRemoveInput as QueueRemoveInput,
-    QueueStateOutput as QueueStateOutput,
-    RoadmapListOutput as RoadmapListOutput,
-    RoadmapPromoteInput as RoadmapPromoteInput,
-    RoadmapPromoteOutput as RoadmapPromoteOutput,
-    TodoAddInput as TodoAddInput,
-    TodoAddOutput as TodoAddOutput,
-    TodoListInput as TodoListInput,
-    TodoListOutput as TodoListOutput,
-    TodoPromoteInput as TodoPromoteInput,
-    TodoPromoteOutput as TodoPromoteOutput,
-)
-from .plan_engine import (
     PlanMutateStepsInput,
     PlanNewInput,
+    QueueAddInput,
+    QueueItemInput,
+    QueueRemoveInput,
+    QueueStateOutput,
+    RoadmapListOutput,
+    RoadmapPromoteInput,
+    RoadmapPromoteOutput,
+    TodoAddInput,
+    TodoAddOutput,
+    TodoListInput,
+    TodoListOutput,
+    TodoPromoteInput,
+    TodoPromoteOutput,
+)
+from .plan_engine import (
     run_plan_add,
     run_plan_new,
 )
-from .plan_ledger import resolve_plan_selector
+from .plan_ledger import (
+    read_active_plan_rel,
+    resolve_plan_selector,
+    write_active_plan_rel,
+)
+from .plan_queries import parse_roadmap_summary
+from .vscode_providers import refresh_vscode_plans_snapshot
 
 _TODO_ID_RE: Final[re.Pattern[str]] = re.compile(r"\*\*TODO-(\d{2,})\*\*")
 _TODO_ID_INPUT_RE: Final[re.Pattern[str]] = re.compile(r"^(?:TODO-)?(\d+)$", re.IGNORECASE)
 _TODO_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*-\s+\[([ xX])\]\s+\*\*(TODO-\d{2,})\*\*(.*)$")
 _QUEUE_ITEM_RE: Final[re.Pattern[str]] = re.compile(r"^\s*(\d+)\.\s+(.*)$")
 _RESERVED_ROADMAP_NAMES: Final[frozenset[str]] = frozenset({"todo", "todo.md", "queue", "queue.md"})
-_ROADMAP_H1_RE: Final[re.Pattern[str]] = re.compile(r"^#\s+(.+?)\s*$")
-_ROADMAP_META_RE: Final[re.Pattern[str]] = re.compile(r"^>\s*(?:\*\*)?([^:*：]+?)(?:\*\*)?[：:]\s*(.+?)\s*$")
 
 
 def _clean_slug(raw: str) -> str:
@@ -50,34 +54,6 @@ def _clean_slug(raw: str) -> str:
     if not cleaned:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid slug {raw!r}.")
     return cleaned
-
-
-def _parse_roadmap_summary(text: str) -> tuple[str, str, str]:
-    """Extract (title, status, created_date) metadata from a roadmap proposal Markdown file."""
-    title = ""
-    topic_meta = ""
-    doc_status = ""
-    created_date = ""
-    for raw_ln in text.splitlines()[:40]:
-        stripped = raw_ln.strip()
-        if not title:
-            mh = _ROADMAP_H1_RE.match(stripped)
-            if mh is not None:
-                title = mh.group(1).strip()
-                continue
-        mm = _ROADMAP_META_RE.match(stripped)
-        if mm is None:
-            continue
-        k = mm.group(1).strip()
-        v = mm.group(2).strip()
-        if "提案主題" in k and v and not v.startswith("["):
-            topic_meta = v
-        elif "狀態" in k:
-            doc_status = v
-        elif "建立日期" in k:
-            created_date = v
-    effective_title = topic_meta or title
-    return (effective_title, doc_status, created_date)
 
 
 def _normalize_todo_id(raw_id: str) -> str:
@@ -91,13 +67,12 @@ def _normalize_todo_id(raw_id: str) -> str:
     return cleaned
 
 
-def run_roadmap_list(ctx: TaskContext, *, status: Optional[str] = None) -> RoadmapListOutput:
+def run_roadmap_list(ctx: TaskContext) -> RoadmapListOutput:
     """List roadmap proposals under aw.roadmap:// with parsed title/status/date summary."""
     aw_cfg = ctx.load_config(AwConfig)
     rm_dir = aw_cfg.paths.roadmap
     if not ctx.vfs.exists(rm_dir):
         return RoadmapListOutput(items=())
-    status_filter = status.strip().lower() if status and status.strip() else None
     items: list[str] = []
     for ent in sorted(ctx.vfs.iter_entries(rm_dir, recursive=False), key=lambda u: u.name):
         st = ctx.vfs.stat(ent)
@@ -105,10 +80,7 @@ def run_roadmap_list(ctx: TaskContext, *, status: Optional[str] = None) -> Roadm
             continue
         if ent.name.lower() in ("todo.md", "queue.md"):
             continue
-        title, doc_status, created_date = _parse_roadmap_summary(ctx.vfs.read_text(ent))
-        if status_filter is not None:
-            if not doc_status or status_filter not in doc_status.lower():
-                continue
+        title, doc_status, created_date = parse_roadmap_summary(ctx.vfs.read_text(ent))
         meta_parts = [p for p in (doc_status, created_date) if p]
         meta_tail = f" [{' | '.join(meta_parts)}]" if meta_parts else ""
         title_part = f" — {title}" if title else ""
@@ -183,21 +155,33 @@ def run_roadmap_promote(ctx: TaskContext, req: RoadmapPromoteInput) -> RoadmapPr
                 remediation="Remove or merge the existing roadmap.md before attaching another proposal.",
             )
         ctx.vfs.move(src_u, dst_u)
-        from .vscode_providers import refresh_vscode_plans_snapshot
-
         refresh_vscode_plans_snapshot(ctx)
         return RoadmapPromoteOutput(source_file=fname, plan_rel=plan_rel, moved_to=str(dst_u))
 
     slug = _clean_slug(req.slug or fname[:-3])
     init_steps = req.steps if req.steps else ("aw.discuss",)
+    prev_active = read_active_plan_rel(ctx)
     created = run_plan_new(
         ctx,
         PlanNewInput(slug=slug, steps=init_steps, parent=None, no_active=req.no_active, model=req.model),
+        _sync_snapshot=False,
     )
-    dst_u = aw_cfg.paths.plans.join(created.plan_rel).join("roadmap.md")
-    ctx.vfs.move(src_u, dst_u)
-    from .vscode_providers import refresh_vscode_plans_snapshot
-
+    new_plan_u = aw_cfg.paths.plans.join(created.plan_rel)
+    dst_u = new_plan_u.join("roadmap.md")
+    try:
+        ctx.vfs.move(src_u, dst_u)
+    except BaseException:
+        try:
+            if ctx.vfs.exists(new_plan_u):
+                ctx.vfs.delete(new_plan_u, recursive=True)
+        except Exception:
+            pass
+        if not req.no_active:
+            try:
+                write_active_plan_rel(ctx, prev_active)
+            except Exception:
+                pass
+        raise
     refresh_vscode_plans_snapshot(ctx)
     return RoadmapPromoteOutput(source_file=fname, plan_rel=created.plan_rel, moved_to=str(dst_u))
 
@@ -222,8 +206,6 @@ def run_todo_add(ctx: TaskContext, req: TodoAddInput) -> TodoAddOutput:
     line = f"- [ ] **{next_id}**{tag_part} {text}\n"
     sep = "" if (not existing or existing.endswith("\n")) else "\n"
     ctx.vfs.write_text(todo_u, existing + sep + line)
-    from .vscode_providers import refresh_vscode_plans_snapshot
-
     refresh_vscode_plans_snapshot(ctx)
     return TodoAddOutput(todo_id=next_id, file_uri=str(todo_u))
 
@@ -323,8 +305,6 @@ def _write_queue_items(ctx: TaskContext, q_uri: SemanticUri, items: list[str]) -
         for idx, it in enumerate(items, start=1):
             lines.append(f"{idx}. {it}")
         ctx.vfs.write_text(q_uri, "\n".join(lines) + "\n")
-    from .vscode_providers import refresh_vscode_plans_snapshot
-
     refresh_vscode_plans_snapshot(ctx)
 
 

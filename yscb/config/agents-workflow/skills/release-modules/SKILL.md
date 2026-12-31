@@ -31,7 +31,13 @@ Track B release workflow for the `ys-codebase` mother repo (`default_provider: "
 
 ### Step @{num}("step"): Add Declarative Changesets (`dev change add`)
 
-1. Apply user-specified bump levels (default to `--revision` for `.build` targets lacking both a specified level and `.changes/` fragments).
+1. Choose bump level per the workspace **SemVer4 4-Tier Semantic Rubric** (default to `--revision` for `.build` targets lacking both a specified level and `.changes/` fragments):
+   | Level | Version Delta | Semantic Scope |
+   | :--- | :---: | :--- |
+   | `--revision` | `X.Y.Z.+1` | External-invisible internal optimizations, micro-additions, and internal bug fixes |
+   | `--patch` | `X.Y.+1.0` | Larger backward-compatible additions, major cross-module fixes, or rare/dead API removals (no migration task needed) |
+   | `--minor` | `X.+1.0.0` | Significant contract changes requiring an upgrade migration Task for lossless compatibility |
+   | `--major` | `+1.0.0.0` | Incompatible breaking changes requiring re-installation and re-configuration of the module |
 2. For each target module missing a changeset, run:
    ```bash
    @{task}("dev.change.add") <mod> --<revision|patch|minor|major> --urgency=<optional|recommended|critical> -m "<one-line release summary>"

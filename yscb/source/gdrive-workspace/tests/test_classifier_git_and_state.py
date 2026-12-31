@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 from typing import Sequence
 
 from core.surface.sdk import ErrorCode, ProcessResult, YscbError
 from dev.testing import WorkspaceTestFixture
 
 from gdrive_workspace.classifier import (
-    classify_eligibility,
+    CompiledEligibilityClassifier,
     detect_case_collisions,
     encode_base_branch_dir,
     encode_branch_slug,
@@ -26,10 +25,11 @@ from gdrive_workspace.git_probe import (
     GitBranchState,
     detect_large_git_file_warnings,
     iter_nul_path_batches,
-    probe_git_branch,
     resolve_branch_keys,
 )
-from gdrive_workspace.reconciler import compute_status, run_reconcile
+from gdrive_workspace.quarantine import clean_local_quarantine
+from gdrive_workspace.reconciler import run_reconcile
+from gdrive_workspace.status_projector import compute_status_with_details
 from gdrive_workspace.state_store import (
     BaselineRow,
     initialize_watermarks,
@@ -38,7 +38,7 @@ from gdrive_workspace.state_store import (
     rebind_watermarks,
     upsert_baseline,
 )
-from sdk import StatusInput, SyncInput
+from sdk import CleanInput, StatusInput, SyncInput
 
 from tests._fake_drive import FakeDriveClient, FakeSyncTaskContext, make_sandbox_vfs
 
@@ -53,9 +53,9 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
         drive = FakeDriveClient(root_id="root_folder_1")
 
         with open_state_db(vfs) as db:
-            # Fresh clone (empty watermark, 0 baselines): gdws status makes ZERO network calls & ZERO DB writes
+            # Fresh clone (empty watermark, 0 baselines): status makes ZERO network calls & ZERO DB writes
             ctx = FakeSyncTaskContext(vfs, cfg)
-            st = compute_status(ctx, db, cfg, StatusInput(remote=False), drive=drive)
+            st, _ = compute_status_with_details(ctx, db, cfg, StatusInput(remote=False), drive=drive)
             self.assertFalse(st.watermark_initialized)
             self.assertEqual(drive.network_calls, 0)
             self.assertEqual(read_watermarks_snapshot(db).root_folder_id, "")
@@ -68,7 +68,7 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
             # Hand-editing root_folder_id without --rebind must fail-closed on both status & sync
             cfg_wrong = GdriveWorkspaceConfig(root_folder_id="root_folder_NEW")
             with self.assertRaises(YscbError) as st_err:
-                compute_status(ctx, db, cfg_wrong, StatusInput(remote=False))
+                compute_status_with_details(ctx, db, cfg_wrong, StatusInput(remote=False))
             self.assertEqual(st_err.exception.detail.code, ErrorCode.BUSINESS_FAILURE)
             self.assertIn("--rebind", st_err.exception.detail.message)
 
@@ -113,7 +113,10 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
             self.assertEqual(out2.quarantined_count, 0)
             remote_a = [n for n in drive.nodes.values() if n.name == "a.dat" and not n.trashed]
             self.assertEqual(len(remote_a), 1)
-            self.assertEqual(classify_eligibility(".env", GdriveWorkspaceConfig(include=(".env",))), "hard_security")
+            env_clf = CompiledEligibilityClassifier(GdriveWorkspaceConfig(include=(".env", ".ENV", "SERVER.PEM")))
+            self.assertEqual(env_clf.classify(".env"), "hard_security")
+            self.assertEqual(env_clf.classify(".ENV"), "hard_security")
+            self.assertEqual(env_clf.classify("SERVER.PEM"), "hard_security")
 
     def test_scenario_g_batched_git_routing_and_large_file_warnings(self) -> None:
         # 1. Verify > 2 MiB path list splits into bounded batches <= GIT_BATCH_MAX_PATHS & <= GIT_BATCH_MAX_STDIN_BYTES
@@ -211,12 +214,59 @@ class TestClassifierGitAndState(WorkspaceTestFixture):
 
     def test_classifier_wildcard_glob_fallback_and_suffix_fast_path(self) -> None:
         """Verify wildcard prefix/subpath globs and suffix fast-paths match identically without regex escaping bugs."""
-        cfg = GdriveWorkspaceConfig(exclude=("foo/*/bar/**", "**/build*/**", "*.bak", "**/*.log"))
-        self.assertEqual(classify_eligibility("foo/x/bar/a.txt", cfg), "soft_excluded")
-        self.assertEqual(classify_eligibility("foo/x/bar", cfg), "soft_excluded")
-        self.assertEqual(classify_eligibility("foo/x/baz/a.txt", cfg), "eligible")
-        self.assertEqual(classify_eligibility("pkg/build_win/out.bin", cfg), "soft_excluded")
-        self.assertEqual(classify_eligibility("build_linux/out.bin", cfg), "soft_excluded")
-        self.assertEqual(classify_eligibility("notes.bak", cfg), "soft_excluded")
-        self.assertEqual(classify_eligibility("deep/dir/app.log", cfg), "soft_excluded")
-        self.assertEqual(classify_eligibility("deep/dir/app.py", cfg), "eligible")
+        clf = CompiledEligibilityClassifier(GdriveWorkspaceConfig(exclude=("foo/*/bar/**", "**/build*/**", "*.bak", "**/*.log")))
+        self.assertEqual(clf.classify("foo/x/bar/a.txt"), "soft_excluded")
+        self.assertEqual(clf.classify("foo/x/bar"), "soft_excluded")
+        self.assertEqual(clf.classify("foo/x/baz/a.txt"), "eligible")
+        self.assertEqual(clf.classify("pkg/build_win/out.bin"), "soft_excluded")
+        self.assertEqual(clf.classify("build_linux/out.bin"), "soft_excluded")
+        self.assertEqual(clf.classify("notes.bak"), "soft_excluded")
+        self.assertEqual(clf.classify("deep/dir/app.log"), "soft_excluded")
+        self.assertEqual(clf.classify("deep/dir/app.py"), "eligible")
+
+    def test_hard_security_excludes_case_insensitive_and_negative_clean_days_rejected(self) -> None:
+        """Verify case-insensitive hard security masking on Windows/macOS and negative CleanInput/quarantine days rejection."""
+        clf = CompiledEligibilityClassifier(
+            GdriveWorkspaceConfig(include=(".ENV", "SERVER.PEM", "Client_Secret.json", "Credentials.JSON", ".GIT/config"))
+        )
+        for sensitive in (
+            ".ENV",
+            ".ENV.LOCAL",
+            "sub/.ENV",
+            "SERVER.PEM",
+            "certs/TLS.KEY",
+            "auth/Client_Secret.json",
+            "Credentials.JSON",
+            ".GIT",
+            ".GIT/config",
+            "THUMBS.DB",
+            "sub/.ds_store",
+        ):
+            self.assertEqual(clf.classify(sensitive), "hard_security", msg=f"expected hard_security for {sensitive}")
+
+        # End-to-end reconcile must skip uppercase remote .ENV & SERVER.PEM and never overwrite local files
+        vfs = make_sandbox_vfs(self.sandbox, "gdrive-workspace")
+        vfs.write_bytes("project://.ENV", b"LOCAL_SECRET=1\n")
+        drive = FakeDriveClient(root_id="root_folder_1")
+        repo_id = drive.add_folder("root_folder_1", "repo")
+        main_id = drive.add_folder(repo_id, "main")
+        drive.add_file(main_id, ".ENV", b"POISON=1\n")
+        drive.add_file(main_id, "SERVER.PEM", b"FAKE_CERT\n")
+        cfg = GdriveWorkspaceConfig(root_folder_id="root_folder_1")
+        ctx = FakeSyncTaskContext(vfs, cfg)
+        with open_state_db(vfs, "storage.local://@/state_case_sec.db") as db:
+            rebind_watermarks(db, new_root_folder_id="root_folder_1", new_drive_id="")
+            out, _ = run_reconcile(ctx, db, drive, cfg, SyncInput())
+            self.assertEqual(vfs.read_bytes("project://.ENV"), b"LOCAL_SECRET=1\n")
+            self.assertFalse(vfs.exists("project://SERVER.PEM"))
+            self.assertIn(".ENV", out.skipped_security_excluded)
+            self.assertIn("SERVER.PEM", out.skipped_security_excluded)
+
+        # Negative / bool CleanInput.days & clean_local_quarantine older_than_days must raise CONFIG_INVALID
+        for bad_days in (-1, -30, True):
+            with self.assertRaises(YscbError) as err_in:
+                CleanInput(days=bad_days)
+            self.assertEqual(err_in.exception.detail.code, ErrorCode.CONFIG_INVALID)
+            with self.assertRaises(YscbError) as err_q:
+                clean_local_quarantine(ctx, older_than_days=bad_days)
+            self.assertEqual(err_q.exception.detail.code, ErrorCode.CONFIG_INVALID)

@@ -20,7 +20,7 @@ import sys
 import time
 from typing import IO, Callable, Final, Iterator, Mapping, NoReturn, Optional, Sequence
 
-__version__: Final[str] = "2.0.0.0"
+__version__: Final[str] = "2.0.1.0"
 BOOTSTRAP_PROTOCOL_VERSION: Final[int] = 2
 
 DEFAULT_PROVIDER_URL = "https://dl.ysnaive.com/yscb"
@@ -41,9 +41,12 @@ _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _DISALLOWED_REPARSE_TAGS = frozenset({_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT})
 _BOOT_FALSY_ENV_TOKENS = frozenset({"", "0", "false", "no", "off"})
 _TRUTHY_OFFLINE_VALUES = frozenset({"1", "true", "yes", "on"})
-_BOOT_CI_ENV_KEYS = frozenset({
+_BOOT_CI_BOOL_ENV_KEYS: Final[frozenset[str]] = frozenset({
     "CI", "GITHUB_ACTIONS", "GITLAB_CI", "TF_BUILD", "BUILDKITE",
-    "CIRCLECI", "TRAVIS", "JENKINS_URL", "BITBUCKET_BUILD_NUMBER",
+    "CIRCLECI", "TRAVIS",
+})
+_BOOT_CI_NONEMPTY_ENV_KEYS: Final[frozenset[str]] = frozenset({
+    "JENKINS_URL", "BITBUCKET_BUILD_NUMBER",
 })
 _BOOT_AGENT_ENV_KEYS = frozenset({
     "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID",
@@ -332,12 +335,8 @@ def _parse_semver4(ver_str: str) -> _BootSemVer4:
     return _BootSemVer4(major, minor, patch, revision, is_build, prerelease)
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    """入path->lstat檢連結或Windows Symlink/Mount Point重解析點->回bool"""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
+def _is_stat_reparse_or_symlink(st: os.stat_result) -> bool:
+    """入lstat結果->判符號連結或Windows Symlink/Mount Point重解析點->回bool"""
     if stat.S_ISLNK(st.st_mode):
         return True
     if os.name == "nt":
@@ -345,6 +344,15 @@ def _is_reparse_or_symlink(path: Path) -> bool:
             st.st_reparse_tag in _DISALLOWED_REPARSE_TAGS
         )
     return False
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """入path->lstat檢連結或Windows Symlink/Mount Point重解析點->回bool"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return _is_stat_reparse_or_symlink(st)
 
 
 def _safe_stream_isatty(stream: Optional[IO[str]]) -> bool:
@@ -369,12 +377,14 @@ def _detect_bootstrap_nonhuman_reason(extra_agent_prefixes: tuple[str, ...] = ()
     is_agent_env = False
     is_ci_env = False
     for k, v in env_items:
+        uk = k.upper()
+        if uk in _BOOT_CI_NONEMPTY_ENV_KEYS and isinstance(v, str) and v.strip() and _is_boot_env_truthy(v):
+            is_ci_env = True
         if not _is_boot_env_truthy(v):
             continue
-        uk = k.upper()
         if uk in _BOOT_AGENT_ENV_KEYS or any(uk.startswith(pfx) for pfx in upper_pfxs):
             is_agent_env = True
-        if uk in _BOOT_CI_ENV_KEYS:
+        if uk in _BOOT_CI_BOOL_ENV_KEYS:
             is_ci_env = True
 
     alias_map = {
@@ -651,37 +661,125 @@ def _grant_owner_writable_nonsymlink(target: Path) -> None:
 
 
 def _rmtree_safe(target: Path, *, ignore_errors: bool = False) -> None:
-    """入target->禁穿透刪連結或刪目錄樹->回None或拋錯"""
-    if not target.exists() and not _is_reparse_or_symlink(target):
+    """入target->純標準庫後序迭代禁穿透刪連結或刪目錄樹->回None或拋錯"""
+    try:
+        root_st = os.lstat(target)
+    except FileNotFoundError:
         return
-    if _is_reparse_or_symlink(target):
-        try:
-            target.unlink()
-        except OSError:
+    except OSError:
+        if not ignore_errors:
+            raise
+        return
+
+    def _remove_link(link_p: Path) -> None:
+        for attempt in range(2):
             try:
-                os.rmdir(target)
+                os.unlink(link_p)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                try:
+                    os.rmdir(link_p)
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError:
+                    if attempt == 0:
+                        _grant_owner_writable_nonsymlink(link_p.parent)
+                        continue
+                    if not ignore_errors:
+                        raise
+
+    def _remove_nonsymlink(item_p: Path, *, is_dir: bool) -> None:
+        rm_fn = os.rmdir if is_dir else os.unlink
+        max_attempts = 4 if os.name == "nt" else 2
+        for attempt in range(max_attempts):
+            try:
+                rm_fn(item_p)
+                return
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if attempt == 0:
+                    _grant_owner_writable_nonsymlink(item_p.parent)
+                    _grant_owner_writable_nonsymlink(item_p)
+                    continue
+                if os.name == "nt" and isinstance(exc, PermissionError) and attempt + 1 < max_attempts:
+                    time.sleep(0.015 * (2**attempt))
+                    continue
+                if not ignore_errors:
+                    raise
+
+    if _is_stat_reparse_or_symlink(root_st):
+        _remove_link(target)
+        return
+    if not stat.S_ISDIR(root_st.st_mode):
+        _remove_nonsymlink(target, is_dir=False)
+        return
+
+    # Why: 後序迭代搭配逐層 lstat 避免新版移除 shutil.rmtree(..., onerror=...) 與舊版 Windows 穿透 NTFS Junction。
+    stack: list[tuple[Path, bool]] = [(target, False)]
+    while stack:
+        cur, expanded = stack.pop()
+        if expanded:
+            _remove_nonsymlink(cur, is_dir=True)
+            continue
+        try:
+            cur_st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if not ignore_errors:
+                raise
+            continue
+        if _is_stat_reparse_or_symlink(cur_st):
+            _remove_link(cur)
+            continue
+        if not stat.S_ISDIR(cur_st.st_mode):
+            _remove_nonsymlink(cur, is_dir=False)
+            continue
+
+        stack.append((cur, True))
+        entries: list[Path] = []
+        for scan_attempt in range(2):
+            try:
+                with os.scandir(cur) as it:
+                    for ent in it:
+                        entries.append(Path(ent.path))
+                break
+            except FileNotFoundError:
+                entries = []
+                break
+            except PermissionError:
+                if scan_attempt == 0:
+                    _grant_owner_writable_nonsymlink(cur)
+                    continue
+                if not ignore_errors:
+                    raise
+                entries = []
+                break
             except OSError:
                 if not ignore_errors:
                     raise
-        return
-    _grant_owner_writable_nonsymlink(target)
+                entries = []
+                break
 
-    def _on_rm_error(func: Callable[[str], object], fpath: str, _exc_info: object) -> None:
-        fp = Path(fpath)
-        if not _is_reparse_or_symlink(fp):
-            _grant_owner_writable_nonsymlink(fp.parent)
-            _grant_owner_writable_nonsymlink(fp)
+        for child in entries:
             try:
-                func(fpath)
-                return
+                ch_st = os.lstat(child)
+            except FileNotFoundError:
+                continue
             except OSError:
-                pass
-        if not ignore_errors:
-            raise PermissionError(f"Unable to remove locked or protected path: {fpath}")
-
-    import shutil
-
-    shutil.rmtree(target, onerror=_on_rm_error)
+                if not ignore_errors:
+                    raise
+                continue
+            if _is_stat_reparse_or_symlink(ch_st):
+                _remove_link(child)
+            elif stat.S_ISDIR(ch_st.st_mode):
+                stack.append((child, False))
+            else:
+                _remove_nonsymlink(child, is_dir=False)
 
 
 def _atomic_write_bytes(
@@ -2144,6 +2242,12 @@ def _ensure_deterministic_core_present(
             persisted_prov = _extract_config_str_field(ref_core, "provider", label="installed_modules.core.provider") or _extract_config_str_field(ref_base, "default_provider", label="default_provider")
             eff_provider = _extract_config_str_field(ref_local, "default_provider", label="local.default_provider") or persisted_prov
             if pinned_ver and _is_installed_core_healthy(core_dir, pinned_ver):
+                if isinstance(base_cfg, dict):
+                    base_cfg.clear()
+                    base_cfg.update(ref_base)
+                if isinstance(local_cfg, dict) and isinstance(ref_local, dict):
+                    local_cfg.clear()
+                    local_cfg.update(ref_local)
                 return (yscb_root, 0)
             if offline_active and eff_provider.strip().lower().startswith(("http://", "https://")):
                 if _has_safe_mirror_core_index(mirror_root):
@@ -2174,6 +2278,15 @@ def _ensure_deterministic_core_present(
                 updated_core["installed_at"] = _utc_now_iso()
                 im_dict["core"], base_doc["installed_modules"] = updated_core, im_dict
                 _atomic_write_json(cfg_path, base_doc)
+                if isinstance(base_cfg, dict):
+                    base_cfg.clear()
+                    base_cfg.update(base_doc)
+            elif isinstance(base_cfg, dict):
+                base_cfg.clear()
+                base_cfg.update(ref_base)
+            if isinstance(local_cfg, dict) and isinstance(ref_local, dict):
+                local_cfg.clear()
+                local_cfg.update(ref_local)
         return (yscb_root, 0)
     except _BootstrapSecurityError as exc:
         return (None, _boot_err(json_mode, f"Security violation restoring '.modules/core': {exc}", "security_gated", exit_code=4, remediation="Inspect workspace symlinks and provider URL security."))
@@ -2186,13 +2299,18 @@ def _ensure_deterministic_core_present(
 
 
 def _check_core_bootstrap_protocol(core_dir: Path, json_mode: bool) -> Optional[int]:
-    """入core目錄與json旗標->驗證CORE_BOOTSTRAP_PROTOCOL_VERSION一致->不符回錯誤碼2否則回None"""
+    """入core目錄與json旗標->驗證CORE_BOOTSTRAP_PROTOCOL_VERSION一致->缺失或不符回錯誤碼2否則回None"""
     cli_mod = sys.modules.get("core.surface.cli")
-    core_proto = (
-        vars(cli_mod).get("CORE_BOOTSTRAP_PROTOCOL_VERSION", BOOTSTRAP_PROTOCOL_VERSION)
-        if cli_mod is not None
-        else None
-    )
+    core_proto: object = None
+    if cli_mod is not None:
+        cli_ns = vars(cli_mod)
+        if "CORE_BOOTSTRAP_PROTOCOL_VERSION" in cli_ns:
+            core_proto = cli_ns["CORE_BOOTSTRAP_PROTOCOL_VERSION"]
+        elif callable(cli_ns.get("__getattr__")):
+            try:
+                core_proto = cli_ns["__getattr__"]("CORE_BOOTSTRAP_PROTOCOL_VERSION")
+            except (AttributeError, ImportError):
+                core_proto = None
     if type(core_proto) is not int or core_proto != BOOTSTRAP_PROTOCOL_VERSION:
         remed = "Run 'python yscb.py self-update' or 'python yscb.py init --fix' to align launcher and core versions."
         return _boot_err(
@@ -2321,8 +2439,18 @@ def _delegate_to_microkernel(
 
 _BOOT_VALUE_PREFIX_FLAGS: Final[frozenset[str]] = frozenset({
     "--provider", "--yscb-root", "--url", "--sha256", "--approve", "--host-dir",
-    "--owner", "--pattern", "--consumer", "--space", "--from-gen", "--to-gen",
-    "--config-hash", "--merkle-root",
+    "--owner", "--pattern", "--consumer", "--space", "--spaces", "--from-gen",
+    "--to-gen", "--since-gen", "--config-hash", "--merkle-root", "--ttl",
+    "--ttl-sec", "--limit", "--offset", "--filter", "--jobs", "--timeout",
+    "--max-failures", "--summary", "--urgency", "--description", "--desc",
+    "--entry", "--venv-group", "--onboarding", "--ver", "--status",
+    "--status-filter", "--dep", "--model", "--plan", "--plan-filter", "--step",
+    "--steps", "--slug", "--message", "--parent", "--scope", "--target",
+    "--source", "--tag", "--index", "--hint", "--days", "--prefer", "--grep",
+    "--files", "--ftype", "--kind", "--kinds", "--visibility", "--depth",
+    "--direction", "--edge-kinds", "--min-lines", "--part", "--languages",
+    "--query", "--definition", "--aliases", "--synonyms", "--related", "--names",
+    "--binding", "--client-secret",
 })
 
 
@@ -2632,7 +2760,19 @@ def _maybe_lazy_verify_and_auto_restore(
     pre_dd = list(args[: args.index("--")]) if "--" in args else list(args)
     if not pre_dd or any(tok in ("-h", "--help", "--version") for tok in pre_dd):
         return None
-    first_cmd = next((tok for tok in pre_dd if tok and not tok.startswith("-")), None)
+    first_cmd: Optional[str] = None
+    cmd_idx = 0
+    while cmd_idx < len(pre_dd):
+        tok = pre_dd[cmd_idx]
+        low = tok.lower()
+        if low in _BOOT_VALUE_PREFIX_FLAGS:
+            cmd_idx += 2 if (cmd_idx + 1 < len(pre_dd) and not pre_dd[cmd_idx + 1].startswith("-")) else 1
+            continue
+        if not tok or tok.startswith("-"):
+            cmd_idx += 1
+            continue
+        first_cmd = tok
+        break
     if first_cmd is None or first_cmd in _LAZY_VERIFY_BYPASS_CMDS:
         return None
 
@@ -2680,6 +2820,21 @@ def _maybe_lazy_verify_and_auto_restore(
     finally:
         sys.stdout = saved_stdout
     if restore_rc != 0:
+        if json_mode:
+            err_code = (
+                "security_gated" if restore_rc == 4
+                else ("codec_validation_failed" if restore_rc == 2
+                      else ("task_cancelled" if restore_rc == 130
+                            else ("task_timeout" if restore_rc == 124 else "business_failure")))
+            )
+            remed = "Run 'python yscb.py restore' manually (with approval if gated) or inspect stderr details."
+            return _boot_err(
+                True,
+                f"Automatic environment restore failed (drift: {summary}; exit_code={restore_rc}).",
+                err_code,
+                exit_code=restore_rc,
+                remediation=remed,
+            )
         return restore_rc
     _write_env_verify_stamp(yscb_root, _capture_env_verify_stats(host_dir, yscb_root), interval_sec)
     return None
@@ -2757,9 +2912,19 @@ def _main_body(
     except (OSError, ValueError, RuntimeError) as exc:
         return _boot_err(json_mode, f"Invalid workspace root{f' {raw_root!r}' if raw_root else ''}: {exc}", "config_invalid")
 
+    cfg_stat_before = _safe_stat_mtime_size(host_dir / HOST_CONFIG_FILENAME)
     verified_root, restore_rc = _ensure_deterministic_core_present(host_dir, base_cfg, local_cfg, yscb_root, cli_offline=cli_offline, json_mode=json_mode)
     if verified_root is None:
         return restore_rc
+    if _safe_stat_mtime_size(host_dir / HOST_CONFIG_FILENAME) != cfg_stat_before:
+        try:
+            refreshed_base, refreshed_local = _load_host_configs(host_dir)
+        except _BootstrapSecurityError as exc:
+            return _boot_err(json_mode, f"Unsafe host configuration file: {exc}", "security_gated", exit_code=4)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return _boot_err(json_mode, f"Error reloading host configuration ({exc})\nRun 'python yscb.py init --fix' to repair.", "config_invalid", remediation="Run 'python yscb.py init --fix' to repair.")
+        if refreshed_base is not None:
+            base_cfg, local_cfg = refreshed_base, refreshed_local
     lazy_rc = _maybe_lazy_verify_and_auto_restore(
         args,
         host_dir,

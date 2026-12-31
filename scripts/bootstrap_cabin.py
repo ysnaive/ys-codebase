@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -107,34 +108,40 @@ def _ensure_bootstrap_project_configs(paths: CabinPaths) -> None:
         shutil.copy2(tmpl, dst)
 
 
-def _ensure_host_config(
+def _read_existing_host_config(paths: CabinPaths) -> dict[str, object]:
+    if not paths.host_config_path.is_file():
+        return {}
+    loaded = json.loads(paths.host_config_path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _write_host_config_payload(
     paths: CabinPaths,
+    *,
+    default_provider: str,
+    installed_modules: dict[str, object],
+) -> None:
+    payload: dict[str, object] = {
+        "yscb_root": _DEFAULT_YSCB_ROOT_REL,
+        "default_provider": default_provider or _DEFAULT_PROVIDER_REL,
+        "installed_modules": installed_modules,
+    }
+    _atomic_write_json(paths.host_config_path, payload)
+
+
+def _merge_bootstrap_installed_records(
+    installed_prev: dict[str, object],
     versions: dict[str, str],
     *,
     rewrite_config: bool,
-) -> None:
-    existing: dict[str, object] = {}
-    if paths.host_config_path.is_file():
-        loaded = json.loads(paths.host_config_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            existing = loaded
-    installed_raw = existing.get("installed_modules")
-    installed_prev: dict[str, object] = installed_raw if isinstance(installed_raw, dict) else {}
-
-    if not rewrite_config and existing.get("yscb_root") == _DEFAULT_YSCB_ROOT_REL:
-        all_match = all(
-            isinstance(installed_prev.get(mid), dict)
-            and installed_prev[mid].get("version") == ver
-            for mid, ver in versions.items()
-        )
-        if all_match:
-            return
-
+    only_bootstrap_keys: bool = False,
+) -> dict[str, object]:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     merged_installed: dict[str, object] = {}
-    for mid, prev_rec in installed_prev.items():
-        if isinstance(prev_rec, dict):
-            merged_installed[mid] = dict(prev_rec)
+    if not only_bootstrap_keys:
+        for mid, prev_rec in installed_prev.items():
+            if isinstance(prev_rec, dict):
+                merged_installed[mid] = dict(prev_rec)
     for mid, ver in versions.items():
         prev_rec = installed_prev.get(mid)
         if isinstance(prev_rec, dict) and prev_rec.get("version") == ver and not rewrite_config:
@@ -145,13 +152,75 @@ def _ensure_host_config(
                 "installed_at": now_iso,
                 "provider": _DEFAULT_PROVIDER_REL,
             }
+    return merged_installed
 
-    payload: dict[str, object] = {
-        "yscb_root": _DEFAULT_YSCB_ROOT_REL,
-        "default_provider": str(existing.get("default_provider") or _DEFAULT_PROVIDER_REL),
-        "installed_modules": merged_installed,
-    }
-    _atomic_write_json(paths.host_config_path, payload)
+
+def _topo_sort_source_modules(source_root: Path, mod_ids: Sequence[str]) -> list[str]:
+    mod_set = set(mod_ids)
+    deps_map: dict[str, list[str]] = {}
+    for mid in mod_set:
+        mf_path = source_root / mid / "manifest.json"
+        raw = json.loads(mf_path.read_text(encoding="utf-8"))
+        edges: list[str] = []
+        if isinstance(raw, dict):
+            for field_name in ("dependencies", "optional"):
+                dep_obj = raw.get(field_name)
+                if isinstance(dep_obj, dict):
+                    for dep_id in sorted(dep_obj.keys()):
+                        if dep_id in mod_set and dep_id != mid and dep_id not in edges:
+                            edges.append(dep_id)
+        deps_map[mid] = edges
+
+    visited: set[str] = set()
+    visiting: set[str] = set()
+    ordered: list[str] = []
+
+    def _visit(mid: str) -> None:
+        if mid in visited:
+            return
+        if mid in visiting:
+            return
+        visiting.add(mid)
+        for dep_id in deps_map.get(mid, ()):
+            _visit(dep_id)
+        visiting.remove(mid)
+        visited.add(mid)
+        ordered.append(mid)
+
+    for mid in sorted(mod_set):
+        _visit(mid)
+    return ordered
+
+
+def _expected_release_sha256(paths: CabinPaths, mod_id: str, version: str) -> Optional[str]:
+    idx_path = paths.yscb_root / "release" / mod_id / "index.json"
+    if not idx_path.is_file():
+        return None
+    try:
+        doc = json.loads(idx_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    releases = doc.get("releases")
+    if not isinstance(releases, dict):
+        return None
+    rec = releases.get(version)
+    if not isinstance(rec, dict):
+        return None
+    sha = rec.get("sha256")
+    return sha.strip().lower() if isinstance(sha, str) and sha.strip() else None
+
+
+def _file_sha256_hex(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
 
 
 def _swap_dir_atomically(staging: Path, dst_dir: Path) -> None:
@@ -308,14 +377,33 @@ def bootstrap_cabin(
     manifest_versions = {mod_id: _read_manifest_version(paths.source_root, mod_id) for mod_id in _BOOTSTRAP_MODULES}
     build_versions = {mod_id: _to_build_version(ver) for mod_id, ver in manifest_versions.items()}
 
+    existing_cfg = _read_existing_host_config(paths)
+    default_provider = str(existing_cfg.get("default_provider") or _DEFAULT_PROVIDER_REL)
+    installed_raw = existing_cfg.get("installed_modules")
+    installed_prev: dict[str, object] = installed_raw if isinstance(installed_raw, dict) else {}
+    orig_host_bytes = paths.host_config_path.read_bytes() if paths.host_config_path.is_file() else None
+
     _stop_online_daemon(paths)
     _ensure_bootstrap_project_configs(paths)
-    _ensure_host_config(paths, build_versions, rewrite_config=rewrite_config)
 
-    for mod_id in _BOOTSTRAP_MODULES:
-        _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
+    if skip_build:
+        merged_all = _merge_bootstrap_installed_records(installed_prev, build_versions, rewrite_config=rewrite_config)
+        _write_host_config_payload(paths, default_provider=default_provider, installed_modules=merged_all)
+        for mod_id in _BOOTSTRAP_MODULES:
+            _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
+        return _run_cabin_cli(paths, ("--cold", "status"))
 
-    if not skip_build:
+    # Phase 1: Isolate yscb.config.json to core + dev so yscb.py auto_restore_on_drift
+    # cannot hijack dev build before core & dev have compiled contract artifacts.
+    boot_only = _merge_bootstrap_installed_records(
+        installed_prev, build_versions, rewrite_config=rewrite_config, only_bootstrap_keys=True
+    )
+    _write_host_config_payload(paths, default_provider=default_provider, installed_modules=boot_only)
+
+    try:
+        for mod_id in _BOOTSTRAP_MODULES:
+            _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
+
         warm_rc = _run_cabin_cli(paths, ("--cold", "status"))
         if warm_rc != 0:
             return warm_rc
@@ -327,6 +415,56 @@ def bootstrap_cabin(
         for mod_id in _BOOTSTRAP_MODULES:
             zip_path = paths.yscb_root / ".build" / mod_id / f"{manifest_versions[mod_id]}.build.zip"
             _extract_build_zip_atomically(zip_path, paths.modules_root / mod_id)
+
+        # Phase 2: Pre-build remaining declared source modules with compiled contracts,
+        # then materialize via 'restore' so SHA-256 & tasks.index.json are 100% intact.
+        extra_source_mods = _topo_sort_source_modules(
+            paths.source_root,
+            [
+                mid
+                for mid, rec in installed_prev.items()
+                if isinstance(mid, str)
+                and isinstance(rec, dict)
+                and mid not in _BOOTSTRAP_MODULES
+                and (paths.source_root / mid / "manifest.json").is_file()
+            ],
+        )
+        final_installed = _merge_bootstrap_installed_records(
+            installed_prev, build_versions, rewrite_config=rewrite_config, only_bootstrap_keys=False
+        )
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for mid in extra_source_mods:
+            prev_rec = final_installed.get(mid)
+            rec_ver = str(prev_rec.get("version") or "").strip() if isinstance(prev_rec, dict) else ""
+            src_ver = _read_manifest_version(paths.source_root, mid)
+            use_release = bool(rec_ver) and (not rec_ver.endswith(".build")) and (rec_ver == src_ver)
+            if use_release:
+                rc = _run_cabin_cli(paths, ("--cold", "dev", "build", mid, "--release", "--no-check"))
+                if rc != 0:
+                    return rc
+                rel_zip = paths.yscb_root / "release" / mid / f"{src_ver}.zip"
+                exp_sha = _expected_release_sha256(paths, mid, src_ver)
+                if exp_sha is not None and (not rel_zip.is_file() or _file_sha256_hex(rel_zip) != exp_sha):
+                    use_release = False
+            if not use_release:
+                rc = _run_cabin_cli(paths, ("--cold", "dev", "build", mid, "--no-check"))
+                if rc != 0:
+                    return rc
+                final_installed[mid] = {
+                    "version": _to_build_version(src_ver),
+                    "installed_at": now_iso,
+                    "provider": _DEFAULT_PROVIDER_REL,
+                }
+
+        _write_host_config_payload(paths, default_provider=default_provider, installed_modules=final_installed)
+        if extra_source_mods:
+            restore_rc = _run_cabin_cli(paths, ("--cold", "restore"))
+            if restore_rc != 0:
+                return restore_rc
+    except BaseException:
+        if orig_host_bytes is not None:
+            paths.host_config_path.write_bytes(orig_host_bytes)
+        raise
 
     return _run_cabin_cli(paths, ("--cold", "status"))
 

@@ -120,8 +120,16 @@ def run_loopback_authorization(
     """Run single-thread 127.0.0.1 ephemeral Loopback HTTPServer; return (auth_code, redirect_uri)."""
     expected_state = secrets.token_urlsafe(32)
     recv = _LoopbackState(expected_state)
+    deadline = time.monotonic() + timeout_sec
 
     class _CallbackHandler(BaseHTTPRequestHandler):
+        timeout = min(1.0, max(0.05, timeout_sec))
+
+        def setup(self) -> None:
+            remaining = deadline - time.monotonic()
+            self.timeout = min(1.0, max(0.05, remaining))
+            super().setup()
+
         def log_message(self, format: str, *args: object) -> None:
             _ = (format, args)
 
@@ -195,7 +203,7 @@ def run_loopback_authorization(
                     ErrorCode.TASK_TIMEOUT,
                     "Timed out waiting for Google OAuth callback. Re-run with '--no-browser' in headless environments.",
                 )
-            server.timeout = min(1.0, remaining)
+            server.timeout = min(0.25, remaining)
             server.handle_request()
     finally:
         server.server_close()
@@ -226,13 +234,17 @@ def _post_form_token(
             raw = resp.read()
             status = int(resp.status)
     except urllib.error.HTTPError as exc:
-        status = int(exc.code)
         try:
-            raw = exc.read()
-        except OSError:
-            raw = b""
-    except urllib.error.URLError as exc:
-        raise YscbError(ErrorCode.TRANSPORT_LOST, f"Failed to reach Google OAuth endpoint: {exc.reason}") from exc
+            status = int(exc.code)
+            try:
+                raw = exc.read()
+            except OSError:
+                raw = b""
+        finally:
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        raise YscbError(ErrorCode.TRANSPORT_LOST, f"Failed to reach Google OAuth endpoint: {reason}") from exc
 
     try:
         parsed = json.loads(raw.decode("utf-8")) if raw else {}

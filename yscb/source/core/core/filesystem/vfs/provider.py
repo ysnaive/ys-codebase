@@ -35,6 +35,7 @@ from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
     SemanticUri,
+    is_stat_symlink_or_reparse,
     is_valid_relative_segment,
     require_pure_bool,
     require_pure_str,
@@ -593,7 +594,7 @@ def vfs_exists_resolved_physical(
         st = os.lstat(raw_t)
     except FileNotFoundError:
         return False
-    if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+    if is_stat_symlink_or_reparse(st):
         raise YscbError(
             ErrorCode.ACCESS_DENIED,
             f"Refusing symlink or reparse target: {raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)}",
@@ -615,7 +616,7 @@ def vfs_stat_resolved_physical(
         st = os.lstat(raw_t)
     except FileNotFoundError:
         return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
-    if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+    if is_stat_symlink_or_reparse(st):
         err_lbl = raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {err_lbl}")
     is_dir = stat.S_ISDIR(st.st_mode)
@@ -768,45 +769,6 @@ def vfs_read_bytes_resolved_physical(
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Scheme '{terminal_provider.scheme}://' is not readable.")
     raw_t = str(target_hp)
     err_lbl = raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
-    if not IS_WINDOWS:
-        try:
-            l_st = os.lstat(raw_t)
-        except FileNotFoundError as exc:
-            if VfsCapabilities.PHYSICAL_PATH not in terminal_provider.base_capabilities:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
-            raise
-        if stat.S_ISLNK(l_st.st_mode):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
-        if stat.S_ISDIR(l_st.st_mode):
-            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_lbl)
-        if not stat.S_ISREG(l_st.st_mode):
-            raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
-        try:
-            fd = os.open(raw_t, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError as exc:
-            if VfsCapabilities.PHYSICAL_PATH not in terminal_provider.base_capabilities:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), err_lbl) from exc
-            raise
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP, errno.EMLINK):
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}") from exc
-            raise
-        try:
-            f_st = os.fstat(fd)
-            if not stat.S_ISREG(f_st.st_mode) or (
-                l_st.st_ino and f_st.st_ino and (f_st.st_ino, f_st.st_dev) != (l_st.st_ino, l_st.st_dev)
-            ):
-                os.close(fd)
-                raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing to read non-regular or symlinked path: {err_lbl}")
-            raw_io = os.fdopen(fd, "rb")
-        except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
-        with raw_io as handle:
-            return handle.read()
     try:
         data = read_nofollow_regular_bytes(raw_t)
     except FileNotFoundError as exc:
@@ -1013,7 +975,7 @@ class PhysicalDirectoryProvider:
             st = os.lstat(raw_t)
         except FileNotFoundError:
             return VfsStat(exists=False, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=0, ino=0)
-        if stat.S_ISLNK(st.st_mode) or (IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+        if is_stat_symlink_or_reparse(st):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {self._err_label(uri, raw_t)}")
         is_dir = stat.S_ISDIR(st.st_mode)
         return VfsStat(

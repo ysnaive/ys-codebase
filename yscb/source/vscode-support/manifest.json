@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "vscode-support",
-  "version": "2.0.0.0",
+  "version": "2.0.0.1",
   "description": "YS-Codebase 2.0 VS Code workspace projection, Pylance SDK stub bridge, and Route A local workspace extension",
   "entry": "module_entry.py",
   "dependencies": {

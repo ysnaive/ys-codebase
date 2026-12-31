@@ -79,10 +79,11 @@ def _freeze_raw_input_value(val: object, depth: int = 0) -> object:
     if isinstance(val, _FrozenJsonMapping):
         return val
     if isinstance(val, Mapping):
-        proxy: Mapping[str, JsonValue] = MappingProxyType(
-            {str(k) if type(k) is str else k: cast(JsonValue, _freeze_raw_input_value(v, depth + 1)) for k, v in val.items()}
-        )
-        return _FrozenJsonMapping(proxy)
+        frozen_map: dict[str, JsonValue] = {}
+        for k, v in val.items():
+            key_str = require_pure_str(k, "InvokeRequest.raw_input dict key")
+            frozen_map[key_str] = cast(JsonValue, _freeze_raw_input_value(v, depth + 1))
+        return _FrozenJsonMapping(MappingProxyType(frozen_map))
     if isinstance(val, (list, tuple)):
         return tuple(_freeze_raw_input_value(item, depth + 1) for item in val)
     if isinstance(val, (set, frozenset)):

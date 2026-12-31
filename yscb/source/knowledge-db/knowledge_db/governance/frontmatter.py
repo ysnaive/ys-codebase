@@ -33,28 +33,123 @@ class ParsedDocClassification:
 
 def _strip_yaml_inline_comment(raw: str) -> str:
     in_quote: Optional[str] = None
+    escaped = False
     out: list[str] = []
-    for idx, ch in enumerate(raw):
-        if in_quote is not None:
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        ch = raw[idx]
+        if in_quote == '"':
             out.append(ch)
-            if ch == in_quote and (idx == 0 or raw[idx - 1] != "\\"):
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
                 in_quote = None
+            idx += 1
             continue
-        if ch in ('"', "'"):
+        if in_quote == "'":
+            out.append(ch)
+            if ch == "'":
+                if idx + 1 < length and raw[idx + 1] == "'":
+                    out.append("'")
+                    idx += 2
+                    continue
+                in_quote = None
+            idx += 1
+            continue
+        if ch in ('"', "'") and (not out or out[-1].isspace() or out[-1] in ("[", ",")):
             in_quote = ch
             out.append(ch)
+            idx += 1
             continue
         if ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
             break
         out.append(ch)
+        idx += 1
     return "".join(out).strip()
+
+
+def _is_valid_single_quoted(text: str) -> bool:
+    if len(text) < 2 or text[0] != "'" or text[-1] != "'":
+        return False
+    idx = 1
+    end = len(text) - 1
+    while idx < end:
+        if text[idx] == "'":
+            if idx + 1 < end and text[idx + 1] == "'":
+                idx += 2
+                continue
+            return False
+        idx += 1
+    return True
 
 
 def _unquote_scalar(raw: str) -> str:
     s = _strip_yaml_inline_comment(raw)
-    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
-        return s[1:-1].strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                return decoded.strip()
+        except json.JSONDecodeError:
+            pass
+        return s
+    if _is_valid_single_quoted(s):
+        return s[1:-1].replace("''", "'").strip()
     return s
+
+
+def _split_inline_list_items(inner: str) -> Optional[list[str]]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_quote: Optional[str] = None
+    escaped = False
+    idx = 0
+    length = len(inner)
+    while idx < length:
+        ch = inner[idx]
+        if in_quote == '"':
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = None
+            idx += 1
+            continue
+        if in_quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                if idx + 1 < length and inner[idx + 1] == "'":
+                    buf.append("'")
+                    idx += 2
+                    continue
+                in_quote = None
+            idx += 1
+            continue
+        if ch in ('"', "'") and not "".join(buf).strip():
+            in_quote = ch
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == ",":
+            part = "".join(buf).strip()
+            if part:
+                items.append(part)
+            buf.clear()
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    if in_quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
 
 
 def _parse_inline_list(raw: str) -> Optional[list[str]]:
@@ -67,10 +162,20 @@ def _parse_inline_list(raw: str) -> Optional[list[str]]:
     try:
         loaded = json.loads(s)
         if isinstance(loaded, list):
-            return [str(x).strip() for x in loaded if isinstance(x, str)]
+            if any(not isinstance(x, str) for x in loaded):
+                return None
+            return [x.strip() for x in loaded if x.strip()]
     except json.JSONDecodeError:
         pass
-    return [_unquote_scalar(p) for p in inner.split(",") if _unquote_scalar(p)]
+    parts = _split_inline_list_items(inner)
+    if parts is None:
+        return None
+    out: list[str] = []
+    for part in parts:
+        val = _unquote_scalar(part)
+        if val:
+            out.append(val)
+    return out
 
 
 def _parse_leading_frontmatter(norm_text: str) -> tuple[Optional[dict[str, str | list[str]]], int, list[str]]:
@@ -95,11 +200,13 @@ def _parse_leading_frontmatter(norm_text: str) -> tuple[Optional[dict[str, str |
         stripped = raw_ln.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped.startswith("- "):
+        if stripped == "-" or stripped.startswith(("- ", "-\t")):
             if cur_list_key is not None and isinstance(fields.get(cur_list_key), list):
                 lst = fields[cur_list_key]
                 if isinstance(lst, list):
-                    lst.append(_unquote_scalar(stripped[2:]))
+                    item_val = _unquote_scalar(stripped[1:].strip()) if len(stripped) > 1 else ""
+                    if item_val:
+                        lst.append(item_val)
             else:
                 parse_errors.append(f"Unexpected list item in frontmatter: {stripped}")
             continue

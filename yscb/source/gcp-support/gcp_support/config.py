@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Final
 
 from core.surface.sdk import (
@@ -51,12 +52,13 @@ class GcpSupportConfig:
         if (
             isinstance(self.http_timeout_sec, bool)
             or not isinstance(self.http_timeout_sec, (int, float))
+            or not math.isfinite(self.http_timeout_sec)
             or self.http_timeout_sec < MIN_HTTP_TIMEOUT_SEC
             or self.http_timeout_sec > MAX_HTTP_TIMEOUT_SEC
         ):
             raise YscbError(
                 ErrorCode.CONFIG_INVALID,
-                f"gcp-support.http_timeout_sec must be between {MIN_HTTP_TIMEOUT_SEC} and {MAX_HTTP_TIMEOUT_SEC}.",
+                f"gcp-support.http_timeout_sec must be finite and between {MIN_HTTP_TIMEOUT_SEC} and {MAX_HTTP_TIMEOUT_SEC}.",
             )
 
     def effective_quota_project_id(self) -> str:

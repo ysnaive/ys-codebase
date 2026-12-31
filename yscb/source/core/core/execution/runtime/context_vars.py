@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 from typing import Callable, ClassVar, Iterator, Mapping, Optional
 
@@ -204,9 +204,65 @@ def is_active_cross_workspace_call() -> bool:
     return bool(stack[-1]) if stack else False
 
 
+@dataclass(frozen=True, slots=True)
+class RuntimeTlsSnapshot:
+    """執行緒局部五組狀態棧之不可變快照，供受控平行工作執行緒安全承繼。"""
+
+    invocations: tuple[tuple[Optional[ModuleId], Optional[str]], ...]
+    services: tuple[_ActiveServicesEntry, ...]
+    step_env_locales: tuple[Optional[str], ...]
+    correlations: tuple[InvocationCorrelationContext, ...]
+    cross_workspace_flags: tuple[bool, ...]
+
+
+def capture_runtime_tls_snapshot() -> RuntimeTlsSnapshot:
+    """無參 -> 擷取當前執行緒五組執行期 TLS 狀態棧不可變快照（無I/O） -> 回 RuntimeTlsSnapshot。"""
+    return RuntimeTlsSnapshot(
+        invocations=tuple(_ActiveServicesHolder.invocations()),
+        services=tuple(_ActiveServicesHolder.stack()),
+        step_env_locales=tuple(_ActiveServicesHolder.step_env_locales()),
+        correlations=tuple(_ActiveServicesHolder.correlations()),
+        cross_workspace_flags=tuple(_ActiveServicesHolder.cross_workspace_flags()),
+    )
+
+
+@contextmanager
+def inherited_runtime_tls_scope(
+    snapshot: RuntimeTlsSnapshot,
+    *,
+    profiler_override: Optional[_fnd.Profiler] = None,
+) -> Iterator[None]:
+    """入快照與可選 Profiler 覆寫 -> 壓入工作執行緒 TLS 並於 finally 精確還原 -> 產出上下文範圍。"""
+    inv_stack = _ActiveServicesHolder.invocations()
+    svc_stack = _ActiveServicesHolder.stack()
+    loc_stack = _ActiveServicesHolder.step_env_locales()
+    cor_stack = _ActiveServicesHolder.correlations()
+    xws_stack = _ActiveServicesHolder.cross_workspace_flags()
+    base_lens = (len(inv_stack), len(svc_stack), len(loc_stack), len(cor_stack), len(xws_stack))
+    inv_stack.extend(snapshot.invocations)
+    svc_stack.extend(snapshot.services)
+    loc_stack.extend(snapshot.step_env_locales)
+    if profiler_override is not None and snapshot.correlations:
+        cor_stack.extend(snapshot.correlations[:-1])
+        cor_stack.append(replace(snapshot.correlations[-1], profiler=profiler_override))
+    elif profiler_override is not None:
+        cor_stack.append(InvocationCorrelationContext(profiler=profiler_override))
+    else:
+        cor_stack.extend(snapshot.correlations)
+    xws_stack.extend(snapshot.cross_workspace_flags)
+    try:
+        yield
+    finally:
+        del inv_stack[base_lens[0] :]
+        del svc_stack[base_lens[1] :]
+        del loc_stack[base_lens[2] :]
+        del cor_stack[base_lens[3] :]
+        del xws_stack[base_lens[4] :]
+
+
 __all__: tuple[str, ...] = (
     "InvocationCorrelationContext",
-    "_ActiveServicesEntry",
+    "RuntimeTlsSnapshot",
     "_ActiveServicesHolder",
     "active_cross_workspace_call_scope",
     "active_invocation_correlation_scope",
@@ -214,6 +270,8 @@ __all__: tuple[str, ...] = (
     "active_module_services_scope",
     "active_step_caller_env_scope",
     "active_step_invocation_scope",
+    "capture_runtime_tls_snapshot",
+    "inherited_runtime_tls_scope",
     "is_active_cross_workspace_call",
     "resolve_active_call_tree_id",
     "resolve_active_caller_module",

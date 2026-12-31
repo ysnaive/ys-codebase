@@ -8,7 +8,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import math
-import os
 import socket
 import sys
 import time
@@ -39,9 +38,9 @@ from core.foundation.proc import is_process_alive, is_public_env_truthy, spawn_d
 
 _SPAWN_PROBE_FILENAME: Final[str] = "spawn_probe.json"
 _SPAWN_PROBE_LOCK_FILENAME: Final[str] = "spawn_probe.lock"
-_DAEMON_LOCK_FILENAME: Final[str] = "daemon.lock"
 _SPAWN_LOCK_FILENAME: Final[str] = "spawn.lock"
 _SPAWN_LEASE_FILENAME: Final[str] = "spawn_lease.json"
+_ACTIVE_SPAWN_LEASE_WINDOW_SEC: Final[float] = 5.0
 REAP_THRESHOLD: Final[int] = 2
 
 
@@ -184,26 +183,8 @@ def mark_clean_exit(cache_dir: HostPath) -> None:
         _save_probe_map(cache_dir, data)
 
 
-def _is_daemon_lock_held(cache_dir: HostPath) -> bool:
-    """入cache_dir->非阻塞試探daemon.lock是否被活躍守護持有->回bool"""
-    lock_hp = try_resolve_contained_subpath(cache_dir, DAEMON_SUBDIR, _DAEMON_LOCK_FILENAME)
-    if lock_hp is None:
-        return False
-    raw_lk = str(lock_hp)
-    if not os.path.isfile(raw_lk) or has_symlink_raw_path(raw_lk) or is_symlink_or_reparse(raw_lk):
-        return False
-    probe_lock = FileLock(lock_hp, allow_transitions=False)
-    try:
-        if not probe_lock.acquire(blocking=False):
-            return True
-    except (OSError, YscbError):
-        return False
-    probe_lock.release()
-    return False
-
-
 def _is_daemon_active(cache_dir: HostPath, workspace_root: Optional[HostPath]) -> bool:
-    """入cache_dir與選配workspace_root->優先探端點PID存活再回退daemon.lock檢查->回bool"""
+    """入cache_dir與選配workspace_root->非侵入式探端點PID存活與spawn_lease活躍態（絕不碰daemon.lock）->回bool"""
     if workspace_root is not None:
         if probe_daemon_endpoint(cache_dir, workspace_root) is not None:
             return True
@@ -215,7 +196,11 @@ def _is_daemon_active(cache_dir: HostPath, workspace_root: Optional[HostPath]) -
                 raw_pid = ep_doc.get("pid", 0)
                 if type(raw_pid) is int and raw_pid > 0 and is_process_alive(raw_pid):
                     return True
-    return _is_daemon_lock_held(cache_dir)
+    lease_hp = try_resolve_contained_subpath(cache_dir, DAEMON_SUBDIR, _SPAWN_LEASE_FILENAME)
+    if lease_hp is not None and not has_symlink_raw_path(str(lease_hp)) and not is_symlink_or_reparse(str(lease_hp)):
+        if _is_spawn_lease_active(read_json_dict(lease_hp), time.time(), _ACTIVE_SPAWN_LEASE_WINDOW_SEC):
+            return True
+    return False
 
 
 def inspect_spawn_probe(cache_dir: HostPath) -> tuple[bool, int]:

@@ -5,6 +5,11 @@ source_paths:
   - "yscb/source/ast/sdk.py"
   - "yscb/source/ast/module_entry.py"
   - "yscb/source/ast/ast_engine/engine.py"
+  - "yscb/source/ast/ast_engine/snapshot_ready.py"
+  - "yscb/source/ast/ast_engine/find_query.py"
+  - "yscb/source/ast/ast_engine/graph_traversal.py"
+  - "yscb/source/ast/ast_engine/outline_merge.py"
+  - "yscb/source/ast/ast_engine/clean_service.py"
   - "yscb/source/ast/ast_engine/grep_service.py"
   - "yscb/source/ast/ast_engine/selector.py"
   - "yscb/source/ast/ast_engine/slicer.py"
@@ -15,7 +20,7 @@ related_docs:
   - "./engine.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `ast 2.0` 下游使用端規格書 (`spec`)
@@ -54,7 +59,7 @@ last_updated: "2026-12-28"
 ### 2.3 `ast slice`（8 槽位無損切片）
 
 - **雙路徑解析**：
-  - 目標帶檔案前綴（`<path>::<fqn>`）時 **100% 走純 L0 即時切片**，不依賴 `index.db`。
+  - 目標帶檔案前綴（`<path>::<fqn>`）時 **100% 走純 L0 即時切片**，不依賴 `index.db`；同容器多載（如 `Open()` 與 `Open(string, int)`）與 L1 一致展開全部多載切片，跨容器重名則回報 `Ambiguous selector` 錯誤。
   - 裸選擇器（無檔案前綴）先批次透過 L1 `ast.resolve` 消歧，再單次批次送入 L0 切片（同檔僅解析一次）。若裸選擇器命中 `AMBIGUOUS`，列出至多 `15` 筆候選與 `Hint: re-run with '<file>::<fqn>'.` 並將該項目記為錯誤。
 - **8 槽位與 `skeleton` 真實行號**：支援 `outer`（預設）、`name`、`signature`、`parameters`、`return_type`、`doc`、`body`、`skeleton`。預設輸出含標頭與等寬 `1-based` 行號標尺（`--raw` 輸出純原始碼）。`skeleton` 折疊子函式／方法體為 `...` 並保留 Docstring，且透過 `line_numbers` 確保折疊跳躍後每行仍對應原檔真實行號。
 - **未命中迷你大綱建議**：L0 查無指定符號時不回傳空泛錯誤——若查詢含 `.`（如 `Cls.missing`），輸出該容器行號範圍與直屬 `methods:` / `members:` 迷你大綱（`1,400` 字元預算）及同檔同名提示；否則以 `difflib` 近似比對、子字串與頂層符號列舉至多 `24` 筆候選。

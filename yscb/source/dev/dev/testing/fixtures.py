@@ -14,7 +14,6 @@ import importlib
 import itertools
 import json
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import time
@@ -146,8 +145,10 @@ class LogicalTestFixture(unittest.TestCase):
                 for path_dir in self._ephemeral_dirs:
                     try:
                         safe_rmtree_sandbox(path_dir)
-                    except OSError:
-                        shutil.rmtree(path_dir, ignore_errors=True)
+                    except OSError as exc:
+                        sys.stderr.write(
+                            f"[dev.testing] Warning: failed to remove ephemeral sandbox '{path_dir}': {exc}\n"
+                        )
         return eff_result
 
     def setUp(self) -> None:

@@ -32,11 +32,13 @@ from core.execution.runtime import (
     SecurityTier,
     SelfMutationScope,
     TaskContext,
+    TaskOutcome,
     TaskRef,
     WORKSPACE_RELOADED_EVENT,
     is_active_cross_workspace_call,
     resolve_active_call_tree_id,
     resolve_active_caller_module,
+    run_parallel_with_inherited_tls,
 )
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -55,6 +57,7 @@ from core.foundation import (
     HealthCheckResult,
     HostPath,
     IS_WINDOWS,
+    JsonObject,
     JsonValue,
     ModuleId,
     MutableJsonObject,
@@ -621,12 +624,31 @@ def _execute_package_transaction_locked(
                 try:
                     rollback_tx.restore()
                 finally:
-                    rb_core_fp = _capture_core_install_fingerprint(kernel)
-                    core_mutated = before_core_fp != rb_core_fp
-                    kernel.ensure_installed_tasks_indices(tuple(kernel.discover_installed_manifests().keys()))
-                    kernel.reload_workspace_metadata()
-                    kernel.rebuild_tasks_index_cache()
-                    _ = kernel.sync_gitignore_and_readonly()
+                    try:
+                        rb_core_fp = _capture_core_install_fingerprint(kernel)
+                        core_mutated = before_core_fp != rb_core_fp
+                    except Exception:
+                        core_mutated = True
+                    try:
+                        _invalidate_env_verify_stamp(kernel.cache_dir)
+                    except Exception:
+                        pass
+                    try:
+                        kernel.ensure_installed_tasks_indices(tuple(kernel.discover_installed_manifests().keys()))
+                    except Exception:
+                        pass
+                    try:
+                        kernel.reload_workspace_metadata()
+                    except Exception:
+                        pass
+                    try:
+                        kernel.rebuild_tasks_index_cache()
+                    except Exception:
+                        pass
+                    try:
+                        _ = kernel.sync_gitignore_and_readonly()
+                    except Exception:
+                        pass
                 if isinstance(mig_exc, YscbError) or not isinstance(mig_exc, Exception):
                     raise
                 raise YscbError(
@@ -1053,7 +1075,12 @@ class PackageTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def doctor(self, req: DoctorInput, ctx: TaskContext) -> SystemResultView:
-        """入req,ctx->執行兩階段靜態體檢與受控模組health_checks探針聚合->回SystemResultView"""
+        """入req,ctx->攔截跨倉呼叫並執行兩階段靜態體檢與受控模組health_checks探針聚合->回SystemResultView"""
+        if is_active_cross_workspace_call():
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Cross-workspace caller is not permitted to invoke 'doctor'.",
+            )
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         sev_rank: dict[str, int] = {"ok": 0, "warn": 1, "action_required": 2, "error": 3}
         overall = "ok"
@@ -1088,8 +1115,11 @@ class PackageTaskGroup(TaskGroup):
                 _add_core(f"DRIFT_{mid_s.upper()}", "warn", f"Module '{mid_s}' ({kind_s}).", "python yscb.py restore")
 
         broken_venvs: set[str] = set()
+        tier1_module_ids: set[str] = set()
         try:
-            active_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(kernel.discover_installed_manifests().values()))
+            installed_manifests = kernel.discover_installed_manifests()
+            active_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(installed_manifests.values()))
+            tier1_module_ids = {m.value for m in active_specs.keys()}
             for mod_id in sorted(active_specs.keys(), key=lambda m: m.value):
                 rep = kernel.env_probe.check_quick(active_specs[mod_id])
                 if not rep.quick_ok:
@@ -1147,7 +1177,7 @@ class PackageTaskGroup(TaskGroup):
             if isinstance(upd_doc, Mapping) and upd_doc.get("yscb_host_drift") is True:
                 _add_core("HOST_LAUNCHER_DRIFT", "warn", "Cached check indicates yscb.py launcher drift.", "python yscb.py self-update")
 
-        # Phase 2: Controlled Module Health Probes (zero domain bias)
+        # Phase 2: Controlled Module Health Probes (zero domain bias, bounded parallel execution with deterministic ordering)
         module_checks: list[JsonValue] = []
         raw_hc_buckets = core_agg.raw_merged.get("health_checks")
         if isinstance(raw_hc_buckets, Mapping):
@@ -1158,6 +1188,11 @@ class PackageTaskGroup(TaskGroup):
             for idx_mod in WorkspaceTasksIndexCache(kernel.yscb_root, host_dir=kernel.host_dir).load_all():
                 for t_ent in idx_mod.tasks:
                     route_meta.setdefault(t_ent.task_id.value, (t_ent.security_tier, t_ent.interactive_tty, t_ent.mutation_scope))
+
+            slot_entries: list[Optional[tuple[str, Optional[str], JsonObject]]] = []
+            runnable_probes: list[
+                tuple[int, str, str, str, TaskRef[HealthCheckInput, HealthCheckResult], HealthCheckInput, bool]
+            ] = []
 
             for donor_id in sorted(raw_hc_buckets.keys()):
                 bucket = raw_hc_buckets[donor_id]
@@ -1170,21 +1205,27 @@ class PackageTaskGroup(TaskGroup):
                     tid_str = str(entry.get("task_id", "")).strip()
                     lbl = str(entry.get("label") or check_key)
                     if donor_id in broken_venvs or donor_id in degraded_mods or donor_id in drifted_unhealthy:
-                        _bump("warn")
-                        module_checks.append({
-                            "module": donor_id, "check": check_key, "label": lbl, "status": "warn",
-                            "summary": "Skipped probe (module or environment unhealthy in Phase 1).",
-                            "skipped": True, "items": [],
-                        })
+                        slot_entries.append((
+                            "warn",
+                            None,
+                            {
+                                "module": donor_id, "check": check_key, "label": lbl, "status": "warn",
+                                "summary": "Skipped probe (module or environment unhealthy in Phase 1).",
+                                "skipped": True, "items": [],
+                            },
+                        ))
                         continue
                     try:
                         parsed_tid = TaskId(tid_str)
                     except ValueError:
-                        _bump("error")
-                        module_checks.append({
-                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
-                            "summary": f"Rejected invalid health_checks task_id: {tid_str!r}", "items": [],
-                        })
+                        slot_entries.append((
+                            "error",
+                            None,
+                            {
+                                "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                                "summary": f"Rejected invalid health_checks task_id: {tid_str!r}", "items": [],
+                            },
+                        ))
                         continue
                     meta_tup = route_meta.get(parsed_tid.value)
                     if (
@@ -1194,55 +1235,128 @@ class PackageTaskGroup(TaskGroup):
                         or meta_tup[1] is not False
                         or meta_tup[2] != SelfMutationScope.NONE
                     ):
-                        _bump("error")
-                        module_checks.append({
-                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
-                            "summary": f"Rejected unsafe or cross-module health probe '{parsed_tid.value}'.", "items": [],
-                        })
+                        slot_entries.append((
+                            "error",
+                            None,
+                            {
+                                "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                                "summary": f"Rejected unsafe or cross-module health probe '{parsed_tid.value}'.", "items": [],
+                            },
+                        ))
                         continue
                     probe_in = HealthCheckInput(remote=bool(req.remote and entry.get("supports_remote") is True))
                     probe_ref: TaskRef[HealthCheckInput, HealthCheckResult] = TaskRef(parsed_tid, HealthCheckInput, HealthCheckResult)
-                    try:
-                        p_out = ctx.call(probe_ref, probe_in)
-                    except (YscbError, OSError, ValueError) as exc:
-                        _bump("error")
-                        module_checks.append({
-                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
-                            "summary": f"Probe raised error: {safe_exception_summary(exc)}", "items": [],
-                        })
-                        continue
-                    if not p_out.ok or p_out.value is None:
-                        e_msg = p_out.error.message if p_out.error is not None else "Probe failed."
-                        e_fix = p_out.error.remediation if p_out.error is not None else None
-                        _bump("error")
-                        _add_fix(e_fix)
-                        module_checks.append({
-                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
-                            "summary": e_msg, "items": [],
-                        })
-                        continue
-                    hc_res = p_out.value
-                    _bump(hc_res.status)
-                    enc_items: list[JsonValue] = []
-                    for it in hc_res.items:
-                        _bump(it.severity)
-                        _add_fix(it.remediation_cmd)
-                        enc_items.append({
-                            "code": it.code, "severity": it.severity, "message": it.message,
-                            "remediation_cmd": it.remediation_cmd,
-                        })
+                    slot_idx = len(slot_entries)
+                    slot_entries.append(None)
+                    runnable_probes.append((
+                        slot_idx,
+                        donor_id,
+                        check_key,
+                        lbl,
+                        probe_ref,
+                        probe_in,
+                        donor_id in tier1_module_ids,
+                    ))
+
+            def _invoke_probe(
+                p_ref: TaskRef[HealthCheckInput, HealthCheckResult], p_in: HealthCheckInput
+            ) -> tuple[Optional[TaskOutcome[HealthCheckResult]], Optional[str]]:
+                try:
+                    return (ctx.call(p_ref, p_in), None)
+                except (YscbError, OSError, ValueError) as exc:
+                    return (None, safe_exception_summary(exc))
+
+            _ProbeRow = tuple[int, str, str, str, Optional[TaskOutcome[HealthCheckResult]], Optional[str]]
+
+            def _run_probe_meta(
+                probe_meta: tuple[
+                    int, str, str, str, TaskRef[HealthCheckInput, HealthCheckResult], HealthCheckInput, bool
+                ],
+            ) -> _ProbeRow:
+                s_idx, d_id, c_key, lbl, p_ref, p_in, _is_t1 = probe_meta
+                p_out, exc_summary = _invoke_probe(p_ref, p_in)
+                return (s_idx, d_id, c_key, lbl, p_out, exc_summary)
+
+            # Overlap external Tier-1 subprocess probes (no GIL contention) with a single serial Tier-0 batch
+            # so Tier-0 Python imports/SQLite probes avoid GIL & importlib lock thrashing.
+            tier1_probes = [item for item in runnable_probes if item[6]]
+            tier0_probes = [item for item in runnable_probes if not item[6]]
+            probe_outcome_by_slot: dict[
+                int,
+                tuple[str, str, str, Optional[TaskOutcome[HealthCheckResult]], Optional[str]],
+            ] = {}
+
+            if tier1_probes and (tier0_probes or len(tier1_probes) >= 2):
+                parallel_batches: list[tuple[str, Callable[[], list[_ProbeRow]]]] = [
+                    (
+                        item[4].task_id.value,
+                        (lambda m=item: [_run_probe_meta(m)]),
+                    )
+                    for item in tier1_probes
+                ]
+                if tier0_probes:
+                    parallel_batches.append(
+                        ("tier0_probes", lambda: [_run_probe_meta(m) for m in tier0_probes])
+                    )
+                for rows in run_parallel_with_inherited_tls(
+                    parallel_batches,
+                    max_workers=min(len(parallel_batches), 4),
+                    thread_name_prefix="yscb-doctor",
+                    profile_group="DoctorProbes",
+                ):
+                    for s_idx, d_id, c_key, lbl, p_out, exc_summary in rows:
+                        probe_outcome_by_slot[s_idx] = (d_id, c_key, lbl, p_out, exc_summary)
+            else:
+                for probe_meta in runnable_probes:
+                    s_idx, d_id, c_key, lbl, p_out, exc_summary = _run_probe_meta(probe_meta)
+                    probe_outcome_by_slot[s_idx] = (d_id, c_key, lbl, p_out, exc_summary)
+
+            for s_idx, static_item in enumerate(slot_entries):
+                if static_item is not None:
+                    st_sev, st_fix, st_rec = static_item
+                    _bump(st_sev)
+                    _add_fix(st_fix)
+                    module_checks.append(st_rec)
+                    continue
+                donor_id, check_key, lbl, p_out, exc_summary = probe_outcome_by_slot[s_idx]
+                if exc_summary is not None:
+                    _bump("error")
                     module_checks.append({
-                        "module": donor_id, "check": check_key, "label": lbl, "status": hc_res.status,
-                        "summary": hc_res.summary, "items": enc_items,
+                        "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                        "summary": f"Probe raised error: {exc_summary}", "items": [],
                     })
+                    continue
+                if p_out is None or not p_out.ok or p_out.value is None:
+                    e_msg = p_out.error.message if (p_out is not None and p_out.error is not None) else "Probe failed."
+                    e_fix = p_out.error.remediation if (p_out is not None and p_out.error is not None) else None
+                    _bump("error")
+                    _add_fix(e_fix)
+                    module_checks.append({
+                        "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                        "summary": e_msg, "items": [],
+                    })
+                    continue
+                hc_res = p_out.value
+                _bump(hc_res.status)
+                enc_items: list[JsonValue] = []
+                for it in hc_res.items:
+                    _bump(it.severity)
+                    _add_fix(it.remediation_cmd)
+                    enc_items.append({
+                        "code": it.code, "severity": it.severity, "message": it.message,
+                        "remediation_cmd": it.remediation_cmd,
+                    })
+                module_checks.append({
+                    "module": donor_id, "check": check_key, "label": lbl, "status": hc_res.status,
+                    "summary": hc_res.summary, "items": enc_items,
+                })
 
         exit_rc = 1 if (overall == "error" or (req.strict and overall != "ok")) else 0
-        cross_ws = is_active_cross_workspace_call()
         return SystemResultView(
             "Workspace doctor report:",
             {
-                "host_dir": None if cross_ws else str(kernel.host_dir),
-                "yscb_root": None if cross_ws else str(kernel.yscb_root),
+                "host_dir": str(kernel.host_dir),
+                "yscb_root": str(kernel.yscb_root),
                 "overall_status": overall,
                 "remote": req.remote,
                 "strict": req.strict,

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -14,7 +15,7 @@ import stat
 import subprocess
 import sys
 import threading
-from typing import Callable, Final, Iterable, Mapping, Optional, Sequence
+from typing import Callable, Final, Iterable, Mapping, Optional, Sequence, TypeVar
 
 from core.execution.runtime import (
     CORE_MODULE_ID,
@@ -506,6 +507,29 @@ def _compile_tier1_tasks_index(
 _CONTRACTS_CACHE_MAX_ENTRIES: Final[int] = 32
 _CONTRACTS_DISK_CACHE_SCHEMA_VERSION: Final[int] = 1
 _SIBLING_MANIFEST_CACHE_MAX_ENTRIES: Final[int] = 64
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+def _cache_guard(
+    cache_lock: Optional[AbstractContextManager[object]],
+) -> AbstractContextManager[object]:
+    """入可選鎖->回傳實際鎖或無操作上下文管理器->回ContextManager"""
+    return cache_lock if cache_lock is not None else nullcontext()
+
+
+def _put_bounded_cache_entry(
+    cache: dict[_K, _V],
+    key: _K,
+    value: _V,
+    max_entries: int,
+    cache_lock: Optional[AbstractContextManager[object]] = None,
+) -> None:
+    """入快取字典、鍵值與上限->持可選鎖執行有界插入並於滿載時驅逐最舊鍵->回None"""
+    with _cache_guard(cache_lock):
+        if len(cache) >= max_entries and key not in cache and cache:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,10 +631,7 @@ def _resolve_installed_manifests_cached(
     if runtime_cache is None:
         return dict(discover_manifests_fn())
     cur_stamps = _compute_installed_manifests_stamps(yscb_root, host_dir=host_dir)
-    if cache_lock is not None:
-        with cache_lock:
-            snap = runtime_cache.installed_manifests
-    else:
+    with _cache_guard(cache_lock):
         snap = runtime_cache.installed_manifests
     if snap is not None and snap.fn_ref is discover_manifests_fn and snap.stamps == cur_stamps:
         return dict(snap.manifests)
@@ -620,10 +641,7 @@ def _resolve_installed_manifests_cached(
         stamps=cur_stamps,
         manifests=dict(fresh),
     )
-    if cache_lock is not None:
-        with cache_lock:
-            runtime_cache.installed_manifests = new_snap
-    else:
+    with _cache_guard(cache_lock):
         runtime_cache.installed_manifests = new_snap
     return fresh
 
@@ -637,6 +655,76 @@ def _stat_regular_file(path_str: str) -> Optional[FileStatStamp]:
     if not stat.S_ISREG(st.st_mode) or is_symlink_or_reparse(path_str):
         return None
     return FileStatStamp(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino)
+
+
+def _load_sibling_manifest_cached(
+    sib_dir: HostPath,
+    *,
+    runtime_cache: Optional[ContractsCompileRuntimeCache],
+    cache_lock: Optional[AbstractContextManager[object]],
+) -> Optional[ModuleManifest]:
+    """入兄弟模組源碼目錄->依 lstat 指紋查記憶體快取或解析 manifest.json->回 ModuleManifest?"""
+    mf_hp = try_resolve_contained_subpath(sib_dir, "manifest.json")
+    if mf_hp is None:
+        return None
+    mf_stamp = _stat_regular_file(str(mf_hp))
+    if mf_stamp is None:
+        return None
+    mf_key = mf_hp.comparison_key
+    if runtime_cache is not None:
+        with _cache_guard(cache_lock):
+            cached_sib = runtime_cache.sibling_manifests.get(mf_key)
+        if cached_sib is not None and cached_sib.stamp == mf_stamp:
+            return cached_sib.manifest
+    try:
+        sib_mf = parse_manifest_dict(read_json_dict(mf_hp))
+    except (OSError, ValueError, YscbError):
+        return None
+    if runtime_cache is not None:
+        _put_bounded_cache_entry(
+            runtime_cache.sibling_manifests,
+            mf_key,
+            SiblingManifestSnapshot(stamp=mf_stamp, manifest=sib_mf),
+            _SIBLING_MANIFEST_CACHE_MAX_ENTRIES,
+            cache_lock,
+        )
+    return sib_mf
+
+
+def _merge_source_sibling_manifests(
+    yscb_root: HostPath,
+    manifests: dict[ModuleId, ModuleManifest],
+    dirs_by_id: dict[ModuleId, HostPath],
+    *,
+    runtime_cache: Optional[ContractsCompileRuntimeCache],
+    cache_lock: Optional[threading.RLock],
+) -> None:
+    """入倉根與清單表->掃描 source/ 兄弟模組並將非 core 模組併入清單與目錄表->回None"""
+    src_root = try_resolve_contained_subpath(yscb_root, "source")
+    if src_root is None or not os.path.isdir(str(src_root)) or is_symlink_or_reparse(str(src_root)):
+        return
+    try:
+        with os.scandir(str(src_root)) as it:
+            sib_names = [
+                ent.name
+                for ent in it
+                if not ent.is_symlink() and ent.is_dir(follow_symlinks=False)
+            ]
+    except OSError:
+        return
+    guard = _cache_guard(cache_lock)
+    for sib_name in sib_names:
+        sib_dir = try_resolve_contained_subpath(src_root, sib_name)
+        if sib_dir is None or is_symlink_or_reparse(str(sib_dir)):
+            continue
+        sib_mf = _load_sibling_manifest_cached(
+            sib_dir,
+            runtime_cache=runtime_cache,
+            cache_lock=guard,
+        )
+        if sib_mf is not None and sib_mf.id != CORE_MODULE_ID:
+            manifests[sib_mf.id] = sib_mf
+            dirs_by_id[sib_mf.id] = sib_dir
 
 
 def _build_compile_sdk_catalog(
@@ -664,72 +752,25 @@ def _build_compile_sdk_catalog(
         mod_dir = try_resolve_contained_subpath(yscb_root, MODULES_DIRNAME, mod_id.value)
         if mod_dir is not None and os.path.isdir(str(mod_dir)) and not is_symlink_or_reparse(str(mod_dir)):
             dirs_by_id[mod_id] = mod_dir
-    src_root = try_resolve_contained_subpath(yscb_root, "source")
-    if src_root is not None and os.path.isdir(str(src_root)) and not is_symlink_or_reparse(str(src_root)):
-        try:
-            with os.scandir(str(src_root)) as it:
-                for ent in it:
-                    if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
-                        continue
-                    sib_dir = try_resolve_contained_subpath(src_root, ent.name)
-                    if sib_dir is None or is_symlink_or_reparse(str(sib_dir)):
-                        continue
-                    mf_hp = try_resolve_contained_subpath(sib_dir, "manifest.json")
-                    if mf_hp is None:
-                        continue
-                    mf_stamp = _stat_regular_file(str(mf_hp))
-                    if mf_stamp is None:
-                        continue
-                    mf_key = mf_hp.comparison_key
-                    cached_sib: Optional[SiblingManifestSnapshot] = None
-                    if runtime_cache is not None:
-                        if cache_lock is not None:
-                            with cache_lock:
-                                cached_sib = runtime_cache.sibling_manifests.get(mf_key)
-                        else:
-                            cached_sib = runtime_cache.sibling_manifests.get(mf_key)
-                    if cached_sib is not None and cached_sib.stamp == mf_stamp:
-                        sib_mf = cached_sib.manifest
-                    else:
-                        try:
-                            sib_mf = parse_manifest_dict(read_json_dict(mf_hp))
-                        except (OSError, ValueError, YscbError):
-                            continue
-                        if runtime_cache is not None:
-                            snap = SiblingManifestSnapshot(stamp=mf_stamp, manifest=sib_mf)
-                            if cache_lock is not None:
-                                with cache_lock:
-                                    if (
-                                        len(runtime_cache.sibling_manifests) >= _SIBLING_MANIFEST_CACHE_MAX_ENTRIES
-                                        and mf_key not in runtime_cache.sibling_manifests
-                                    ):
-                                        runtime_cache.sibling_manifests.pop(next(iter(runtime_cache.sibling_manifests)))
-                                    runtime_cache.sibling_manifests[mf_key] = snap
-                            else:
-                                if (
-                                    len(runtime_cache.sibling_manifests) >= _SIBLING_MANIFEST_CACHE_MAX_ENTRIES
-                                    and mf_key not in runtime_cache.sibling_manifests
-                                ):
-                                    runtime_cache.sibling_manifests.pop(next(iter(runtime_cache.sibling_manifests)))
-                                runtime_cache.sibling_manifests[mf_key] = snap
-                    if sib_mf.id != CORE_MODULE_ID:
-                        manifests[sib_mf.id] = sib_mf
-                        dirs_by_id[sib_mf.id] = sib_dir
-        except OSError:
-            pass
+    _merge_source_sibling_manifests(
+        yscb_root,
+        manifests,
+        dirs_by_id,
+        runtime_cache=runtime_cache,
+        cache_lock=cache_lock,
+    )
     manifests[target_mf.id] = target_mf
     if target_mf.id != CORE_MODULE_ID:
         dirs_by_id[target_mf.id] = target_source_dir
-    entries: list[ModuleSdkCatalogEntry] = []
-    for mod_id in sorted(dirs_by_id.keys(), key=lambda m: m.value):
-        entries.append(
-            ModuleSdkCatalogEntry(
-                module_id=mod_id,
-                module_dir=dirs_by_id[mod_id],
-                direct_dependencies=resolve_manifest_direct_dependencies(manifests[mod_id], manifests),
-            )
+    entries = tuple(
+        ModuleSdkCatalogEntry(
+            module_id=mod_id,
+            module_dir=dirs_by_id[mod_id],
+            direct_dependencies=resolve_manifest_direct_dependencies(manifests[mod_id], manifests),
         )
-    return (tuple(entries), manifests)
+        for mod_id in sorted(dirs_by_id.keys(), key=lambda m: m.value)
+    )
+    return (entries, manifests)
 
 
 def _run_core_source_compile_subprocess(
@@ -771,28 +812,19 @@ def _read_contracts_disk_entries(
     """入快取路徑->以 lstat 快照或安全磁碟讀取有效 v1 快取條目表->回dict"""
     if cache_hp is None:
         return {}
+    path_key = cache_hp.comparison_key
     stamp = _stat_regular_file(str(cache_hp))
     if stamp is None:
         if runtime_cache is not None:
-            if cache_lock is not None:
-                with cache_lock:
-                    if (
-                        runtime_cache.disk_snapshot is not None
-                        and runtime_cache.disk_snapshot.path_key == cache_hp.comparison_key
-                    ):
-                        runtime_cache.disk_snapshot = None
-            elif (
-                runtime_cache.disk_snapshot is not None
-                and runtime_cache.disk_snapshot.path_key == cache_hp.comparison_key
-            ):
-                runtime_cache.disk_snapshot = None
+            with _cache_guard(cache_lock):
+                if (
+                    runtime_cache.disk_snapshot is not None
+                    and runtime_cache.disk_snapshot.path_key == path_key
+                ):
+                    runtime_cache.disk_snapshot = None
         return {}
-    path_key = cache_hp.comparison_key
     if runtime_cache is not None:
-        if cache_lock is not None:
-            with cache_lock:
-                snap = runtime_cache.disk_snapshot
-        else:
+        with _cache_guard(cache_lock):
             snap = runtime_cache.disk_snapshot
         if snap is not None and snap.path_key == path_key and snap.stamp == stamp:
             return snap.entries
@@ -815,10 +847,7 @@ def _read_contracts_disk_entries(
                     out[k] = {"fp": fp_v, "out": dict(out_v)}
         if runtime_cache is not None:
             new_snap = ContractsDiskSnapshot(path_key=path_key, stamp=stamp, entries=out)
-            if cache_lock is not None:
-                with cache_lock:
-                    runtime_cache.disk_snapshot = new_snap
-            else:
+            with _cache_guard(cache_lock):
                 runtime_cache.disk_snapshot = new_snap
         return out
     except (OSError, UnicodeDecodeError, ValueError, YscbError):
@@ -829,7 +858,6 @@ def _lookup_contracts_cache(
     yscb_root: HostPath,
     cache_key: tuple[str, str],
     fp: str,
-    contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]],
     cache_lock: Optional[threading.RLock],
     *,
     runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
@@ -837,12 +865,9 @@ def _lookup_contracts_cache(
     """入鍵與指紋->先查記憶體再查磁碟LRU快取並回填記憶體->回CompileContractsOutput?"""
     if not fp:
         return None
-    mem_cache = runtime_cache.compiled if runtime_cache is not None else contracts_cache
+    mem_cache = runtime_cache.compiled if runtime_cache is not None else None
     if mem_cache is not None:
-        if cache_lock is not None:
-            with cache_lock:
-                cached_item = mem_cache.get(cache_key)
-        else:
+        with _cache_guard(cache_lock):
             cached_item = mem_cache.get(cache_key)
         if cached_item is not None and cached_item[0] == fp:
             return cached_item[1]
@@ -861,15 +886,13 @@ def _lookup_contracts_cache(
     except (TypeError, ValueError, YscbError):
         return None
     if mem_cache is not None:
-        if cache_lock is not None:
-            with cache_lock:
-                if len(mem_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in mem_cache:
-                    mem_cache.pop(next(iter(mem_cache)))
-                mem_cache[cache_key] = (fp, decoded)
-        else:
-            if len(mem_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in mem_cache:
-                mem_cache.pop(next(iter(mem_cache)))
-            mem_cache[cache_key] = (fp, decoded)
+        _put_bounded_cache_entry(
+            mem_cache,
+            cache_key,
+            (fp, decoded),
+            _CONTRACTS_CACHE_MAX_ENTRIES,
+            cache_lock,
+        )
     return decoded
 
 
@@ -878,7 +901,6 @@ def _store_contracts_cache(
     cache_key: tuple[str, str],
     fp: str,
     out: CompileContractsOutput,
-    contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]],
     cache_lock: Optional[threading.RLock],
     *,
     runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
@@ -886,17 +908,15 @@ def _store_contracts_cache(
     """入編譯結果->寫入記憶體與磁碟有界LRU快取（失敗靜默容忍）->回None"""
     if not fp:
         return
-    mem_cache = runtime_cache.compiled if runtime_cache is not None else contracts_cache
+    mem_cache = runtime_cache.compiled if runtime_cache is not None else None
     if mem_cache is not None:
-        if cache_lock is not None:
-            with cache_lock:
-                if len(mem_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in mem_cache:
-                    mem_cache.pop(next(iter(mem_cache)))
-                mem_cache[cache_key] = (fp, out)
-        else:
-            if len(mem_cache) >= _CONTRACTS_CACHE_MAX_ENTRIES and cache_key not in mem_cache:
-                mem_cache.pop(next(iter(mem_cache)))
-            mem_cache[cache_key] = (fp, out)
+        _put_bounded_cache_entry(
+            mem_cache,
+            cache_key,
+            (fp, out),
+            _CONTRACTS_CACHE_MAX_ENTRIES,
+            cache_lock,
+        )
     cache_hp = _contracts_disk_cache_path(yscb_root)
     if cache_hp is None:
         return
@@ -934,10 +954,7 @@ def _store_contracts_cache(
                 if new_stamp is not None
                 else None
             )
-            if cache_lock is not None:
-                with cache_lock:
-                    runtime_cache.disk_snapshot = new_snap
-            else:
+            with _cache_guard(cache_lock):
                 runtime_cache.disk_snapshot = new_snap
     except (OSError, TypeError, ValueError, YscbError):
         pass
@@ -1027,7 +1044,6 @@ def compile_module_source_contracts_impl(
     source_dir: HostPath,
     *,
     host_dir: Optional[HostPath] = None,
-    contracts_cache: Optional[dict[tuple[str, str], tuple[str, CompileContractsOutput]]] = None,
     cache_lock: Optional[threading.RLock] = None,
     runtime_cache: Optional[ContractsCompileRuntimeCache] = None,
 ) -> CompileContractsOutput:
@@ -1066,7 +1082,6 @@ def compile_module_source_contracts_impl(
                 yscb_root,
                 cache_key,
                 core_fp,
-                contracts_cache,
                 cache_lock,
                 runtime_cache=runtime_cache,
             )
@@ -1096,7 +1111,6 @@ def compile_module_source_contracts_impl(
                 cache_key,
                 core_fp,
                 core_out,
-                contracts_cache,
                 cache_lock,
                 runtime_cache=runtime_cache,
             )
@@ -1139,7 +1153,6 @@ def compile_module_source_contracts_impl(
         yscb_root,
         cache_key,
         mod_fp,
-        contracts_cache,
         cache_lock,
         runtime_cache=runtime_cache,
     )
@@ -1226,7 +1239,6 @@ def compile_module_source_contracts_impl(
         cache_key,
         mod_fp,
         out_contracts,
-        contracts_cache,
         cache_lock,
         runtime_cache=runtime_cache,
     )

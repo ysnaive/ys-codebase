@@ -14,7 +14,7 @@ related_docs:
   - "./DESIGN_NOTES.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-30"
 ---
 
 # `ast 2.0` 靜態語法與確定性符號圖譜模組
@@ -45,13 +45,13 @@ flowchart TD
     SDK["sdk.py (yscb.ast.sdk 純唯讀契約 SSOT)"]
     MODELS["ast_engine/models.py (型別身分重匯出與 Span 收斂)"]
     ENTRY["module_entry.py (AstModule / 13 CLI + 內部 @task)"]
-    ENG["ast_engine/engine.py (AstService 協調核)"]
+    ENG["ast_engine/engine.py & 查詢/走訪/清庫子模組 (AstService 協調核)"]
     GREP["ast_engine/grep_service.py (跨空間多字面值直掃)"]
     QH["ast_engine/query_helpers.py (find 折疊與 import/type_expr 補掃)"]
     L0["ast_engine/l0_service.py & parsers/ & slicer.py (L0 驅動與切片)"]
     SYNC["ast_engine/sync_engine.py (增量追平與兩段式重連)"]
     L1["ast_engine/linker.py & selector.py (4-Pass 連結與選擇器)"]
-    DB["ast_engine/store.py (SQLite WAL 七表持久化)"]
+    DB["ast_engine/store*.py (SQLite WAL Schema/Codec/CRUD/Planner)"]
     REG["ast_engine/grammar_registry.py (Contributes 聚合與懶載 Grammar)"]
 
     MODELS --> SDK

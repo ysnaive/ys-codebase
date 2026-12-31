@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import re
 import time
-from typing import Annotated, Final, Optional, Sequence
+from typing import Annotated, Final, Optional, Protocol, Sequence, runtime_checkable
 
 from core.surface.sdk import (
     CONFIG_CHANGED_EVENT,
@@ -51,8 +52,10 @@ from gdrive_workspace.config import (
 )
 from gdrive_workspace.drive_client import DriveClient
 from gdrive_workspace.quarantine import clean_local_quarantine
-from gdrive_workspace.reconciler import compute_status, load_cached_remote_folders, run_reconcile
+from gdrive_workspace.reconciler import run_reconcile
 from gdrive_workspace.remote_guide import ensure_remote_repo_scaffold
+from gdrive_workspace.scanner import load_cached_remote_folders
+from gdrive_workspace.status_projector import compute_status_with_details
 from gdrive_workspace.state_store import (
     STATE_DB_MIGRATIONS,
     clean_expired_upload_sessions,
@@ -234,6 +237,70 @@ def _probe_gcp_auth_readiness(ctx: TaskContext) -> tuple[bool, int, str]:
     return (False, expires_at_ms, "GCP OAuth credentials missing required scopes")
 
 
+_MAX_SEEN_LARGE_WARNINGS: Final[int] = 512
+
+
+@dataclass(frozen=True, slots=True)
+class _WatchAuthPauseState:
+    """Immutable watch auth-pause state swapped atomically via a single reference."""
+
+    paused: bool = False
+    reason: str = ""
+    ready: bool = False
+    expires_ms: int = 0
+
+
+_UNPAUSED_WATCH_STATE: Final[_WatchAuthPauseState] = _WatchAuthPauseState()
+
+
+class _BoundedWarningCache:
+    """Bounded FIFO deduplication cache backed by dict + deque."""
+
+    __slots__ = ("_max_entries", "_seen", "_order")
+
+    def __init__(self, max_entries: int = _MAX_SEEN_LARGE_WARNINGS) -> None:
+        self._max_entries = max(1, max_entries)
+        self._seen: dict[tuple[str, int], None] = {}
+        self._order: deque[tuple[str, int]] = deque()
+
+    def record_if_new(self, key: tuple[str, int]) -> bool:
+        if key in self._seen:
+            return False
+        while len(self._order) >= self._max_entries:
+            oldest = self._order.popleft()
+            self._seen.pop(oldest, None)
+        self._seen[key] = None
+        self._order.append(key)
+        return True
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._seen
+
+
+@runtime_checkable
+class _ResultWithData(Protocol):
+    """Structural protocol for SystemResultView-like objects exposing a data mapping."""
+
+    @property
+    def data(self) -> Mapping[str, object]: ...
+
+
+def _extract_daemon_online(payload: object) -> Optional[bool]:
+    """Unpack online flag from core.daemon.status SystemResultView or dict payload."""
+    data: object = None
+    if isinstance(payload, Mapping):
+        nested = payload.get("data")
+        data = nested if isinstance(nested, Mapping) else payload
+    elif isinstance(payload, _ResultWithData):
+        data = payload.data
+    if isinstance(data, Mapping):
+        return bool(data.get("online"))
+    return None
+
+
 class GdriveWorkspaceModule(Module):
     """Declarative Core 2.0 module for gdrive-workspace 2.0."""
 
@@ -242,35 +309,36 @@ class GdriveWorkspaceModule(Module):
     config_type = GdriveWorkspaceConfig
 
     def __init__(self, *, transport: Optional[GcpTransport] = None) -> None:
-        self._transport = transport if transport is not None else GcpTransport()
+        self._custom_transport: Optional[GcpTransport] = transport
         self._db: Optional[ModuleDatabase] = None
         self._ancestry: Optional[AncestryNoiseFilter] = None
-        self._seen_large_warnings: set[tuple[str, int]] = set()
-        self._watch_auth_paused = False
-        self._watch_paused_reason = ""
-        self._paused_auth_ready = False
-        self._paused_auth_expires_ms = 0
+        self._seen_large_warnings = _BoundedWarningCache()
+        self._watch_auth_state: _WatchAuthPauseState = _UNPAUSED_WATCH_STATE
+
+    @property
+    def _watch_auth_paused(self) -> bool:
+        return self._watch_auth_state.paused
+
+    @property
+    def _watch_paused_reason(self) -> str:
+        return self._watch_auth_state.reason
 
     def _pause_watch_on_auth(self, ctx: TaskContext, reason: str) -> None:
         ready, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
-        self._watch_auth_paused = True
-        self._watch_paused_reason = reason
-        self._paused_auth_ready = ready
-        self._paused_auth_expires_ms = exp_ms
-        refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
+        next_state = _WatchAuthPauseState(paused=True, reason=reason, ready=ready, expires_ms=exp_ms)
+        self._watch_auth_state = next_state
+        refresh_vscode_snapshots(ctx, watch_paused_reason=next_state.reason, db=self._db)
 
     def _clear_watch_auth_pause(self) -> None:
-        self._watch_auth_paused = False
-        self._watch_paused_reason = ""
-        self._paused_auth_ready = False
-        self._paused_auth_expires_ms = 0
+        self._watch_auth_state = _UNPAUSED_WATCH_STATE
 
     def _maybe_resume_watch_auth(self, ctx: TaskContext) -> bool:
-        if not self._watch_auth_paused:
+        cur = self._watch_auth_state
+        if not cur.paused:
             return True
         ready, exp_ms, _ = _probe_gcp_auth_readiness(ctx)
-        if ready and ((not self._paused_auth_ready) or (exp_ms != self._paused_auth_expires_ms)):
-            self._clear_watch_auth_pause()
+        if ready and ((not cur.ready) or (exp_ms != cur.expires_ms)):
+            self._watch_auth_state = _UNPAUSED_WATCH_STATE
             refresh_vscode_snapshots(ctx, watch_paused_reason="", db=self._db)
             ctx.logger.info("gdrive-workspace background watch resumed after GCP credential refresh.")
             return True
@@ -285,7 +353,10 @@ class GdriveWorkspaceModule(Module):
         return open_state_db(ctx.vfs, STATE_DB_URI)
 
     def _make_drive(self, drive_id: str = "") -> DriveClient:
-        return DriveClient(self._transport, drive_id=drive_id)
+        # Allocate a fresh per-operation GcpTransport when no custom transport is injected
+        # so _cached_grant is reused within one task without leaking stale credentials across tasks.
+        transport = self._custom_transport if self._custom_transport is not None else GcpTransport()
+        return DriveClient(transport, drive_id=drive_id)
 
     @task(
         cli="sync",
@@ -337,15 +408,16 @@ class GdriveWorkspaceModule(Module):
                     wm = read_watermarks_snapshot(db)
                 drive = self._make_drive(wm.drive_id)
                 out, managed_folders = run_reconcile(ctx, db, drive, cfg, sync_req, initial_wm=wm)
-                if self._ancestry is not None and managed_folders:
-                    self._ancestry.seed_managed_folders(managed_folders)
+                anc = self._ancestry
+                if anc is not None and managed_folders:
+                    anc.seed_managed_folders(managed_folders)
                 self._clear_watch_auth_pause()
                 if not sync_req.dry_run:
                     with prof_scope(ctx, "Gdws/PersistConflicts"):
                         persist_last_sync_conflicts(
                             ctx, cfg.root_folder_id.strip(), out.conflicts, target_paths=sync_req.paths
                         )
-                    refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=db)
+                    refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_auth_state.reason, db=db)
                 return out
             finally:
                 if owned_db:
@@ -368,9 +440,10 @@ class GdriveWorkspaceModule(Module):
                 with prof_scope(ctx, "Gdws/Status/WatermarksRead"):
                     wm = read_watermarks_snapshot(db)
                 drive = self._make_drive(wm.drive_id) if req.remote else None
-                st_out = compute_status(ctx, db, cfg, req, drive=drive, initial_wm=wm)
-                if self._watch_paused_reason:
-                    st_out = replace(st_out, watch_paused_reason=self._watch_paused_reason)
+                st_out, _ = compute_status_with_details(ctx, db, cfg, req, drive=drive, initial_wm=wm)
+                paused_reason = self._watch_auth_state.reason
+                if paused_reason:
+                    st_out = replace(st_out, watch_paused_reason=paused_reason)
                 return st_out
             finally:
                 if owned_db:
@@ -406,7 +479,7 @@ class GdriveWorkspaceModule(Module):
                     warnings.append(f"{auth_reason}; run 'python yscb.py gcp auth login'.")
                 try:
                     d_out = ctx.call("core.daemon.status", {})
-                    if d_out.ok and isinstance(d_out.value, Mapping) and not bool(d_out.value.get("online")):
+                    if d_out.ok and _extract_daemon_online(d_out.value) is False:
                         warnings.append(
                             "YSCB Daemon is offline; start it with 'python yscb.py daemon start' for background watch."
                         )
@@ -418,13 +491,14 @@ class GdriveWorkspaceModule(Module):
         db = self._get_db(ctx)
         try:
             wm = read_watermarks_snapshot(db)
+            paused_reason = self._watch_auth_state.reason
             if req.mode is not None:
-                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=db)
+                refresh_vscode_snapshots(ctx, watch_paused_reason=paused_reason, db=db)
             return WatchOutput(
                 watch_enabled=enabled,
                 last_full_sync_ms=wm.last_full_sync_ms,
                 changes_page_token_set=bool(wm.changes_page_token),
-                watch_paused_reason=self._watch_paused_reason,
+                watch_paused_reason=paused_reason,
                 warnings=tuple(warnings),
             )
         finally:
@@ -480,6 +554,9 @@ class GdriveWorkspaceModule(Module):
                     ctx, drive, root_folder_id=folder_id, cfg=cfg
                 )
 
+                # Persist config BEFORE mutating state.db so config write failures never wipe baselines into split-lock state
+                _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
+
                 if needs_rebind:
                     rebind_watermarks(
                         db,
@@ -488,6 +565,8 @@ class GdriveWorkspaceModule(Module):
                         new_repo_folder_id=repo_id,
                         new_base_folder_id=main_id,
                     )
+                    self._seen_large_warnings = _BoundedWarningCache()
+                    self._ancestry = None
                     rebound = True
                 elif not wm.root_folder_id:
                     initialize_watermarks(
@@ -503,7 +582,6 @@ class GdriveWorkspaceModule(Module):
                 if owned_db:
                     db.close()
 
-            _unwrap_core_config_set(ctx, key="root_folder_id", value=folder_id, local=req.local)
             self._clear_watch_auth_pause()
             persist_last_sync_conflicts(ctx, folder_id, ())
             refresh_vscode_snapshots(ctx, watch_paused_reason="", db=self._db)
@@ -560,7 +638,7 @@ class GdriveWorkspaceModule(Module):
                         ctx, root_id, name=REMOTE_QUARANTINE_DIR, mime_type=DRIVE_FOLDER_MIME
                     )
                     if q_dirs:
-                        cutoff_epoch = now_sec - max(0, req.days) * 86400.0
+                        cutoff_epoch = max(0.0, now_sec - req.days * 86400.0)
                         cutoff_stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(cutoff_epoch))
                         for batch in drive.list_children(ctx, q_dirs[0].file_id):
                             if _is_remote_trash_entry_expired(
@@ -579,7 +657,7 @@ class GdriveWorkspaceModule(Module):
                 if owned_db:
                     db.close()
             if not req.dry_run:
-                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
+                refresh_vscode_snapshots(ctx, watch_paused_reason=self._watch_auth_state.reason, db=self._db)
             return CleanOutput(
                 local_removed_count=local_removed,
                 remote_removed_count=remote_removed,
@@ -602,16 +680,15 @@ class GdriveWorkspaceModule(Module):
         """Background sync triggered on local non-echo workspace edits when watch_enabled=True."""
         with prof_scope(ctx, "Gdws/Watcher/LocalEvent"):
             cfg = ctx.load_config(GdriveWorkspaceConfig)
-            if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_paused:
+            if not cfg.watch_enabled or not cfg.root_folder_id.strip() or self._watch_auth_state.paused:
                 return
             if ctx.has_foreground_waiters():
                 return
             try:
                 out = self._run_sync_internal(SyncInput(), ctx)
+                seen_cache = self._seen_large_warnings
                 for w in out.large_git_file_warnings:
-                    key = (w.rel_path, w.size_bytes)
-                    if key not in self._seen_large_warnings:
-                        self._seen_large_warnings.add(key)
+                    if seen_cache.record_if_new((w.rel_path, w.size_bytes)):
                         ctx.logger.warning(f"[gdrive-workspace] Large file outside .gitignore ({w.git_state}): {w.rel_path}")
             except YscbError as exc:
                 if exc.detail.code == ErrorCode.ACCESS_DENIED:
@@ -708,7 +785,7 @@ class GdriveWorkspaceModule(Module):
     )
     def vscode_view(self, ctx: TaskContext) -> ViewTreeResponse:
         """Return strictly read-only Google Drive Workspace sidebar tree (zero network, zero DB creation)."""
-        return build_workspace_view_response(ctx, watch_paused_reason=self._watch_paused_reason, db=self._db)
+        return build_workspace_view_response(ctx, watch_paused_reason=self._watch_auth_state.reason, db=self._db)
 
     @task(
         cli=None,
@@ -719,7 +796,7 @@ class GdriveWorkspaceModule(Module):
     )
     def vscode_status_bar(self, ctx: TaskContext) -> StatusBarBadgeResponse:
         """Return conditional status bar alert badge (visible only on conflicts or paused watch)."""
-        return build_status_bar_response(ctx, watch_paused_reason=self._watch_paused_reason)
+        return build_status_bar_response(ctx, watch_paused_reason=self._watch_auth_state.reason)
 
     @task(
         cli=None,
@@ -747,7 +824,7 @@ class GdriveWorkspaceModule(Module):
         cfg = ctx.load_config(GdriveWorkspaceConfig)
         if not cfg.watch_enabled or not cfg.root_folder_id.strip():
             return
-        if self._watch_auth_paused and not self._maybe_resume_watch_auth(ctx):
+        if self._watch_auth_state.paused and not self._maybe_resume_watch_auth(ctx):
             return
         if ctx.has_foreground_waiters():
             return
@@ -757,9 +834,11 @@ class GdriveWorkspaceModule(Module):
             with prof_scope(ctx, "Gdws/Watcher/Periodic"):
                 with prof_scope(ctx, "Gdws/Watcher/Periodic/WatermarksRead"):
                     wm = read_watermarks_snapshot(db)
+                enforce_rebind_fence(cfg.root_folder_id, wm)
                 watch_root_id = wm.repo_folder_id or cfg.root_folder_id.strip()
-                if self._ancestry is None or self._ancestry.root_folder_id != watch_root_id:
-                    self._ancestry = AncestryNoiseFilter(watch_root_id)
+                anc = self._ancestry
+                if anc is None or anc.root_folder_id != watch_root_id:
+                    new_anc = AncestryNoiseFilter(watch_root_id)
                     if wm.repo_folder_id and wm.base_folder_id and watch_root_id == wm.repo_folder_id:
                         with prof_scope(ctx, "Gdws/Watcher/Periodic/SeedFolders"):
                             cached_folders = load_cached_remote_folders(
@@ -768,7 +847,9 @@ class GdriveWorkspaceModule(Module):
                                 repo_folder_id=wm.repo_folder_id,
                                 base_folder_id=wm.base_folder_id,
                             )
-                            self._ancestry.seed_managed_folders([wm.base_folder_id, *cached_folders.values()])
+                            new_anc.seed_managed_folders([wm.base_folder_id, *cached_folders.values()])
+                    self._ancestry = new_anc
+                    anc = new_anc
                 drive = self._make_drive(wm.drive_id)
                 with prof_scope(ctx, "Gdws/Watcher/Periodic/TrackedIdsLoad"):
                     tracked_ids = load_tracked_remote_file_ids(db)
@@ -776,7 +857,7 @@ class GdriveWorkspaceModule(Module):
                     ctx,
                     drive,
                     page_token=wm.changes_page_token,
-                    ancestry=self._ancestry,
+                    ancestry=anc,
                     root_folder_id=cfg.root_folder_id.strip(),
                     tracked_file_ids=tracked_ids,
                 )

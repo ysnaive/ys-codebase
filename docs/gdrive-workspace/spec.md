@@ -8,7 +8,7 @@ source_paths:
 related_docs:
   - "./README.md"
   - "../gcp-support/spec.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `gdrive-workspace 2.0` 下游介面與行為規格
@@ -37,8 +37,8 @@ last_updated: "2026-12-28"
 | `yscb gdrive-workspace status [--remote]` | `gdrive-workspace.status` | `SAFE` / 無鎖 MVCC | 100% 唯讀 `read_snapshot()`（零 DB 寫入、預設離線標註 `pending_pull=offline`，揭露 `watch_paused_reason`、0 opt-in 提示與衝突修復建議） |
 | `yscb gdrive-workspace watch [on\|off\|toggle]` | `gdrive-workspace.watch` | `CONDITIONAL` | 檢視或切換 `config.local.json` 之 `watch_enabled`（`watch on` 前置健檢綁定、憑證與 Daemon 在線狀態；因認證／`403` 暫停時記錄當下憑證就緒態與到期時間防止重複暫停／恢復迴圈，僅於重新登入或刷新權杖後透過 `CONFIG_CHANGED_EVENT` 與輪詢自動恢復，並經結構化 `ctx.logger` 記帳） |
 | *(內部探針：`core` `health_checks`)* | `gdrive-workspace.health_check` | `SAFE` / 純本地（支援 `--remote`） | 核驗 `root_folder_id`、`/gdws_sync` 檔案數、`watch_paused_reason` 與本機衝突數，供 `yscb doctor` 彙總 |
-| `yscb gdrive-workspace init <folder_id_or_url> [--local] [--rebind]` | `gdrive-workspace.init` | `CONDITIONAL` / `gdws:sync` | 先檢本機 `--rebind` 柵欄再驗證根夾與 `driveId`，預建 `<repo_dir>/<default_branch>/`、`<root>/.trash/` 與統一 `<root>/README.md` |
-| `yscb gdrive-workspace clean [--days 30] [--dry-run]` | `gdrive-workspace.clean` | `CONDITIONAL` / `gdws:sync` | 檢核重綁柵欄後清理（或 `--dry-run` 零副作用預覽）逾期本地／雲端 `.trash/` 隔離批次與超過 7 天之過期 `upload_sessions` |
+| `yscb gdrive-workspace init <folder_id_or_url> [--local] [--rebind]` | `gdrive-workspace.init` | `CONDITIONAL` / `gdws:sync` | 先檢本機 `--rebind` 柵欄再驗證根夾與 `driveId`，預建 `<repo_dir>/<default_branch>/`、`<root>/.trash/` 與統一 `<root>/README.md`；先持久化設定檔（`CORE_CONFIG_SET_REF`）再提交 `state.db` 重綁水位，避免設定寫入失敗造成基準清空與鎖定分裂 |
+| `yscb gdrive-workspace clean [--days 30] [--dry-run]` | `gdrive-workspace.clean` | `CONDITIONAL` / `gdws:sync` | 檢核負數 `days`（拒絕並拋 `CONFIG_INVALID`）與重綁柵欄後清理（或 `--dry-run` 零副作用預覽）逾期本地／雲端 `.trash/` 隔離批次與超過 7 天之過期 `upload_sessions` |
 
 ## 3. 公開 SDK 與五階對帳語意（`yscb.gdrive_workspace.sdk`）
 
@@ -47,7 +47,7 @@ last_updated: "2026-12-28"
   - `GDWS_STATUS_REF`（`gdrive-workspace.status`，`StatusInput -> StatusOutput`，`exit_code=0`）
   - `GDWS_CLEAN_REF`（`gdrive-workspace.clean`，`CleanInput(days, dry_run) -> CleanOutput`）
 - **五階三方規則**：① `L == R`（對齊基準並安全蒸發等於基底分支之冗餘 overlay）→ ② `M != None and seen_seq < M.q and L == M.s and R != L`（多本地端 `git pull` 安全快轉；`.gitignore` 大檔快轉前自動備份至本地隔離區）→ ③ `B == R and L != B`（僅本地異動）→ ④ `B == L and R != B`（僅遠端異動）→ ⑤ 其餘（真衝突，未傳 `--prefer` 跳過報 `CONTENT_CONFLICT`；重複夾與同名檔夾碰撞標記 `REMOTE_DUPLICATE` 並阻斷子孫）。
-- **單向隔離與背景監視**：`--pull` 跳過 Step 0 補刷且絕不改動遠端或刪除待刷標記；`--push` 絕不改動本地；背景 `@on_event(SPACE_UPDATED_EVENT)` 與 `@periodic(60s)` 皆掛載 `DAEMON_ONLY`＋`lock="gdws:sync"`，其中 `AncestryNoiseFilter` 維護存活於 `invalidate_all()` 之 `known_managed_folders` 確保託管夾移出或刪除必觸發重掃。
+- **單向隔離與背景監視**：`--pull` 跳過 Step 0 補刷且絕不改動遠端或刪除待刷標記；`--push` 絕不改動本地；背景 `@on_event(SPACE_UPDATED_EVENT)` 與 `@periodic(60s)` 皆掛載 `DAEMON_ONLY`＋`lock="gdws:sync"`，其中 `AncestryNoiseFilter` 維護存活於 `invalidate_all()` 之 `known_managed_folders` 確保託管夾移出或刪除必觸發重掃；`poll_drive_changes` 嚴格區分真實 HTTP `410`／失效 `pageToken`（`BUSINESS_FAILURE` 重置快取並觸發重掃）與瞬斷 `TRANSPORT_LOST`（原樣拋出不清空快取）。
 
 ## 4. 選配 VS Code 整合契約 (`contributes/vscode-support.json`)
 

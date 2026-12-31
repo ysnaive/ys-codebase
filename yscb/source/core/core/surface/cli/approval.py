@@ -454,16 +454,6 @@ def evaluate_security_gate(
             )
         return SecurityGateResult(approval_scope=frozenset({task_id}))
 
-    if caller_mode == CallerMode.CI_PIPELINE:
-        if ci_approve_gated:
-            return SecurityGateResult(approval_scope=frozenset({task_id}))
-        raise YscbError(
-            ErrorCode.SECURITY_GATED,
-            f"[GATED] Task '{task_id}' ({summary}) is blocked by default in CI_PIPELINE mode.",
-            remediation="Set YSCB_CI_APPROVE_GATED=1 or security.ci_approve_gated=true when explicitly authorized.",
-            source_task=task_id.value,
-        )
-
     issued = token_store.issue_token(task_id, normalized_input, summary=summary)
     canon_line = f"Command: {canonical_command}\n" if canonical_command else ""
     raise YscbError(

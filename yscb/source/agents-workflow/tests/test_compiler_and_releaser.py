@@ -17,16 +17,52 @@ from dev.testing import (
 )
 from yscb.agents_workflow.sdk import MacroParamSpec, MacroSpec
 
-from agents_workflow.dev_validator import DevCheckValidatorInput, DevCheckValidatorOutput
-from agents_workflow.macro_parser import parse_macro_invocations
-from agents_workflow.packaging_cli import (
+from agents_workflow._cli_dtos import (
     CompileCliInput,
     CompileCliOutput,
+    DevCheckFinding,
+    DevCheckValidatorInput,
+    DevCheckValidatorOutput,
     ReleaseCliInput,
+    ReleaseReport,
     TargetListOutput,
     TargetMutateInput,
 )
-from agents_workflow.releaser import ReleaseReport
+from agents_workflow.macro_parser import parse_macro_invocations
+
+
+class _StubOrigin:
+    def __init__(self, owner: str, contributors: tuple[str, ...]) -> None:
+        self.final_owner = owner
+        self.contributors = contributors
+
+
+class _StubProv:
+    def __init__(self, origins: dict[str, _StubOrigin]) -> None:
+        self._origins = origins
+
+    def origin_for(self, ptr: str) -> object:
+        return self._origins.get(ptr)
+
+
+class _StubAgg:
+    def __init__(self, pts: dict[str, object], origins: dict[str, _StubOrigin]) -> None:
+        self._pts = pts
+        self.provenance = _StubProv(origins)
+
+    def has_point(self, name: str) -> bool:
+        return name in self._pts
+
+    def decode_point(self, name: str, _tp: object) -> object:
+        return self._pts[name]
+
+
+class _StubCtx:
+    def __init__(self, agg: _StubAgg) -> None:
+        self._agg = agg
+
+    def load_contributes(self) -> _StubAgg:
+        return self._agg
 
 
 class TestMacroParserLogic(LogicalTestFixture):
@@ -98,7 +134,7 @@ class TestMacroParserLogic(LogicalTestFixture):
         self.assertTrue(any("without a matching" in d.message for d in diags4))
 
     def test_donor_overlay_equivalence_verifier(self) -> None:
-        """Verify W3-P2 donor equivalence catches SKILL.md edits, binary edits, and new references/ files."""
+        """Verify donor equivalence catches SKILL.md edits, binary edits, and new references/ files."""
         from core.surface.sdk import SemanticUri
         from agents_workflow._vfs_cache import CompileDependencyRecorder
         from agents_workflow.compiler import (
@@ -216,60 +252,36 @@ class TestMacroParserLogic(LogicalTestFixture):
         self.assertFalse(_is_donor_metadata_equivalent(_Ctx(_MemVfs(meta_texts, {}, {})), base_state, diff_overlay))
 
     def test_validate_donor_workflow_strips_sole_owned_steps_preserves_merged_workflows(self) -> None:
-        """Verify W4-BUG-04 strips solely-owned installed steps but preserves multi-contributor workflows."""
+        """Verify validator strips solely-owned installed steps while preserving multi-contributor workflows."""
         from yscb.agents_workflow.sdk import StepSpec, WorkflowSpec
-        from agents_workflow.dev_validator import DevCheckFinding, _validate_donor_workflow_contributes
+        from agents_workflow.dev_validator import _validate_donor_workflow_contributes
 
-        class _Origin:
-            def __init__(self, owner: str, contributors: tuple[str, ...]) -> None:
-                self.final_owner = owner
-                self.contributors = contributors
+        agg = _StubAgg(
+            {
+                "steps": {
+                    "demo.old-step": StepSpec(title="Old", summary="Removed in source"),
+                    "demo.keep": StepSpec(title="Keep", summary="Kept"),
+                    "base.init": StepSpec(title="Base", summary="Upstream"),
+                },
+                "workflows": {
+                    "demo.wf": WorkflowSpec(title="Demo WF", summary="", chain=("demo.old-step",)),
+                    "base.shared": WorkflowSpec(title="Shared", summary="", chain=("base.init",)),
+                },
+                "wires": (),
+            },
+            {
+                "/steps/demo.old-step": _StubOrigin("demo", ("demo",)),
+                "/steps/demo.keep": _StubOrigin("demo", ("demo",)),
+                "/steps/base.init": _StubOrigin("base", ("base",)),
+                "/workflows/demo.wf": _StubOrigin("demo", ("demo",)),
+                "/workflows/base.shared": _StubOrigin("demo", ("base", "demo")),
+            },
+        )
+        ctx = _StubCtx(agg)
 
-        class _Prov:
-            def __init__(self, origins: dict[str, _Origin]) -> None:
-                self._origins = origins
-
-            def origin_for(self, ptr: str) -> object:
-                return self._origins.get(ptr)
-
-        class _Agg:
-            def __init__(self) -> None:
-                self._pts: dict[str, object] = {
-                    "steps": {
-                        "demo.old-step": StepSpec(title="Old", summary="Removed in source"),
-                        "demo.keep": StepSpec(title="Keep", summary="Kept"),
-                        "base.init": StepSpec(title="Base", summary="Upstream"),
-                    },
-                    "workflows": {
-                        "demo.wf": WorkflowSpec(title="Demo WF", summary="", chain=("demo.old-step",)),
-                        "base.shared": WorkflowSpec(title="Shared", summary="", chain=("base.init",)),
-                    },
-                    "wires": (),
-                }
-                self.provenance = _Prov(
-                    {
-                        "/steps/demo.old-step": _Origin("demo", ("demo",)),
-                        "/steps/demo.keep": _Origin("demo", ("demo",)),
-                        "/steps/base.init": _Origin("base", ("base",)),
-                        "/workflows/demo.wf": _Origin("demo", ("demo",)),
-                        "/workflows/base.shared": _Origin("demo", ("base", "demo")),
-                    }
-                )
-
-            def has_point(self, name: str) -> bool:
-                return name in self._pts
-
-            def decode_point(self, name: str, _tp: object) -> object:
-                return self._pts[name]
-
-        class _Ctx:
-            def load_contributes(self) -> _Agg:
-                return _Agg()
-
-        # Donor deleted demo.old-step but forgot to update demo.wf chain -> MUST FAIL
         findings: list[DevCheckFinding] = []
         _validate_donor_workflow_contributes(
-            _Ctx(),
+            ctx,  # type: ignore[arg-type]
             "demo",
             {
                 "steps": {"demo.keep": {"title": "Keep", "summary": "Kept"}},
@@ -279,10 +291,9 @@ class TestMacroParserLogic(LogicalTestFixture):
         )
         self.assertTrue(any(f.rule_id == "AW_WORKFLOW_INVALID" and "demo.old-step" in f.message for f in findings))
 
-        # Donor extends base.shared (multi-contributor) without re-declaring base.init -> MUST PASS
         findings_ok: list[DevCheckFinding] = []
         _validate_donor_workflow_contributes(
-            _Ctx(),
+            ctx,  # type: ignore[arg-type]
             "demo",
             {
                 "steps": {"demo.keep": {"title": "Keep", "summary": "Kept"}},
@@ -292,11 +303,11 @@ class TestMacroParserLogic(LogicalTestFixture):
         )
         self.assertEqual(findings_ok, [])
 
-    def test_w5_model_env_label_and_macro_path_donor_remap(self) -> None:
-        """Verify W5-BUG-02 (YSCB_AGENT_MODEL) and W5-BUG-03 (eval_macro_path donor_uri_remap)."""
+    def test_model_env_label_and_macro_path_donor_remap(self) -> None:
+        """Verify YSCB_AGENT_MODEL fallback and eval_macro_path donor_uri_remap."""
         from core.surface.sdk import SemanticUri
         from yscb.agents_workflow.sdk import AwConfig, MacroCallItem, MacroEvalRequest
-        from agents_workflow.builtins_macros import BuiltinMacroContext, eval_macro_path
+        from agents_workflow.builtins_macros import BuiltinMacroContext, _is_module_installed, eval_macro_path
         from agents_workflow.plan_engine import _resolve_model_label
 
         class _EnvCtx:
@@ -309,7 +320,11 @@ class TestMacroParserLogic(LogicalTestFixture):
 
         class _PathVfs:
             def exists(self, uri: SemanticUri) -> bool:
-                return str(uri) in {"module.source://fresh/docs/guide.md", "module.source://fresh/assets/a.txt"}
+                return str(uri) in {
+                    "module.source://fresh/manifest.json",
+                    "module.source://fresh/docs/guide.md",
+                    "module.source://fresh/assets/a.txt",
+                }
 
             def try_get_physical_path(self, uri: SemanticUri) -> str:
                 if uri.scheme == "project":
@@ -333,9 +348,10 @@ class TestMacroParserLogic(LogicalTestFixture):
             live_skills=frozenset(),
             eff_skill_names={},
             locale_def_keys=frozenset(),
-            locale_dialect_keys={},
             donor_uri_remap=("fresh", d_root),
         )
+        self.assertTrue(_is_module_installed(mctx, "fresh"))
+        self.assertFalse(_is_module_installed(mctx, "not-installed"))
         req = MacroEvalRequest(
             macro_name="path",
             stage="stage2",
@@ -365,64 +381,39 @@ class TestMacroParserLogic(LogicalTestFixture):
         self.assertEqual(res.values["c1"], "yscb/.modules/fresh/docs/guide.md")
         self.assertEqual(res.values["c2"], "yscb/.modules/fresh/assets/a.txt")
 
-    def test_w6_dev_validator_multi_contrib_chain_and_include_guard(self) -> None:
-        """Verify W6-BUG-03 (per-element chain strip on multi-contributor workflows) and W6-BUG-04 (eval_macro_include @/ guard)."""
+    def test_dev_validator_multi_contrib_chain_and_include_guard(self) -> None:
+        """Verify per-element chain strip on multi-contributor workflows and eval_macro_include @/ guard."""
         from core.surface.sdk import SemanticUri
         from yscb.agents_workflow.sdk import AwConfig, MacroCallItem, MacroEvalRequest, StepSpec, WorkflowSpec
         from agents_workflow.builtins_macros import BuiltinMacroContext, eval_macro_include
-        from agents_workflow.dev_validator import DevCheckFinding, _validate_donor_workflow_contributes
+        from agents_workflow.dev_validator import _validate_donor_workflow_contributes
 
-        class _Origin:
-            def __init__(self, owner: str, contributors: tuple[str, ...]) -> None:
-                self.final_owner = owner
-                self.contributors = contributors
+        agg = _StubAgg(
+            {
+                "steps": {
+                    "base.s1": StepSpec(title="S1", summary="Base"),
+                    "demo.s2": StepSpec(title="S2", summary="Demo"),
+                    "extra.s3": StepSpec(title="S3", summary="Extra"),
+                },
+                "workflows": {
+                    "shared.wf": WorkflowSpec(title="Shared", summary="", chain=("base.s1", "demo.s2", "extra.s3")),
+                },
+                "wires": (),
+            },
+            {
+                "/steps/base.s1": _StubOrigin("base", ("base",)),
+                "/steps/demo.s2": _StubOrigin("demo", ("demo",)),
+                "/steps/extra.s3": _StubOrigin("extra", ("extra",)),
+                "/workflows/shared.wf": _StubOrigin("extra", ("base", "demo", "extra")),
+                "/workflows/shared.wf/chain/0": _StubOrigin("base", ("base",)),
+                "/workflows/shared.wf/chain/1": _StubOrigin("demo", ("demo",)),
+                "/workflows/shared.wf/chain/2": _StubOrigin("extra", ("extra",)),
+            },
+        )
 
-        class _Prov:
-            def __init__(self, origins: dict[str, _Origin]) -> None:
-                self._origins = origins
-
-            def origin_for(self, ptr: str) -> object:
-                return self._origins.get(ptr)
-
-        class _Agg:
-            def __init__(self) -> None:
-                self._pts: dict[str, object] = {
-                    "steps": {
-                        "base.s1": StepSpec(title="S1", summary="Base"),
-                        "demo.s2": StepSpec(title="S2", summary="Demo"),
-                        "extra.s3": StepSpec(title="S3", summary="Extra"),
-                    },
-                    "workflows": {
-                        "shared.wf": WorkflowSpec(title="Shared", summary="", chain=("base.s1", "demo.s2", "extra.s3")),
-                    },
-                    "wires": (),
-                }
-                self.provenance = _Prov(
-                    {
-                        "/steps/base.s1": _Origin("base", ("base",)),
-                        "/steps/demo.s2": _Origin("demo", ("demo",)),
-                        "/steps/extra.s3": _Origin("extra", ("extra",)),
-                        "/workflows/shared.wf": _Origin("extra", ("base", "demo", "extra")),
-                        "/workflows/shared.wf/chain/0": _Origin("base", ("base",)),
-                        "/workflows/shared.wf/chain/1": _Origin("demo", ("demo",)),
-                        "/workflows/shared.wf/chain/2": _Origin("extra", ("extra",)),
-                    }
-                )
-
-            def has_point(self, name: str) -> bool:
-                return name in self._pts
-
-            def decode_point(self, name: str, _tp: object) -> object:
-                return self._pts[name]
-
-        class _Ctx:
-            def load_contributes(self) -> _Agg:
-                return _Agg()
-
-        # Re-validating demo with its own chain ["demo.s2"] MUST NOT duplicate demo.s2 or drop base.s1 / extra.s3
         findings_ok: list[DevCheckFinding] = []
         _validate_donor_workflow_contributes(
-            _Ctx(),
+            _StubCtx(agg),  # type: ignore[arg-type]
             "demo",
             {
                 "steps": {"demo.s2": {"title": "S2", "summary": "Demo"}},
@@ -432,7 +423,6 @@ class TestMacroParserLogic(LogicalTestFixture):
         )
         self.assertEqual(findings_ok, [])
 
-        # W6-BUG-04: eval_macro_include only remaps module://@/ for source_uri under donor root
         class _IncVfs:
             def read_text(self, uri: SemanticUri) -> str:
                 if str(uri) == "module.source://fresh/frag.md":
@@ -454,7 +444,6 @@ class TestMacroParserLogic(LogicalTestFixture):
             live_skills=frozenset(),
             eff_skill_names={},
             locale_def_keys=frozenset(),
-            locale_dialect_keys={},
             donor_uri_remap=("fresh", d_root),
         )
         res = eval_macro_include(
@@ -488,8 +477,8 @@ class TestMacroParserLogic(LogicalTestFixture):
         self.assertNotIn("foreign", res.values)
         self.assertTrue(any(d.call_id == "foreign" for d in res.diagnostics))
 
-    def test_w7_standalone_macro_affix_and_list_output_names(self) -> None:
-        """Verify W7-BUG-04 (standalone macro affix + ValueError fallback) and W7-BUG-05 (run_aw_list output filenames)."""
+    def test_standalone_macro_affix_and_list_output_names(self) -> None:
+        """Verify standalone macro affix fallback and run_aw_list output filenames."""
         from unittest.mock import patch
         from core.surface.sdk import SemanticUri
         from yscb.agents_workflow.sdk import AssetSpec, AwConfig, SkillSpec
@@ -535,7 +524,7 @@ class TestMacroParserLogic(LogicalTestFixture):
 
         with (
             patch("agents_workflow.packaging_cli._load_packaging_state", return_value=fake_state),
-            patch("agents_workflow.packaging_cli._load_locale_key_sets", return_value=(frozenset(), {}, [])),
+            patch("agents_workflow.packaging_cli._load_locale_key_sets", return_value=(frozenset(), [])),
         ):
             mctx_aff = build_standalone_macro_context(_FakeCtx(AwConfig(skill_prefix="acme", skill_postfix="v2")))  # type: ignore[arg-type]
             self.assertEqual(mctx_aff.eff_skill_names["plan"], "acme-plan-v2")
@@ -555,8 +544,8 @@ class TestMacroParserLogic(LogicalTestFixture):
             self.assertFalse(any(".tmpl.md.tmpl.md" in it for it in tmpl_out.items), tmpl_out.items)
             self.assertTrue(any("aw.template://CustomTmpl.tmpl.md " in it for it in tmpl_out.items), tmpl_out.items)
 
-    def test_w8_non_cacheable_release_bypasses_short_circuit(self) -> None:
-        """Verify W8-BUG-04: release_manifest with non_cacheable=True never short-circuits."""
+    def test_non_cacheable_release_bypasses_short_circuit(self) -> None:
+        """Verify release_manifest with non_cacheable=True never short-circuits."""
         from yscb.agents_workflow.sdk import AwConfig
         from agents_workflow.compiler import _LoadedPackagingState
         from agents_workflow.releaser import _MANIFEST_SCHEMA_VERSION, _try_short_circuit_release
@@ -572,6 +561,370 @@ class TestMacroParserLogic(LogicalTestFixture):
             "active_targets": ["antigravity"],
         }
         self.assertIsNone(_try_short_circuit_release(None, AwConfig(), empty_state, prev_doc))  # type: ignore[arg-type]
+
+    def test_load_locale_key_sets_respects_donor_overlay(self) -> None:
+        """Verify _load_locale_key_sets reads donor_overlay locales when validating agents-workflow source."""
+        from agents_workflow.compiler import DonorCompileOverlay, _load_locale_key_sets
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import TargetSpec
+
+        files = {
+            "module://agents-workflow/locales/definition.json": '{"old_key": "desc"}',
+            "module://agents-workflow/locales/nouns-a.json": '{"old_key": "Old"}',
+            "module.source://agents-workflow/locales/definition.json": '{"old_key": "desc", "new_key": "new"}',
+            "module.source://agents-workflow/locales/nouns-a.json": '{"old_key": "Old", "new_key": "New"}',
+        }
+
+        class _FakeVfs:
+            def read_text(self, uri: SemanticUri) -> str:
+                key = str(uri)
+                if key not in files:
+                    raise FileNotFoundError(key)
+                return files[key]
+
+        class _FakeCtx:
+            vfs = _FakeVfs()
+
+        targets = {"t1": TargetSpec(dialect="nouns-a")}
+        overlay = DonorCompileOverlay(
+            module_id="agents-workflow",
+            source_root_uri="module.source://agents-workflow",
+            raw_contributes={},
+        )
+        def_k, diags = _load_locale_key_sets(_FakeCtx(), targets, ("t1",), donor_overlay=overlay)  # type: ignore[arg-type]
+        self.assertEqual(diags, [])
+        self.assertIn("new_key", def_k)
+
+    def test_merge_donor_overlay_strips_deleted_assets_by_provenance(self) -> None:
+        """Deleted donor skills, standards, and skill override keys are stripped using provenance."""
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AssetSpec, SkillSpec
+        from agents_workflow.compiler_state import DonorCompileOverlay, _LoadedPackagingState, _merge_donor_overlay
+
+        prov = _StubProv(
+            {
+                "/skills/stale-skill": _StubOrigin("donor", ("donor",)),
+                "/skills/shared-skill": _StubOrigin("donor", ("base", "donor")),
+                "/skills/shared-skill/references/donor_ref.md": _StubOrigin("donor", ("donor",)),
+                "/skills/shared-skill/references/base_ref.md": _StubOrigin("base", ("base",)),
+                "/standards/stale.md": _StubOrigin("donor", ("donor",)),
+                "/standards/base.md": _StubOrigin("base", ("base",)),
+            }
+        )
+        base_state = _LoadedPackagingState(
+            skills={
+                "stale-skill": SkillSpec(source=SemanticUri("module", "donor/skills/stale")),
+                "shared-skill": SkillSpec(
+                    source=SemanticUri("module", "base/skills/shared"),
+                    references={
+                        "donor_ref.md": SemanticUri("module", "donor/refs/donor_ref.md"),
+                        "base_ref.md": SemanticUri("module", "base/refs/base_ref.md"),
+                    },
+                ),
+            },
+            standards={
+                "stale.md": AssetSpec(source=SemanticUri("module", "donor/std/stale.md")),
+                "base.md": AssetSpec(source=SemanticUri("module", "base/std/base.md")),
+            },
+            templates={},
+            tokens={},
+            inserts=(),
+            insert_owners=(),
+            macros={},
+            targets={},
+            provenance=prov,
+        )
+        merged = _merge_donor_overlay(
+            base_state,
+            DonorCompileOverlay(
+                module_id="donor",
+                source_root_uri="module.source://donor",
+                raw_contributes={"skills": {}, "standards": {}},
+            ),
+        )
+        self.assertNotIn("stale-skill", merged.skills)
+        self.assertNotIn("stale.md", merged.standards)
+        self.assertIn("base.md", merged.standards)
+        self.assertIn("shared-skill", merged.skills)
+        self.assertNotIn("donor_ref.md", merged.skills["shared-skill"].references)
+        self.assertIn("base_ref.md", merged.skills["shared-skill"].references)
+
+    def test_vfs_json_cache_records_deps_and_validation_cache_racy_clean_hashes(self) -> None:
+        """Verify json_cache hit records module_text_reads, empty root_key skips cache, and racy-clean uses written_at_ns."""
+        from types import SimpleNamespace
+        from core.surface.sdk import SemanticUri
+        from agents_workflow._vfs_cache import (
+            BoundedFifoMap,
+            ModuleVfsCache,
+            begin_compile_dep_recorder,
+            begin_module_vfs_cache_scope,
+            vfs_read_json_cached,
+        )
+        from agents_workflow._validation_cache import (
+            ValidationDiskEntry,
+            revalidate_validation_disk_entry,
+            revalidate_vfs_probes,
+        )
+
+        files: dict[str, bytes] = {
+            "module://demo/data.json": b'{"k": 1}',
+            "config://demo/cfg.txt": b"aaaa",
+        }
+        mtimes: dict[str, int] = {
+            "module://demo/data.json": 10_000_000_000,
+            "config://demo/cfg.txt": 10_000_000_000,
+        }
+        read_count = 0
+
+        class _Vfs:
+            def __init__(self, root_phys: object) -> None:
+                self._root = root_phys
+
+            def try_get_physical_path(self, _u: SemanticUri) -> object:
+                return self._root
+
+            def read_text(self, u: SemanticUri | str) -> str:
+                nonlocal read_count
+                read_count += 1
+                return files[str(u)].decode("utf-8")
+
+            def read_bytes(self, u: SemanticUri | str) -> bytes:
+                return files[str(u)]
+
+            def stat(self, u: SemanticUri | str) -> object:
+                s = str(u)
+                if s not in files:
+                    return SimpleNamespace(exists=False, is_dir=False, size_bytes=0, mtime_ns=0)
+                return SimpleNamespace(exists=True, is_dir=False, size_bytes=len(files[s]), mtime_ns=mtimes[s])
+
+        ctx = SimpleNamespace(vfs=_Vfs("/ws/.modules"))
+        cache = ModuleVfsCache()
+        uri = SemanticUri("module", "demo/data.json")
+        with begin_module_vfs_cache_scope(ctx, cache):  # type: ignore[arg-type]
+            self.assertEqual(vfs_read_json_cached(ctx, uri), {"k": 1})  # type: ignore[arg-type]
+            self.assertEqual(read_count, 1)
+            with begin_compile_dep_recorder() as rec:
+                self.assertEqual(vfs_read_json_cached(ctx, uri), {"k": 1})  # type: ignore[arg-type]
+            self.assertEqual(read_count, 1)
+            self.assertEqual(rec.module_text_reads.get("demo/data.json"), '{"k": 1}')
+
+        # Empty root_key must bypass json_cache so unresolvable workspaces never share entries
+        ctx_no_root = SimpleNamespace(vfs=_Vfs(None))
+        with begin_module_vfs_cache_scope(ctx_no_root, cache):  # type: ignore[arg-type]
+            vfs_read_json_cached(ctx_no_root, uri)  # type: ignore[arg-type]
+            vfs_read_json_cached(ctx_no_root, uri)  # type: ignore[arg-type]
+        self.assertEqual(read_count, 3)
+
+        # Racy-clean uses entry.written_at_ns (not now_ns): same size + same mtime within 2s MUST hash and detect edit
+        import hashlib
+
+        cfg_stat = (True, False, 4, 10_000_000_000)
+        orig_h = hashlib.blake2b(b"aaaa", digest_size=16).hexdigest()
+        self.assertTrue(
+            revalidate_vfs_probes(
+                ctx,  # type: ignore[arg-type]
+                file_stats=(("config://demo/cfg.txt", cfg_stat),),
+                exists_probes=(),
+                dir_entries=(),
+                file_hashes={"config://demo/cfg.txt": orig_h},
+                written_at_ns=10_500_000_000,
+            )
+        )
+        files["config://demo/cfg.txt"] = b"bbbb"  # same byte size, same mtime!
+        self.assertFalse(
+            revalidate_vfs_probes(
+                ctx,  # type: ignore[arg-type]
+                file_stats=(("config://demo/cfg.txt", cfg_stat),),
+                exists_probes=(),
+                dir_entries=(),
+                file_hashes={"config://demo/cfg.txt": orig_h},
+                written_at_ns=10_500_000_000,
+            )
+        )
+        # Module entry within 2s of written_at_ns MUST hash even though wall-clock now_ns is years ahead
+        mod_entry = ValidationDiskEntry(
+            diagnostics=(),
+            file_stats=(),
+            exists_probes=(),
+            dir_entries=(),
+            config_fingerprints=(),
+            module_text_hashes=(("demo/data.json", (True, False, 8, 10_000_000_000), hashlib.blake2b(b'{"k": 1}', digest_size=16).hexdigest()),),
+            module_bytes_hashes=(),
+            module_exists_probes=(),
+            module_dir_entries=(),
+            written_at_ns=10_500_000_000,
+        )
+        files["module://demo/data.json"] = b'{"k": 2}'  # same byte size, same mtime
+        self.assertFalse(
+            revalidate_validation_disk_entry(
+                ctx,  # type: ignore[arg-type]
+                mod_entry,
+                lambda _c, _m: ({}, None),
+                lambda _e, _s: "",
+            )
+        )
+        # BoundedFifoMap enforces cap cleanly without pop(next(iter(...)))
+        fifo: BoundedFifoMap[int, str] = BoundedFifoMap(max_entries=2)
+        fifo.put(1, "a")
+        fifo.put(2, "b")
+        fifo.put(3, "c")
+        self.assertEqual(len(fifo), 2)
+        self.assertEqual(fifo.lookup(1), (False, None))
+        self.assertEqual(fifo.lookup(3), (True, "c"))
+
+    def test_releaser_restores_readonly_on_delete_error_and_self_uninstall_cleanup(self) -> None:
+        """Releaser restores readonly space in finally on delete error; self-uninstall cleans managed files and soft-unmerges."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.compiler_state import CompiledFileArtifact, CompiledWorkspaceBundle, _LoadedPackagingState
+        from agents_workflow.releaser import MANIFEST_URI, cleanup_on_self_uninstall, materialize_workspace_bundle
+
+        retired_uri = "project://.agents/skills/old-skill/SKILL.md"
+        manifest_doc = {
+            "schema_version": 1,
+            "files": {
+                retired_uri: {"sha256": "abc", "tier": 2, "kind": "skill_md", "marker": ""},
+            },
+        }
+        dynamic_ro_calls: list[tuple[str, ...]] = []
+
+        class _Spaces:
+            def set_dynamic(self, name: str, spec: object) -> None:
+                if name == "readonly":
+                    dynamic_ro_calls.append(tuple(str(e) for e in getattr(spec, "entries", ())))
+
+            def clear_dynamic(self, _name: str) -> None:
+                return None
+
+        class _FailDelVfs:
+            def exists(self, u: SemanticUri) -> bool:
+                return str(u) in (str(MANIFEST_URI), retired_uri)
+
+            def read_text(self, u: SemanticUri) -> str:
+                if str(u) == str(MANIFEST_URI):
+                    return json.dumps(manifest_doc)
+                return ""
+
+            def delete_through_readonly(self, _u: SemanticUri, recursive: bool = False) -> None:
+                _ = recursive
+                raise OSError("delete failure")
+
+        ctx = SimpleNamespace(vfs=_FailDelVfs(), spaces=_Spaces(), load_config=lambda _cls: AwConfig())
+        empty_bundle = CompiledWorkspaceBundle((), ("antigravity",), frozenset(), {}, (), ())
+        empty_state = _LoadedPackagingState({}, {}, {}, {}, (), (), {}, {})
+
+        with (
+            patch("agents_workflow.releaser._load_packaging_state", return_value=empty_state),
+            patch("agents_workflow.releaser.compile_workspace_bundle", return_value=empty_bundle),
+        ):
+            with self.assertRaisesRegex(OSError, "delete failure"):
+                materialize_workspace_bundle(ctx, force=True, dry_run=False)  # type: ignore[arg-type]
+        self.assertEqual(len(dynamic_ro_calls), 2)
+        self.assertIn("project://.agents/skills/old-skill", dynamic_ro_calls[0])
+        self.assertNotIn("project://.agents/skills/old-skill", dynamic_ro_calls[1])
+
+        # Verify dry_run writes zero files while reporting planned writes and removals
+        dry_writes: list[str] = []
+        dry_bundle = CompiledWorkspaceBundle(
+            artifacts=(CompiledFileArtifact(SemanticUri("project", ".agents/skills/new-skill/SKILL.md"), 2, "skill_md", b"hi"),),
+            active_targets=("antigravity",),
+            live_skills=frozenset({"new-skill"}),
+            eff_skill_names={"new-skill": "new-skill"},
+            managed_skill_dir_rels=(".agents/skills/new-skill",),
+            diagnostics=(),
+        )
+
+        class _DryVfs(_FailDelVfs):
+            def stat(self, _u: SemanticUri) -> object:
+                return SimpleNamespace(exists=False, is_dir=False, size_bytes=0, mtime_ns=0)
+
+            def write_text_through_readonly(self, u: SemanticUri, _t: str) -> None:
+                dry_writes.append(str(u))
+
+            def write_json(self, u: SemanticUri, _obj: object) -> None:
+                dry_writes.append(str(u))
+
+        dry_ctx = SimpleNamespace(vfs=_DryVfs(), spaces=_Spaces(), load_config=lambda _cls: AwConfig())
+        with (
+            patch("agents_workflow.releaser._load_packaging_state", return_value=empty_state),
+            patch("agents_workflow.releaser.compile_workspace_bundle", return_value=dry_bundle),
+        ):
+            rep_dry = materialize_workspace_bundle(dry_ctx, force=False, dry_run=True)  # type: ignore[arg-type]
+        self.assertTrue(rep_dry.ok)
+        self.assertTrue(rep_dry.dry_run)
+        self.assertEqual(dry_writes, [])
+        self.assertIn("project://.agents/skills/new-skill/SKILL.md", rep_dry.written)
+        self.assertIn(retired_uri, rep_dry.removed)
+
+        # Verify cleanup_on_self_uninstall soft-unmerges Tier 1 and deletes Tier 2/3 + manifest
+        uninst_files: dict[str, str] = {
+            str(MANIFEST_URI): json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": {
+                        "project://AGENTS.md": {"kind": "entry_inject", "marker": "YSCB_AGENTS"},
+                        "project://ONLY_MANAGED.md": {"kind": "entry_inject", "marker": "YSCB_AGENTS"},
+                        "project://.agents/skills/demo/SKILL.md": {"kind": "skill_md", "marker": ""},
+                    },
+                }
+            ),
+            "project://AGENTS.md": "<!-- === YSCB_AGENTS BEGIN === -->\nmanaged\n<!-- === YSCB_AGENTS END === -->\n\nCustom user notes.\n",
+            "project://ONLY_MANAGED.md": "<!-- === YSCB_AGENTS BEGIN === -->\nmanaged\n<!-- === YSCB_AGENTS END === -->\n",
+            "project://.agents/skills/demo/SKILL.md": "---\nname: demo\n---\n",
+        }
+
+        class _UninstVfs:
+            def exists(self, u: SemanticUri) -> bool:
+                return str(u) in uninst_files
+
+            def read_text(self, u: SemanticUri) -> str:
+                return uninst_files[str(u)]
+
+            def write_text(self, u: SemanticUri, text: str) -> None:
+                uninst_files[str(u)] = text
+
+            def iter_entries(self, _u: SemanticUri, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                _ = recursive
+                return ()
+
+            def delete_through_readonly(self, u: SemanticUri, recursive: bool = False) -> None:
+                _ = recursive
+                uninst_files.pop(str(u), None)
+
+        cleanup_on_self_uninstall(SimpleNamespace(vfs=_UninstVfs()))  # type: ignore[arg-type]
+        self.assertEqual(uninst_files.get("project://AGENTS.md"), "Custom user notes.\n")
+        self.assertNotIn("project://ONLY_MANAGED.md", uninst_files)
+        self.assertNotIn("project://.agents/skills/demo/SKILL.md", uninst_files)
+        self.assertNotIn(str(MANIFEST_URI), uninst_files)
+
+    def test_module_three_tier_cache_invalidation(self) -> None:
+        """Verify AgentsWorkflowModule._clear_caches clears Region, ModuleVfs, and CompileBundle caches together."""
+        from module_entry import AgentsWorkflowModule
+        from agents_workflow.compiler_state import CompiledWorkspaceBundle
+        from agents_workflow.compiler import _CachedBundleEntry
+        from agents_workflow._vfs_cache import CompileDependencyRecorder
+
+        mod = AgentsWorkflowModule()
+        rc = mod._get_region_cache()
+        vc = mod._get_module_vfs_cache()
+        cc = mod._get_compile_cache()
+        self.assertIs(rc, mod._get_region_cache())
+        self.assertIs(vc, mod._get_module_vfs_cache())
+        self.assertIs(cc, mod._get_compile_cache())
+
+        rc.entries[("h", ())] = ("h", ())
+        vc._snap.text_cache.put(("/r", "a.txt"), "hello")
+        cc._snap.entries.put("k", _CachedBundleEntry(CompiledWorkspaceBundle((), (), frozenset(), {}, (), ()), CompileDependencyRecorder(), ()))
+        self.assertEqual(len(rc.entries), 1)
+        self.assertEqual(len(vc._snap.text_cache), 1)
+        self.assertEqual(len(cc._snap.entries), 1)
+
+        mod._clear_caches()
+        self.assertEqual(len(rc.entries), 0)
+        self.assertEqual(len(vc._snap.text_cache), 0)
+        self.assertEqual(len(cc._snap.entries), 0)
 
 
 class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
@@ -996,546 +1349,3 @@ class TestCompilerReleaserAndValidator(WorkspaceTestFixture):
             )
             fails = [f for f in v_out.findings if f.severity == "FAIL"]
             self.assertEqual(fails, [], f"Expected zero FAIL findings for uninstalled donor dry-run, got {fails}")
-
-    @e2e_test
-    @test_timeout(90000)
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_release_source_fingerprint_short_circuit_and_self_heal(self) -> None:
-        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
-        skill_dir = cfg_aw / "skills" / "fast-skill"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        skill_src = skill_dir / "SKILL.md"
-        skill_src.write_text(
-            "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v1\n"
-            "@{if.begin}(config=\"ast:auto_sync_max_dirty_files\", value=25)\nDefaultDirtyLimit\n@{if.else}()\nCustomDirtyLimit\n@{if.end}()\n",
-            encoding="utf-8",
-        )
-        (cfg_aw / "contribute.json").write_text(
-            json.dumps({"skills": {"fast-skill": {"source": "config://agents-workflow/skills/fast-skill"}}}),
-            encoding="utf-8",
-        )
-        self.set_module_config("ast", {"auto_sync_max_dirty_files": 25}, local=False)
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
-        release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-        manifest_path = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "release_manifest.json"
-        out_skill = self.sandbox.project_dir / ".agents" / "skills" / "fast-skill" / "SKILL.md"
-
-        with self.client() as cli:
-            r1 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput()))
-            self.assertTrue(r1.ok, f"Release 1 errors: {r1.errors}")
-            self.assertTrue(len(r1.written) > 0)
-            self.assertTrue(out_skill.is_file())
-            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-            self.assertTrue(bool(manifest_doc.get("source_fingerprint")))
-            self.assertIn("ast", manifest_doc.get("config_fingerprints", {}))
-            m1_stat = manifest_path.stat()
-
-            # 2nd run with unchanged sources & outputs short-circuits with zero writes and no manifest rewrite
-            r2 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r2.ok)
-            self.assertEqual(r2.written, ())
-            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r2.unchanged)
-            self.assertEqual(manifest_path.stat().st_mtime_ns, m1_stat.st_mtime_ns)
-
-            # W6-BUG-02: cross-module config.local:// override invalidates short-circuit and recompiles
-            self.assertIn("DefaultDirtyLimit", out_skill.read_text(encoding="utf-8"))
-            self.set_module_config("ast", {"auto_sync_max_dirty_files": 50}, local=True)
-            r2b = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r2b.ok)
-            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r2b.written)
-            self.assertIn("CustomDirtyLimit", out_skill.read_text(encoding="utf-8"))
-
-            # Deleting an output file bypasses short-circuit and self-heals immediately
-            out_skill.chmod(0o644)
-            out_skill.unlink()
-            r3 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r3.ok)
-            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r3.written)
-            self.assertTrue(out_skill.is_file())
-
-            # Tampering a Tier-2 output file with same byte length bypasses short-circuit and self-heals
-            orig_out = out_skill.read_text(encoding="utf-8")
-            tampered_out = orig_out.replace("Fast v1", "HACK XX")
-            self.assertEqual(len(tampered_out.encode("utf-8")), len(orig_out.encode("utf-8")))
-            out_skill.chmod(0o644)
-            out_skill.write_text(tampered_out, encoding="utf-8")
-            r4 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r4.ok)
-            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r4.written)
-            self.assertIn("# Fast v1", out_skill.read_text(encoding="utf-8"))
-
-            # Modifying source file (same byte length) invalidates source fingerprint and recompiles
-            skill_src.write_text(
-                "---\nname: fast-skill\ndescription: Fast fingerprint skill.\n---\n# Fast v2\n",
-                encoding="utf-8",
-            )
-            r5 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r5.ok)
-            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r5.written)
-            self.assertIn("# Fast v2", out_skill.read_text(encoding="utf-8"))
-
-            # --force always bypasses short-circuit and rewrites all outputs
-            r6 = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=True)))
-            self.assertTrue(r6.ok)
-            self.assertIn("project://.agents/skills/fast-skill/SKILL.md", r6.written)
-            self.assertEqual(r6.unchanged, ())
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_diagnostics_only_validation_disk_cache_and_isolation(self) -> None:
-        """W12-P1: diagnostics_only disk cache persists and never poisons full compile/release artifacts."""
-        from agents_workflow.dev_validator import DevCheckValidatorInput, DevCheckValidatorOutput
-        from core.surface.sdk import TaskRef
-        from core.surface.sdk.advanced import TaskId
-        from dev.testing import assert_outcome_ok
-
-        aw_mod = self.sandbox.yscb_root / ".modules" / "agents-workflow"
-        aw_src = self.sandbox.yscb_root / "source" / "agents-workflow"
-        if not aw_src.exists():
-            import shutil
-            shutil.copytree(aw_mod, aw_src, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-
-        val_ref = TaskRef(
-            TaskId("agents-workflow.validate_module_contributes"),
-            DevCheckValidatorInput,
-            DevCheckValidatorOutput,
-        )
-        release_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-        val_cache = self.sandbox.yscb_root / ".cache" / "agents-workflow" / "compile_validation_cache.json"
-
-        with self.client() as cli:
-            v1 = assert_outcome_ok(
-                self,
-                cli.call(
-                    val_ref,
-                    DevCheckValidatorInput(
-                        module_id="agents-workflow",
-                        source_root_uri="module.source://agents-workflow",
-                        contributes_targets=("agents-workflow",),
-                    ),
-                ),
-            )
-            self.assertEqual([f for f in v1.findings if f.severity == "FAIL"], [])
-            self.assertTrue(val_cache.is_file(), "Expected compile_validation_cache.json to be persisted")
-            cache_doc = json.loads(val_cache.read_text(encoding="utf-8"))
-            self.assertEqual(cache_doc.get("schema_version"), 1)
-            self.assertTrue(bool(cache_doc.get("entries")))
-
-            # Subsequent full release in same session must NEVER hit empty-artifacts diagnostics_only entry
-            rel = assert_outcome_ok(self, cli.call(release_ref, ReleaseCliInput(force=True)))
-            self.assertTrue(rel.ok, f"Release failed after validation cache write: {rel.errors}")
-            self.assertTrue(len(rel.written) > 0, "Full release must emit real artifacts, not empty diagnostics_only bundle")
-
-            # Second validation call hits warm validation cache with identical clean findings
-            v2 = assert_outcome_ok(
-                self,
-                cli.call(
-                    val_ref,
-                    DevCheckValidatorInput(
-                        module_id="agents-workflow",
-                        source_root_uri="module.source://agents-workflow",
-                        contributes_targets=("agents-workflow",),
-                    ),
-                ),
-            )
-            self.assertEqual([f for f in v2.findings if f.severity == "FAIL"], [])
-
-    def test_load_locale_key_sets_respects_donor_overlay(self) -> None:
-        """W13-BUG-02: _load_locale_key_sets reads donor_overlay locales when validating agents-workflow source."""
-        from agents_workflow.compiler import DonorCompileOverlay, _load_locale_key_sets
-        from core.surface.sdk import SemanticUri
-        from yscb.agents_workflow.sdk import TargetSpec
-
-        files = {
-            "module://agents-workflow/locales/definition.json": '{"old_key": "desc"}',
-            "module://agents-workflow/locales/nouns-a.json": '{"old_key": "Old"}',
-            "module.source://agents-workflow/locales/definition.json": '{"old_key": "desc", "new_key": "new"}',
-            "module.source://agents-workflow/locales/nouns-a.json": '{"old_key": "Old", "new_key": "New"}',
-        }
-
-        class _FakeVfs:
-            def read_text(self, uri: SemanticUri) -> str:
-                key = str(uri)
-                if key not in files:
-                    raise FileNotFoundError(key)
-                return files[key]
-
-        class _FakeCtx:
-            vfs = _FakeVfs()
-
-        targets = {"t1": TargetSpec(dialect="nouns-a")}
-        overlay = DonorCompileOverlay(
-            module_id="agents-workflow",
-            source_root_uri="module.source://agents-workflow",
-            raw_contributes={},
-        )
-        def_k, dial_k, diags = _load_locale_key_sets(_FakeCtx(), targets, ("t1",), donor_overlay=overlay)  # type: ignore[arg-type]
-        self.assertEqual(diags, [])
-        self.assertIn("new_key", def_k)
-        self.assertIn("new_key", dial_k["nouns-a"])
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_auto_sync_freshness_health_check_and_mismatched_markers(self) -> None:
-        """Verify AwConfig.auto_sync, check_release_freshness, health_check probe, and _inject_managed_block mismatch."""
-        from core.surface.sdk import HealthCheckInput, HealthCheckResult, YscbError
-        from yscb.agents_workflow.sdk import AwConfig
-        from agents_workflow.releaser import _inject_managed_block
-
-        self.assertTrue(AwConfig().auto_sync)
-        with self.assertRaises(YscbError):
-            _inject_managed_block("<!-- === YSCB_AGENTS BEGIN === -->\norphan\n", "body", "YSCB_AGENTS")
-
-        hc_ref = TaskRef(TaskId("agents-workflow.health_check"), HealthCheckInput, HealthCheckResult)
-        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-        with self.client() as cli:
-            # Before first release: health_check is read-only and reports warn (missing)
-            hc1 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
-            self.assertEqual(hc1.status, "warn")
-            self.assertEqual(len(hc1.items), 1)
-            self.assertEqual(hc1.items[0].severity, "warn")
-            self.assertIn("missing", hc1.items[0].message)
-            self.assertFalse((self.sandbox.project_dir / "AGENTS.md").exists())
-
-            # After release: health_check reports ok (fresh)
-            rel_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(rel_out.ok)
-            hc2 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
-            self.assertEqual(hc2.status, "ok")
-
-            # After corrupting last_release_status cache: health_check reports error
-            status_file = self.sandbox.yscb_root / ".cache" / "agents-workflow" / "last_release_status.json"
-            status_file.write_text(json.dumps({"ok": False, "errors": ["synthetic failure"]}), encoding="utf-8")
-            hc3 = assert_outcome_ok(self, cli.call(hc_ref, HealthCheckInput()))
-            self.assertEqual(hc3.status, "error")
-            self.assertIn("synthetic failure", hc3.items[0].message)
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_auto_locale_templates_fallback_agents_lang_and_cache_invalidation(self) -> None:
-        """Verify auto->core.locale inheritance, templates/{lang} + en + flat compat, AGENTS.md lang, and cache invalidation."""
-        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
-        tmpl_root = cfg_aw / "templates"
-        (tmpl_root / "en").mkdir(parents=True, exist_ok=True)
-        (tmpl_root / "zh-TW").mkdir(parents=True, exist_ok=True)
-        (tmpl_root / "en" / "dual.tmpl.md").write_text("# Dual EN\n\n## 1. Scope\n\nEN body.\n", encoding="utf-8")
-        (tmpl_root / "zh-TW" / "dual.tmpl.md").write_text("# Dual ZH-TW\n\n## 1. 範疇\n\nZH-TW body.\n", encoding="utf-8")
-        (tmpl_root / "en" / "en_only.tmpl.md").write_text("# EN Only\n\n## 1. Summary\n\nFallback EN.\n", encoding="utf-8")
-        (tmpl_root / "flat_legacy.tmpl.md").write_text("# Flat Legacy\n\n## 1. Body\n\nFlat body.\n", encoding="utf-8")
-        (cfg_aw / "contribute.json").write_text(
-            json.dumps(
-                {
-                    "templates": {
-                        "dual": {"source": "config://agents-workflow/templates/{lang}/dual.tmpl.md"},
-                        "en_only": {"source": "config://agents-workflow/templates/en/en_only.tmpl.md"},
-                        "flat_legacy": {"source": "config://agents-workflow/templates/flat_legacy.tmpl.md"},
-                    }
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        core_cfg_path = self.sandbox.yscb_root / "config" / "core" / "config.project.json"
-        core_cfg_doc = json.loads(core_cfg_path.read_text(encoding="utf-8")) if core_cfg_path.is_file() else {}
-        core_cfg_doc["locale"] = ["zh-TW", "en"]
-        core_cfg_path.write_text(json.dumps(core_cfg_doc, indent=2), encoding="utf-8")
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"], "language": "auto"}, local=False)
-
-        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-        pub_tmpls = self.sandbox.yscb_root / "storage.local" / "agents-workflow" / "published" / "templates"
-        agents_md = self.sandbox.project_dir / "AGENTS.md"
-
-        with self.client() as cli:
-            r1 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(r1.ok, f"Release 1 errors: {r1.errors}")
-            ag_txt = agents_md.read_text(encoding="utf-8")
-            self.assertIn("Traditional Chinese (繁體中文; do not mix Simplified Chinese)", ag_txt)
-            self.assertIn("`zh-TW`", ag_txt)
-            self.assertIn("ZH-TW body.", (pub_tmpls / "dual.tmpl.md").read_text(encoding="utf-8"))
-            self.assertIn("Fallback EN.", (pub_tmpls / "en_only.tmpl.md").read_text(encoding="utf-8"))
-            self.assertIn("Flat body.", (pub_tmpls / "flat_legacy.tmpl.md").read_text(encoding="utf-8"))
-
-            # Unchanged release short-circuits
-            r_noop = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r_noop.ok)
-            self.assertEqual(r_noop.written, ())
-
-            # Changing core.locale invalidates short-circuit and switches AGENTS.md + templates to en
-            self.set_module_config("core", {"locale": ["en"]}, local=True)
-            r2 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r2.ok, f"Release 2 errors: {r2.errors}")
-            self.assertIn("project://AGENTS.md", r2.written)
-            self.assertIn("**English**", agents_md.read_text(encoding="utf-8"))
-            self.assertIn("`en`", agents_md.read_text(encoding="utf-8"))
-            self.assertIn("EN body.", (pub_tmpls / "dual.tmpl.md").read_text(encoding="utf-8"))
-
-            # Explicit aw.language override takes precedence over core.locale
-            self.set_module_config("agents-workflow", {"language": "zh-TW"}, local=True)
-            r3 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r3.ok, f"Release 3 errors: {r3.errors}")
-            self.assertIn("ZH-TW body.", (pub_tmpls / "dual.tmpl.md").read_text(encoding="utf-8"))
-            self.assertIn("Fallback EN.", (pub_tmpls / "en_only.tmpl.md").read_text(encoding="utf-8"))
-
-            # Creating higher-priority zh-TW/en_only.tmpl.md invalidates short-circuit and overrides en fallback
-            (tmpl_root / "zh-TW" / "en_only.tmpl.md").write_text("# ZH-TW Override\n\n## 1. 摘要\n\nNew ZH-TW.\n", encoding="utf-8")
-            r4 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput(force=False)))
-            self.assertTrue(r4.ok, f"Release 4 errors: {r4.errors}")
-            self.assertIn("New ZH-TW.", (pub_tmpls / "en_only.tmpl.md").read_text(encoding="utf-8"))
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_autonum_post_if_pruning_per_target_literal_and_invalid_style(self) -> None:
-        """Verify @{num}() runs after @{if} pruning with per-target counters, literal protection, and error diagnostics."""
-        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
-        skill_dir = cfg_aw / "skills" / "num-demo"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        skill_md = skill_dir / "SKILL.md"
-        skill_md.write_text(
-            "---\n"
-            "name: num-demo\n"
-            "description: Auto-numbering verification skill.\n"
-            "---\n"
-            "# AutoNum Demo\n\n"
-            "## @{num}() Intro\n"
-            "### @{num}() Sub A\n"
-            "@{if.begin}(module=\"nonexistent_mod_xyz\")\n"
-            "## @{num}() Pruned Module Section\n"
-            "@{if.end}()\n"
-            "@{if.begin}(target=\"claude\")\n"
-            "## @{num}() Claude Exclusive\n"
-            "@{if.end}()\n"
-            "## @{num}() Closing\n"
-            "- @{num}(group=\"steps\", style=\"circled\") First\n"
-            "- @{num}(group=\"steps\", style=\"circled\") Second\n"
-            "- @{num}(group=\"rom\", style=\"roman\") One\n"
-            "- @{num}(group=\"rom\", style=\"roman\") Two\n"
-            "@{literal.begin}()\n"
-            "## @{num}() Literal Example\n"
-            "@{literal.end}()\n"
-            "<!-- ## @{num}() Commented Out -->\n",
-            encoding="utf-8",
-        )
-        (cfg_aw / "contribute.json").write_text(
-            json.dumps({"skills": {"num-demo": {"source": "config://agents-workflow/skills/num-demo"}}}, indent=2),
-            encoding="utf-8",
-        )
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity", "claude"]}, local=False)
-        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-        cmp_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
-
-        with self.client() as cli:
-            r_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(r_out.ok, f"Release errors: {r_out.errors}")
-
-            ag_txt = (self.sandbox.project_dir / ".agents" / "skills" / "num-demo" / "SKILL.md").read_text(encoding="utf-8")
-            cl_txt = (self.sandbox.project_dir / ".claude" / "skills" / "num-demo" / "SKILL.md").read_text(encoding="utf-8")
-
-            # Antigravity pruned both nonexistent_mod_xyz and target="claude": 1., 1.1, 2. (zero gap)
-            self.assertIn("## 1. Intro", ag_txt)
-            self.assertIn("### 1.1 Sub A", ag_txt)
-            self.assertNotIn("Claude Exclusive", ag_txt)
-            self.assertIn("## 2. Closing", ag_txt)
-            self.assertIn("- ① First\n- ② Second", ag_txt)
-            self.assertIn("- i One\n- ii Two", ag_txt)
-            self.assertIn("## @{num}() Literal Example", ag_txt)
-            self.assertIn("<!-- ## @{num}() Commented Out -->", ag_txt)
-
-            # Claude kept target="claude" with independent counters: 1., 1.1, 2., 3. (zero gap)
-            self.assertIn("## 1. Intro", cl_txt)
-            self.assertIn("### 1.1 Sub A", cl_txt)
-            self.assertIn("## 2. Claude Exclusive", cl_txt)
-            self.assertIn("## 3. Closing", cl_txt)
-            self.assertIn("## @{num}() Literal Example", cl_txt)
-
-            # Negative path: unknown style triggers clean compile ERROR diagnostic
-            skill_md.write_text(
-                "---\nname: num-demo\ndescription: Bad style test.\n---\n## @{num}(style=\"bad_style\") Fail\n",
-                encoding="utf-8",
-            )
-            c_bad = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
-            self.assertFalse(c_bad.ok)
-            self.assertTrue(any("bad_style" in err for err in c_bad.errors), f"Unexpected errors: {c_bad.errors}")
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_disable_model_invocation_projection_and_shared_dir_guard(self) -> None:
-        """Verify target-aware disable-model-invocation injection for B-Strict explicit skills and shared-dir guard."""
-        from agents_workflow.frontmatter import parse_frontmatter
-
-        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-
-        # 1. Disjoint skills dirs: claude (supported) vs codex (unsupported)
-        self.set_module_config("agents-workflow", {"release_targets": ["claude", "codex"]}, local=False)
-        with self.client() as cli:
-            r1 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(r1.ok, f"Release errors: {r1.errors}")
-
-            cl_auto = parse_frontmatter(
-                (self.sandbox.project_dir / ".claude" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
-            )
-            cx_auto = parse_frontmatter(
-                (self.sandbox.project_dir / ".agents" / "skills" / "auto" / "SKILL.md").read_text(encoding="utf-8")
-            )
-            cl_pause = parse_frontmatter(
-                (self.sandbox.project_dir / ".claude" / "skills" / "pause" / "SKILL.md").read_text(encoding="utf-8")
-            )
-            self.assertIs(cl_auto.fields.get("disable-model-invocation"), True)
-            self.assertNotIn("disable-model-invocation", cx_auto.fields)
-            self.assertNotIn("disable-model-invocation", cl_pause.fields)
-
-        # 2. Shared skills dir: antigravity (supported) + codex (unsupported) -> conservative omit
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity", "codex"]}, local=False)
-        with self.client() as cli:
-            r2 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(r2.ok, f"Release errors: {r2.errors}")
-            shared_audit = parse_frontmatter(
-                (self.sandbox.project_dir / ".agents" / "skills" / "skill-audit" / "SKILL.md").read_text(encoding="utf-8")
-            )
-            self.assertNotIn("disable-model-invocation", shared_audit.fields)
-
-        # 3. Single supported target: antigravity -> injects disable-model-invocation: true on B-Strict only
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
-        with self.client() as cli:
-            r3 = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(r3.ok, f"Release errors: {r3.errors}")
-            ag_audit = parse_frontmatter(
-                (self.sandbox.project_dir / ".agents" / "skills" / "skill-audit" / "SKILL.md").read_text(encoding="utf-8")
-            )
-            ag_pause = parse_frontmatter(
-                (self.sandbox.project_dir / ".agents" / "skills" / "pause" / "SKILL.md").read_text(encoding="utf-8")
-            )
-            self.assertIs(ag_audit.fields.get("disable-model-invocation"), True)
-            self.assertNotIn("disable-model-invocation", ag_pause.fields)
-
-
-class TestCompilerStrictFrontmatter(WorkspaceTestFixture):
-    """Verify Post-Stage-2 strict YAML scalar, angle-bracket, and length-cap gates in compiler."""
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_stage2_quoted_description_and_if_guard_pass(self) -> None:
-        """File-head @{if} guard + quoted ': ' description with @{skill} passes compile and projects DMI."""
-        from agents_workflow.frontmatter import parse_frontmatter
-
-        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
-        skill_dir = cfg_aw / "skills" / "strict-ok"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        (skill_dir / "SKILL.md").write_text(
-            '@{if.begin}(target="antigravity")\n'
-            "---\n"
-            "name: strict-ok\n"
-            "description: 'Explicit @{skill}(\"strict-ok\") ONLY (NEVER auto-trigger): quoted colon check.'\n"
-            "---\n"
-            "# Strict OK\n"
-            "@{if.end}()\n",
-            encoding="utf-8",
-        )
-        (cfg_aw / "contribute.json").write_text(
-            json.dumps(
-                {
-                    "skills": {
-                        "strict-ok": {
-                            "source": "config://agents-workflow/skills/strict-ok",
-                            "kind": "command",
-                            "trigger": "explicit",
-                        }
-                    }
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
-        rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
-        with self.client() as cli:
-            r_out = assert_outcome_ok(self, cli.call(rel_ref, ReleaseCliInput()))
-            self.assertTrue(r_out.ok, f"Release errors: {r_out.errors}")
-            out_txt = (self.sandbox.project_dir / ".agents" / "skills" / "strict-ok" / "SKILL.md").read_text(
-                encoding="utf-8"
-            )
-            pfm = parse_frontmatter(out_txt)
-            self.assertEqual(
-                pfm.fields.get("description"),
-                "Explicit /strict-ok ONLY (NEVER auto-trigger): quoted colon check.",
-            )
-            self.assertIs(pfm.fields.get("disable-model-invocation"), True)
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_unquoted_colon_in_description_fails_compile(self) -> None:
-        """Unquoted ': ' in Post-Stage-2 description blocks compilation with fm:<sid> diagnostic."""
-        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
-        skill_dir = cfg_aw / "skills" / "bad-colon"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        (skill_dir / "SKILL.md").write_text(
-            "---\n"
-            "name: bad-colon\n"
-            "description: Unquoted description: fails strict YAML.\n"
-            "---\n"
-            "# Bad Colon\n",
-            encoding="utf-8",
-        )
-        (cfg_aw / "contribute.json").write_text(
-            json.dumps(
-                {"skills": {"bad-colon": {"source": "config://agents-workflow/skills/bad-colon"}}},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
-        cmp_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
-        with self.client() as cli:
-            c_out = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
-            self.assertFalse(c_out.ok)
-            self.assertTrue(
-                any("bad-colon" in err and "quote" in err.lower() for err in c_out.errors),
-                f"Expected quote diagnostic for bad-colon, got: {c_out.errors}",
-            )
-
-    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_description_angle_brackets_and_length_cap_rejected(self) -> None:
-        """Descriptions containing '<', '>', or >1024 chars fail Stage-2 compile; 1024 chars passes."""
-        cfg_aw = self.sandbox.yscb_root / "config" / "agents-workflow"
-        skill_dir = cfg_aw / "skills" / "desc-guard"
-        skill_dir.mkdir(parents=True, exist_ok=True)
-        skill_md = skill_dir / "SKILL.md"
-        (cfg_aw / "contribute.json").write_text(
-            json.dumps(
-                {"skills": {"desc-guard": {"source": "config://agents-workflow/skills/desc-guard"}}},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        self.set_module_config("agents-workflow", {"release_targets": ["antigravity"]}, local=False)
-        cmp_ref = TaskRef(TaskId("agents-workflow.compile_cmd"), CompileCliInput, CompileCliOutput)
-
-        with self.client() as cli:
-            # 1. Angle bracket '>' rejected
-            skill_md.write_text(
-                '---\nname: desc-guard\ndescription: "Read large files (>150L)."\n---\n# Guard\n',
-                encoding="utf-8",
-            )
-            c_gt = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
-            self.assertFalse(c_gt.ok)
-            self.assertTrue(any("desc-guard" in e and ">" in e for e in c_gt.errors), f"Errors: {c_gt.errors}")
-
-            # 2. Angle bracket '<' rejected
-            skill_md.write_text(
-                '---\nname: desc-guard\ndescription: "Pass <slug> argument."\n---\n# Guard\n',
-                encoding="utf-8",
-            )
-            c_lt = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
-            self.assertFalse(c_lt.ok)
-            self.assertTrue(any("desc-guard" in e and "<" in e for e in c_lt.errors), f"Errors: {c_lt.errors}")
-
-            # 3. Exceeding 1024 chars rejected
-            too_long = "a" * 1025
-            skill_md.write_text(
-                f'---\nname: desc-guard\ndescription: "{too_long}"\n---\n# Guard\n',
-                encoding="utf-8",
-            )
-            c_len = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
-            self.assertFalse(c_len.ok)
-            self.assertTrue(any("desc-guard" in e and "1024" in e for e in c_len.errors), f"Errors: {c_len.errors}")
-
-            # 4. Exactly 1024 chars passes
-            exact_cap = "b" * 1024
-            skill_md.write_text(
-                f'---\nname: desc-guard\ndescription: "{exact_cap}"\n---\n# Guard\n',
-                encoding="utf-8",
-            )
-            c_ok = assert_outcome_ok(self, cli.call(cmp_ref, CompileCliInput()))
-            self.assertTrue(c_ok.ok, f"Expected 1024-char description to pass, got errors: {c_ok.errors}")

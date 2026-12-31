@@ -76,17 +76,6 @@ _NOFOLLOW_EXCL_WRITE_FLAGS: Final[int] = (
 )
 _DIR_REPLACE_RETRY_DELAYS: Final[tuple[float, ...]] = (0.02, 0.04, 0.08, 0.16, 0.25)
 
-def ins_materialize_module(
-    deployer: AtomicPackageDeployer,
-    module_id: ModuleId,
-    zip_path: HostPath,
-    *,
-    release_override: Optional[IndexReleaseRecord] = None,
-    deploy_configurable: bool = True,
-) -> ModuleManifest:
-    """入deployer/flag->委派->回mf"""
-    return deployer._materialize_internal(module_id, zip_path, release_override, deploy_configurable)
-
 
 def _read_config_schema_defaults(staging_hp: HostPath) -> MutableJsonObject:
     """入stage->讀綱要預設->回dict"""
@@ -969,9 +958,10 @@ class AtomicPackageDeployer:
         zip_path: HostPath,
         *,
         release_override: Optional[IndexReleaseRecord] = None,
+        deploy_configurable: bool = True,
     ) -> ModuleManifest:
         """入id/Zip->委派物化->回mf"""
-        return self._materialize_internal(module_id, zip_path, release_override, True)
+        return self._materialize_internal(module_id, zip_path, release_override, deploy_configurable)
 
     def remove_module(self, module_id: ModuleId, *, purge_level: PurgeLevel = PurgeLevel.NONE) -> None:
         """入id/level->拒core清空間->拋錯"""

@@ -24,11 +24,13 @@ if TYPE_CHECKING:
         detect_caller_environment,
     )
     from core.surface.cli.entrypoint import (
-        CLI_DEFAULT_PROVIDER_URL,
-        CLI_DEFAULT_SELF_UPDATE_URL,
         CORE_BOOTSTRAP_PROTOCOL_VERSION,
         main,
         register_cli_kernel_factory,
+    )
+    from core.surface.cli.notices import (
+        CLI_DEFAULT_PROVIDER_URL,
+        CLI_DEFAULT_SELF_UPDATE_URL,
     )
     from core.surface.cli.fast_session import (
         CliDispatcherPort,
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
         CliRouteResolution,
         GlobalCliFlags,
         build_cli_command_tree,
+        cli_redaction_flag_spec,
         extract_global_flags,
         format_canonical_cli_command,
         resolve_cli_invocation,
@@ -61,8 +64,8 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
     {
         "ApprovalTokenStore": "core.surface.cli.approval",
-        "CLI_DEFAULT_PROVIDER_URL": "core.surface.cli.entrypoint",
-        "CLI_DEFAULT_SELF_UPDATE_URL": "core.surface.cli.entrypoint",
+        "CLI_DEFAULT_PROVIDER_URL": "core.surface.cli.notices",
+        "CLI_DEFAULT_SELF_UPDATE_URL": "core.surface.cli.notices",
         "CORE_BOOTSTRAP_PROTOCOL_VERSION": "core.surface.cli.entrypoint",
         "CallerEnvironment": "core.surface.cli.caller_mode",
         "CallerMode": "core.surface.cli.caller_mode",
@@ -86,6 +89,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "TASKS_INDEX_SCHEMA_VERSION": "core.surface.cli.index",
         "WorkspaceTasksIndexCache": "core.surface.cli.index",
         "build_cli_command_tree": "core.surface.cli.parser",
+        "cli_redaction_flag_spec": "core.surface.cli.parser",
         "compile_tasks_index": "core.surface.cli.index_compiler",
         "compute_approval_args_hash": "core.surface.cli.approval",
         "detect_caller_environment": "core.surface.cli.caller_mode",
@@ -138,6 +142,7 @@ __all__: tuple[str, ...] = (
     "TASKS_INDEX_SCHEMA_VERSION",
     "WorkspaceTasksIndexCache",
     "build_cli_command_tree",
+    "cli_redaction_flag_spec",
     "compile_tasks_index",
     "compute_approval_args_hash",
     "detect_caller_environment",

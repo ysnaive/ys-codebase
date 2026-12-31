@@ -36,6 +36,62 @@ _BOTTOM_BUILTIN_VIEWS: Final[tuple[dict[str, str], ...]] = (
     {"id": "yscb.daemonProfiling", "name": "Daemon Profiling", "type": "webview"},
     {"id": "yscb.modulesConfig", "name": "Modules & Config"},
 )
+_BUILTIN_COMMANDS: Final[tuple[dict[str, str], ...]] = (
+    {"command": "yscb.startDaemon", "title": "YSCB: Start Daemon", "icon": "$(play)"},
+    {"command": "yscb.reloadDaemon", "title": "YSCB: Reload Daemon", "icon": "$(refresh)"},
+    {"command": "yscb.stopDaemon", "title": "YSCB: Stop Daemon", "icon": "$(debug-stop)"},
+    {"command": "yscb.refreshAll", "title": "YSCB: Refresh All Views", "icon": "$(sync)"},
+    {"command": "yscb.openConsole", "title": "YSCB: Open Console & Activity Stream", "icon": "$(terminal)"},
+    {"command": "yscb.openConfigGui", "title": "YSCB: Open Module Config GUI", "icon": "$(settings-gear)"},
+    {"command": "yscb.syncWorkspace", "title": "YSCB: Sync VS Code Projection", "icon": "$(tools)"},
+    {"command": "yscb.daemonStatusBarMenu", "title": "YSCB: Daemon Quick Actions", "icon": "$(pulse)"},
+    {"command": "yscb.openLatestDaemonLog", "title": "YSCB: Open Latest Daemon Log", "icon": "$(output)"},
+    {"command": "yscb.hideModule", "title": "YSCB: Hide Module UI (Local)", "icon": "$(eye-closed)"},
+    {"command": "yscb.unhideModule", "title": "YSCB: Unhide Module UI (Local)", "icon": "$(eye)"},
+    {"command": "yscb.node.openInEditor", "title": "Open in Editor", "icon": "$(go-to-file)"},
+    {"command": "yscb.node.openPreview", "title": "Open Preview", "icon": "$(open-preview)"},
+    {"command": "yscb.node.openPreviewSide", "title": "Open Preview to the Side", "icon": "$(open-preview)"},
+    {"command": "yscb.node.revealInExplorer", "title": "Reveal in Explorer", "icon": "$(folder-opened)"},
+    {"command": "yscb.node.copyRelativePath", "title": "Copy Relative Path", "icon": "$(copy)"},
+    {"command": "yscb.node.copyPath", "title": "Copy Path", "icon": "$(clippy)"},
+)
+_BUILTIN_VIEW_TITLE_MENUS: Final[tuple[dict[str, str], ...]] = (
+    {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime && !yscb.daemonOnline && yscb.daemonHover", "group": "navigation@1"},
+    {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline && yscb.daemonHover", "group": "navigation@1"},
+    {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline && yscb.daemonHover", "group": "navigation@2"},
+    {"command": "yscb.openConsole", "when": "view == yscb.daemonRuntime && yscb.daemonHover", "group": "navigation@3"},
+    {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime && yscb.daemonHover", "group": "navigation@4"},
+    {"command": "yscb.openConfigGui", "when": "view == yscb.modulesConfig", "group": "navigation@1"},
+    {"command": "yscb.syncWorkspace", "when": "view == yscb.modulesConfig", "group": "navigation@2"},
+)
+_BUILTIN_VIEW_ITEM_MENUS: Final[tuple[dict[str, str], ...]] = (
+    {"command": "yscb.hideModule", "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:hide_module\\b/", "group": "inline@1"},
+    {"command": "yscb.unhideModule", "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:unhide_module\\b/", "group": "inline@1"},
+    {"command": "yscb.node.openInEditor", "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:file\\b/", "group": "0_open@1"},
+    {"command": "yscb.node.openPreview", "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:md\\b/", "group": "0_open@2"},
+    {"command": "yscb.node.openPreviewSide", "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:md\\b/", "group": "0_open@3"},
+    {"command": "yscb.node.revealInExplorer", "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/", "group": "2_nav@1"},
+    {"command": "yscb.node.copyRelativePath", "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/", "group": "2_nav@2"},
+    {"command": "yscb.node.copyPath", "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/", "group": "2_nav@3"},
+)
+_BUILTIN_WEBVIEW_CONTEXT_MENUS: Final[tuple[dict[str, str], ...]] = (
+    {"command": "yscb.node.openInEditor", "when": "webviewSection == yscbNode && yscbResFile", "group": "0_open@1"},
+    {"command": "yscb.node.openPreview", "when": "webviewSection == yscbNode && yscbResMd", "group": "0_open@2"},
+    {"command": "yscb.node.openPreviewSide", "when": "webviewSection == yscbNode && yscbResMd", "group": "0_open@3"},
+    {"command": "yscb.node.revealInExplorer", "when": "webviewSection == yscbNode && yscbResAny", "group": "2_nav@1"},
+    {"command": "yscb.node.copyRelativePath", "when": "webviewSection == yscbNode && yscbResAny", "group": "2_nav@2"},
+    {"command": "yscb.node.copyPath", "when": "webviewSection == yscbNode && yscbResAny", "group": "2_nav@3"},
+)
+_BUILTIN_COMMAND_PALETTE_MENUS: Final[tuple[dict[str, str], ...]] = (
+    {"command": "yscb.hideModule", "when": "false"},
+    {"command": "yscb.unhideModule", "when": "false"},
+    {"command": "yscb.node.openInEditor", "when": "false"},
+    {"command": "yscb.node.openPreview", "when": "false"},
+    {"command": "yscb.node.openPreviewSide", "when": "false"},
+    {"command": "yscb.node.revealInExplorer", "when": "false"},
+    {"command": "yscb.node.copyRelativePath", "when": "false"},
+    {"command": "yscb.node.copyPath", "when": "false"},
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,10 +100,7 @@ class ExtensionSynthesisResult:
 
     extension_synced: bool
     synthesized_views: tuple[str, ...]
-    changed: bool
     warnings: tuple[str, ...]
-    package_json_sha256: str = ""
-    bundle_sha256: str = ""
 
 
 def _normalize_owner_label(raw_owner: object, fallback_mod: str) -> str:
@@ -176,157 +229,80 @@ def _serialize_action_spec(
     return out
 
 
-def _build_package_json_and_manifest(
+def _decode_contrib_point(
+    eff_agg: AggregatedContributes,
+    point_name: str,
+    target_type: object,
+    warnings: list[str],
+) -> Mapping[str, object]:
+    """Safely decode an extension point mapping, degrading ValueError/YscbError to a warning."""
+    if not eff_agg.has_point(point_name):
+        return {}
+    try:
+        decoded = eff_agg.decode_point(point_name, target_type)
+    except (ValueError, YscbError) as exc:
+        warnings.append(f"Failed to decode vscode-support '{point_name}' contributes: {exc}")
+        return {}
+    return decoded if isinstance(decoded, Mapping) else {}
+
+
+@dataclass(slots=True)
+class _ViewSynthesisStage:
+    """Synthesized VS Code view, command, menu, and runtime view entries."""
+
+    views: list[dict[str, str]]
+    commands: list[dict[str, str]]
+    view_title_menus: list[dict[str, str]]
+    view_item_menus: list[dict[str, str]]
+    webview_context_menus: list[dict[str, str]]
+    command_palette_menus: list[dict[str, str]]
+    synthesized_view_ids: list[str]
+    runtime_views: list[dict[str, object]]
+
+
+def _synthesize_view_contributions(
     ctx: TaskContext,
-    *,
-    agg: Optional[AggregatedContributes] = None,
-) -> tuple[dict[str, object], dict[str, object], tuple[str, ...], list[str]]:
-    """Synthesize deterministic VS Code package.json and extension runtime contributes catalog."""
-    eff_agg = agg if agg is not None else ctx.load_contributes()
-
-    raw_views = eff_agg.decode_point("views", dict[str, ContributedViewSpec]) if eff_agg.has_point("views") else {}
-    raw_status_bar = (
-        eff_agg.decode_point("status_bar", dict[str, ContributedStatusBarSpec]) if eff_agg.has_point("status_bar") else {}
-    )
-    raw_diags = (
-        eff_agg.decode_point("diagnostics", dict[str, ContributedDiagnosticsSpec]) if eff_agg.has_point("diagnostics") else {}
-    )
-
+    eff_agg: AggregatedContributes,
+    raw_views: Mapping[str, object],
+    warnings: list[str],
+) -> _ViewSynthesisStage:
+    """Validate, order, and project contributed sidebar views and their action menus."""
     ordered_views: list[tuple[int, str, str, ContributedViewSpec]] = []
     for vid, vspec in raw_views.items():
-        validate_contrib_identifier(vid, label="views key")
+        if not isinstance(vspec, ContributedViewSpec):
+            continue
+        try:
+            validate_contrib_identifier(vid, label="views key")
+        except ValueError as exc:
+            warnings.append(str(exc))
+            continue
         origin = eff_agg.provenance.origin_for(f"/views/{vid}")
         owner = _normalize_owner_label(origin.final_owner if origin is not None else None, vspec.provider_task.module_id.value)
         ordered_views.append((vspec.order, owner, vid, vspec))
     ordered_views.sort(key=lambda item: (item[0], item[1], item[2]))
 
-    views_list: list[dict[str, str]] = [dict(v) for v in _TOP_BUILTIN_VIEWS]
-    commands_list: list[dict[str, str]] = [
-        {"command": "yscb.startDaemon", "title": "YSCB: Start Daemon", "icon": "$(play)"},
-        {"command": "yscb.reloadDaemon", "title": "YSCB: Reload Daemon", "icon": "$(refresh)"},
-        {"command": "yscb.stopDaemon", "title": "YSCB: Stop Daemon", "icon": "$(debug-stop)"},
-        {"command": "yscb.refreshAll", "title": "YSCB: Refresh All Views", "icon": "$(sync)"},
-        {"command": "yscb.openConsole", "title": "YSCB: Open Console & Activity Stream", "icon": "$(terminal)"},
-        {"command": "yscb.openConfigGui", "title": "YSCB: Open Module Config GUI", "icon": "$(settings-gear)"},
-        {"command": "yscb.syncWorkspace", "title": "YSCB: Sync VS Code Projection", "icon": "$(tools)"},
-        {"command": "yscb.daemonStatusBarMenu", "title": "YSCB: Daemon Quick Actions", "icon": "$(pulse)"},
-        {"command": "yscb.openLatestDaemonLog", "title": "YSCB: Open Latest Daemon Log", "icon": "$(output)"},
-        {"command": "yscb.hideModule", "title": "YSCB: Hide Module UI (Local)", "icon": "$(eye-closed)"},
-        {"command": "yscb.unhideModule", "title": "YSCB: Unhide Module UI (Local)", "icon": "$(eye)"},
-        {"command": "yscb.node.openInEditor", "title": "Open in Editor", "icon": "$(go-to-file)"},
-        {"command": "yscb.node.openPreview", "title": "Open Preview", "icon": "$(open-preview)"},
-        {"command": "yscb.node.openPreviewSide", "title": "Open Preview to the Side", "icon": "$(open-preview)"},
-        {"command": "yscb.node.revealInExplorer", "title": "Reveal in Explorer", "icon": "$(folder-opened)"},
-        {"command": "yscb.node.copyRelativePath", "title": "Copy Relative Path", "icon": "$(copy)"},
-        {"command": "yscb.node.copyPath", "title": "Copy Path", "icon": "$(clippy)"},
-    ]
-    view_title_menus: list[dict[str, str]] = [
-        {"command": "yscb.startDaemon", "when": "view == yscb.daemonRuntime && !yscb.daemonOnline && yscb.daemonHover", "group": "navigation@1"},
-        {"command": "yscb.reloadDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline && yscb.daemonHover", "group": "navigation@1"},
-        {"command": "yscb.stopDaemon", "when": "view == yscb.daemonRuntime && yscb.daemonOnline && yscb.daemonHover", "group": "navigation@2"},
-        {"command": "yscb.openConsole", "when": "view == yscb.daemonRuntime && yscb.daemonHover", "group": "navigation@3"},
-        {"command": "yscb.refreshAll", "when": "view == yscb.daemonRuntime && yscb.daemonHover", "group": "navigation@4"},
-        {"command": "yscb.openConfigGui", "when": "view == yscb.modulesConfig", "group": "navigation@1"},
-        {"command": "yscb.syncWorkspace", "when": "view == yscb.modulesConfig", "group": "navigation@2"},
-    ]
-    view_item_menus: list[dict[str, str]] = [
-        {
-            "command": "yscb.hideModule",
-            "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:hide_module\\b/",
-            "group": "inline@1",
-        },
-        {
-            "command": "yscb.unhideModule",
-            "when": "view == yscb.modulesConfig && viewItem =~ /\\bact:unhide_module\\b/",
-            "group": "inline@1",
-        },
-        {
-            "command": "yscb.node.openInEditor",
-            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:file\\b/",
-            "group": "0_open@1",
-        },
-        {
-            "command": "yscb.node.openPreview",
-            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:md\\b/",
-            "group": "0_open@2",
-        },
-        {
-            "command": "yscb.node.openPreviewSide",
-            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:md\\b/",
-            "group": "0_open@3",
-        },
-        {
-            "command": "yscb.node.revealInExplorer",
-            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/",
-            "group": "2_nav@1",
-        },
-        {
-            "command": "yscb.node.copyRelativePath",
-            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/",
-            "group": "2_nav@2",
-        },
-        {
-            "command": "yscb.node.copyPath",
-            "when": "view =~ /^yscb\\.contrib\\./ && viewItem =~ /\\bres:any\\b/",
-            "group": "2_nav@3",
-        },
-    ]
-    webview_context_menus: list[dict[str, str]] = [
-        {
-            "command": "yscb.node.openInEditor",
-            "when": "webviewSection == yscbNode && yscbResFile",
-            "group": "0_open@1",
-        },
-        {
-            "command": "yscb.node.openPreview",
-            "when": "webviewSection == yscbNode && yscbResMd",
-            "group": "0_open@2",
-        },
-        {
-            "command": "yscb.node.openPreviewSide",
-            "when": "webviewSection == yscbNode && yscbResMd",
-            "group": "0_open@3",
-        },
-        {
-            "command": "yscb.node.revealInExplorer",
-            "when": "webviewSection == yscbNode && yscbResAny",
-            "group": "2_nav@1",
-        },
-        {
-            "command": "yscb.node.copyRelativePath",
-            "when": "webviewSection == yscbNode && yscbResAny",
-            "group": "2_nav@2",
-        },
-        {
-            "command": "yscb.node.copyPath",
-            "when": "webviewSection == yscbNode && yscbResAny",
-            "group": "2_nav@3",
-        },
-    ]
-    synthesized_view_ids: list[str] = []
-    runtime_views: list[dict[str, object]] = []
-    command_palette_menus: list[dict[str, str]] = [
-        {"command": "yscb.hideModule", "when": "false"},
-        {"command": "yscb.unhideModule", "when": "false"},
-        {"command": "yscb.node.openInEditor", "when": "false"},
-        {"command": "yscb.node.openPreview", "when": "false"},
-        {"command": "yscb.node.openPreviewSide", "when": "false"},
-        {"command": "yscb.node.revealInExplorer", "when": "false"},
-        {"command": "yscb.node.copyRelativePath", "when": "false"},
-        {"command": "yscb.node.copyPath", "when": "false"},
-    ]
+    stage = _ViewSynthesisStage(
+        views=[dict(v) for v in _TOP_BUILTIN_VIEWS],
+        commands=[dict(c) for c in _BUILTIN_COMMANDS],
+        view_title_menus=[dict(m) for m in _BUILTIN_VIEW_TITLE_MENUS],
+        view_item_menus=[dict(m) for m in _BUILTIN_VIEW_ITEM_MENUS],
+        webview_context_menus=[dict(m) for m in _BUILTIN_WEBVIEW_CONTEXT_MENUS],
+        command_palette_menus=[dict(m) for m in _BUILTIN_COMMAND_PALETTE_MENUS],
+        synthesized_view_ids=[],
+        runtime_views=[],
+    )
     tasks_cache: dict[str, dict[str, Mapping[str, object]]] = {}
     for _order, owner, vid, vspec in ordered_views:
         full_view_id = f"yscb.contrib.{owner}.{vid}"
-        synthesized_view_ids.append(full_view_id)
+        stage.synthesized_view_ids.append(full_view_id)
         view_entry: dict[str, str] = {"id": full_view_id, "name": vspec.title, "when": f"!yscb.hidden.{owner}"}
         if vspec.render_mode == "dashboard":
             view_entry["type"] = "webview"
-        views_list.append(view_entry)
+        stage.views.append(view_entry)
         for idx, act in enumerate(vspec.header_actions):
             cmd_id = f"yscb.action.{owner}.{vid}.hdr.{act.id}"
-            commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
-            view_title_menus.append(
+            stage.commands.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
+            stage.view_title_menus.append(
                 {
                     "command": cmd_id,
                     "when": f"view == {full_view_id}",
@@ -335,9 +311,9 @@ def _build_package_json_and_manifest(
             )
         for idx, act in enumerate(vspec.item_actions):
             cmd_id = f"yscb.action.{owner}.{vid}.item.{act.id}"
-            commands_list.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
+            stage.commands.append({"command": cmd_id, "title": act.title, "icon": f"$({act.icon})"})
             if vspec.render_mode == "dashboard":
-                webview_context_menus.append(
+                stage.webview_context_menus.append(
                     {
                         "command": cmd_id,
                         "when": f"yscbViewId == {full_view_id} && webviewSection == yscbNode && yscbAct_{act.id}",
@@ -345,15 +321,15 @@ def _build_package_json_and_manifest(
                     }
                 )
             else:
-                view_item_menus.append(
+                stage.view_item_menus.append(
                     {
                         "command": cmd_id,
                         "when": f"view == {full_view_id} && viewItem =~ /\\bact:{act.id}\\b/",
                         "group": f"{'inline' if act.inline else '1_actions'}@{idx + 1}",
                     }
                 )
-            command_palette_menus.append({"command": cmd_id, "when": "false"})
-        runtime_views.append(
+            stage.command_palette_menus.append({"command": cmd_id, "when": "false"})
+        stage.runtime_views.append(
             {
                 "view_id": full_view_id,
                 "owner": owner,
@@ -370,13 +346,25 @@ def _build_package_json_and_manifest(
                 "item_actions": [_serialize_action_spec(a, ctx, tasks_cache) for a in vspec.item_actions],
             }
         )
+    stage.views.extend(dict(v) for v in _BOTTOM_BUILTIN_VIEWS)
+    return stage
 
-    views_list.extend(dict(v) for v in _BOTTOM_BUILTIN_VIEWS)
-
+def _synthesize_status_bar_contributions(
+    eff_agg: AggregatedContributes,
+    raw_status_bar: Mapping[str, object],
+    warnings: list[str],
+) -> list[dict[str, object]]:
+    """Validate and project contributed status_bar badges."""
     runtime_status_bars: list[dict[str, object]] = []
-    for sb_id in sorted(raw_status_bar.keys()):
-        validate_contrib_identifier(sb_id, label="status_bar key")
+    for sb_id in sorted(k for k in raw_status_bar.keys() if isinstance(k, str)):
         sbspec = raw_status_bar[sb_id]
+        if not isinstance(sbspec, ContributedStatusBarSpec):
+            continue
+        try:
+            validate_contrib_identifier(sb_id, label="status_bar key")
+        except ValueError as exc:
+            warnings.append(str(exc))
+            continue
         origin = eff_agg.provenance.origin_for(f"/status_bar/{sb_id}")
         owner = _normalize_owner_label(origin.final_owner if origin is not None else None, sbspec.provider_task.module_id.value)
         runtime_status_bars.append(
@@ -390,11 +378,25 @@ def _build_package_json_and_manifest(
                 "priority": sbspec.priority,
             }
         )
+    return runtime_status_bars
 
+
+def _synthesize_diagnostics_contributions(
+    eff_agg: AggregatedContributes,
+    raw_diags: Mapping[str, object],
+    warnings: list[str],
+) -> list[dict[str, object]]:
+    """Validate and project contributed diagnostics providers."""
     runtime_diags: list[dict[str, object]] = []
-    for diag_id in sorted(raw_diags.keys()):
-        validate_contrib_identifier(diag_id, label="diagnostics key")
+    for diag_id in sorted(k for k in raw_diags.keys() if isinstance(k, str)):
         dspec = raw_diags[diag_id]
+        if not isinstance(dspec, ContributedDiagnosticsSpec):
+            continue
+        try:
+            validate_contrib_identifier(diag_id, label="diagnostics key")
+        except ValueError as exc:
+            warnings.append(str(exc))
+            continue
         origin = eff_agg.provenance.origin_for(f"/diagnostics/{diag_id}")
         owner = _normalize_owner_label(origin.final_owner if origin is not None else None, dspec.provider_task.module_id.value)
         runtime_diags.append(
@@ -406,8 +408,12 @@ def _build_package_json_and_manifest(
                 "watch_globs": list(dspec.watch_globs),
             }
         )
+    return runtime_diags
 
-    package_doc: dict[str, object] = {
+
+def _assemble_package_doc(stage: _ViewSynthesisStage) -> dict[str, object]:
+    """Assemble the deterministic VS Code package.json document."""
+    return {
         "name": "yscb-vscode",
         "displayName": "YS-Codebase Workspace Monitor",
         "description": "YS-Codebase 2.0 Route A local workspace extension",
@@ -428,22 +434,43 @@ def _build_package_json_and_manifest(
                     }
                 ]
             },
-            "views": {"yscb-explorer": views_list},
-            "commands": commands_list,
+            "views": {"yscb-explorer": stage.views},
+            "commands": stage.commands,
             "menus": {
-                "view/title": view_title_menus,
-                "view/item/context": view_item_menus,
-                "webview/context": webview_context_menus,
-                "commandPalette": command_palette_menus,
+                "view/title": stage.view_title_menus,
+                "view/item/context": stage.view_item_menus,
+                "webview/context": stage.webview_context_menus,
+                "commandPalette": stage.command_palette_menus,
             },
         },
     }
+
+
+def _build_package_json_and_manifest(
+    ctx: TaskContext,
+    *,
+    agg: Optional[AggregatedContributes] = None,
+    warnings: Optional[list[str]] = None,
+) -> tuple[dict[str, object], dict[str, object], tuple[str, ...]]:
+    """Synthesize deterministic VS Code package.json and extension runtime contributes catalog."""
+    eff_agg = agg if agg is not None else ctx.load_contributes()
+    eff_warnings = warnings if warnings is not None else []
+
+    raw_views = _decode_contrib_point(eff_agg, "views", dict[str, ContributedViewSpec], eff_warnings)
+    raw_status_bar = _decode_contrib_point(eff_agg, "status_bar", dict[str, ContributedStatusBarSpec], eff_warnings)
+    raw_diags = _decode_contrib_point(eff_agg, "diagnostics", dict[str, ContributedDiagnosticsSpec], eff_warnings)
+
+    view_stage = _synthesize_view_contributions(ctx, eff_agg, raw_views, eff_warnings)
+    runtime_status_bars = _synthesize_status_bar_contributions(eff_agg, raw_status_bar, eff_warnings)
+    runtime_diags = _synthesize_diagnostics_contributions(eff_agg, raw_diags, eff_warnings)
+
+    package_doc = _assemble_package_doc(view_stage)
     runtime_catalog: dict[str, object] = {
-        "views": runtime_views,
+        "views": view_stage.runtime_views,
         "status_bar": runtime_status_bars,
         "diagnostics": runtime_diags,
     }
-    return (package_doc, runtime_catalog, tuple(synthesized_view_ids), [])
+    return (package_doc, runtime_catalog, tuple(view_stage.synthesized_view_ids))
 
 
 def synthesize_local_extension(
@@ -459,13 +486,11 @@ def synthesize_local_extension(
     """Materialize Route A local extension in strict 4-step atomic order (assets -> bundle -> workspace -> package)."""
     ext_root = SemanticUri("project", EXT_ROOT_REL)
     if not cfg.sync_local_extension:
-        changed = ctx.vfs.exists(ext_root)
-        if changed and not dry_run:
+        if ctx.vfs.exists(ext_root) and not dry_run:
             ctx.vfs.delete(ext_root, recursive=True)
         return ExtensionSynthesisResult(
             extension_synced=False,
             synthesized_views=(),
-            changed=changed,
             warnings=(),
         )
 
@@ -475,8 +500,11 @@ def synthesize_local_extension(
         bundle_bytes = ctx.vfs.read_bytes(SemanticUri("module", "vscode-support/assets/extension/dist/extension.js"))
         bundle_sha = sha256_hex(bundle_bytes)
 
+    warnings: list[str] = []
     with ctx.profiler.scope_relative("Vscode/ExtSynthesizer/BuildManifests"):
-        package_doc, runtime_catalog, synthesized_views, _warnings = _build_package_json_and_manifest(ctx, agg=agg)
+        package_doc, runtime_catalog, synthesized_views = _build_package_json_and_manifest(
+            ctx, agg=agg, warnings=warnings
+        )
         pkg_bytes = encode_deterministic_json(package_doc)
         pkg_sha = sha256_hex(pkg_bytes)
 
@@ -499,7 +527,6 @@ def synthesize_local_extension(
 
     # Strict atomic write order: (1) icons -> (2) dist/extension.js -> (3) yscb-workspace.json -> (4) package.json
     with ctx.profiler.scope_relative("Vscode/ExtSynthesizer/WriteExtensionFiles"):
-        changed = False
         ordered_writes: tuple[tuple[str, bytes], ...] = (
             (f"{EXT_ROOT_REL}/resources/yscb-activity.svg", svg_bytes),
             (f"{EXT_ROOT_REL}/resources/yscb-icon.png", icon_bytes),
@@ -508,16 +535,12 @@ def synthesize_local_extension(
             (f"{EXT_ROOT_REL}/package.json", pkg_bytes),
         )
         for rel_dst, payload in ordered_writes:
-            if zero_touch_write_bytes(ctx.vfs, SemanticUri("project", rel_dst), payload, dry_run=dry_run):
-                changed = True
+            zero_touch_write_bytes(ctx.vfs, SemanticUri("project", rel_dst), payload, dry_run=dry_run)
 
     return ExtensionSynthesisResult(
         extension_synced=True,
         synthesized_views=synthesized_views,
-        changed=changed,
-        warnings=(),
-        package_json_sha256=pkg_sha,
-        bundle_sha256=bundle_sha,
+        warnings=tuple(warnings),
     )
 
 

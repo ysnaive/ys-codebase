@@ -11,7 +11,6 @@ from types import MappingProxyType
 from typing import Mapping, Optional
 
 from core.foundation.primitives import (
-    HostPath,
     JsonValue,
     MutableJsonObject,
     require_pure_str,
@@ -95,23 +94,13 @@ class ProvenanceGraph:
         return out
 
 
-class CtbWorkspaceProvenanceGraph(ProvenanceGraph):
-    """附帶內部工作區根參考之唯讀溯源圖子類別，供聚合結果解碼期執行零系統呼叫 UNC 邊界核對。"""
-
-    def __init__(self, entries: Mapping[str, ProvenanceEntry], *, workspace_root: Optional[HostPath] = None) -> None:
-        """輸入溯源項目映射與選配工作區根 -> 委派父類驗證封裝並綁定唯讀 workspace_root -> 違規拋 ValueError。"""
-        super().__init__(entries)
-        self.workspace_root: Optional[HostPath] = workspace_root
-
-
 class CtbProvenanceTracker:
     """拓撲合併期累積各指標貢獻鏈與最終擁有者之內部建構器。Post-init Invariants：雙字典鍵集合同步，限單執行緒局部持有，由 build() 產出唯讀圖。"""
 
-    def __init__(self, *, yscb_root: Optional[HostPath] = None) -> None:
-        """於單一目標模組拓撲合併啟動時呼叫 -> 初始化空的 _contributors、_owners 與選配工作區根 -> 回傳 None 且不拋例外。"""
+    def __init__(self) -> None:
+        """於單一目標模組拓撲合併啟動時呼叫 -> 初始化空的 _contributors 與 _owners -> 回傳 None 且不拋例外。"""
         self._contributors: dict[str, list[str]] = {}
         self._owners: dict[str, str] = {}
-        self._yscb_root: Optional[HostPath] = yscb_root
 
     def has_donor(self, json_pointer: str, donor: str) -> bool:
         """輸入已正規化之 json_pointer 與 donor -> 唯讀檢查該指標貢獻鏈是否已含 donor，無鎖無 I/O -> 包含回傳 True，否則 False。"""
@@ -165,7 +154,5 @@ class CtbProvenanceTracker:
                 contributors=tuple(self._contributors[ptr]),
                 final_owner=final_owner,
             )
-        if self._yscb_root is not None:
-            return CtbWorkspaceProvenanceGraph(built, workspace_root=self._yscb_root)
         return ProvenanceGraph(built)
 

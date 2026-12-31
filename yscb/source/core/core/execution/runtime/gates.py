@@ -26,7 +26,7 @@ from core.execution.runtime.contracts import (
 from core.execution.runtime.daemon_wire import CallPropagationContext, InvokeRequest
 from core.execution.runtime.coordinator import ResourceCoordinator
 from core.execution.runtime.context_vars import resolve_active_call_tree_id, resolve_active_profiler
-from core.execution.runtime.worker_pool import tier1_group_key_for
+from core.execution.runtime.worker_handle import tier1_group_key_for
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import CallCycleError, ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, MAX_SAFE_WAIT_SEC, clamp_positive_sec, ms_to_safe_sec, safe_real_to_float
@@ -226,11 +226,6 @@ class _GlobalQuiesceState:
     pre_quiesce_ids: set[str] = field(default_factory=set)
 
 
-def rt_abort_gate_for_shutdown(gate: LifecycleReloadGate) -> None:
-    """入gate->中止並喚醒所有等待者->無回傳"""
-    gate._abort_for_shutdown()
-
-
 class LifecycleReloadGate:
     """以_op_lock與_cond統管在途步與靜止重載狀態機"""
 
@@ -256,7 +251,7 @@ class LifecycleReloadGate:
         self._quiesce_waiters: int = 0
         self._shutdown_aborted: bool = False
 
-    def _abort_for_shutdown(self) -> None:
+    def abort_for_shutdown(self) -> None:
         """入self->於_cond標中止清租約喚醒->無回傳"""
         with self._cond:
             self._shutdown_aborted = True
@@ -880,14 +875,22 @@ class ColdInstallerLockManager:
             boot_err = self._invoke_bootstrap_safely()
             if boot_err is not None:
                 return _abort_cold_turn_scope(turn_scope, boot_err.with_fallback_task(str(WATCHER_TASK_ID)))
-            with self.reentry_lock:
-                cur = self.leases.get(lock_key)
-                if cur is None:
-                    lease = _ColdLockLease(lock=lock, shared_refs=1)
-                    self.leases[lock_key] = lease
-                elif not cur.is_exclusive:
-                    cur.shared_refs += 1
-                    lease = cur
+            cand = _ColdLockLease(lock=lock, shared_refs=1)
+            while True:
+                # Why: 嚴守 op_lock -> reentry_lock 鎖序，避免未持 cur.op_lock 即操作 shared_refs。
+                with cand.op_lock, self.reentry_lock:
+                    cur = self.leases.get(lock_key)
+                    if cur is None:
+                        self.leases[lock_key] = cand
+                        lease = cand
+                        break
+                with cur.op_lock, self.reentry_lock:
+                    if self.leases.get(lock_key) is not cur:
+                        continue
+                    if not cur.is_exclusive and cur.lock is not None and cur.lock.is_acquired:
+                        cur.shared_refs += 1
+                        lease = cur
+                    break
             if lease is None:
                 return fn()
             if lease.lock is not lock:

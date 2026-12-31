@@ -561,10 +561,26 @@ class SpaceStatusInput:
 
 
 @dataclass(frozen=True, slots=True)
+class SpaceStatusBatchInput:
+    """SDK批次空間狀態唯讀DTO"""
+
+    space_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SpaceFilesInput:
     """SDK空間檔案唯讀DTO"""
 
     space_id: str
+    pattern: Optional[str] = None
+    include_hashes: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceFilesBatchInput:
+    """SDK批次空間檔案唯讀DTO"""
+
+    space_ids: tuple[str, ...]
     pattern: Optional[str] = None
     include_hashes: bool = True
 
@@ -575,6 +591,22 @@ class SpaceDiffInput:
 
     space_id: str
     consumer: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceDiffBatchInput:
+    """SDK批次空間差異唯讀DTO"""
+
+    space_ids: tuple[str, ...]
+    consumer: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceScanBatchInput:
+    """SDK批次空間掃描DTO"""
+
+    space_ids: tuple[str, ...]
+    force: bool = False
 
 
 @dataclass(frozen=True, slots=True)

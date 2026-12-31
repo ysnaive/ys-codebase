@@ -7,6 +7,8 @@ source_paths:
   - "yscb/source/knowledge-db/knowledge_db/config.py"
   - "yscb/source/knowledge-db/knowledge_db/entry_dtos.py"
   - "yscb/source/knowledge-db/knowledge_db/store/schema.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/ast_adapter.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/hooks.py"
   - "yscb/source/knowledge-db/contributes/core.json"
   - "yscb/source/knowledge-db/contributes/ast.json"
   - "yscb/source/knowledge-db/contributes/knowledge-db.json"
@@ -16,7 +18,7 @@ related_docs:
   - "./spec.md"
   - "./governance.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `knowledge-db` CLI、組態、擴充點與 SDK 參考 (`reference`)
@@ -100,14 +102,14 @@ last_updated: "2026-12-28"
 
 | DTO / 列舉 | 欄位與型別摘要 | 備註 |
 | :--- | :--- | :--- |
-| `DocCheckHookRequest` | `managed_docs: tuple[ManagedDocRecord, ...]`、`unmanaged_docs: tuple[UnmanagedDocRecord, ...]`、`path_prefixes: tuple[str, ...]`、`strict: bool`、`registered_doc_types: tuple[str, ...]`、`docs_root: str` | 由 `_run_enabled_checkers_and_merge` 傳入全倉未過濾雙表清冊與 `docs_root` |
+| `DocCheckHookRequest` | `managed_docs: tuple[ManagedDocRecord, ...]`、`unmanaged_docs: tuple[UnmanagedDocRecord, ...]`、`path_prefixes: tuple[str, ...]`、`strict: bool`、`registered_doc_types: tuple[str, ...]`、`docs_root: str` | 由 `run_enabled_checkers_and_merge` 傳入全倉未過濾雙表清冊與 `docs_root` |
 | `DocCheckHookResult` | `issues: tuple[DocValidationIssue, ...]` | 下游 checker `@task` 唯一合法回傳型別（須宣告 `lock=None`） |
 | `DocValidationIssue` | `file_path: str`、`line: int`、`category: DocCheckCategory`、`severity: DocIssueSeverity`、`message: str`、`fix_hint: str = ""`、`rule_id: str = ""` | `rule_id` 非空時輸出為 `<CATEGORY>:<rule_id>` |
 | `DocCheckCategory` | `D1_HEADER_SCHEMA`、`D2_SOURCE_PATH_MISSING`、`D3_BROKEN_LINK_OR_ANCHOR`、`D4_BROKEN_SYMBOL_ANCHOR`、`D4_STALE_MEMBER_REF`、`CUSTOM_RULE` | 下游規則與 Fail-Closed 錯誤一律採 `CUSTOM_RULE` |
 | `DocIssueSeverity` | `ERROR ("error")`、`WARN ("warn")` | `--strict` 下 `WARN` 統一升級為 `ERROR` |
 | `ManagedDocRecord` | `file_path`、`spaces`、`doc_type`、`status`、`source_paths`、`related_docs`、`last_updated`、`has_header_error` | `managed_docs` 公開唯讀投影 |
 | `UnmanagedDocRecord` | `file_path`、`spaces`、`title`、`frontmatter_kind ("none" \| "other")` | `unmanaged_docs` 公開唯讀投影 |
-| `LexiconEntry` | `term`、`definition`、`synonyms`、`aliases`、`related`、`source ("contributes" \| "project" \| "merged")`、`contributors` | 合併後領域詞典單筆詞條 |
+| `LexiconEntry` | `term`、`definition`、`synonyms`、`aliases`、`related`、`source ("contributes" \| "project" \| "merged")` | 合併後領域詞典單筆詞條 |
 
 ## 5. SQLite Schema v4 水位鍵與關鍵常數
 

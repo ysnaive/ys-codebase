@@ -2,7 +2,8 @@
   "module_id": "gdrive-workspace",
   "description": "Low-friction Google Drive collaborative workspace with Model B+ large-file routing, monotonic fast-forward reconciliation, and symmetric quarantine",
   "versions": [
-    "1.0.0.0"
+    "1.0.0.0",
+    "1.0.0.1"
   ],
   "releases": {
     "1.0.0.0": {
@@ -17,6 +18,19 @@
       "summary": "Initial 1.0.0.0 GA release (evolved from 1.x gdrive-support)",
       "yanked": false,
       "released_at": "2026-12-28T15:30:44Z"
+    },
+    "1.0.0.1": {
+      "version": "1.0.0.1",
+      "sha256": "afe5fa0e56c4c5c4553df3ed8762ed676cb0ea58d7032cf0fa751b0c53346765",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.0.0",
+        "gcp-support": ">=1.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "Fix case-insensitive security excludes, concurrent remote_state mutation, watcher 410 vs TRANSPORT_LOST handling, per-operation GcpTransport, rebind fence, and fast space matcher",
+      "yanked": false,
+      "released_at": "2026-12-31T07:11:30Z"
     }
   }
 }

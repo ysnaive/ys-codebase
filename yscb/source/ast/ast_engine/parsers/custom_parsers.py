@@ -9,7 +9,6 @@ import re
 from typing import Optional
 
 from ..hashing import compute_content_hash, compute_decl_sig_hash, compute_text_semantic_hash
-from .regions import build_line_starts
 from ..models import (
     CallableDetail,
     CustomParseInput,
@@ -77,19 +76,37 @@ def _find_inline_code_spans(line: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _span_for_lines(source_bytes: bytes, offsets: list[int], start_line: int, end_line: int) -> Span:
-    total_lines = len(offsets)
+def _split_lines_with_spans(text: str) -> tuple[bytes, list[str], list[tuple[int, int, int]]]:
+    """Split text via splitlines(keepends=True) and compute exact UTF-8 (start_byte, end_byte, content_end_byte) per line."""
+    raw_bytes = text.encode("utf-8")
+    if not text:
+        return (raw_bytes, [], [])
+    lines: list[str] = []
+    spans: list[tuple[int, int, int]] = []
+    cursor = 0
+    for raw_ln in text.splitlines(keepends=True):
+        ln_bytes = raw_ln.encode("utf-8")
+        sb = cursor
+        eb = cursor + len(ln_bytes)
+        cursor = eb
+        clean_parts = raw_ln.splitlines()
+        clean = clean_parts[0] if clean_parts else ""
+        content_eb = sb + len(clean.encode("utf-8"))
+        lines.append(clean)
+        spans.append((sb, eb, content_eb))
+    return (raw_bytes, lines, spans)
+
+
+def _span_for_lines(line_spans: list[tuple[int, int, int]], start_line: int, end_line: int) -> Span:
+    if not line_spans:
+        return Span(0, 0, 1, 0, 1, 0)
+    total_lines = len(line_spans)
     sl = max(1, min(start_line, total_lines))
     el = max(sl, min(end_line, total_lines))
-    sb = offsets[sl - 1]
-    eb = offsets[el] if el < total_lines else len(source_bytes)
-    eff_eb = eb
-    if eff_eb > sb and source_bytes[eff_eb - 1 : eff_eb] == b"\n":
-        eff_eb -= 1
-        if eff_eb > sb and source_bytes[eff_eb - 1 : eff_eb] == b"\r":
-            eff_eb -= 1
-    end_col = eff_eb - offsets[el - 1]
-    return Span(sb, eb, sl, 0, el, max(0, end_col))
+    sb = line_spans[sl - 1][0]
+    eb = line_spans[el - 1][1]
+    end_col = max(0, line_spans[el - 1][2] - line_spans[el - 1][0])
+    return Span(sb, eb, sl, 0, el, end_col)
 
 
 def _unique_id(seen: dict[str, int], base_id: str) -> str:
@@ -103,13 +120,11 @@ def parse_html_items(req: CustomParseInput) -> ParseFilesOutput:
     graphs: list[FileSymbolGraph] = []
     for item in req.items:
         norm_path = item.file_path.replace("\\", "/")
-        raw_bytes = item.content.encode("utf-8")
-        offsets = build_line_starts(raw_bytes)
-        lines = item.content.splitlines()
+        raw_bytes, lines, line_spans = _split_lines_with_spans(item.content)
         nodes: list[SymbolNode] = []
         seen: dict[str, int] = {}
         for idx, line in enumerate(lines, start=1):
-            sp = _span_for_lines(raw_bytes, offsets, idx, idx)
+            sp = _span_for_lines(line_spans, idx, idx)
             m_title = _HTML_TITLE_RE.search(line)
             if m_title is not None:
                 title = " ".join(_HTML_TAG_STRIP_RE.sub("", m_title.group(1)).split())
@@ -172,9 +187,7 @@ def parse_css_items(req: CustomParseInput) -> ParseFilesOutput:
     graphs: list[FileSymbolGraph] = []
     for item in req.items:
         norm_path = item.file_path.replace("\\", "/")
-        raw_bytes = item.content.encode("utf-8")
-        offsets = build_line_starts(raw_bytes)
-        lines = item.content.splitlines()
+        raw_bytes, lines, line_spans = _split_lines_with_spans(item.content)
         nodes: list[SymbolNode] = []
         seen: dict[str, int] = {}
         in_comment = False
@@ -204,7 +217,7 @@ def parse_css_items(req: CustomParseInput) -> ParseFilesOutput:
                     continue
             if not stripped:
                 continue
-            sp = _span_for_lines(raw_bytes, offsets, idx, idx)
+            sp = _span_for_lines(line_spans, idx, idx)
             matched_name: Optional[str] = None
             matched_kind = "variable"
             m_kf = _CSS_KEYFRAMES_RE.match(stripped)
@@ -245,18 +258,18 @@ def parse_css_items(req: CustomParseInput) -> ParseFilesOutput:
     return ParseFilesOutput(graphs=tuple(graphs))
 
 
-def _flatten_section_lines(nodes: tuple[SymbolNode, ...]) -> tuple[list[int], list[str]]:
-    """Flatten heading/section tree in pre-order DFS into parallel (start_lines, symbol_ids) lists."""
-    sec_lines: list[int] = []
+def _flatten_section_starts(nodes: tuple[SymbolNode, ...]) -> tuple[list[int], list[str]]:
+    """Flatten heading/section tree in pre-order DFS into parallel (start_bytes, symbol_ids) lists."""
+    sec_starts: list[int] = []
     sec_ids: list[str] = []
     stack: list[SymbolNode] = list(reversed(nodes))
     while stack:
         nd = stack.pop()
-        sec_lines.append(nd.span.start_line)
+        sec_starts.append(nd.span.start_byte)
         sec_ids.append(nd.id)
         if nd.children:
             stack.extend(reversed(nd.children))
-    return (sec_lines, sec_ids)
+    return (sec_starts, sec_ids)
 
 
 def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
@@ -264,15 +277,13 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
     out_graphs: list[FileSymbolGraph] = []
     for item in req.items:
         g = item.graph
-        raw_bytes = item.content.encode("utf-8")
-        offsets = build_line_starts(raw_bytes)
-        lines = item.content.splitlines()
+        _raw_bytes, lines, line_spans = _split_lines_with_spans(item.content)
         eff_roots = g.root_nodes
         if not eff_roots and item.content.strip():
             non_empty = [ln.strip() for ln in lines if ln.strip()]
             sec_name = non_empty[0][:60] if non_empty else PurePosixPath(g.file_path).name
-            doc_sp = _span_for_lines(raw_bytes, offsets, 1, max(1, len(lines)))
-            first_sp = _span_for_lines(raw_bytes, offsets, 1, 1)
+            doc_sp = _span_for_lines(line_spans, 1, max(1, len(lines)))
+            first_sp = _span_for_lines(line_spans, 1, 1)
             fallback_sym = SymbolNode(
                 id=f"{g.file_path}::{sec_name}",
                 name=sec_name,
@@ -288,7 +299,7 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             )
             eff_roots = (fallback_sym,)
         file_scope_id = f"{g.file_path}::__file__"
-        sec_lines, sec_ids = _flatten_section_lines(eff_roots)
+        sec_starts, sec_ids = _flatten_section_starts(eff_roots)
         new_edges: list[RelationEdge] = list(g.outgoing_edges)
         seen_keys: set[tuple[str, str, int]] = {(e.source_id, e.target_expr, e.span.start_line) for e in new_edges}
         active_fence: Optional[str] = None
@@ -310,8 +321,8 @@ def refine_markdown_items(req: PostParseRefineInput) -> ParseFilesOutput:
             has_bt = "`" in line
             if not has_link and not has_bt:
                 continue
-            sp = _span_for_lines(raw_bytes, offsets, idx, idx)
-            sec_pos = bisect.bisect_right(sec_lines, idx) - 1
+            sp = _span_for_lines(line_spans, idx, idx)
+            sec_pos = bisect.bisect_right(sec_starts, sp.start_byte) - 1
             src_id = sec_ids[sec_pos] if sec_pos >= 0 else file_scope_id
             if has_link:
                 code_spans = _find_inline_code_spans(line) if has_bt else ()
@@ -407,9 +418,7 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
     graphs: list[FileSymbolGraph] = []
     for item in req.items:
         norm_path = item.file_path.replace("\\", "/")
-        raw_bytes = item.content.encode("utf-8")
-        offsets = build_line_starts(raw_bytes)
-        raw_lines = item.content.splitlines()
+        raw_bytes, raw_lines, line_spans = _split_lines_with_spans(item.content)
         total_lines = max(1, len(raw_lines))
         logical = _aggregate_spice_lines(raw_lines)
 
@@ -439,14 +448,14 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
             name, start_l, sig, s_doc, children = subckt_stack.pop()
             scope = _cur_scope()
             fqn = ".".join((*scope, name)) if scope else name
-            full_sp = _span_for_lines(raw_bytes, offsets, start_l, end_line)
+            full_sp = _span_for_lines(line_spans, start_l, end_line)
             sid = _unique_id(seen, f"{norm_path}::{fqn}")
             _append_node(
                 SymbolNode(
                     id=sid, name=name, scope_path=scope, fqn=fqn, kind="subcircuit", language=item.language,
                     span=full_sp, doc_summary=s_doc, semantic_hash=compute_text_semantic_hash(sig),
                     detail=TypeDetail(signature=sig),
-                    parts={"outer": full_sp, "signature": _span_for_lines(raw_bytes, offsets, start_l, start_l)} if item.include_parts else {},
+                    parts={"outer": full_sp, "signature": _span_for_lines(line_spans, start_l, start_l)} if item.include_parts else {},
                     children=tuple(children),
                 )
             )
@@ -456,7 +465,7 @@ def parse_spice_items(req: CustomParseInput) -> ParseFilesOutput:
             if not toks:
                 continue
             head = toks[0].lower()
-            sp = _span_for_lines(raw_bytes, offsets, s_ln, e_ln)
+            sp = _span_for_lines(line_spans, s_ln, e_ln)
             if head == ".subckt" and len(toks) >= 2:
                 subckt_stack.append((toks[1], s_ln, text[:240], doc, []))
             elif head == ".ends":

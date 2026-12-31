@@ -122,7 +122,7 @@ def verify_file_lock_target_access(kernel: SystemKernelPort, hp: HostPath, *, ac
             f"Cannot {action} '{shown_unmapped}': path is outside workspace managed mounts.",
         )
     shown_target = str(uri) if hide_phys else str(hp)
-    if caller_mod != CORE_MODULE_ID:
+    if caller_mod != CORE_MODULE_ID or cross_ws:
         if action != "inspect" and cross_ws:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
@@ -167,11 +167,6 @@ def verify_file_lock_target_access(kernel: SystemKernelPort, hp: HostPath, *, ac
                 )
 
 
-def reject_nonfinite_json_constant(token: str) -> object:
-    """入符號->拒NaN/Inf->恆拋ValueError"""
-    raise ValueError(f"Non-standard JSON constant forbidden: {token}")
-
-
 def mask_cross_ws_core_config(mid: ModuleId, doc: Mapping[str, JsonValue]) -> MutableJsonObject:
     """入ModuleId,dict->遮根路徑->回dict"""
     out = dict(doc)
@@ -195,9 +190,8 @@ def sanitize_isolated_path_error(exc: YscbError, target_label: str, *, hide_phys
 
 def verify_config_read_access(target_module: Optional[ModuleId]) -> None:
     """入ModuleId->驗跨倉組態讀權（同倉放行已脫敏跨模組唯讀）->回None/拋錯"""
-    caller_mod = resolve_active_caller_module()
     if is_active_cross_workspace_call():
-        if caller_mod != CORE_MODULE_ID and target_module != CORE_MODULE_ID:
+        if target_module != CORE_MODULE_ID:
             raise YscbError(
                 ErrorCode.ACCESS_DENIED,
                 "Cross-workspace caller is only permitted to read 'core' public configuration.",
@@ -324,9 +318,10 @@ def _is_same_ws_uri_read_denied_path(kernel: SystemKernelPort, hp: HostPath) -> 
 def verify_uri_inspection_access(kernel: SystemKernelPort, uri: Optional[SemanticUri], hp: Optional[HostPath], *, action: str) -> None:
     """入k,URI,路徑->攔越權查機密與內核目錄->回None/拋錯"""
     caller_mod = resolve_active_caller_module()
-    if caller_mod == CORE_MODULE_ID:
+    cross_ws = is_active_cross_workspace_call()
+    if caller_mod == CORE_MODULE_ID and not cross_ws:
         return
-    if is_active_cross_workspace_call():
+    if cross_ws:
         if uri is not None and uri.scheme in (PRIVATE_INTERNAL_URI_SCHEMES | {"storage.local", "cache"}):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Cross-workspace caller cannot {action} private scheme '{uri.scheme}://'.")
         if hp is not None and kernel.is_reserved_control_plane_path(hp, owner=None, allow_any_module_storage=False):
@@ -537,7 +532,7 @@ def filter_caller_diff_batch(
     live_abs_by_rel: dict[SpacePath, HostPath] = {}
     if live_changed_count > 32:
         try:
-            live_entries = list(kernel.space_registry.iter_raw_files(sid))
+            live_entries = list(kernel.space_registry.iter_files(sid, include_hashes=False))
         except YscbError:
             live_entries = []
         live_abs_by_rel = {fe.rel_path: fe.abs_path for fe in live_entries}
@@ -555,8 +550,7 @@ def filter_caller_diff_batch(
                 kernel, live_hp, caller_mod, cross_ws, cfg_root=cfg_root, cfg_root_resolved=True
             )
         parts = tuple(p for p in rel_sp.rel_path.split("/") if p)
-        cand_roots = (*entry_roots, kernel.host_dir, kernel.yscb_root)
-        for base_hp in cand_roots:
+        for base_hp in entry_roots:
             cand_hp = try_resolve_contained_subpath(base_hp, *parts) if parts else base_hp
             if cand_hp is not None and not is_space_file_visible_to_caller(
                 kernel, cand_hp, caller_mod, cross_ws, cfg_root=cfg_root, cfg_root_resolved=True
@@ -743,48 +737,16 @@ def verify_space_cursor_read_access(consumer: str) -> None:
         )
 
 
-def _scrub_space_spec_for_caller(spec: SpaceSpec) -> SpaceSpec:
-    """入SpaceSpec->剔越權入口->回SpaceSpec"""
-    caller_mod = resolve_active_caller_module()
-    cross_ws = is_active_cross_workspace_call()
-    if (caller_mod is None or caller_mod == CORE_MODULE_ID) and not cross_ws:
-        return spec
-    hidden_schemes = (
-        (PRIVATE_INTERNAL_URI_SCHEMES | {"config", "config.local", "storage", "storage.local", "cache"})
-        if cross_ws
-        else (SAME_WS_DENIED_URI_SCHEMES | {"config.local"})
-    )
-    spec_owner = spec.space_id.owner
-    kept_entries: list[SemanticUri] = []
-    for ent in spec.entries:
-        eff_ent = ent
-        if spec_owner not in ("", "core", "project") and (ent.rel_path == "@" or ent.rel_path.startswith("@/")):
-            try:
-                eff_ent = ent.bind_module(ModuleId(spec_owner))
-            except ValueError:
-                eff_ent = ent
-        if eff_ent.scheme in hidden_schemes or _is_host_secret_uri(eff_ent):
-            continue
-        if not cross_ws and eff_ent.scheme in ("storage", "storage.local", "cache"):
-            first_seg = eff_ent.rel_path.split("/", 1)[0].casefold() if eff_ent.rel_path else ""
-            if first_seg in _RESERVED_STORAGE_SEGS_CF:
-                continue
-        kept_entries.append(ent)
-    if len(kept_entries) == len(spec.entries):
-        return spec
-    return replace(spec, entries=tuple(kept_entries))
-
-
 def filter_visible_space_specs_for_caller(
     specs: Sequence[SpaceSpec],
     *,
     all_specs: Optional[Sequence[SpaceSpec]] = None,
     kernel: Optional[SystemKernelPort] = None,
 ) -> list[SpaceSpec]:
-    """入空間集->篩可見並淨化->回清單"""
+    """入空間集->篩選對呼叫者可見空間->回清單"""
     eff_all = all_specs if all_specs is not None else (kernel.space_registry.list_spaces() if kernel is not None else specs)
     return [
-        _scrub_space_spec_for_caller(s)
+        s
         for s in specs
         if is_space_spec_visible_to_caller(s, all_specs=eff_all, kernel=kernel)
     ]

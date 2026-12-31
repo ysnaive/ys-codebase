@@ -13,7 +13,7 @@ related_docs:
   - "./reference.md"
   - "./surface.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-31"
 ---
 
 # Domain 5：執行、RPC 與常駐調度域（`core.execution`）
@@ -37,6 +37,10 @@ flowchart TD
 
 - **零反向依賴**：`runtime` 透過 `rpc` 唯讀探測線上 Daemon，並經外層注入之 `DaemonSpawner` 協定背景拉起，內部零匯入 `execution.daemon`。
 - **消費端擁有 Port**：`ModuleProviderPort`、`ConfigViewPort`、`VfsEchoGuardPort` 與 `DaemonSpawner` 均定義於 `core.execution.runtime`，由 `core.surface.bootstrap` 負責轉接實作。
+- **內部模組切分**：
+  - `rpc`：`wire.py`（訊框編解碼、PID 探測與端點讀寫）、`channel.py`（`MultiplexedChannel` 狀態機）、`session.py`（交握、`PersistentRpcSession` 與 `RpcServerListener`）。
+  - `runtime`：`module_loader.py`（`ProtectedModuleLoader` 與 scoped finder）、`step_context.py`（`StepTaskContext`）、`module_slot.py`（`LocalModuleSlotRegistry`）、`worker_handle.py`（`ActiveWorkerHandle` 與呼叫包裝）、`worker_spawn.py`（`--boot-file` 子進程啟動交握）、`worker_health.py`（`GroupMemoryHealthMonitor`）、`worker_pool.py`（`HotWorkerPool` / `OneShotVenvHost`）。
+  - `daemon`：`contracts.py`（`CONTROL_*` 契約與狀態快照）、`scheduler.py`（`IdleTtlMonitor` / `PeriodicTriggerLoop`）、`watch_helpers.py`（核心樹掃描與防抖累積器）、`service.py`（`WorkspaceDaemon` 監督迴圈）。
 
 ---
 
@@ -74,7 +78,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **冷派發完整回合** | `ColdTurnRunner` | Steps 1～6 | 無 Daemon 或 `COLD_ONLY` 任務；持 `installer.lock` 共享讀鎖（突變任務為獨佔寫鎖），結尾於 `finally` 執行 `LifoResourceStack.close_all_lifo` 完整卸載 |
 | **熱派發單次請求** | `TurnEngine` | Steps 2～5 | 常駐容器承接前景 `TurnKind.HOT_FOREGROUND` 或背景 `TurnKind.HOT_BACKGROUND`；複用常駐底座，僅回收單次 `TurnScope.scoped_stack` |
-| **常駐容器生命週期** | `WorkerContainerLifecycle` | 全程狀態機 | `WorkspaceDaemon` 主控生命週期（`DaemonRunState = ContainerState`），支援預熱降級隔離、`quiesce` 讓位與 `resume` 恢復 |
+| **常駐容器生命週期** | `WorkerContainerLifecycle` | 全程狀態機 | `WorkspaceDaemon` 主控生命週期（狀態機採 `ContainerState`），支援預熱降級隔離、`quiesce` 讓位與 `resume` 恢復 |
 
 ```mermaid
 stateDiagram-v2
@@ -123,7 +127,8 @@ stateDiagram-v2
 ### 5.1 核心模型、傳播上下文與服務注入
 - **唯一執行單元**：所有能力均為 `Task` / `BoundTask`（附強型別 `TaskMetadata` 與 `TaskRouteSpec`），即便兩模組共置於同一 `venv_group`，跨模組呼叫 `ctx.call` 仍經主控端 `RuntimeDispatcher` 協調並執行無環 `call_stack` 檢查。
 - **11 欄位顯式傳播（`CallPropagationContext`）**：涵蓋 `turn_id`、`call_tree_id`、`call_stack`、`lineage`、`is_internal_trigger`、`is_nested_call`、`in_event_chain`、`from_hot_container`、`hot_workspaces`、`cold_shared_workspaces` 與 `profile_mem`。
-- **跨 Tier 對稱服務注入（`ModuleRuntimeServices`）**：透過 `DispatcherHostOptions.module_services_factory` 與 `WorkerBootstrapConfig.host_dir` 對稱注入 `ScopedVfs`、`StructuredLogger`（寫入 `.cache/logs/modules/<module>.jsonl`）、`LocaleCatalog`、`ConfigStore`、`ContributesAggregator` 與 `Profiler`；`TaskContext` 內建 `SpaceClient`（`ctx.spaces`，含支援選配 `include_hashes=False` 免雜湊快路徑之 `list_files` 與保序 Fail-Fast 批次解析 `resolve_uris` / `core.space.resolve_uris`）、`resolve_uri` 與受管子進程 `run_process`。其中同工作區本地 Tier 0 呼叫 `core.space.files`（`output_type == tuple[SpaceFileEntry, ...]`）透過內部直通路徑略過重複 `DataclassCodec` 編解碼（完整保留 `QuiesceWait`、`Stage1Gates` 與呼叫者權限過濾；跨倉／Tier 1／CLI 維持 JSON 編碼）。
+- **跨 Tier 對稱服務注入（`ModuleRuntimeServices`）**：透過 `DispatcherHostOptions.module_services_factory` 與 `WorkerBootstrapConfig.host_dir` 對稱注入 `ScopedVfs`、`StructuredLogger`（寫入 `.cache/logs/modules/<module>.jsonl`）、`LocaleCatalog`、`ConfigStore`、`ContributesAggregator` 與 `Profiler`；`TaskContext` 內建 `SpaceClient`（`ctx.spaces`，除單空間 `status`/`list_files`/`diff`/`scan`/`resolve_uri` 外，亦提供對稱保序批次方法 `status_many`/`list_files_many`/`diff_many`/`scan_many`/`resolve_uris`，分別對應 `core.space.{status,files,diff,scan}_batch` 與 `core.space.resolve_uris`，且 `list_files`/`list_files_many` 支援 `include_hashes=False` 免雜湊快路徑）、`resolve_uri` 與受管子進程 `run_process`。其中同工作區本地 Tier 0 呼叫 `core.space.files`（`tuple[SpaceFileEntry, ...]`）與 `core.space.files_batch`（`tuple[tuple[SpaceFileEntry, ...], ...]`）透過內部直通路徑略過重複 `DataclassCodec` 編解碼（完整保留 `QuiesceWait`、`Stage1Gates` 與呼叫者權限過濾；跨倉／Tier 1／CLI 維持 JSON 編碼）。
+- **受控 TLS 承繼並行輔助（`RuntimeTlsSnapshot` / `run_parallel_with_inherited_tls`）**：`context_vars.py` 提供不可變五棧快照 `capture_runtime_tls_snapshot` 與 `inherited_runtime_tls_scope`；`step_host.py` 的 `run_parallel_with_inherited_tls` 以有界 `ThreadPoolExecutor` 同步回收執行緒、將父執行緒 TLS 承繼至工作執行緒，並於啟用 `ProfilerSession` 時為各軌道配置獨立子會話於匯合後合併子樹（未啟用剖析時零額外開銷）。
 - **6 組強型別系統事件**：`SPACE_UPDATED_EVENT`、`SPACE_REGISTRY_CHANGED_EVENT`、`CONFIG_CHANGED_EVENT`、`MODULE_INSTALLED_EVENT`、`WORKSPACE_RELOADED_EVENT`（以上皆 `UNORDERED`）與 `MODULE_REMOVING_EVENT`（`ORDERED`）。
 
 ### 5.2 並發鎖定、安全邊界與全域 `QUIESCE` 屏障
@@ -141,7 +146,7 @@ stateDiagram-v2
 
 ## 6. 每專案常駐守護進程（`core.execution.daemon`）
 
-`WorkspaceDaemon` 為極薄進程外殼（`DaemonRunState = ContainerState`），100% 委派同一 `RuntimeDispatcher` 並以單一條件變數 `_cond` 驅動事件監督迴圈。
+`WorkspaceDaemon` 為極薄進程外殼（狀態機採 `ContainerState`），100% 委派同一 `RuntimeDispatcher` 並以單一條件變數 `_cond` 驅動事件監督迴圈。
 
 ### 6.1 雙鎖防啟動風暴與 Idle TTL 契約
 - **鎖職責分離**：`.cache/daemon/daemon.lock` 僅由 Daemon 進程自身獨佔持有（持有者為唯一有權寫入 `0o600` 與刪除 `.cache/daemon/daemon.json` 之進程）；外部並發冷啟動拉起則競爭 `.cache/daemon/spawn.lock` + `spawn_lease.json`（`SingleFlightDaemonSpawner`），並透過 `.cache/daemon/spawn_probe.json`（按 `hostname|platform` 分鍵、`REAP_THRESHOLD = 2`）偵測遭沙盒靜默回收之環境自動停用 `auto_spawn`（`YSCB_FORCE_DAEMON=1` 可覆寫）。

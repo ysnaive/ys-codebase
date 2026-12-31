@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import sys
+import sysconfig
 import tomllib
 from typing import Optional
 
@@ -27,9 +27,7 @@ class StubBridgePlan:
 
     bridged_modules: tuple[str, ...]
     stub_path: Optional[str]
-    stub_path_conflict: bool
     extra_paths: tuple[str, ...]
-    changed: bool
     warnings: tuple[str, ...]
 
 
@@ -119,6 +117,22 @@ def _detect_external_pyright_stub_path(ctx: TaskContext, desired_stub_path: str)
     return None
 
 
+def _resolve_desired_stub_path(ctx: TaskContext, *, project_abs: str, yscb_rel: str) -> str:
+    """Resolve the workspace-relative path for cache://@/typings via ScopedVfs."""
+    typings_uri = SemanticUri("cache", "@/typings")
+    try:
+        phys = ctx.vfs.try_get_physical_path(typings_uri)
+    except (YscbError, ValueError):
+        phys = None
+    if phys is not None:
+        rel = rel_posix_path(project_abs, str(phys))
+        if rel is not None:
+            return to_dot_rel_posix(rel)
+        return norm_host_posix(str(phys))
+    yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
+    return to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
+
+
 def _collect_tier1_site_packages(ctx: TaskContext, project_abs: str) -> list[str]:
     """Query core.env.check(deep=False) and resolve relative site-packages paths for enabled Tier 1 venvs."""
     res = ctx.call("core.env.check", {"deep": False})
@@ -128,8 +142,6 @@ def _collect_tier1_site_packages(ctx: TaskContext, project_abs: str) -> list[str
     reports = data.get("reports") if isinstance(data, Mapping) else None
     if not isinstance(reports, list):
         return []
-    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    is_win = sys.platform == "win32"
     seen: set[str] = set()
     paths: list[str] = []
     for item in reports:
@@ -141,7 +153,10 @@ def _collect_tier1_site_packages(ctx: TaskContext, project_abs: str) -> list[str
         env_dir = rep.get("env_dir")
         if not isinstance(env_dir, str) or not env_dir:
             continue
-        sp_abs = f"{norm_host_posix(env_dir)}/{'Lib/site-packages' if is_win else f'lib/{py_ver}/site-packages'}"
+        env_base = norm_host_posix(env_dir)
+        sp_abs = norm_host_posix(
+            sysconfig.get_path("purelib", scheme="venv", vars={"base": env_base, "platbase": env_base})
+        )
         rel = rel_posix_path(project_abs, sp_abs)
         if rel is None:
             continue
@@ -159,34 +174,27 @@ def _sync_single_module_sdk(
     pkg_name: str,
     *,
     dry_run: bool,
-) -> tuple[bool, bool]:
-    """Mirror single-file sdk.py or sdk/ package into cache://@/typings/yscb/<pkg>/; return (bridged, changed)."""
+) -> bool:
+    """Mirror single-file sdk.py or sdk/ package into cache://@/typings/yscb/<pkg>/; return True if bridged."""
     src_file = SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk.py")
     has_file = ctx.vfs.exists(src_file)
     has_pkg = False if has_file else ctx.vfs.exists(SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py"))
     if not has_file and not has_pkg:
-        return (False, False)
+        return False
 
-    changed = False
     pkg_base = f"@/typings/yscb/{pkg_name}"
-    if _zero_touch_empty_file(ctx.vfs, SemanticUri("cache", f"{pkg_base}/__init__.py"), dry_run=dry_run):
-        changed = True
+    _zero_touch_empty_file(ctx.vfs, SemanticUri("cache", f"{pkg_base}/__init__.py"), dry_run=dry_run)
 
     dst_file = SemanticUri("cache", f"{pkg_base}/sdk.py")
     dst_dir = SemanticUri("cache", f"{pkg_base}/sdk")
     if has_file:
-        if ctx.vfs.exists(dst_dir):
-            changed = True
-            if not dry_run:
-                ctx.vfs.delete(dst_dir, recursive=True)
-        if zero_touch_write_bytes(ctx.vfs, dst_file, ctx.vfs.read_bytes(src_file), dry_run=dry_run):
-            changed = True
-        return (True, changed)
+        if ctx.vfs.exists(dst_dir) and not dry_run:
+            ctx.vfs.delete(dst_dir, recursive=True)
+        zero_touch_write_bytes(ctx.vfs, dst_file, ctx.vfs.read_bytes(src_file), dry_run=dry_run)
+        return True
 
-    if ctx.vfs.exists(dst_file):
-        changed = True
-        if not dry_run:
-            ctx.vfs.delete(dst_file)
+    if ctx.vfs.exists(dst_file) and not dry_run:
+        ctx.vfs.delete(dst_file)
     src_sdk_dir = SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk")
     desired_rels: set[str] = set()
     for rel_f in list_files_recursive(ctx.vfs, src_sdk_dir):
@@ -195,20 +203,18 @@ def _sync_single_module_sdk(
         desired_rels.add(rel_f)
         src_u = SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/{rel_f}")
         dst_u = SemanticUri("cache", f"{pkg_base}/sdk/{rel_f}")
-        if zero_touch_write_bytes(ctx.vfs, dst_u, ctx.vfs.read_bytes(src_u), dry_run=dry_run):
-            changed = True
+        zero_touch_write_bytes(ctx.vfs, dst_u, ctx.vfs.read_bytes(src_u), dry_run=dry_run)
     for existing_rel in list_files_recursive(ctx.vfs, dst_dir):
-        if existing_rel not in desired_rels:
-            changed = True
-            if not dry_run:
-                ctx.vfs.delete(SemanticUri("cache", f"{pkg_base}/sdk/{existing_rel}"))
-    return (True, changed)
+        if existing_rel not in desired_rels and not dry_run:
+            ctx.vfs.delete(SemanticUri("cache", f"{pkg_base}/sdk/{existing_rel}"))
+    return True
 
 
 def inspect_pylance_stub_status(
     ctx: TaskContext,
     *,
     enabled: bool,
+    project_abs: str,
     yscb_rel: str,
     existing_settings: Mapping[str, JsonValue],
     prev_managed_stub_path: Optional[str],
@@ -224,8 +230,7 @@ def inspect_pylance_stub_status(
                 SemanticUri(mod_uri.scheme, f"{mod_uri.rel_path}/sdk/__init__.py")
             ):
                 bridged_mods.append(mod_id)
-    yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
-    desired_stub_path = to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
+    desired_stub_path = _resolve_desired_stub_path(ctx, project_abs=project_abs, yscb_rel=yscb_rel)
     with ctx.profiler.scope_relative("Vscode/StubBridgeStatus/ConflictCheck"):
         _conflict, warnings = _check_stub_path_conflicts(
             ctx,
@@ -249,35 +254,27 @@ def sync_pylance_stub_bridge(
     """Sync Regular Package SDK stubs under cache://@/typings/yscb/ and compute stubPath/extraPaths."""
     typings_root = SemanticUri("cache", "@/typings")
     if not enabled:
-        changed = ctx.vfs.exists(typings_root)
-        if changed and not dry_run:
+        if ctx.vfs.exists(typings_root) and not dry_run:
             ctx.vfs.delete(typings_root, recursive=True)
         return StubBridgePlan(
             bridged_modules=(),
             stub_path=None,
-            stub_path_conflict=False,
             extra_paths=(),
-            changed=changed,
             warnings=(),
         )
 
-    changed = False
     with ctx.profiler.scope_relative("Vscode/StubBridge/DiscoverRoots"):
         active_roots = _discover_active_module_roots(ctx)
 
     with ctx.profiler.scope_relative("Vscode/StubBridge/MirrorSdks"):
         yscb_pkg_init = SemanticUri("cache", "@/typings/yscb/__init__.py")
-        if _zero_touch_empty_file(ctx.vfs, yscb_pkg_init, dry_run=dry_run):
-            changed = True
+        _zero_touch_empty_file(ctx.vfs, yscb_pkg_init, dry_run=dry_run)
 
         bridged_mods: list[str] = []
         active_pkgs: set[str] = set()
         for mod_id, mod_uri in active_roots.items():
             pkg_name = mod_id.replace("-", "_")
-            bridged, mod_changed = _sync_single_module_sdk(ctx, mod_uri, pkg_name, dry_run=dry_run)
-            if mod_changed:
-                changed = True
-            if bridged:
+            if _sync_single_module_sdk(ctx, mod_uri, pkg_name, dry_run=dry_run):
                 bridged_mods.append(mod_id)
                 active_pkgs.add(pkg_name)
 
@@ -292,15 +289,12 @@ def sync_pylance_stub_bridge(
                 if not name or name in active_pkgs:
                     continue
                 try:
-                    if ctx.vfs.stat(ent_uri).is_dir:
-                        changed = True
-                        if not dry_run:
-                            ctx.vfs.delete(ent_uri, recursive=True)
+                    if ctx.vfs.stat(ent_uri).is_dir and not dry_run:
+                        ctx.vfs.delete(ent_uri, recursive=True)
                 except (OSError, YscbError):
                     continue
 
-    yscb_prefix = "" if norm_host_posix(yscb_rel) == "." else f"{norm_host_posix(yscb_rel).rstrip('/')}/"
-    desired_stub_path = to_dot_rel_posix(f"{yscb_prefix}.cache/vscode-support/typings")
+    desired_stub_path = _resolve_desired_stub_path(ctx, project_abs=project_abs, yscb_rel=yscb_rel)
     with ctx.profiler.scope_relative("Vscode/StubBridge/ConflictCheck"):
         stub_conflict, warnings = _check_stub_path_conflicts(
             ctx,
@@ -332,9 +326,7 @@ def sync_pylance_stub_bridge(
     return StubBridgePlan(
         bridged_modules=tuple(bridged_mods),
         stub_path=None if stub_conflict else desired_stub_path,
-        stub_path_conflict=stub_conflict,
         extra_paths=tuple(dedup_extra),
-        changed=changed,
         warnings=tuple(warnings),
     )
 

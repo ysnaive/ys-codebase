@@ -188,9 +188,14 @@ def inspect_local_quarantine(ctx: TaskContext) -> LocalQuarantineStats:
 
 def clean_local_quarantine(ctx: TaskContext, *, older_than_days: int, dry_run: bool = False) -> tuple[int, int]:
     """Remove (or preview when dry_run=True) local quarantine batch directories older than older_than_days."""
+    if isinstance(older_than_days, bool) or not isinstance(older_than_days, int) or older_than_days < 0:
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"older_than_days must be a non-negative integer, got {older_than_days!r}.",
+        )
     if not ctx.vfs.exists(LOCAL_QUARANTINE_PREFIX):
         return 0, 0
-    cutoff_ns = int((time.time() - max(0, older_than_days) * 86400.0) * 1_000_000_000)
+    cutoff_ns = int(max(0.0, time.time() - older_than_days * 86400.0) * 1_000_000_000)
     removed = 0
     reclaimed = 0
     for batch_uri in list(ctx.vfs.iter_entries(LOCAL_QUARANTINE_PREFIX, recursive=False)):

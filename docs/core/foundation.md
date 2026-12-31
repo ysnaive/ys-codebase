@@ -11,7 +11,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-29"
+last_updated: "2026-12-30"
 ---
 
 # `core.foundation`：零依賴底座、編解碼、可觀測性與進程原語
@@ -32,9 +32,9 @@ flowchart TD
     E["errors.py<br/>ErrorCode / ErrorDetail / YscbError"]
     D["dag.py<br/>DagNodeSpec / CompiledDag / compile_dag"]
     C["codec.py<br/>DataclassCodec / SchemaExporter"]
-    O["observability.py<br/>CancellationToken / LogRotator / LocaleCatalog"]
+    O["observability/<br/>cancel / streams / rotator / locale"]
     PR["proc.py<br/>ManagedProcessTree / SignalWakeupGuard"]
-    PF["profiler.py<br/>ProfilerSession / 脫敏器 / FlightLogRouter"]
+    PF["profiler/<br/>rss / redaction / session / flight_log"]
 
     D --> P
     C --> P
@@ -50,12 +50,12 @@ flowchart TD
 
 | 內部模組 | 核心職責 | 主要公開符號 |
 | :--- | :--- | :--- |
-| `primitives.py` | 不可變領域識別符與值物件、嚴格 int64/UTF-8 JSON 解析與複製、跨平台路徑區段安全、環境變數白名單、線性時間 POSIX Glob | `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`、`compile_posix_glob_matcher` |
+| `primitives.py` | 不可變領域識別符與值物件、Windows 重解析點標籤精準過濾、嚴格 int64/UTF-8 JSON 解析與複製、Agent/CI 環境與 `YSCB_CALLER_MODE` 優先序表、跨平台路徑區段安全、環境變數白名單、線性時間 POSIX Glob | `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`、`SCALAR_VO_TYPES`、`TYPE_ALIAS_TYPES`、`is_stat_symlink_or_reparse`、`is_path_symlink_or_reparse`、`strict_parse_json_value`、`reject_nonfinite_json_constant`、`compile_posix_glob_matcher` |
 | `errors.py` | 跨子系統正規錯誤碼、診斷負載、標準例外階層與 UTF-8 孤立代理消毒 | `ErrorCode`、`ErrorDetail`、`YscbError`、`EventCycleError`、`CallCycleError`、`TaskCancelledException`、`is_fatal_error_code` |
 | `dag.py` | 零 I/O、零鎖之確定性偏序 DAG 編譯器（雙向夾層、終端封閉、波次與最小閉環） | `DagNodeSpec`、`CompiledDag`、`DagCycleError`、`compile_dag` |
 | `codec.py` | 純標準庫雙向強型別編解碼器、敏感欄位標記與 JSON Schema Draft 2020-12 導出器 | `DataclassCodec`、`SchemaExporter`、`secret_field`、`resolve_dataclass_init_hints`、`infer_sequence_element_dataclass` |
-| `observability.py` | 協作式取消權杖、單調時鐘截止時間守衛、標準流隔離、跨進程原子日誌輪替與多語系查表 | `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`guard_standard_streams`、`LogRotator`、`LocaleCatalog` |
-| `profiler.py` | 無全域單例之階層式效能剖析器、記憶體量測守衛、機密脫敏引擎與 3+1 JSONL 飛行日誌路由 | `Profiler`、`ProfilerSession`、`NullProfiler`、`MemoryTrackingGuard`、`ProfilerRingBuffer`、`FlightLogRouter` |
+| `observability/` | 協作式取消權杖與截止時間守衛（`cancel.py`）、標準流隔離（`streams.py`）、跨進程原子日誌輪替（`rotator.py`）與多語系查表（`locale.py`） | `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`guard_standard_streams`、`LogRotator`、`LocaleCatalog` |
+| `profiler/` | 跨平台 RSS 探測（`rss.py`）、機密脫敏引擎（`redaction.py`）、無全域單例階層式剖析器（`session.py`）與 3+1 JSONL 飛行日誌路由（`flight_log.py`） | `Profiler`、`ProfilerSession`、`NullProfiler`、`MemoryTrackingGuard`、`ProfilerRingBuffer`、`FlightLogRouter` |
 | `proc.py` | 跨平台子進程樹連坐監管、分離背景啟動、防殭屍存活探測與主執行緒訊號協調 | `ManagedProcessTree`、`spawn_detached`、`SignalWakeupGuard`、`is_process_alive`、`get_process_start_tag`、`build_isolated_python_env` |
 
 ---
@@ -75,9 +75,11 @@ flowchart TD
 - **`HostPath`**：
   - 建構時拒絕空路徑、相對半限定路徑與 Windows 裝置前綴（`\\.\` / `\\?\`）；保留 `.venv/bin/python` 頂層啟動器符號連結本身，避免破壞同層 `pyvenv.cfg` 解析。
   - 透過平台正規化 `comparison_key` 提供跨平台決定性相等與雜湊。
+- **Windows 重解析點精準過濾**：`is_stat_symlink_or_reparse` 與 `is_path_symlink_or_reparse`（並經 `core.surface.sdk.advanced` 轉匯供跨模組共用）於 Windows 檢核 `FILE_ATTRIBUTE_REPARSE_POINT` 後依 `st_reparse_tag` 僅攔截 `WIN_IO_REPARSE_TAG_SYMLINK`（`0xA000000C`）與 `WIN_IO_REPARSE_TAG_MOUNT_POINT`（`0xA0000003`），放行 OneDrive／WOF 雲端佔位符；下層防連結安全刪樹由 `core.filesystem.fs.robust_rmtree_nofollow` 統一承接。
 - **嚴格 JSON 邊界與跨版本遞迴型別別名**：
-  - `strict_parse_json_object`、`clone_strict_json_object` 與 `validate_wire_json_object` 嚴格分離 `bool` 與 `int`、限制 int64 範圍（`INT64_MIN`..`INT64_MAX`）、拒絕 `NaN`/`Infinity`、消毒孤立 UTF-16 Surrogate，並強制巢狀深度上限（使用者負載 `MAX_USER_JSON_DEPTH = 128`、信封 `MAX_ENVELOPE_JSON_DEPTH = 134`、解析 `MAX_PARSE_JSON_DEPTH = 136`）。
-  - `JsonValue`（及 `dag.py` 的 `DagSortKey`）於 Python 3.12+ 採 PEP 695 `typing.TypeAliasType`（Python 3.11 維持 `__forward_module__` 回退），使跨模組 `get_type_hints()` 在 Python 3.14（PEP 649 / `annotationlib`）下亦不會於消費端作用域求值內嵌前向參照；`is_valid_type_annotation` 同步支援 `TypeAliasType`。
+  - `strict_parse_json_value`、`strict_parse_json_object`、`reject_nonfinite_json_constant`、`clone_strict_json_object` 與 `validate_wire_json_object` 嚴格分離 `bool` 與 `int`、限制 int64 範圍（`INT64_MIN`..`INT64_MAX`）、拒絕 `NaN`/`Infinity`、消毒孤立 UTF-16 Surrogate，並強制巢狀深度上限（使用者負載 `MAX_USER_JSON_DEPTH = 128`、信封 `MAX_ENVELOPE_JSON_DEPTH = 134`、解析 `MAX_PARSE_JSON_DEPTH = 136`）。
+  - `JsonValue`（及 `dag.py` 的 `DagSortKey`）於 Python 3.12+ 採 PEP 695 `typing.TypeAliasType`（Python 3.11 維持 `__forward_module__` 回退），使跨模組 `get_type_hints()` 在 Python 3.14（PEP 649 / `annotationlib`）下亦不會於消費端作用域求值內嵌前向參照；統一公開 `TYPE_ALIAS_TYPES` 與 `SCALAR_VO_TYPES` 供編解碼器、SDK 與 CLI 索引編譯器共用，`is_valid_type_annotation` 同步支援 `TypeAliasType`。
+- **Agent / CI 環境與 `YSCB_CALLER_MODE` 優先序單一真相**：`EXPLICIT_CALLER_MODE_ALIASES`、`EXPLICIT_CALLER_MODE_RANK`、`normalize_upper_env`、`resolve_explicit_caller_mode_token`、`detect_host_dialect_from_env`、`matches_ci_env` 與 `matches_agent_env` 集中收斂 CLI `caller_mode` 與 Tier 1 Worker 環境偵測規則。
 
 ### 2.2 環境變數命名與存取邊界
 
@@ -115,7 +117,7 @@ flowchart TD
 
 ## 4. 可觀測性、效能剖析與受管進程樹
 
-### 4.1 取消、截止時間、日誌輪替與多語系（`observability.py`）
+### 4.1 取消、截止時間、日誌輪替與多語系（`observability/`）
 - **`CancellationToken` 與 `DeadlineGuard`**：
   - `CancellationToken` 區分一般取消與搶佔（`is_preempted`）；觸發取消時於鎖內抽離回呼並於鎖外執行（`cancel_deferred` / `run_callbacks`），防止回呼反查外部鎖引發 ABBA 死鎖；支援透過 `CancellationToken.combine` 組合多權杖並回傳解除函式。
   - `DeadlineGuard.from_timeout_ms` 基於單調時鐘計算剩餘毫秒，所有等待時間皆經 `clamp_wait_sec` / `clamp_positive_sec` 限制於 `MAX_SAFE_WAIT_SEC`（7 天上限）內。
@@ -123,9 +125,9 @@ flowchart TD
 - **`LogRotator`**：預設 `max_bytes=524288`、`max_history_files=5`；強制以 `\n` 切行（避免 `\u2028`/`\u2029` 破壞 JSONL）、設定 `os.set_inheritable(fd, False)`、以單向鎖序 `RLock` -> 跨進程鎖（Win32 `msvcrt.LK_NBLCK` / POSIX `fcntl.flock`）、基本 Symlink 檢查、`O_APPEND` 追加與 `.tmp -> os.replace` 完成原子輪替。
 - **`LocaleCatalog`**：嚴格依顯式語系鏈查表（零隱式父語系猜測），`{placeholder}` 遞迴展開深度上限為 `MAX_LOCALE_INTERPOLATION_DEPTH = 5`（防環不崩潰）並支援 `{{` / `}}` 轉義。
 
-### 4.2 階層式剖析、脫敏與 3+1 飛行日誌（`profiler.py`）
+### 4.2 階層式剖析、脫敏與 3+1 飛行日誌（`profiler/`）
 - **`ProfilerSession` / `NullProfiler`**：採實例私有 `threading.local` 堆疊（無全域單例），將 `inspect.currentframe()` 來源採樣移至鎖外降低競爭；離開 Scope 自動拆算 `self_ms` / `total_ms`，`ProfilerSession.merge_subtree` 合併子進程剖析樹時自動扣除子樹耗時避免重複計數；`MemoryTrackingGuard` 以實例級所有權守衛避免誤關外部既有 `tracemalloc`；跨平台 RSS 探測統一正規化為 KiB（`read_process_rss_kb` / `read_pid_rss_kb`）。
-- **敏感資訊脫敏**：`redact_sensitive_value` 與 `redact_cli_args` 依 `is_sensitive_key`、內嵌憑證特徵與 CLI 旗標規則進行非變異遮罩。
+- **敏感資訊脫敏**：`redact_sensitive_value` 與 `redact_cli_args` 依 `is_sensitive_key` 與內嵌憑證特徵進行非變異遮罩；上層 CLI 旗標清單透過不可變 `CliRedactionFlagSpec` 由 `core.surface.cli` 注入，底座不硬編碼上層 CLI 旗標。
 - **`FlightLogRouter`（3+1 JSONL 路由）**：分別路由 `daemon`（`DaemonLogRecord`）、`daily`（`DailyEventRecord`）、`perf`（`ExecutionTraceRecord`）與模組日誌路徑；預設 `FlightLogConfig(max_bytes_per_file=5242880, max_history_files=3, retention_days=7, max_daemon_files=10, slow_threshold_ms=1000.0, respect_sandbox=True)`。在沙盒環境（`_YSCB_TEST_SANDBOX` / `YSCB_TEST_SANDBOX`）預設靜音，除非設定 `_YSCB_FORCE_FLIGHT_LOGS` 或 `respect_sandbox=False`；寫盤前強制脫敏且採 fail-open 保護主流程。
 
 ### 4.3 跨平台進程樹監管與訊號喚醒（`proc.py`）

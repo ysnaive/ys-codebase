@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import bisect
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
 import re
-from types import ModuleType
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     import tree_sitter as ts
 
+from .grammar_registry import get_ts
 from .models import (
     ImportSpec,
     SymbolNode,
@@ -46,10 +47,13 @@ _STRING_LITERAL_EXACT: frozenset[str] = frozenset(
     }
 )
 
-_TS_CACHE: list[ModuleType] = []
 _EMPTY_SPAN_QUERY: object = object()
-_SPAN_QUERY_CACHE: dict[int, tuple[object, Optional[object]]] = {}
-_SPAN_PATTERNS_CACHE: dict[int, tuple[object, Optional[tuple[tuple[str, ...], int, int]]]] = {}
+_SPAN_CACHE_MAX_ENTRIES: int = 64
+_SPAN_CACHE: dict[
+    int,
+    tuple[object, Optional[tuple[tuple[str, ...], int, int]], Optional[object]],
+] = {}
+_SPAN_CACHE_ORDER: deque[int] = deque()
 
 
 def _is_comment_kind(ntype: str) -> bool:
@@ -78,12 +82,8 @@ def is_python_docstring_stmt(node: ts.Node) -> bool:
 
 def _build_span_patterns_and_query(
     ts_lang: object,
-    *,
-    ign_cap: str,
-    str_cap: str,
-    doc_cap: str,
 ) -> tuple[Optional[tuple[tuple[str, ...], int, int]], Optional[object]]:
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(ts_lang, ts.Language):
         return (None, None)
     comment_kinds: set[str] = set()
@@ -103,15 +103,15 @@ def _build_span_patterns_and_query(
             comment_kinds.add(kind_name)
         elif _is_string_literal_kind(kind_name):
             string_kinds.add(kind_name)
-    ign_lines = [f"({k}) @{ign_cap}" for k in sorted(comment_kinds)]
-    str_lines = [f"({k}) @{str_cap}" for k in sorted(string_kinds)]
+    ign_lines = [f"({k}) @__yscb_ign" for k in sorted(comment_kinds)]
+    str_lines = [f"({k}) @__yscb_str" for k in sorted(string_kinds)]
     base_lines = ign_lines + str_lines
     if not base_lines:
         if has_unnamed_special:
             return (None, None)
         return (((), 0, 0), _EMPTY_SPAN_QUERY)
     with_doc = base_lines + (
-        [f"(expression_statement (string)) @{doc_cap}"]
+        ["(expression_statement (string)) @__yscb_doc"]
         if "expression_statement" in named_kinds and "string" in named_kinds
         else []
     )
@@ -126,48 +126,39 @@ def _build_span_patterns_and_query(
             return (None, None)
 
 
+def _get_span_cache_entry(
+    ts_lang: object,
+) -> tuple[Optional[tuple[tuple[str, ...], int, int]], Optional[object]]:
+    """Compile and cache both span query patterns and the compiled ts.Query once per ts.Language."""
+    lang_key = id(ts_lang)
+    cached = _SPAN_CACHE.get(lang_key)
+    if cached is not None and cached[0] is ts_lang:
+        return (cached[1], cached[2])
+    spec, compiled = _build_span_patterns_and_query(ts_lang)
+    is_new = lang_key not in _SPAN_CACHE
+    _SPAN_CACHE[lang_key] = (ts_lang, spec, compiled)
+    if is_new:
+        _SPAN_CACHE_ORDER.append(lang_key)
+    while len(_SPAN_CACHE) > _SPAN_CACHE_MAX_ENTRIES:
+        try:
+            old_key = _SPAN_CACHE_ORDER.popleft()
+        except IndexError:
+            break
+        if old_key != lang_key:
+            _SPAN_CACHE.pop(old_key, None)
+    return (spec, compiled)
+
+
 def get_span_query_patterns(ts_lang: object) -> Optional[tuple[tuple[str, ...], int, int]]:
     """Return cached (patterns, n_ign, n_str) with reserved @__yscb_* capture names, or None for cursor fallback."""
-    lang_key = id(ts_lang)
-    cached = _SPAN_PATTERNS_CACHE.get(lang_key)
-    if cached is not None and cached[0] is ts_lang:
-        return cached[1]
-    spec, _compiled = _build_span_patterns_and_query(
-        ts_lang,
-        ign_cap="__yscb_ign",
-        str_cap="__yscb_str",
-        doc_cap="__yscb_doc",
-    )
-    if len(_SPAN_PATTERNS_CACHE) >= 64:
-        _SPAN_PATTERNS_CACHE.clear()
-    _SPAN_PATTERNS_CACHE[lang_key] = (ts_lang, spec)
+    spec, _compiled = _get_span_cache_entry(ts_lang)
     return spec
 
 
 def _get_span_query(ts_lang: object) -> Optional[object]:
-    """Return a cached C-level Tree-sitter query capturing @ign, @str, and optional @doc spans."""
-    lang_key = id(ts_lang)
-    cached = _SPAN_QUERY_CACHE.get(lang_key)
-    if cached is not None and cached[0] is ts_lang:
-        return cached[1]
-    _spec, compiled = _build_span_patterns_and_query(
-        ts_lang,
-        ign_cap="ign",
-        str_cap="str",
-        doc_cap="doc",
-    )
-    if len(_SPAN_QUERY_CACHE) >= 64:
-        _SPAN_QUERY_CACHE.clear()
-    _SPAN_QUERY_CACHE[lang_key] = (ts_lang, compiled)
+    """Return the shared cached C-level Tree-sitter query capturing @__yscb_ign, @__yscb_str, and optional @__yscb_doc."""
+    _spec, compiled = _get_span_cache_entry(ts_lang)
     return compiled
-
-
-def _get_ts() -> ModuleType:
-    if not _TS_CACHE:
-        import tree_sitter as ts
-
-        _TS_CACHE.append(ts)
-    return _TS_CACHE[0]
 
 
 def compute_content_hash(source_bytes: bytes) -> str:
@@ -391,7 +382,7 @@ def build_cst_token_stream(
     ts_lang: Optional[object] = None,
 ) -> Optional[CstTokenStream]:
     """Build comment/docstring/string span index via C-level query (or TreeCursor fallback)."""
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(root_node, ts.Node):
         return None
     raw_ign: list[tuple[int, int]] = []
@@ -400,12 +391,12 @@ def build_cst_token_stream(
     if query is not _EMPTY_SPAN_QUERY:
         if query is not None:
             caps = ts.QueryCursor(query).captures(root_node)
-            for nd in caps.get("ign", ()):
+            for nd in caps.get("__yscb_ign", ()):
                 raw_ign.append((nd.start_byte, nd.end_byte))
-            for nd in caps.get("doc", ()):
+            for nd in caps.get("__yscb_doc", ()):
                 if is_python_docstring_stmt(nd):
                     raw_ign.append((nd.start_byte, nd.end_byte))
-            for nd in caps.get("str", ()):
+            for nd in caps.get("__yscb_str", ()):
                 raw_str_neg.append((nd.start_byte, -nd.end_byte))
         else:
             raw_ign, raw_str_neg = _collect_spans_via_cursor(root_node)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import zipfile
 
-from core.surface.sdk import ErrorCode
+from core.surface.sdk import ErrorCode, ProgressEvent
 
 from dev.testing import (
     CleanRoomTestFixture,
@@ -311,6 +311,62 @@ class TestDevTestRunner(WorkspaceTestFixture):
             )
             self.assertTrue(out.all_ok, f"Expected configurable/*.tmpl deployment to pass: {out.render_text()}")
 
+    @test_timeout(180_000)
+    def test_dev_test_emits_sandbox_discover_test_and_finalize_progress(self) -> None:
+        par_test_a = (
+            "from __future__ import annotations\n"
+            "from dev.testing import LogicalTestFixture\n\n"
+            "class ParCasesA(LogicalTestFixture):\n"
+            "    def test_alpha(self) -> None:\n"
+            "        self.assertEqual(1 + 1, 2)\n"
+        )
+        par_test_b = (
+            "from __future__ import annotations\n"
+            "from dev.testing import LogicalTestFixture, non_parallelizable\n\n"
+            "class ParCasesB(LogicalTestFixture):\n"
+            "    def test_beta(self) -> None:\n"
+            "        self.assertTrue(True)\n\n"
+            "    @non_parallelizable\n"
+            "    def test_serial_gamma(self) -> None:\n"
+            "        self.assertTrue(True)\n"
+        )
+        mod_dir = self.create_mock_source_module("prog_test_mod")
+        (mod_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (mod_dir / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (mod_dir / "tests" / "test_par_a.py").write_text(par_test_a, encoding="utf-8")
+        (mod_dir / "tests" / "test_par_b.py").write_text(par_test_b, encoding="utf-8")
+
+        events: list[ProgressEvent] = []
+        with self.client() as cli:
+            out = assert_outcome_ok(
+                self,
+                cli.call(
+                    DEV_TEST_REF,
+                    TestModuleInput(name="prog_test_mod", no_contract=True, jobs=2),
+                    on_progress=events.append,
+                ),
+            )
+            self.assertTrue(out.all_ok, f"dev test failed: {out.render_text()}")
+            self.assertEqual(out.reports[0].passed, 3)
+
+        phases = [ev.phase for ev in events]
+        for expected in ("sandbox", "discover", "test", "finalize"):
+            self.assertIn(expected, phases)
+        self.assertLess(phases.index("sandbox"), phases.index("discover"))
+        self.assertLess(phases.index("discover"), phases.index("test"))
+        self.assertLess(phases.index("test"), phases.index("finalize"))
+
+        test_evs = [ev for ev in events if ev.phase == "test"]
+        self.assertTrue(test_evs)
+        expected_total = test_evs[0].total
+        self.assertEqual(expected_total, 3)
+        self.assertTrue(all(0 <= ev.completed <= ev.total == expected_total for ev in test_evs))
+        self.assertEqual(test_evs[-1].completed, expected_total)
+        self.assertIn("passed=3", test_evs[-1].message)
+        self.assertIn("failed=0", test_evs[-1].message)
+        fin_ev = [ev for ev in events if ev.phase == "finalize"][-1]
+        self.assertEqual((fin_ev.completed, fin_ev.total), (expected_total, expected_total))
+
 
 class TestDevCleanRoomE2E(CleanRoomTestFixture):
     """Level-2 CleanRoom E2E verification ensuring isolated launcher execution."""
@@ -489,4 +545,118 @@ class TestTier1VenvIdentity(LogicalTestFixture):
         self.assertEqual(env_online.get("YSCB_TEST_SANDBOX"), "1")
         self.assertNotIn("YSCB_OFFLINE", env_online)
         self.assertEqual(env_online.get("YSCB_LOCALE"), "")
+
+    def test_execute_unit_handles_timeout_crash_bad_json_and_nonzero_exit(self) -> None:
+        from dataclasses import dataclass
+        from core.surface.sdk import HostPath
+        from dev.tester import _PreparedUnit, _execute_prepared_unit
+
+        @dataclass(frozen=True)
+        class _FakeProc:
+            returncode: int
+            stdout: str
+            stderr: str
+            duration_ms: float
+            timed_out: bool
+
+        class _FakeVfs:
+            def __init__(self, files: dict[str, str]) -> None:
+                self._files = files
+
+            def exists(self, uri: str) -> bool:
+                return uri in self._files
+
+            def read_text(self, uri: str) -> str:
+                return self._files[uri]
+
+        class _FakeCtx:
+            def __init__(self, proc: _FakeProc, files: dict[str, str]) -> None:
+                self._proc = proc
+                self.vfs = _FakeVfs(files)
+
+            def run_process(
+                self,
+                argv: tuple[str, ...],
+                *,
+                cwd: str,
+                env: dict[str, str],
+                timeout_sec: float,
+            ) -> _FakeProc:
+                _ = (argv, cwd, env, timeout_sec)
+                return self._proc
+
+        dummy_hp = HostPath(str((self.temp_dir / "dummy").resolve()))
+        out_uri = "cache://dev/sandboxes/r1/_meta/unit_0_out.json"
+        unit = _PreparedUnit(
+            index=0,
+            unit_id="test_demo.py::Case",
+            phase="parallel",
+            worker_sandbox_uri=None,
+            unit_cfg_hp=dummy_hp,
+            unit_out_uri=out_uri,
+            unit_out_hp=dummy_hp,
+            worker_ctx_hp=dummy_hp,
+            cwd_uri="cache://dev/sandboxes/r1/_tmp",
+        )
+
+        # 1) Worker timeout
+        out_to = _execute_prepared_unit(
+            _FakeCtx(_FakeProc(-9, "", "killed", 5000.0, True), {}),  # type: ignore[arg-type]
+            dummy_hp,
+            unit,
+            timeout_sec=5.0,
+            network_enabled=False,
+        )
+        self.assertFalse(out_to.ok)
+        self.assertEqual(out_to.cases[0].status, "error")
+        self.assertIn("timed out", out_to.cases[0].message)
+
+        # 2) Worker crash without result JSON
+        out_crash = _execute_prepared_unit(
+            _FakeCtx(_FakeProc(-11, "", "segfault stderr", 12.0, False), {}),  # type: ignore[arg-type]
+            dummy_hp,
+            unit,
+            timeout_sec=5.0,
+            network_enabled=False,
+        )
+        self.assertFalse(out_crash.ok)
+        self.assertEqual(out_crash.cases[0].status, "error")
+        self.assertIn("without writing result JSON", out_crash.cases[0].message)
+        self.assertIn("segfault stderr", out_crash.cases[0].traceback)
+
+        # 3) Worker produced malformed JSON
+        out_bad_json = _execute_prepared_unit(
+            _FakeCtx(_FakeProc(0, "", "", 10.0, False), {out_uri: "{broken json"}),  # type: ignore[arg-type]
+            dummy_hp,
+            unit,
+            timeout_sec=5.0,
+            network_enabled=False,
+        )
+        self.assertFalse(out_bad_json.ok)
+        self.assertIn("unreadable result JSON", out_bad_json.cases[0].message)
+
+        # 4) Worker produced non-object JSON root
+        out_non_obj = _execute_prepared_unit(
+            _FakeCtx(_FakeProc(0, "", "", 10.0, False), {out_uri: "[1, 2, 3]"}),  # type: ignore[arg-type]
+            dummy_hp,
+            unit,
+            timeout_sec=5.0,
+            network_enabled=False,
+        )
+        self.assertFalse(out_non_obj.ok)
+        self.assertIn("not a JSON object", out_non_obj.cases[0].message)
+
+        # 5) Worker exited non-zero after writing ok=True JSON
+        out_nz = _execute_prepared_unit(
+            _FakeCtx(
+                _FakeProc(2, "", "late exit error", 15.0, False),
+                {out_uri: '{"ok": true, "unit_error": "", "cases": []}'},
+            ),  # type: ignore[arg-type]
+            dummy_hp,
+            unit,
+            timeout_sec=5.0,
+            network_enabled=False,
+        )
+        self.assertFalse(out_nz.ok)
+        self.assertTrue(any(c.status == "error" and "non-zero rc=2" in c.message for c in out_nz.cases))
 

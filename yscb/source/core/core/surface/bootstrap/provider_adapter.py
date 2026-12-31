@@ -244,8 +244,10 @@ class ModuleProviderAdapter(ModuleProviderPort):
         core_route_specs: Sequence[TaskRouteSpec],
         on_reload: Optional[Callable[[], None]] = None,
         host_dir: Optional[HostPath] = None,
+        initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
+        initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
     ) -> None:
-        """入根/池/路由->驗型建鎖->回None"""
+        """入根/池/路由與可選啟動期索引快取->驗型建鎖->回None"""
         if host_dir is not None and not isinstance(host_dir, HostPath):
             raise TypeError(f"host_dir must be HostPath or None, got {type(host_dir).__name__}")
         self._yscb_root = yscb_root
@@ -256,8 +258,12 @@ class ModuleProviderAdapter(ModuleProviderPort):
         self._lock = threading.RLock()
         self._cached: Optional[tuple[ModuleDescriptor, ...]] = None
         self._pending_evicted: frozenset[ModuleId] = frozenset()
-        self._initial_tasks_indices: Optional[dict[ModuleId, ModuleTasksIndex]] = None
-        self._initial_manifests: Optional[dict[ModuleId, ModuleManifest]] = None
+        self._initial_tasks_indices: Optional[dict[ModuleId, ModuleTasksIndex]] = (
+            dict(initial_tasks_indices) if initial_tasks_indices else None
+        )
+        self._initial_manifests: Optional[dict[ModuleId, ModuleManifest]] = (
+            dict(initial_manifests) if initial_manifests is not None else None
+        )
 
     @property
     def pending_evicted(self) -> frozenset[ModuleId]:
@@ -394,55 +400,6 @@ class ModuleProviderAdapter(ModuleProviderPort):
             self._on_reload()
 
 
-class _BootModuleProviderAdapter(ModuleProviderAdapter):
-    """啟動期單次複用已驗 tasks.index.json 之內部配接器子類。"""
-
-    def __init__(
-        self,
-        *,
-        yscb_root: HostPath,
-        env_pool: Optional[_env.ImmutableVenvPool],
-        core_route_specs: Sequence[TaskRouteSpec],
-        on_reload: Optional[Callable[[], None]] = None,
-        host_dir: Optional[HostPath] = None,
-        initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
-        initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
-    ) -> None:
-        super().__init__(
-            yscb_root=yscb_root,
-            env_pool=env_pool,
-            core_route_specs=core_route_specs,
-            on_reload=on_reload,
-            host_dir=host_dir,
-        )
-        if initial_tasks_indices:
-            self._initial_tasks_indices = dict(initial_tasks_indices)
-        if initial_manifests is not None:
-            self._initial_manifests = dict(initial_manifests)
-
-
-def create_boot_module_provider(
-    *,
-    yscb_root: HostPath,
-    env_pool: Optional[_env.ImmutableVenvPool],
-    core_route_specs: Sequence[TaskRouteSpec],
-    on_reload: Optional[Callable[[], None]] = None,
-    host_dir: Optional[HostPath] = None,
-    initial_tasks_indices: Optional[Mapping[ModuleId, ModuleTasksIndex]] = None,
-    initial_manifests: Optional[Mapping[ModuleId, ModuleManifest]] = None,
-) -> ModuleProviderAdapter:
-    """建立啟動期可單次複用已驗 tasks.index.json 之 ModuleProviderAdapter。"""
-    return _BootModuleProviderAdapter(
-        yscb_root=yscb_root,
-        env_pool=env_pool,
-        core_route_specs=core_route_specs,
-        on_reload=on_reload,
-        host_dir=host_dir,
-        initial_tasks_indices=initial_tasks_indices,
-        initial_manifests=initial_manifests,
-    )
-
-
 def compute_dir_py_fingerprint(
     mod_dir: HostPath,
     *,
@@ -530,8 +487,8 @@ def compute_peer_workspace_fingerprint(peer_host_dir: HostPath, peer_ws: HostPat
     return h.hexdigest()
 
 
-def compute_config_and_contributes_fingerprint(host_dir: HostPath, yscb_root: HostPath, cfg_fp: str) -> str:
-    """入p/fp->雜湊組態表面->回str"""
+def compute_config_and_contributes_fingerprint(yscb_root: HostPath, cfg_fp: str) -> str:
+    """入根與組態指紋->雜湊組態表面->回str"""
     h = hashlib.sha256()
     h.update(f"cfg:{cfg_fp}\n".encode("utf-8"))
     hash_workspace_surface_trees(
@@ -540,7 +497,6 @@ def compute_config_and_contributes_fingerprint(host_dir: HostPath, yscb_root: Ho
         include_space_db=False,
         include_tasks_index=False,
     )
-    _ = host_dir
     return h.hexdigest()
 
 
@@ -686,17 +642,30 @@ def build_daemon_spawner_for_workspace(
     host_dir: HostPath,
     cache_dir: HostPath,
     resolved_script_path: Optional[HostPath],
+    *,
+    ttl_override_sec: Optional[float] = None,
 ) -> _daemon.SingleFlightDaemonSpawner:
-    """入路徑->建單飛啟動器(尊重YSCB_FORCE_DAEMON與沙盒旗標)->回Spawner"""
+    """入路徑與選配TTL->建單飛啟動器(尊重YSCB_FORCE_DAEMON與沙盒旗標)->回Spawner"""
     script_hp = resolved_script_path
     force_daemon = is_public_env_truthy("YSCB_FORCE_DAEMON")
     sandbox = (is_test_sandbox_active() and not force_daemon) or script_hp is None
     host_flag = f"--host-dir={host_dir}"
+    ttl_flags: tuple[str, ...] = (f"--ttl={ttl_override_sec}",) if ttl_override_sec is not None else ()
 
     def _build_argv(_ws: HostPath) -> Sequence[str]:
         if script_hp is None:
             return (sys.executable, "-X", "utf8", "-c", "pass")
-        return (sys.executable, "-X", "utf8", str(script_hp), host_flag, "daemon", "start", "--supervisor")
+        return (
+            sys.executable,
+            "-X",
+            "utf8",
+            str(script_hp),
+            host_flag,
+            "daemon",
+            "start",
+            "--supervisor",
+            *ttl_flags,
+        )
 
     return _daemon.SingleFlightDaemonSpawner(
         cache_dir,

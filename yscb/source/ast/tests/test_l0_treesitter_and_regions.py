@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from core.surface.sdk import ErrorCode
-from dev.testing import WorkspaceTestFixture, assert_outcome_error, assert_outcome_ok
+from dev.testing import LogicalTestFixture, WorkspaceTestFixture, assert_outcome_error, assert_outcome_ok
 
 import yscb.ast.sdk as ast_sdk
 
 
 class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
-    """Verify 7-language L0 parsing, dual-layer Markdown regions (S03), and orthogonal hashes."""
+    """Verify 7-language L0 parsing, dual-layer Markdown regions, and orthogonal hashes."""
 
     def test_python_receiver_deduction_visibility_and_three_hashes(self) -> None:
         v1 = (
@@ -64,8 +64,10 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertIsInstance(methods["__init__"].detail, ast_sdk.CallableDetail)
             if isinstance(methods["__init__"].detail, ast_sdk.CallableDetail):
                 self.assertEqual(methods["__init__"].detail.visibility, "public")
+            self.assertIsInstance(methods["_helper"].detail, ast_sdk.CallableDetail)
             if isinstance(methods["_helper"].detail, ast_sdk.CallableDetail):
                 self.assertEqual(methods["_helper"].detail.visibility, "protected")
+            self.assertIsInstance(methods["__secret"].detail, ast_sdk.CallableDetail)
             if isinstance(methods["__secret"].detail, ast_sdk.CallableDetail):
                 self.assertEqual(methods["__secret"].detail.visibility, "private")
             self.assertIn("body", methods["run"].parts)
@@ -131,8 +133,10 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
 
             eng_cls = g_hpp.root_nodes[0].children[0]
             eng_members = {c.name: c for c in eng_cls.children}
+            self.assertIsInstance(eng_members["Step"].detail, ast_sdk.CallableDetail)
             if isinstance(eng_members["Step"].detail, ast_sdk.CallableDetail):
                 self.assertEqual(eng_members["Step"].detail.visibility, "public")
+            self.assertIsInstance(eng_members["tick_"].detail, ast_sdk.ValueDetail)
             if isinstance(eng_members["tick_"].detail, ast_sdk.ValueDetail):
                 self.assertEqual(eng_members["tick_"].detail.visibility, "private")
 
@@ -225,6 +229,17 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             assert_outcome_error(
                 self,
                 cli.call(ast_sdk.AST_PARSE_FILES_REF, ast_sdk.ParseFilesInput(items=huge_items)),
+                expected_code=ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(ast_sdk.AST_QUERY_REGIONS_REF, ast_sdk.QueryRegionsInput(items=huge_items)),
+                expected_code=ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            huge_targets = tuple(f"f{i}.py::x" for i in range(257))
+            assert_outcome_error(
+                self,
+                cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=huge_targets)),
                 expected_code=ErrorCode.CODEC_VALIDATION_FAILED,
             )
 
@@ -496,3 +511,165 @@ class TestL0TreeSitterAndRegions(WorkspaceTestFixture):
             self.assertEqual(widget.doc_summary, "Multi-line doc summary")
             cpp_imps = {(i.local_alias, i.target_expr) for i in by_fp["cpp/main.cpp"].imports}
             self.assertEqual(cpp_imps, {("*:a::b", "a::b")})
+
+
+class TestL0HashingAndRegionCacheLogical(LogicalTestFixture):
+    """Verify CST semantic hash parity, single-pass hashing, and concurrent region cache eviction."""
+
+    def test_cst_semantic_hash_parity_and_single_pass_arg_count(self) -> None:
+        from pathlib import Path
+        from ast_engine.grammar_registry import GrammarRegistry, parse_tree_bytes
+        from ast_engine.hashing import build_cst_token_stream, compute_cst_semantic_hash, hash_cst_token_slice
+        from ast_engine.parsers.treesitter_driver import TreeSitterDriver
+
+        reg = GrammarRegistry(
+            ast_sdk.AstContributesSpec(
+                languages={
+                    "python": ast_sdk.LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python"),
+                    "csharp": ast_sdk.LanguageSpec(name="C#", extensions=(".cs",), grammar="tree_sitter_c_sharp"),
+                    "javascript": ast_sdk.LanguageSpec(name="JS", extensions=(".js",), grammar="tree_sitter_javascript"),
+                }
+            )
+        )
+        py_lang = reg.load_ts_language("tree_sitter_python")
+        py_parser = reg.get_parser("tree_sitter_python")
+        py_a = b'# header comment\n"""Module doc."""\nclass A:\n    # leading cmt\n    """Class doc."""\n    def f(self):\n        return "hello   world"\n'
+        py_b = b'class A:\n    def f(self):\n        return "hello   world"\n'
+        py_ws_diff = b'class A:\n    def f(self):\n        return "hello world"\n'
+        py_cmt_gap = b"x = a\n# mid\nb = 1\n"
+        py_no_cmt = b"x = a\nb = 1\n"
+        py_merged = b"x = ab = 1\n"
+
+        for src in (py_a, py_b, py_ws_diff, py_cmt_gap):
+            tr = parse_tree_bytes(py_lang, src, parser=py_parser)
+            s_fast = build_cst_token_stream(tr.root_node, src, ts_lang=py_lang)
+            s_slow = build_cst_token_stream(tr.root_node, src)
+            self.assertIsNotNone(s_fast)
+            self.assertIsNotNone(s_slow)
+            assert s_fast is not None and s_slow is not None
+            self.assertEqual(s_fast.full_hash(), s_slow.full_hash())
+            self.assertEqual(s_fast.full_hash(), compute_cst_semantic_hash(tr.root_node, src))
+            for ch in tr.root_node.named_children:
+                self.assertEqual(
+                    hash_cst_token_slice(s_fast, ch.start_byte, ch.end_byte),
+                    compute_cst_semantic_hash(ch, src),
+                )
+        h_a = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_a, parser=py_parser).root_node, py_a, ts_lang=py_lang)
+        h_b = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_b, parser=py_parser).root_node, py_b, ts_lang=py_lang)
+        h_ws = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_ws_diff, parser=py_parser).root_node, py_ws_diff, ts_lang=py_lang)
+        self.assertEqual(h_a, h_b)
+        self.assertNotEqual(h_a, h_ws)
+        h_gap = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_cmt_gap, parser=py_parser).root_node, py_cmt_gap, ts_lang=py_lang)
+        h_noc = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_no_cmt, parser=py_parser).root_node, py_no_cmt, ts_lang=py_lang)
+        h_mrg = compute_cst_semantic_hash(parse_tree_bytes(py_lang, py_merged, parser=py_parser).root_node, py_merged, ts_lang=py_lang)
+        self.assertEqual(h_gap, h_noc)
+        self.assertNotEqual(h_gap, h_mrg)
+
+        queries_dir = Path(__file__).resolve().parent.parent / "assets" / "queries"
+        samples = [
+            ("python", "a.py", ".py", "tree_sitter_python", "python.scm", '"""mod doc"""\n# c1\nclass C:\n    def m(self, x):\n        return f(1, # mid\n            2) + g("a#b", 3)\n'),
+            ("cpp", "a.cpp", ".cpp", "tree_sitter_cpp", "cpp.scm", '// top\nint run(int a) {\n    return foo(a, /* inline */ 2) + bar("x//y");\n}\n'),
+            ("javascript", "a.js", ".js", "tree_sitter_javascript", "javascript.scm", '// js\nfunction run(x) { return f(x, /* c */ 1) + g(`hi ${x}`); }\n'),
+            ("typescript", "a.ts", ".ts", "tree_sitter_typescript:language_typescript", "typescript.scm", '// ts\nexport function run(x: number): number { return f(x, /* c */ 1) + g("s", 2); }\n'),
+            ("csharp", "A.cs", ".cs", "tree_sitter_c_sharp", "csharp.scm", '// cs\npublic class A { public int Run(int x) { return F(x, /* c */ 1) + G("s"); } }\n'),
+        ]
+        driver_reg = GrammarRegistry(
+            ast_sdk.AstContributesSpec(
+                languages={
+                    lid: ast_sdk.LanguageSpec(
+                        name=lid,
+                        extensions=(ext,),
+                        grammar=gram,
+                        query_files=(ast_sdk.SemanticUri.parse(f"module://ast/{qfile}"),),
+                    )
+                    for lid, _fn, ext, gram, qfile, _src in samples
+                }
+            )
+        )
+        driver = TreeSitterDriver(driver_reg, lambda u: (queries_dir / u.rsplit("/", 1)[-1]).read_text(encoding="utf-8"))
+        for lid, fname, _ext, gram, _qfile, src in samples:
+            src_b = src.encode("utf-8")
+            rlang = driver_reg.get_language_by_id(lid)
+            self.assertIsNotNone(rlang)
+            assert rlang is not None
+            graph = driver.parse_file(rlang, fname, src_b)
+            ts_lang = driver_reg.load_ts_language(gram)
+            tree = parse_tree_bytes(ts_lang, src_b, parser=driver_reg.get_parser(gram))
+            expected_stream = build_cst_token_stream(tree.root_node, src_b, ts_lang=ts_lang)
+            self.assertIsNotNone(expected_stream)
+            assert expected_stream is not None
+            self.assertEqual(graph.semantic_hash, expected_stream.full_hash(), f"file hash mismatch for {lid}")
+            for rn in graph.root_nodes:
+                self.assertEqual(rn.semantic_hash, hash_cst_token_slice(expected_stream, rn.span.start_byte, rn.span.end_byte))
+            call_counts = {e.target_expr: e.arg_count for e in graph.outgoing_edges if e.kind == ast_sdk.EdgeKind.CALLS}
+            self.assertTrue(call_counts)
+            for expr, cnt in call_counts.items():
+                if expr.lower() in ("f", "foo"):
+                    self.assertEqual(cnt, 2)
+
+    def test_region_cache_extension_isolation_and_concurrent_eviction(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from ast_engine.grammar_registry import GrammarRegistry
+        from ast_engine.l0_service import _REGION_CACHE_MAX_ENTRIES, L0Service
+
+        reg = GrammarRegistry(
+            ast_sdk.AstContributesSpec(
+                languages={
+                    "typescript": ast_sdk.LanguageSpec(
+                        name="TypeScript",
+                        extensions=(".ts", ".tsx"),
+                        grammar="tree_sitter_typescript:language_typescript",
+                        grammar_by_extension={".tsx": "tree_sitter_typescript:language_tsx"},
+                        region_query_files=(ast_sdk.SemanticUri.parse("module://ast/ts.regions.scm"),),
+                    ),
+                }
+            )
+        )
+
+        class _RegVfs:
+            def read_text(self, _u: str) -> str:
+                return "(comment) @region.comment\n(string) @region.string_literal\n"
+
+        class _RegCtx:
+            vfs = _RegVfs()
+
+        l0 = L0Service(reg)
+        tsx_src = 'const el = <div>"hello" /* not comment */</div>;\n'
+        q_out = l0.query_regions(
+            _RegCtx(),  # type: ignore[arg-type]
+            ast_sdk.QueryRegionsInput(
+                items=(
+                    ast_sdk.FileParseItem(target="a.ts", inline_content=tsx_src, language="typescript"),
+                    ast_sdk.FileParseItem(target="a.tsx", inline_content=tsx_src, language="typescript"),
+                ),
+                kinds=("string_literal", "comment"),
+            ),
+            ast_sdk.AstConfig(),
+        )
+        self.assertEqual(len(q_out.results), 2)
+        self.assertGreater(len(q_out.results[0].regions), 0)
+        self.assertEqual(q_out.results[1].regions, ())
+
+        # Stress concurrent eviction well above _REGION_CACHE_MAX_ENTRIES (512) under lock=None
+        cfg = ast_sdk.AstConfig()
+
+        def _worker(tid: int) -> int:
+            ok = 0
+            for idx in range(180):
+                src = f"// cmt {tid}_{idx}\nconst s = 'v{tid}_{idx}';\n"
+                res = l0.query_regions(
+                    _RegCtx(),  # type: ignore[arg-type]
+                    ast_sdk.QueryRegionsInput(
+                        items=(ast_sdk.FileParseItem(target=f"w{tid}_{idx}.ts", inline_content=src, language="typescript"),),
+                        kinds=("comment",),
+                    ),
+                    cfg,
+                )
+                if len(res.results) == 1 and len(res.results[0].regions) == 1:
+                    ok += 1
+            return ok
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            counts = list(pool.map(_worker, range(4)))
+        self.assertEqual(counts, [180, 180, 180, 180])
+        self.assertLessEqual(len(l0._region_cache), _REGION_CACHE_MAX_ENTRIES)

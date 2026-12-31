@@ -3,7 +3,8 @@
   "description": "YS-Codebase 2.0 Core Microkernel",
   "versions": [
     "2.0.0.0",
-    "2.0.0.1"
+    "2.0.0.1",
+    "2.0.1.0"
   ],
   "releases": {
     "2.0.0.0": {
@@ -25,6 +26,16 @@
       "summary": "Fix Python 3.14 JsonValue/DagSortKey TypeAliasType resolution and PEP 649 codec annotations",
       "yanked": false,
       "released_at": "2026-12-29T16:44:44Z"
+    },
+    "2.0.1.0": {
+      "version": "2.0.1.0",
+      "sha256": "a219318d2b4e595b25c3803f9ee6174443977b2fec2e3a56964a4828fc68b6d4",
+      "status": "active",
+      "dependencies": {},
+      "urgency": "recommended",
+      "summary": "Add batch space RPC SDK (SpaceClient.*_many) and parallel Tier-1/Tier-0 doctor probes, fix 20+ security/concurrency/cross-version P0 bugs, enforce core.fs.clean COLD_ONLY, split 13 monoliths, and harden launcher yscb.py",
+      "yanked": false,
+      "released_at": "2026-12-31T07:11:27Z"
     }
   }
 }

@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
-import time
-from typing import Callable, Mapping, Optional
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+from typing import Callable, Mapping, Optional, Sequence
 
 from core.surface.sdk import (
     CancellationToken,
@@ -14,6 +18,7 @@ from core.surface.sdk import (
     ProcessResult,
     ScopedVfs,
     SemanticUri,
+    TaskOutcome,
     YscbError,
 )
 from core.surface.sdk.advanced import ModuleId
@@ -79,16 +84,15 @@ class FakeDriveClient:
         self.fail_next_resumable_410 = False
         self.on_before_state_upload: Optional[Callable[[FakeDriveClient], None]] = None
         self.network_calls = 0
+        self.batch_calls = 0
+        self.upload_calls = 0
+        self.listed_parent_ids: list[str] = []
         self.resumable_sessions_started = 0
         self.resumable_resumes_used = 0
 
         self.nodes[root_id] = _MemNode(
             file_id=root_id, name="workspace_root", mime_type=DRIVE_FOLDER_MIME, parents=[], drive_id=drive_id
         )
-
-    @property
-    def drive_id(self) -> str:
-        return self._drive_id
 
     def set_drive_id(self, drive_id: str) -> None:
         self._drive_id = drive_id
@@ -148,6 +152,7 @@ class FakeDriveClient:
         mime_type: Optional[str] = None,
     ) -> list[DriveEntry]:
         self.network_calls += 1
+        self.listed_parent_ids.append(parent_id)
         nfc_name = normalize_nfc(name) if name is not None else None
         out: list[DriveEntry] = []
         for n in self.nodes.values():
@@ -160,6 +165,38 @@ class FakeDriveClient:
             out.append(n.to_entry())
         out.sort(key=lambda e: (e.created_time, e.file_id))
         return out
+
+    def list_children_batch(
+        self,
+        ctx: object,
+        parent_ids: Sequence[str],
+        *,
+        max_batch_ids: int = 25,
+        max_query_chars: int = 2048,
+    ) -> dict[str, list[DriveEntry]]:
+        _ = max_query_chars
+        unique_ids = list(dict.fromkeys(pid for pid in parent_ids if pid))
+        if not unique_ids:
+            return {}
+        if len(unique_ids) == 1:
+            return {unique_ids[0]: self.list_children(ctx, unique_ids[0])}
+        grouped: dict[str, list[DriveEntry]] = {pid: [] for pid in unique_ids}
+        for i in range(0, len(unique_ids), max(1, max_batch_ids)):
+            chunk = unique_ids[i : i + max(1, max_batch_ids)]
+            self.network_calls += 1
+            self.batch_calls += 1
+            self.listed_parent_ids.extend(chunk)
+            chunk_set = set(chunk)
+            for n in self.nodes.values():
+                if n.trashed:
+                    continue
+                entry = n.to_entry()
+                for pid in entry.parents:
+                    if pid in chunk_set:
+                        grouped[pid].append(entry)
+        for pid in grouped:
+            grouped[pid].sort(key=lambda e: (e.created_time, e.file_id))
+        return grouped
 
     def ensure_folder(self, ctx: object, parent_id: str, name: str) -> str:
         existing = self.list_children(ctx, parent_id, name=name, mime_type=DRIVE_FOLDER_MIME)
@@ -179,6 +216,7 @@ class FakeDriveClient:
         on_session_created: Optional[Callable[[str], None]] = None,
     ) -> DriveEntry:
         self.network_calls += 1
+        self.upload_calls += 1
         if resume_session_uri:
             self.resumable_resumes_used += 1
             if self.fail_next_resumable_410:
@@ -206,6 +244,7 @@ class FakeDriveClient:
     ) -> DriveEntry:
         _ = content_type
         self.network_calls += 1
+        self.upload_calls += 1
         if self.on_before_state_upload is not None:
             hook = self.on_before_state_upload
             self.on_before_state_upload = None
@@ -324,8 +363,21 @@ class _DummySpaces:
         return ()
 
 
+class _NoopLogger:
+    """Minimal structured logger double for unit/workspace tests."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[str, str]] = []
+
+    def info(self, msg: str) -> None:
+        self.messages.append(("info", msg))
+
+    def warning(self, msg: str) -> None:
+        self.messages.append(("warning", msg))
+
+
 class FakeSyncTaskContext:
-    """Lightweight TaskContext double backed by a real ScopedVfs for reconciler/status tests."""
+    """Lightweight TaskContext double backed by a real ScopedVfs for reconciler/status/CLI tests."""
 
     def __init__(
         self,
@@ -334,12 +386,18 @@ class FakeSyncTaskContext:
         *,
         run_process_fn: object = None,
         sync_schemes: tuple[str, ...] = ("project",),
+        call_fn: Optional[Callable[[object, object], TaskOutcome[object]]] = None,
+        progress_log: Optional[list[object]] = None,
+        profiler: object = None,
     ) -> None:
         self.vfs = vfs
         self._cfg = cfg
-        self.profiler = None
+        self.profiler = profiler
         self.cancel_token = CancellationToken()
         self._run_process_fn = run_process_fn
+        self._call_fn = call_fn
+        self._progress_log = progress_log
+        self.logger = _NoopLogger()
         self.workspace_root = vfs.try_get_physical_path("project://")
         assert self.workspace_root is not None
         self.spaces = _DummySpaces(vfs, self.workspace_root, schemes=sync_schemes)
@@ -352,6 +410,15 @@ class FakeSyncTaskContext:
 
     def has_foreground_waiters(self) -> bool:
         return False
+
+    def call(self, ref: object, payload: object) -> TaskOutcome[object]:
+        if self._call_fn is not None:
+            return self._call_fn(ref, payload)
+        return TaskOutcome(ok=False, value=None)
+
+    def report_progress(self, progress: object) -> None:
+        if self._progress_log is not None:
+            self._progress_log.append(progress)
 
     def run_process(
         self,
@@ -369,6 +436,48 @@ class FakeSyncTaskContext:
             in_b = input.encode("utf-8") if isinstance(input, str) else input
             return self._run_process_fn(argv, in_b)
         return ProcessResult(1, "", "", 1, False, False, b"", b"")
+
+
+def _rmtree_readonly(target: Path) -> None:
+    """Remove a directory tree across Python 3.11 (onerror) and 3.12+ (onexc) without following symlinks."""
+    if target.is_symlink():
+        target.unlink()
+        return
+    if target.is_file():
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        target.unlink()
+        return
+    if not target.exists():
+        return
+
+    root_norm = os.path.normpath(os.fspath(target))
+
+    def _handle_readonly(func: Callable[[str], None], path: str, _exc: object) -> None:
+        parent = os.path.dirname(os.path.normpath(path))
+        if (
+            parent
+            and (parent == root_norm or parent.startswith(root_norm + os.sep))
+            and not os.path.islink(parent)
+            and os.path.isdir(parent)
+        ):
+            os.chmod(parent, stat.S_IRWXU)
+        if not os.path.islink(path):
+            mode = stat.S_IRWXU if os.path.isdir(path) else (stat.S_IWRITE | stat.S_IREAD)
+            os.chmod(path, mode)
+        func(path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_handle_readonly)
+    else:
+        shutil.rmtree(target, onerror=_handle_readonly)
+
+
+def clear_project_files(project_dir: Path, vfs: ScopedVfs) -> None:
+    """Clean sandbox project files including Windows readonly .git objects."""
+    _rmtree_readonly(project_dir / ".git")
+    for uri in list(vfs.iter_entries("project://", recursive=False)):
+        if uri.rel_path and not uri.rel_path.startswith("."):
+            vfs.delete(uri, recursive=True)
 
 
 def make_sandbox_vfs(sandbox: object, mod_id: str, *, colocated: bool = False) -> ScopedVfs:

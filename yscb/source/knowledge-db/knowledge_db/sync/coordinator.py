@@ -126,22 +126,56 @@ def sync_docs_workspace(
     space_merkles: dict[str, str] = {}
     live_gens: dict[str, int] = {}
     changed_spaces: set[str] = set()
+    non_fatal = (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED)
     with prof_scope(ctx, "Kdb/ScanDocSpaces"):
-        for sp in eff_spaces:
+        to_scan = [
+            sp.space_id for sp in eff_spaces if scan_spaces and sp.space_id not in ast_scanned_spaces
+        ]
+        if len(to_scan) >= 2:
             try:
-                if scan_spaces and sp.space_id not in ast_scanned_spaces:
-                    ctx.spaces.scan(sp.space_id)
-                st = ctx.spaces.status(sp.space_id)
-                live_gen = int(st.generation.value)
-                live_gens[sp.space_id] = live_gen
-                space_merkles[sp.space_id] = str(st.merkle_root or "")
-                acked_gen = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
-                if full_rebuild or acked_gen != live_gen:
-                    changed_spaces.add(sp.space_id)
+                ctx.spaces.scan_many(to_scan)
             except YscbError as exc:
-                if exc.detail.code in (ErrorCode.SPACE_NOT_FOUND, ErrorCode.ACCESS_DENIED):
-                    continue
-                raise
+                if exc.detail.code not in non_fatal:
+                    raise
+                for sid in to_scan:
+                    try:
+                        ctx.spaces.scan(sid)
+                    except YscbError as sub_exc:
+                        if sub_exc.detail.code not in non_fatal:
+                            raise
+        elif len(to_scan) == 1:
+            try:
+                ctx.spaces.scan(to_scan[0])
+            except YscbError as exc:
+                if exc.detail.code not in non_fatal:
+                    raise
+
+        all_sids = [sp.space_id for sp in eff_spaces]
+        status_by_sid: dict[str, object] = {}
+        if len(all_sids) >= 2:
+            try:
+                status_by_sid = dict(zip(all_sids, ctx.spaces.status_many(all_sids)))
+            except YscbError as exc:
+                if exc.detail.code not in non_fatal:
+                    raise
+        if not status_by_sid:
+            for sid in all_sids:
+                try:
+                    status_by_sid[sid] = ctx.spaces.status(sid)
+                except YscbError as exc:
+                    if exc.detail.code not in non_fatal:
+                        raise
+
+        for sp in eff_spaces:
+            st = status_by_sid.get(sp.space_id)
+            if st is None:
+                continue
+            live_gen = int(st.generation.value)
+            live_gens[sp.space_id] = live_gen
+            space_merkles[sp.space_id] = str(st.merkle_root or "")
+            acked_gen = int(wms.get(space_gen_watermark_key(sp.space_id), "0") or 0)
+            if full_rebuild or acked_gen != live_gen:
+                changed_spaces.add(sp.space_id)
 
     if not changed_spaces and not full_rebuild:
         if int(wms.get(WM_ACKED_AST_GEN, "0") or 0) != ast_gen:
@@ -164,26 +198,46 @@ def sync_docs_workspace(
 
     live_md_by_space: dict[str, dict[str, str]] = {}
     all_spaces_for_file: dict[str, list[str]] = {}
+    prev_by_space = repo.list_indexed_files_by_space()
     with prof_scope(ctx, "Kdb/CollectDirtyDocs"):
+        live_sids = [sp.space_id for sp in eff_spaces if sp.space_id in live_gens]
+        entries_by_sid: dict[str, Sequence[object]] = {}
+        if len(live_sids) >= 2:
+            entries_by_sid = dict(
+                zip(live_sids, ctx.spaces.list_files_many(live_sids, include_hashes=False))
+            )
         for sp in eff_spaces:
+            if sp.space_id not in live_gens:
+                for prev_rel in prev_by_space.get(sp.space_id, ()):
+                    all_spaces_for_file.setdefault(prev_rel, []).append(sp.space_id)
+                continue
             md_map: dict[str, str] = {}
-            try:
-                for entry in ctx.spaces.list_files(sp.space_id):
-                    rel = str(entry.rel_path).replace("\\", "/")
-                    if not rel.lower().endswith(_MD_EXTS):
-                        continue
-                    uri = str(ctx.spaces.resolve_uri(sp.space_id, entry.rel_path))
-                    md_map[rel] = uri
+            sp_entries = entries_by_sid.get(sp.space_id)
+            if sp_entries is None:
+                sp_entries = ctx.spaces.list_files(sp.space_id, include_hashes=False)
+            md_items: list[tuple[str, object]] = []
+            for entry in sp_entries:
+                rel = str(entry.rel_path).replace("\\", "/")
+                if not rel.lower().endswith(_MD_EXTS):
+                    continue
+                md_items.append((rel, entry.rel_path))
+            if len(md_items) >= 2:
+                resolved_uris = ctx.spaces.resolve_uris(sp.space_id, [p for _, p in md_items])
+                for (rel, _p), uri_obj in zip(md_items, resolved_uris):
+                    md_map[rel] = str(uri_obj)
                     all_spaces_for_file.setdefault(rel, []).append(sp.space_id)
-            except YscbError:
-                pass
+            elif len(md_items) == 1:
+                rel, rel_obj = md_items[0]
+                md_map[rel] = str(ctx.spaces.resolve_uri(sp.space_id, rel_obj))
+                all_spaces_for_file.setdefault(rel, []).append(sp.space_id)
             live_md_by_space[sp.space_id] = md_map
 
-        prev_by_space = repo.list_indexed_files_by_space()
         deleted_by_space: dict[str, list[str]] = {}
         dirty_uris: dict[str, str] = {}
         for sp_id in changed_spaces:
-            live_map = live_md_by_space.get(sp_id, {})
+            if sp_id not in live_md_by_space:
+                continue
+            live_map = live_md_by_space[sp_id]
             prev_set = set(prev_by_space.get(sp_id, ()))
             vanished = sorted(prev_set - set(live_map.keys()))
             if vanished:
@@ -192,7 +246,8 @@ def sync_docs_workspace(
                 dirty_uris[rel] = uri
         if full_rebuild:
             for sp in eff_spaces:
-                dirty_uris.update(live_md_by_space.get(sp.space_id, {}))
+                if sp.space_id in live_md_by_space:
+                    dirty_uris.update(live_md_by_space[sp.space_id])
 
     return _ingest_dirty_markdown(
         ctx, repo, dirty_uris, all_spaces_for_file, deleted_by_space,
@@ -257,12 +312,16 @@ def _ingest_dirty_markdown(
                 fm_k = "other" if str(ur[2]) == "other" else "none"
                 unmanaged_by_fp[str(ur[0])] = UnmanagedDocRow(str(ur[0]), str(ur[1]), fm_k, str(ur[3]))
 
+    read_failed_spaces: set[str] = set()
+    read_failed_files: list[str] = []
     with prof_scope(ctx, "Kdb/HashDirtyDocs"):
         for rel in sorted(dirty_uris.keys()):
             uri = dirty_uris[rel]
             try:
                 raw_text = ctx.vfs.read_bytes(uri).decode("utf-8", errors="replace")
             except (YscbError, OSError):
+                read_failed_files.append(rel)
+                read_failed_spaces.update(all_spaces_for_file.get(rel, ()))
                 continue
             new_sps = tuple(sorted(set(all_spaces_for_file.get(rel, ()))))
             if not full_rebuild and prev_hashes.get(rel) == _quick_md_hash(raw_text):
@@ -320,11 +379,13 @@ def _ingest_dirty_markdown(
                     )
 
     wm_updates: dict[str, str] = {
-        WM_CONFIG_HASH: cfg_hash,
         WM_ACKED_AST_GEN: str(ast_gen),
     }
+    if not read_failed_files:
+        wm_updates[WM_CONFIG_HASH] = cfg_hash
     for sp_id, gen_val in live_gens.items():
-        wm_updates[space_gen_watermark_key(sp_id)] = str(gen_val)
+        if sp_id not in read_failed_spaces:
+            wm_updates[space_gen_watermark_key(sp_id)] = str(gen_val)
 
     del_count = sum(len(v) for v in deleted_by_space.values())
     with prof_scope(ctx, "Kdb/ApplyDocDelta"):
@@ -332,7 +393,7 @@ def _ingest_dirty_markdown(
             upserts=upserts,
             deleted_by_space=deleted_by_space,
             watermarks=wm_updates,
-            full_replace=full_rebuild,
+            full_replace=(full_rebuild and not read_failed_files),
         )
     return SyncResult(
         acked_ast_generation=ast_gen,

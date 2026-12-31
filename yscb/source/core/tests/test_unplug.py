@@ -11,7 +11,7 @@ import sys
 from typing import Final, Sequence
 
 from _paths import CORE_SRC_ROOT
-from _harness import check, log
+from _unit_helpers import check, log
 
 _WALK_PACKAGES_PREAMBLE: Final[str] = """
 import gc, importlib, pkgutil, sys, warnings
@@ -395,7 +395,7 @@ _verify_unplugged_walk(
 )
 
 from core.foundation import HostPath, ModuleId
-from core.metadata.config import ConfigStore, DeepInfiller, SnapshotVault
+from core.metadata.config import ConfigStore, SnapshotVault, infill_json_object
 
 with tempfile.TemporaryDirectory() as td:
     host_dir = Path(td) / "host"
@@ -406,9 +406,9 @@ with tempfile.TemporaryDirectory() as td:
         json.dumps({"yscb_root": ".yscb", "default_provider": "local", "installed_modules": {}}),
         encoding="utf-8",
     )
-    merged_cfg, added_keys = DeepInfiller.infill({"keep": 1}, {"keep": 9, "added": 2})
+    merged_cfg, added_keys = infill_json_object({"keep": 1}, {"keep": 9, "added": 2})
     if merged_cfg != {"keep": 1, "added": 2} or added_keys != ("added",):
-        raise SystemExit(f"DeepInfiller standalone check failed: {(merged_cfg, added_keys)}")
+        raise SystemExit(f"infill_json_object standalone check failed: {(merged_cfg, added_keys)}")
     host_hp = HostPath(host_dir)
     root_hp = HostPath(yscb_root)
     store = ConfigStore(host_dir=host_hp, yscb_root=root_hp)

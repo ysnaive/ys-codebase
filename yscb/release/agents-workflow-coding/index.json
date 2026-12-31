@@ -2,7 +2,8 @@
   "module_id": "agents-workflow-coding",
   "description": "Software engineering workflow capability pack (code.full, code.iterate, code.perf-loop, 11 pure-SDK gates, and orthogonal quality skills).",
   "versions": [
-    "2.0.0.0"
+    "2.0.0.0",
+    "2.0.0.1"
   ],
   "releases": {
     "2.0.0.0": {
@@ -19,6 +20,21 @@
       "summary": "YS-Codebase 2.0.0.0 initial release",
       "yanked": false,
       "released_at": "2026-12-28T15:30:46Z"
+    },
+    "2.0.0.1": {
+      "version": "2.0.0.1",
+      "sha256": "fc4b732c715159560ea7895d4071f83848bdb8d5428a81b8e4fad6a0adc986aa",
+      "status": "active",
+      "dependencies": {
+        "agents-workflow": ">=2.0.1.0",
+        "ast": ">=2.0.0.0",
+        "core": ">=2.0.0.0",
+        "knowledge-db": ">=2.0.0.0"
+      },
+      "urgency": "recommended",
+      "summary": "Fix fenced code-block gate sign-off bypass and Traditional Chinese failure keyword detection via shared agents-workflow fence helpers",
+      "yanked": false,
+      "released_at": "2026-12-31T07:11:32Z"
     }
   }
 }

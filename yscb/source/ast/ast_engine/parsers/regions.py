@@ -5,24 +5,14 @@ from __future__ import annotations
 import bisect
 from collections.abc import Callable, Sequence
 import re
-from types import ModuleType
 from typing import Final, Optional
 
-from ..grammar_registry import GrammarRegistry, RegisteredLanguage, parse_tree_bytes, run_query_matches
+from ..grammar_registry import GrammarRegistry, RegisteredLanguage, get_ts, parse_tree_bytes, run_query_matches
 from ..models import JsonScalar, Span, SyntaxRegion, make_span_from_points
 
 _INLINE_HOST_NODE_TYPES: Final[frozenset[str]] = frozenset({"inline", "pipe_table_cell"})
 _REGION_CAP_RE: Final[re.Pattern[str]] = re.compile(r"@region\.([A-Za-z0-9_]+)")
 _FAST_MD_INLINE_KINDS: Final[frozenset[str]] = frozenset({"code_span", "link_destination", "html_tag"})
-_TS_CACHE: list[ModuleType] = []
-
-
-def _get_ts() -> ModuleType:
-    if not _TS_CACHE:
-        import tree_sitter as ts
-
-        _TS_CACHE.append(ts)
-    return _TS_CACHE[0]
 
 
 def _extract_declared_region_kinds(query_sources: Sequence[str]) -> frozenset[str]:
@@ -81,7 +71,7 @@ def _extract_regions_single_layer(
     *,
     precompiled: Optional[Sequence[tuple[object, object]]] = None,
 ) -> list[SyntaxRegion]:
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(root_node, ts.Node):
         return []
@@ -225,7 +215,7 @@ def extract_regions_from_tree(
     primary_grammar_ref: str = "",
 ) -> tuple[SyntaxRegion, ...]:
     """Extract primary and optional dual-layer inline SyntaxRegions ordered outer-first with parent_index."""
-    ts = _get_ts()
+    ts = get_ts()
 
     kinds_filter = frozenset(k.strip() for k in kinds if k.strip())
     line_starts = build_line_starts(source_bytes)

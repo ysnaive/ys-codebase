@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import secrets
 import time
 from typing import Annotated, Optional
 import urllib.parse
@@ -206,13 +207,27 @@ def _import_client_secret_from_workspace(ctx: TaskContext, raw_path: str, *, rm_
     return client_cfg
 
 
-def _extract_code_from_manual_input(raw_value: str) -> str:
+def _extract_code_from_manual_input(raw_value: str, *, expected_state: Optional[str] = None) -> str:
+    """Parse authorization code from a pasted redirect URL, query string, or bare code; enforce error/state checks."""
     clean = raw_value.strip()
-    if clean.startswith(("http://", "https://")):
-        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(clean).query)
+    if not clean:
+        raise YscbError(ErrorCode.ACCESS_DENIED, "Authorization code cannot be empty.")
+    is_url = clean.startswith(("http://", "https://"))
+    has_query_tokens = clean.startswith("?") or any(tok in clean for tok in ("code=", "error=", "state="))
+    if is_url or has_query_tokens:
+        query_str = urllib.parse.urlsplit(clean).query if is_url else clean.lstrip("?")
+        qs = urllib.parse.parse_qs(query_str, keep_blank_values=True)
+        if "error" in qs:
+            err_val = (qs.get("error") or ["unknown"])[0].strip() or "unknown"
+            raise YscbError(ErrorCode.ACCESS_DENIED, f"Google OAuth authorization denied: {err_val}")
+        if expected_state is not None:
+            got_state = (qs.get("state") or [""])[0]
+            if not got_state or not secrets.compare_digest(got_state, expected_state):
+                raise YscbError(ErrorCode.ACCESS_DENIED, "OAuth state mismatch (CSRF check failed).")
         codes = qs.get("code")
-        if codes and codes[0].strip():
-            return codes[0].strip()
+        if not codes or not codes[0].strip():
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Redirect input did not include an authorization code.")
+        return codes[0].strip()
     return clean
 
 
@@ -244,7 +259,9 @@ class GcpAuthGroup(TaskGroup["GcpSupportModule"]):
         existing = None
         try:
             existing = load_credentials(ctx.vfs)
-        except YscbError:
+        except YscbError as exc:
+            if exc.detail.code != ErrorCode.STORAGE_CORRUPT:
+                raise
             existing = None
 
         required = compute_required_scopes(ctx)
@@ -256,11 +273,12 @@ class GcpAuthGroup(TaskGroup["GcpSupportModule"]):
         verifier, challenge = generate_pkce_pair()
         if req.no_browser:
             redirect_uri = "http://127.0.0.1:1/callback"
+            expected_state = secrets.token_urlsafe(32)
             auth_url = build_authorization_url(
                 client,
                 redirect_uri=redirect_uri,
                 scopes=requested_scopes,
-                state="manual",
+                state=expected_state,
                 code_challenge=challenge,
             )
             ctx.tty_write(
@@ -270,9 +288,7 @@ class GcpAuthGroup(TaskGroup["GcpSupportModule"]):
                 "Copy the full URL from your browser address bar (or the 'code=...' query parameter) and paste it below.\n"
             )
             raw_code = ctx.tty_read_line("Paste the authorization code (or full redirect URL): ")
-            code = _extract_code_from_manual_input(raw_code)
-            if not code:
-                raise YscbError(ErrorCode.ACCESS_DENIED, "Authorization code cannot be empty.")
+            code = _extract_code_from_manual_input(raw_code, expected_state=expected_state)
         else:
             code, redirect_uri = run_loopback_authorization(
                 ctx,
@@ -295,7 +311,7 @@ class GcpAuthGroup(TaskGroup["GcpSupportModule"]):
             access_token=exchanged.access_token,
             new_refresh_token=exchanged.refresh_token,
             expires_at_ms=exchanged.expires_at_ms,
-            granted_scopes=tuple(sorted(set(existing_scopes) | set(exchanged.granted_scopes))),
+            granted_scopes=exchanged.granted_scopes or existing_scopes,
             token_uri=client.token_uri,
             client_id=client.client_id,
         )

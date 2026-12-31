@@ -2,7 +2,8 @@
   "module_id": "ast",
   "description": "YS-Codebase 2.0 zero-privilege polyglot syntax tree, L0 region extraction, and deterministic SQLite WAL symbol graph engine",
   "versions": [
-    "2.0.0.0"
+    "2.0.0.0",
+    "2.0.0.1"
   ],
   "releases": {
     "2.0.0.0": {
@@ -16,6 +17,18 @@
       "summary": "YS-Codebase 2.0.0.0 initial release",
       "yanked": false,
       "released_at": "2026-12-28T15:30:42Z"
+    },
+    "2.0.0.1": {
+      "version": "2.0.0.1",
+      "sha256": "c93edd4754ea4170887ea4f1e2995f02086095f5f31f948b7238884494bfbac1",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.1.0"
+      },
+      "urgency": "recommended",
+      "summary": "Fix 6 ABA/concurrency/SQLite-IN/grep P0 bugs, add bounded lockless GrepCache, adopt core batch space RPCs (-26.7% ast grep), and decompose store/engine/sync/grep stages",
+      "yanked": false,
+      "released_at": "2026-12-31T07:11:28Z"
     }
   }
 }

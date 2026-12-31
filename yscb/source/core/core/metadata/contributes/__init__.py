@@ -31,11 +31,11 @@ if TYPE_CHECKING:
         probe_workspace_host_dir,
         resolve_workspace_project_root,
     )
+    from core.metadata.contributes.locale_validator import validate_locale_bundle
     from core.metadata.contributes.validator import (
         ValidationIssue,
         ValidationReport,
         ValidationSeverity,
-        validate_locale_bundle,
     )
     from core.metadata.contributes.workspace_builtins import (
         CoreGatedAllowRule,
@@ -45,7 +45,6 @@ if TYPE_CHECKING:
         discover_installed_manifests_map,
         is_control_plane_reserved_path,
         load_workspace_locale_catalog,
-        parse_locale_chain_tokens,
         scan_workspace_locale_dictionaries,
     )
 
@@ -78,11 +77,10 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "is_control_plane_reserved_path": "core.metadata.contributes.workspace_builtins",
         "is_permitted_contributed_mount_root": "core.metadata.contributes.surface_helpers",
         "load_workspace_locale_catalog": "core.metadata.contributes.workspace_builtins",
-        "parse_locale_chain_tokens": "core.metadata.contributes.workspace_builtins",
         "probe_workspace_host_dir": "core.metadata.contributes.surface_helpers",
         "resolve_workspace_project_root": "core.metadata.contributes.surface_helpers",
         "scan_workspace_locale_dictionaries": "core.metadata.contributes.workspace_builtins",
-        "validate_locale_bundle": "core.metadata.contributes.validator",
+        "validate_locale_bundle": "core.metadata.contributes.locale_validator",
     }
 )
 
@@ -125,7 +123,6 @@ __all__ = (
     "is_control_plane_reserved_path",
     "is_permitted_contributed_mount_root",
     "load_workspace_locale_catalog",
-    "parse_locale_chain_tokens",
     "probe_workspace_host_dir",
     "resolve_workspace_project_root",
     "scan_workspace_locale_dictionaries",

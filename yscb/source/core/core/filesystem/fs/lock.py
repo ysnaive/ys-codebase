@@ -45,6 +45,8 @@ if IS_WINDOWS:
 
     _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
     _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    _ERROR_SHARING_VIOLATION = 32
+    _ERROR_LOCK_VIOLATION = 33
     _WIN_LOCK_EX = _K32.LockFileEx
     _WIN_LOCK_EX.argtypes = (
         wintypes.HANDLE,
@@ -122,18 +124,27 @@ class _LockPhase(Enum):
 
 
 def _try_os_lock(fd: int, *, shared: bool) -> bool:
-    """接收已開啟鎖檔 fd 與 shared 布林旗標，以非阻塞模式呼叫 Win32 LockFileEx(LOCKFILE_FAIL_IMMEDIATELY) 或 POSIX fcntl.flock(LOCK_NB)；成功取鎖回傳 True，鎖衝突或暫時不可得回傳 False。"""
+    """接收已開啟鎖檔 fd 與 shared 布林旗標，以非阻塞模式呼叫 Win32 LockFileEx(LOCKFILE_FAIL_IMMEDIATELY) 或 POSIX fcntl.flock(LOCK_NB)；成功取鎖回傳 True，鎖競爭回傳 False，其餘致命系統錯誤原樣上拋 OSError。"""
     if IS_WINDOWS:
         handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
         flags = _LOCKFILE_FAIL_IMMEDIATELY | (0 if shared else _LOCKFILE_EXCLUSIVE_LOCK)
         ov = _Overlapped()
-        return bool(_WIN_LOCK_EX(handle, flags, 0, 1, 0, ctypes.byref(ov)))
+        if _WIN_LOCK_EX(handle, flags, 0, 1, 0, ctypes.byref(ov)):
+            return True
+        win_err = ctypes.get_last_error()
+        if win_err in (_ERROR_LOCK_VIOLATION, _ERROR_SHARING_VIOLATION):
+            return False
+        raise ctypes.WinError(win_err)
     mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
     try:
         fcntl.flock(fd, mode)
         return True
-    except (BlockingIOError, PermissionError, OSError):
+    except BlockingIOError:
         return False
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return False
+        raise
 
 
 def _os_unlock(fd: int) -> None:

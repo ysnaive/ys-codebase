@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import PurePosixPath
@@ -109,6 +110,78 @@ _PARSE_PROGRESS_STEP: int = 64
 _REGION_CACHE_MAX_ENTRIES: int = 512
 
 
+def _load_item_bytes(ctx: TaskContext, item: FileParseItem) -> tuple[str, bytes]:
+    if item.inline_content is not None:
+        return (_strip_dot_slash(item.target), item.inline_content.encode("utf-8"))
+    return resolve_vfs_source_bytes(ctx, item.target)
+
+
+def _apply_post_parse_tasks(
+    ctx: TaskContext,
+    ordered_results: dict[int, tuple[FileSymbolGraph, RegisteredLanguage, str]],
+    orig_target_by_idx: Mapping[int, str],
+    errors: dict[str, str],
+) -> None:
+    """Apply post_parse_tasks in topological donor order, propagating failures and sealing decl_sig_hash."""
+    task_order: list[str] = []
+    seen_tasks: set[str] = set()
+    for idx in sorted(ordered_results.keys()):
+        _g, lang, _content = ordered_results[idx]
+        for tid in lang.spec.post_parse_tasks:
+            if tid.value not in seen_tasks:
+                seen_tasks.add(tid.value)
+                task_order.append(tid.value)
+
+    touched_indices: set[int] = set()
+    for tid_str in task_order:
+        batch_indices: list[int] = []
+        batch_items: list[PostParseRefineItem] = []
+        for idx in sorted(ordered_results.keys()):
+            g, lang, content = ordered_results[idx]
+            if any(t.value == tid_str for t in lang.spec.post_parse_tasks):
+                batch_indices.append(idx)
+                batch_items.append(PostParseRefineItem(file_path=g.file_path, content=content, graph=g))
+        if not batch_items:
+            continue
+        refine_req = PostParseRefineInput(items=tuple(batch_items))
+        out_val_ref: Optional[ParseFilesOutput] = None
+        err_msg_ref = ""
+        if tid_str == "ast.refine_markdown":
+            out_val_ref = refine_markdown_items(refine_req)
+        else:
+            ref = TaskRef(tid_str, PostParseRefineInput, ParseFilesOutput)
+            outcome = ctx.call(ref, refine_req)
+            if outcome.ok and outcome.value is not None:
+                out_val_ref = outcome.value
+            else:
+                err_msg_ref = (
+                    outcome.error.message if outcome.error is not None else f"post_parse_task '{tid_str}' failed."
+                )
+        if out_val_ref is None:
+            for idx in batch_indices:
+                errors[orig_target_by_idx.get(idx, ordered_results[idx][0].file_path)] = err_msg_ref
+            continue
+        out_val = out_val_ref
+        by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
+        for idx in batch_indices:
+            old_g, lang, content = ordered_results[idx]
+            orig_t = orig_target_by_idx.get(idx, old_g.file_path)
+            if old_g.file_path in out_val.errors:
+                errors[orig_t] = out_val.errors[old_g.file_path]
+            elif orig_t in out_val.errors:
+                errors[orig_t] = out_val.errors[orig_t]
+            new_g = by_path.get(old_g.file_path)
+            if new_g is not None:
+                ordered_results[idx] = (new_g, lang, content)
+                touched_indices.add(idx)
+
+    for idx in touched_indices:
+        g, lang, content = ordered_results[idx]
+        sealed_hash = compute_decl_sig_hash(g.imports, g.is_barrel, g.exported_names, g.root_nodes)
+        if sealed_hash != g.decl_sig_hash:
+            ordered_results[idx] = (replace(g, decl_sig_hash=sealed_hash), lang, content)
+
+
 class L0Service:
     """Stateless L0 coordinator supporting Tree-sitter, custom parser_task, post_parse_tasks, outline, and slice."""
 
@@ -116,6 +189,7 @@ class L0Service:
         self._registry = registry
         self._query_cache: dict[str, str] = {}
         self._region_cache: dict[tuple[str, str, str, tuple[str, ...]], tuple[SyntaxRegion, ...]] = {}
+        self._region_order: deque[tuple[str, str, str, tuple[str, ...]]] = deque()
 
     def _make_query_loader(self, ctx: TaskContext) -> Callable[[str], str]:
         cache = self._query_cache
@@ -125,8 +199,7 @@ class L0Service:
             if cached is not None:
                 return cached
             text = ctx.vfs.read_text(uri_str)
-            cache[uri_str] = text
-            return text
+            return cache.setdefault(uri_str, text)
 
         return _load
 
@@ -135,12 +208,9 @@ class L0Service:
         ctx: TaskContext,
         item: FileParseItem,
         norm_path: str,
-        space_id: Optional[str] = None,
     ) -> Optional[RegisteredLanguage]:
         if item.language is not None and item.language.strip():
             return self._registry.get_language_by_id(item.language.strip())
-        if space_id is not None:
-            return self._registry.match_extension(norm_path, space_id=space_id)
         if self._registry.has_space_scoped_language(norm_path):
             probe_target = item.target if "://" in item.target else f"project://{norm_path}"
             try:
@@ -151,18 +221,12 @@ class L0Service:
                 return self._registry.match_extension(norm_path, space_ids=matched_spaces)
         return self._registry.match_extension(norm_path)
 
-    def _load_item_bytes(self, ctx: TaskContext, item: FileParseItem) -> tuple[str, bytes]:
-        if item.inline_content is not None:
-            return (_strip_dot_slash(item.target), item.inline_content.encode("utf-8"))
-        return resolve_vfs_source_bytes(ctx, item.target)
-
     def parse_files(
         self,
         ctx: TaskContext,
         req: ParseFilesInput,
         cfg: AstConfig,
         *,
-        space_by_target: Optional[Mapping[str, str]] = None,
         raw_bytes_by_target: Optional[Mapping[str, bytes]] = None,
         report_progress: Optional[Callable[[ProgressEvent], None]] = None,
     ) -> ParseFilesOutput:
@@ -210,16 +274,11 @@ class L0Service:
                     source_bytes = raw_b if raw_b.isascii() else _normalize_utf8_bytes(raw_b)
                 else:
                     try:
-                        norm_path, source_bytes = self._load_item_bytes(ctx, item)
+                        norm_path, source_bytes = _load_item_bytes(ctx, item)
                     except YscbError as exc:
                         errors[item.target] = exc.detail.message
                         continue
-                sp_hint = (
-                    space_by_target.get(item.target) or space_by_target.get(norm_path)
-                    if space_by_target is not None
-                    else None
-                )
-                lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
+                lang = self._resolve_language(ctx, item, norm_path)
                 if lang is None:
                     errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
                     continue
@@ -285,7 +344,7 @@ class L0Service:
                             errors[orig_t] = f"parser_task '{tid_str}' omitted graph for '{orig_t}'."
 
         with prof_scope(ctx, "Ast/L0PostParseTasks"):
-            self._apply_post_parse_tasks(ctx, ordered_results, orig_target_by_idx, errors)
+            _apply_post_parse_tasks(ctx, ordered_results, orig_target_by_idx, errors)
         if progress_cb is not None:
             progress_cb(
                 ProgressEvent(
@@ -298,79 +357,11 @@ class L0Service:
         final_graphs = tuple(ordered_results[i][0] for i in sorted(ordered_results.keys()))
         return ParseFilesOutput(graphs=final_graphs, errors=errors)
 
-    def _apply_post_parse_tasks(
-        self,
-        ctx: TaskContext,
-        ordered_results: dict[int, tuple[FileSymbolGraph, RegisteredLanguage, str]],
-        orig_target_by_idx: Mapping[int, str],
-        errors: dict[str, str],
-    ) -> None:
-        """Apply post_parse_tasks in topological donor order, propagating failures and sealing decl_sig_hash."""
-        task_order: list[str] = []
-        seen_tasks: set[str] = set()
-        for idx in sorted(ordered_results.keys()):
-            _g, lang, _content = ordered_results[idx]
-            for tid in lang.spec.post_parse_tasks:
-                if tid.value not in seen_tasks:
-                    seen_tasks.add(tid.value)
-                    task_order.append(tid.value)
-
-        touched_indices: set[int] = set()
-        for tid_str in task_order:
-            batch_indices: list[int] = []
-            batch_items: list[PostParseRefineItem] = []
-            for idx in sorted(ordered_results.keys()):
-                g, lang, content = ordered_results[idx]
-                if any(t.value == tid_str for t in lang.spec.post_parse_tasks):
-                    batch_indices.append(idx)
-                    batch_items.append(PostParseRefineItem(file_path=g.file_path, content=content, graph=g))
-            if not batch_items:
-                continue
-            refine_req = PostParseRefineInput(items=tuple(batch_items))
-            out_val_ref: Optional[ParseFilesOutput] = None
-            err_msg_ref = ""
-            if tid_str == "ast.refine_markdown":
-                out_val_ref = refine_markdown_items(refine_req)
-            else:
-                ref = TaskRef(tid_str, PostParseRefineInput, ParseFilesOutput)
-                outcome = ctx.call(ref, refine_req)
-                if outcome.ok and outcome.value is not None:
-                    out_val_ref = outcome.value
-                else:
-                    err_msg_ref = (
-                        outcome.error.message if outcome.error is not None else f"post_parse_task '{tid_str}' failed."
-                    )
-            if out_val_ref is None:
-                for idx in batch_indices:
-                    errors[orig_target_by_idx.get(idx, ordered_results[idx][0].file_path)] = err_msg_ref
-                continue
-            out_val = out_val_ref
-            by_path: dict[str, FileSymbolGraph] = {g.file_path: g for g in out_val.graphs}
-            for idx in batch_indices:
-                old_g, lang, content = ordered_results[idx]
-                orig_t = orig_target_by_idx.get(idx, old_g.file_path)
-                if old_g.file_path in out_val.errors:
-                    errors[orig_t] = out_val.errors[old_g.file_path]
-                elif orig_t in out_val.errors:
-                    errors[orig_t] = out_val.errors[orig_t]
-                new_g = by_path.get(old_g.file_path)
-                if new_g is not None:
-                    ordered_results[idx] = (new_g, lang, content)
-                    touched_indices.add(idx)
-
-        for idx in touched_indices:
-            g, lang, content = ordered_results[idx]
-            sealed_hash = compute_decl_sig_hash(g.imports, g.is_barrel, g.exported_names, g.root_nodes)
-            if sealed_hash != g.decl_sig_hash:
-                ordered_results[idx] = (replace(g, decl_sig_hash=sealed_hash), lang, content)
-
     def query_regions(
         self,
         ctx: TaskContext,
         req: QueryRegionsInput,
         cfg: AstConfig,
-        *,
-        space_by_target: Optional[Mapping[str, str]] = None,
     ) -> QueryRegionsOutput:
         """Fast L0 SyntaxRegion extraction strictly skipping symbol tree building and post_parse_tasks."""
         if len(req.items) > cfg.max_batch_size:
@@ -384,16 +375,11 @@ class L0Service:
         with prof_scope(ctx, "Ast/L0QueryRegions"):
             for item in req.items:
                 try:
-                    norm_path, source_bytes = self._load_item_bytes(ctx, item)
+                    norm_path, source_bytes = _load_item_bytes(ctx, item)
                 except YscbError as exc:
                     errors[item.target] = exc.detail.message
                     continue
-                sp_hint = (
-                    space_by_target.get(item.target) or space_by_target.get(norm_path)
-                    if space_by_target is not None
-                    else None
-                )
-                lang = self._resolve_language(ctx, item, norm_path, space_id=sp_hint)
+                lang = self._resolve_language(ctx, item, norm_path)
                 if lang is None:
                     errors[item.target] = f"Unsupported or unregistered language for target '{item.target}'."
                     continue
@@ -426,9 +412,17 @@ class L0Service:
                 except YscbError as exc:
                     errors[item.target] = exc.detail.message
                     continue
-                if len(self._region_cache) >= _REGION_CACHE_MAX_ENTRIES:
-                    self._region_cache.pop(next(iter(self._region_cache)))
+                is_new = cache_key not in self._region_cache
                 self._region_cache[cache_key] = regions
+                if is_new:
+                    self._region_order.append(cache_key)
+                while len(self._region_cache) > _REGION_CACHE_MAX_ENTRIES:
+                    try:
+                        evict_key = self._region_order.popleft()
+                    except IndexError:
+                        break
+                    if evict_key != cache_key:
+                        self._region_cache.pop(evict_key, None)
                 results.append(
                     FileRegionsResult(
                         target=item.target,
@@ -482,10 +476,13 @@ class L0Service:
         ctx: TaskContext,
         req: SlicePartsInput,
         cfg: AstConfig,
-        *,
-        l1_target_resolver: Optional[Callable[[str], tuple[Optional[str], Optional[str], str]]] = None,
     ) -> SlicePartsOutput:
         """Losslessly slice symbol parts; '<path>::<fqn>' targets run 100% pure L0 without L1 index."""
+        if len(req.targets) > cfg.max_batch_size:
+            raise YscbError(
+                ErrorCode.CODEC_VALIDATION_FAILED,
+                f"Batch size {len(req.targets)} exceeds AstConfig.max_batch_size ({cfg.max_batch_size}).",
+            )
         items_out: list[SlicedPartItem] = []
         empty_span = Span(0, 0, 1, 0, 1, 0)
         file_bytes_cache: dict[str, tuple[Optional[tuple[str, bytes]], str]] = {}
@@ -497,23 +494,19 @@ class L0Service:
                 items_out.append(SlicedPartItem(raw_target, "", "", req.part, empty_span, "", error=str(exc)))
                 continue
             file_target = sel.file_prefix
-            eff_sel = sel
             if file_target is None:
-                if l1_target_resolver is None:
-                    items_out.append(
-                        SlicedPartItem(
-                            raw_target, "", "", req.part, empty_span, "",
-                            error=f"Target '{raw_target}' has no file prefix and L1 index resolver is unavailable.",
-                        )
+                items_out.append(
+                    SlicedPartItem(
+                        raw_target,
+                        "",
+                        "",
+                        req.part,
+                        empty_span,
+                        "",
+                        error=f"Target '{raw_target}' has no file prefix; pass '<path>::<fqn>' or resolve via L1.",
                     )
-                    continue
-                res_file, res_sym_id, res_err = l1_target_resolver(raw_target)
-                if res_err or res_file is None:
-                    items_out.append(SlicedPartItem(raw_target, "", "", req.part, empty_span, "", error=res_err or "Not found"))
-                    continue
-                file_target = res_file
-                if res_sym_id is not None and "::" in res_sym_id:
-                    eff_sel = parse_selector(res_sym_id)
+                )
+                continue
             cached_bytes = file_bytes_cache.get(file_target)
             if cached_bytes is None:
                 try:
@@ -546,19 +539,30 @@ class L0Service:
             if graph is None:
                 items_out.append(SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=parse_err))
                 continue
-            matches = find_symbols_in_graph(graph, eff_sel)
+            matches = find_symbols_in_graph(graph, sel)
             if not matches:
-                hint = suggest_similar_symbols(graph, eff_sel.qualified_name)
-                msg = f"Symbol '{eff_sel.qualified_name}' not found in '{norm_path}'."
+                hint = suggest_similar_symbols(graph, sel.qualified_name)
+                msg = f"Symbol '{sel.qualified_name}' not found in '{norm_path}'."
                 if hint:
                     msg = f"{msg} {hint}"
                 items_out.append(SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=msg))
                 continue
-            node = matches[0]
-            try:
-                content, span, line_nums = slice_symbol_part(source_bytes, node, req.part)
-            except ValueError as exc:
-                items_out.append(SlicedPartItem(raw_target, node.id, norm_path, req.part, node.span, "", error=str(exc)))
+            containers = {(m.scope_path, m.fqn) for m in matches}
+            if len(matches) > 1 and len(containers) > 1:
+                shown = matches[:15]
+                cand_lines = [f"  - {c.id} [L{c.span.start_line}-L{c.span.end_line}]" for c in shown]
+                extra = len(matches) - len(shown)
+                if extra > 0:
+                    cand_lines.append(f"  ... (+{extra} more candidates)")
+                cand_lines.append("  Hint: re-run with '<file>::<fqn>'.")
+                err_msg = f"Ambiguous selector {raw_target!r} ({len(matches)} matches):\n" + "\n".join(cand_lines)
+                items_out.append(SlicedPartItem(raw_target, "", norm_path, req.part, empty_span, "", error=err_msg))
                 continue
-            items_out.append(SlicedPartItem(raw_target, node.id, norm_path, req.part, span, content, line_numbers=line_nums))
+            for node in matches:
+                try:
+                    content, span, line_nums = slice_symbol_part(source_bytes, node, req.part)
+                except ValueError as exc:
+                    items_out.append(SlicedPartItem(raw_target, node.id, norm_path, req.part, node.span, "", error=str(exc)))
+                    continue
+                items_out.append(SlicedPartItem(raw_target, node.id, norm_path, req.part, span, content, line_numbers=line_nums))
         return SlicePartsOutput(items=tuple(items_out), raw=req.raw)

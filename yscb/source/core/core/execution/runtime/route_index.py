@@ -24,13 +24,15 @@ from core.execution.runtime.contracts import (
     YscbModule,
 )
 from core.execution.runtime.gates import LifecycleReloadGate
-from core.execution.runtime.module_slot import (
-    LocalModuleSlotRegistry,
+from core.execution.runtime.module_loader import (
     ProtectedModuleLoader,
     build_sdk_catalog_entries,
+)
+from core.execution.runtime.module_slot import (
+    LocalModuleSlotRegistry,
     introspect_in_memory_module_tasks,
 )
-from core.execution.runtime.worker_pool import tier1_group_key_for
+from core.execution.runtime.worker_handle import tier1_group_key_for
 from core.filesystem.fs import try_acquire_contained_lock
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
 from core.foundation.primitives import EventId, HostPath, ModuleId, TaskId

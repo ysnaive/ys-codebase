@@ -93,10 +93,6 @@ class DriveClient:
         self._min_write_interval = (1.0 / write_rate_limit_rps) if write_rate_limit_rps > 0 else 0.0
         self._last_write_mono = 0.0
 
-    @property
-    def drive_id(self) -> str:
-        return self._drive_id
-
     def set_drive_id(self, drive_id: str) -> None:
         self._drive_id = drive_id
 

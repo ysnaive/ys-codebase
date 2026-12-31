@@ -21,7 +21,7 @@ related_docs:
   - "./compiler.md"
   - "./plan_engine.md"
   - "./coding_pack.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `agents-workflow` 與 `agents-workflow-coding` 精確參考手冊 (`reference`)
@@ -162,5 +162,5 @@ last_updated: "2026-12-28"
 - **`yscb.agents_workflow.sdk`**：
   - **組態與 Contributes DTO**：`AwConfig`、`AwPathsConfig`、`AssetSpec`、`SkillSpec`、`TokenSpec`、`InsertSpec`、`MacroParamSpec`、`MacroSpec`、`EntryProjectionSpec`、`TargetSpec`、`StepRefsSpec`、`StepOutputSpec`、`StepSpec`、`WireSpec`、`WorkflowSpec`、`AW_PACKAGING_EXTENSION_POINTS`、`AW_WORKFLOW_EXTENSION_POINTS`、`AW_ALL_EXTENSION_POINTS`。
   - **巨集與計畫鉤子 DTO**：`MacroLiteral`、`EnclosingRegion`、`GateVerdict`、`MacroSpanBranch`、`MacroCallItem`、`MacroDiagnostic`、`MacroEvalRequest`、`MacroEvalResult`、`LedgerStepSnapshot`、`PlanGateIssue`、`PlanPrepareRequest`/`Result`、`PlanGateRequest`/`Result`、`PlanResumeRequest`/`Result`。
-  - **跨模組服務、事件與純函式**：`AW_VERIFY_MARKDOWN_REF`（`VerifyMarkdownInput` $\to$ `VerifyMarkdownOutput`）、`AW_STEP_PASSED_EVENT`（`AwStepPassedPayload`）、`AW_PLAN_COMPLETED_EVENT`（`AwPlanCompletedPayload`）、`AW_PLAN_ARCHIVED_EVENT`（`AwPlanArchivedPayload`）、`extract_active_requirement_ids`。
+  - **跨模組服務、事件與純函式**：`AW_VERIFY_MARKDOWN_REF`（`VerifyMarkdownInput` $\to$ `VerifyMarkdownOutput`）、`AW_STEP_PASSED_EVENT`（`AwStepPassedPayload`）、`AW_PLAN_COMPLETED_EVENT`（`AwPlanCompletedPayload`）、`AW_PLAN_ARCHIVED_EVENT`（`AwPlanArchivedPayload`）、`strip_fenced_code_blocks`、`mask_fenced_code_lines`、`extract_active_requirement_ids`。
 - **`yscb.agents_workflow_coding.sdk`**：`AwCodingConfig`。

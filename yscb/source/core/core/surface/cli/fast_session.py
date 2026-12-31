@@ -458,8 +458,12 @@ class FastHotCliSession:
             if self._dialect_applied:
                 try:
                     built.apply_caller_dialect(self._dialect, self._raw_env_locale)
-                except TypeError:
-                    built.apply_caller_dialect(self._dialect)
+                except BaseException:
+                    try:
+                        built.close()
+                    except BaseException:
+                        pass
+                    raise
             self._delegate = built
             return built
 
@@ -583,10 +587,7 @@ class FastHotCliSession:
             self._dialect_applied = True
             delegate = self._delegate
         if delegate is not None:
-            try:
-                delegate.apply_caller_dialect(dialect, raw_env_locale)
-            except TypeError:
-                delegate.apply_caller_dialect(dialect)
+            delegate.apply_caller_dialect(dialect, raw_env_locale)
 
     def resolve_task_output_type(self, task_id: TaskId) -> Optional[object]:
         """入TaskId -> 已建委派轉發查詢，否則按需物化委派查詢 -> 回型別物件或None。"""

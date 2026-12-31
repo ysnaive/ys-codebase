@@ -13,7 +13,7 @@ related_docs:
   - "./guide.md"
   - "./execution.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-31"
 ---
 
 # Domain 6：對外門面、組裝根與純標準庫啟動器（`core.surface` & `yscb.py`）
@@ -113,7 +113,8 @@ flowchart TD
 
 - **`SelfMutationScope.MUTATES_CORE`**：`install`、`update`、`rollback`（需防範線上 Daemon 原地重載，強制走 `COLD_ONLY` + `QUIESCE` 排空退出）。
 - **`SelfMutationScope.MUTATES_MODULES`**：`reload`、`restore`、`remove`、`purge`、`env repair`、`env gc`（強制走 `COLD_ONLY` 並於受鎖交易中同步工作區中繼狀態）。
-- **SDK 與內部排程回呼任務（`SelfMutationScope.NONE`）**：`core.compile_contracts`、`core.tasks.list`、`core.space.*`（`SpaceClient` 後端）與 `core.watcher`、`core.config.on_changed`、`core.space.on_dynamic_mutated`（Daemon 監視與熱同步內部回呼）。
+- **SDK 與內部排程回呼任務（`SelfMutationScope.NONE`）**：`core.compile_contracts`、`core.tasks.list`、`core.space.*`（含 `status_batch`、`files_batch`、`diff_batch`、`scan_batch`、`resolve_uris` 等 `SpaceClient` 後端）與 `core.watcher`、`core.config.on_changed`、`core.space.on_dynamic_mutated`（Daemon 監視與熱同步內部回呼）。
+- **`PackageTaskGroup.doctor` Phase 2 受控並行排程**：`doctor` 驗證所有 `health_checks` 探針具 `SAFE`、`interactive_tty=False`、`SelfMutationScope.NONE` 且歸屬合法捐贈者後，透過 `run_parallel_with_inherited_tls` 將外部 Tier-1 子行程探針與單軌順序 Tier-0 探針批次並行重疊執行（避免多 Tier-0 同時載入造成 Python GIL 與 `importlib` 鎖爭用），並於主執行緒依 `(donor_id, check_key)` 確定性順序彙整輸出與修復建議。
 
 ### 4.3 套件交易防撕裂編排時序
 1. **單向跨進程鎖序**：依序持有外層 `.cache/locks/installer.lock` -> 中層 `.cache/locks/tx_orchestrator.lock` -> 內層 `.cache/locks/package_engine.lock`。

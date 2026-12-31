@@ -22,7 +22,9 @@ from .models import (
     ValueDetail,
 )
 
-from .selector import extract_signature_param_inner, split_top_level_params
+from yscb.ast.sdk import _split_selector_params
+
+from .selector import extract_signature_param_inner
 
 _METHOD_KINDS: frozenset[str] = frozenset({"function", "method", "constructor"})
 _FIELD_KINDS: frozenset[str] = frozenset({"field", "property", "constant", "variable", "event", "macro"})
@@ -87,11 +89,10 @@ def _build_outline_nodes(
     nodes: tuple[SymbolNode, ...],
     req: OutlineInput,
     partial_siblings_by_fqn: Mapping[str, tuple[PartialSiblingHint, ...]],
-    source_file_tag: str = "",
 ) -> tuple[OutlineNode, ...]:
     out: list[OutlineNode] = []
     for node in nodes:
-        filtered_children = _build_outline_nodes(node.children, req, partial_siblings_by_fqn, source_file_tag)
+        filtered_children = _build_outline_nodes(node.children, req, partial_siblings_by_fqn)
         self_ok = _matches_outline_filters(node, req)
         if not self_ok and not filtered_children:
             continue
@@ -109,7 +110,6 @@ def _build_outline_nodes(
                 modifiers=mods,
                 children=filtered_children,
                 partial_siblings=sibs,
-                source_file=source_file_tag,
             )
         )
     return tuple(out)
@@ -173,7 +173,7 @@ def _extract_sig_param_types(
     inner = inner_raw.strip()
     if not inner:
         return ()
-    parts = [seg for seg in split_top_level_params(inner) if seg not in ("/", "*")]
+    parts = [seg for seg in _split_selector_params(inner) if seg not in ("/", "*")]
     if len(parts) == arg_count + 1 and parts[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
         parts = parts[1:]
     out: list[str] = []
@@ -202,7 +202,7 @@ def _callable_matches_param_types(node: SymbolNode, want_types: tuple[str, ...])
     lpar = _find_trailing_paren_open(id_body)
     if lpar >= 0:
         inner = id_body[lpar + 1 : -1].strip()
-        id_types = () if not inner else tuple(" ".join(p.split()) for p in split_top_level_params(inner))
+        id_types = () if not inner else tuple(" ".join(p.split()) for p in _split_selector_params(inner))
         return id_types == norm_want
     sig_types = _extract_sig_param_types(node.detail.signature, node.detail.arg_count, node.name)
     if sig_types is None:

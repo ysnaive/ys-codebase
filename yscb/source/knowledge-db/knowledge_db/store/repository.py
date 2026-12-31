@@ -8,7 +8,7 @@ from typing import Optional
 
 from core.surface.sdk import ModuleDatabase
 
-from ...sdk import DocScopeFilter, DocStatus, ManagedDocRecord, UnmanagedDocRecord
+from yscb.knowledge_db.sdk import DocScopeFilter, DocStatus, ManagedDocRecord, UnmanagedDocRecord
 from .models import CorpusSummarySnapshot, FileDocDelta, ManagedDocRow
 from .schema import (
     WM_ACKED_AST_GEN,
@@ -19,13 +19,9 @@ from .schema import (
 )
 
 
-def _normalize_prefixes(path_prefix: Optional[str], path_prefixes: Sequence[str]) -> tuple[str, ...]:
-    raw_items: list[str] = []
-    if path_prefix:
-        raw_items.append(path_prefix)
-    raw_items.extend(path_prefixes)
+def _normalize_prefixes(path_prefixes: Sequence[str]) -> tuple[str, ...]:
     out: list[str] = []
-    for item in raw_items:
+    for item in path_prefixes:
         norm = item.strip().replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
@@ -131,11 +127,10 @@ class KdbRepository:
     def load_managed_doc_rows(
         self,
         *,
-        path_prefix: Optional[str] = None,
         path_prefixes: Sequence[str] = (),
     ) -> tuple[tuple[ManagedDocRow, ...], int]:
         """Load managed_docs rows and matching unmanaged_docs count filtered by optional path prefixes."""
-        norm_prefs = _normalize_prefixes(path_prefix, path_prefixes)
+        norm_prefs = _normalize_prefixes(path_prefixes)
         with self._db.read_snapshot() as r:
             m_rows = r.query_all(
                 "SELECT file_path, doc_type, status, source_paths_json, related_docs_json, "
@@ -168,7 +163,7 @@ class KdbRepository:
         path_prefixes: Sequence[str] = (),
     ) -> tuple[tuple[ManagedDocRecord, ...], tuple[UnmanagedDocRecord, ...]]:
         """Query managed and unmanaged document records joined with M:N file_spaces memberships."""
-        norm_prefs = _normalize_prefixes(None, path_prefixes)
+        norm_prefs = _normalize_prefixes(path_prefixes)
         spaces_by_file: dict[str, list[str]] = {}
         with self._db.read_snapshot() as r:
             for row in r.query_all("SELECT file_path, space_id FROM file_spaces ORDER BY file_path, space_id"):

@@ -1,4 +1,4 @@
-"""職責：JSON 深拷貝、遞迴覆疊與缺鍵補齊(DeepInfiller)；不涉讀寫或遮罩。
+"""職責：JSON 深拷貝、遞迴覆疊與缺鍵補齊(infill_json_object)；不涉讀寫或遮罩。
 信任：視輸入未隔離，經 clone_strict_json_object 驗純度與深度。
 並發與 I/O：純記憶體無狀態、零鎖、零 I/O，輸出去別名。
 """
@@ -78,17 +78,13 @@ def _cfg_infill_missing_into(
             _cfg_infill_missing_into(existing_val, tmpl_val, key_path, added_keys)
 
 
-class DeepInfiller:
-    """無狀態組態預設鍵補齊器，升級時補缺鍵並保留原值；無實例狀態或鎖。"""
-
-    @staticmethod
-    def infill(
-        existing: JsonObject,
-        template: JsonObject,
-    ) -> tuple[MutableJsonObject, tuple[str, ...]]:
-        """入 existing, template -> 深拷貝後補缺鍵且留原值(無I/O) -> 回 (新dict, 新增鍵tuple) 或拋 CONFIG_INVALID。"""
-        out = cfg_clone_json_object(existing, label="DeepInfiller.infill existing")
-        clean_tmpl = cfg_clone_json_object(template, label="DeepInfiller.infill template")
-        added_keys: list[str] = []
-        _cfg_infill_missing_into(out, clean_tmpl, "", added_keys)
-        return (out, tuple(added_keys))
+def infill_json_object(
+    existing: JsonObject,
+    template: JsonObject,
+) -> tuple[MutableJsonObject, tuple[str, ...]]:
+    """入 existing, template -> 深拷貝後補缺鍵且留原值(無I/O) -> 回 (新dict, 新增鍵tuple) 或拋 CONFIG_INVALID。"""
+    out = cfg_clone_json_object(existing, label="infill_json_object existing")
+    clean_tmpl = cfg_clone_json_object(template, label="infill_json_object template")
+    added_keys: list[str] = []
+    _cfg_infill_missing_into(out, clean_tmpl, "", added_keys)
+    return (out, tuple(added_keys))

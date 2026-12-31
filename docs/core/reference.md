@@ -20,7 +20,7 @@ related_docs:
   - "./spec.md"
   - "./guide.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-31"
 ---
 
 # `core` 精確規格查表 (`reference`)
@@ -91,7 +91,8 @@ last_updated: "2026-12-28"
 | | `sync`、`lock <path>` | `CONDITIONAL` | `HYBRID` |
 | | `unlock <path>` | `GATED` | `HYBRID` |
 | **`fs`** | `spaces [--owner=<mod>]`、`match <space-id> <target>`、`ls <space-id> [--pattern=<glob>]`、`hash <space-id> <rel-path>`、`status [space-id]`、`diff <space-id> [--consumer=<id>]`、`ack-cursor` | `SAFE` | `HYBRID` |
-| | `scan [space-id] [-f\|--force]`、`clean [space-id] [--consumer=<id>]` | `CONDITIONAL` | `HYBRID` |
+| | `scan [space-id] [-f\|--force]` | `CONDITIONAL` | `HYBRID` |
+| | `clean [space-id] [--consumer=<id>]` | `CONDITIONAL` | `COLD_ONLY` |
 | **`gitignore`** | `status` | `SAFE` | `HYBRID` |
 | | `sync` | `CONDITIONAL` | `HYBRID` |
 | **`env`** | `list`、`check [module] [--deep]` | `SAFE` | `HYBRID` |
@@ -208,4 +209,4 @@ last_updated: "2026-12-28"
 | 門面模組 | 符號數 | 定位與核心匯出群組 |
 | :--- | :---: | :--- |
 | **`core.surface.sdk`** | **63** | **業務模組主入口**：宣告式 DSL（`Module`、`TaskGroup`、`ModuleEnv`、`@task`、`@on_event`、`@periodic`、`@on_migrate`、`Arg`、`Option`、`define_event`、`MigrationRequest`）、執行期契約（`TaskContext`［含受控 TTY I/O `tty_write`/`tty_read_line`/`tty_read_secret`］、`TaskOutcome`、`TaskRef`、`CORE_CONFIG_SET_REF`、`ConfigSetInput`、`ConfigSetOutput`、`HealthCheckInput`、`HealthCheckItem`、`HealthCheckResult`、`SpaceClient`、`SecurityTier`、`DispatchMode`、`ConcurrencyMode`、`ProcessResult`、`CancellationToken`、`ProgressEvent`、`HumanRenderable`、`ExitCodeProvider`、`Empty`）、6 組標準系統事件（`CONFIG_CHANGED_EVENT`、`MODULE_INSTALLED_EVENT`、`MODULE_REMOVING_EVENT`、`SPACE_REGISTRY_CHANGED_EVENT`、`SPACE_UPDATED_EVENT`、`WORKSPACE_RELOADED_EVENT` 與 Payload）、VFS／儲存／空間／擴充點與基礎工具（`ScopedVfs`［含原子 `write_stream` 與 `owner_only` `0o600`］、`ModuleDatabase`、`BlobVault`、`SchemaMigration`、`SpaceSpec`、`SpaceDiffBatch`、`SpaceFileEntry`、`SpaceStatusSnapshot`、`ExtensionPointSpec`、`ContribField`、`MergeStrategy`、`HostPath`、`SemanticUri`、`SpaceId`、`SpacePath`、`compile_dag`、`CompiledDag`、`DagNodeSpec`、`DagCycleError`、`secret_field`、`YscbError`、`ErrorCode`、`TaskCancelledException`、`EventMetadata`） |
-| **`core.surface.sdk.advanced`** | **45** | **外部宿主、嵌入式測試與進階診斷**：客戶端與記憶體測試（`YscbClient`、`InMemoryModule`、`ClientRoutingPolicy`、`ExecutionPriority`、`TaskMetadata`、`YscbModule`、`format_output`、`lookup_compiled_module_contracts`、IoC 工廠註冊函式與 `SdkCoreSessionHandle`）、剖析與可觀測性（`Profiler`、`ProfilerSession`、`NullProfiler`、`ProfilerNodeSnapshot`、`render_profiler_tree`、`StructuredLogger`、`LogLevel`、`LocaleCatalog`）、低階中繼與儲存契約（`AggregatedContributes`、`ProvenanceGraph`、`SnapshotReader`、`WriteTransaction`、`StorageOpenOptions`、`ConsumerCursor`、`HashPolicy`、`VfsCapabilities`、`VfsStat`、`SemVer4`、`VersionConstraint`、`SnapshotGen`、`ModuleId`、`TaskId`、`EventId`、`ErrorDetail`、`JsonObject`、`JsonValue` 及 6 組 `*_EVENT_ID`） |
+| **`core.surface.sdk.advanced`** | **46** | **外部宿主、嵌入式測試與進階診斷**：客戶端與記憶體測試（`YscbClient`、`InMemoryModule`、`ClientRoutingPolicy`、`ExecutionPriority`、`TaskMetadata`、`YscbModule`、`format_output`、`lookup_compiled_module_contracts`、IoC 工廠註冊函式與 `SdkCoreSessionHandle`）、剖析與可觀測性（`Profiler`、`ProfilerSession`、`NullProfiler`、`ProfilerNodeSnapshot`、`render_profiler_tree`、`StructuredLogger`、`LogLevel`、`LocaleCatalog`）、低階中繼、安全路徑與儲存契約（`is_stat_symlink_or_reparse`、`AggregatedContributes`、`ProvenanceGraph`、`SnapshotReader`、`WriteTransaction`、`StorageOpenOptions`、`ConsumerCursor`、`HashPolicy`、`VfsCapabilities`、`VfsStat`、`SemVer4`、`VersionConstraint`、`SnapshotGen`、`ModuleId`、`TaskId`、`EventId`、`ErrorDetail`、`JsonObject`、`JsonValue` 及 6 組 `*_EVENT_ID`） |

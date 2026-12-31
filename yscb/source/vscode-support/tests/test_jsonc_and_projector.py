@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import unittest
 
 from core.surface.sdk import (
@@ -17,12 +16,13 @@ from dev.testing import LogicalTestFixture, WorkspaceTestFixture
 
 from module_entry import _map_self_removing
 from sdk import VSCODE_REVERT_REF, VSCODE_STATUS_REF, VSCODE_SYNC_REF, VscodeSyncInput
-from vscode_support._paths import rel_posix_path, zero_touch_write_bytes
+from vscode_support._paths import list_files_recursive, rel_posix_path, zero_touch_write_bytes
 from vscode_support.jsonc import (
     MANAGED_SETTINGS_KEYS,
     parse_jsonc_object,
     patch_jsonc_top_level,
 )
+from vscode_support.workspace_sync import _derive_yscb_abs_from_config
 
 
 class _FlakyPermissionVfs:
@@ -91,6 +91,73 @@ class TestJsoncAndHelpers(LogicalTestFixture):
             with self.assertRaises(YscbError) as ctx_err:
                 patch_jsonc_top_level(bad, updates={"_yscb_managed": {"schema_version": 2}})
             self.assertEqual(ctx_err.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+    def test_jsonc_single_line_same_offset_crlf_and_unmanaged_key_refusal(self) -> None:
+        # Single-line object with same-offset comma + new-key insertion
+        single = '{"a":1}\n'
+        patched_single = patch_jsonc_top_level(
+            single,
+            updates={
+                "python.analysis.stubPath": "./yscb/.cache/vscode-support/typings",
+                "_yscb_managed": {"schema_version": 2},
+            },
+            managed_keys=MANAGED_SETTINGS_KEYS,
+        )
+        self.assertEqual(
+            parse_jsonc_object(patched_single),
+            {
+                "a": 1,
+                "python.analysis.stubPath": "./yscb/.cache/vscode-support/typings",
+                "_yscb_managed": {"schema_version": 2},
+            },
+        )
+        reverted_single = patch_jsonc_top_level(
+            patched_single,
+            updates={},
+            removals=frozenset({"python.analysis.stubPath", "_yscb_managed"}),
+            managed_keys=MANAGED_SETTINGS_KEYS,
+        )
+        self.assertEqual(parse_jsonc_object(reverted_single), {"a": 1})
+
+        # CRLF line endings preserved across updates and removals
+        crlf_src = '{\r\n  "editor.tabSize": 4\r\n}\r\n'
+        crlf_patched = patch_jsonc_top_level(
+            crlf_src,
+            updates={"_yscb_managed": {"schema_version": 2}},
+            managed_keys=MANAGED_SETTINGS_KEYS,
+        )
+        self.assertIn("\r\n", crlf_patched)
+        self.assertNotIn("\n", crlf_patched.replace("\r\n", ""))
+        self.assertEqual(parse_jsonc_object(crlf_patched), {"editor.tabSize": 4, "_yscb_managed": {"schema_version": 2}})
+
+        # Unmanaged key refusal on both updates and removals
+        with self.assertRaises(YscbError) as upd_err:
+            patch_jsonc_top_level("{}", updates={"editor.tabSize": 2}, managed_keys=MANAGED_SETTINGS_KEYS)
+        self.assertEqual(upd_err.exception.detail.code, ErrorCode.CONFIG_INVALID)
+        with self.assertRaises(YscbError) as rem_err:
+            patch_jsonc_top_level('{"editor.tabSize": 2}', updates={}, removals=frozenset({"editor.tabSize"}), managed_keys=MANAGED_SETTINGS_KEYS)
+        self.assertEqual(rem_err.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+    def test_list_files_recursive_propagates_errors_and_config_root_derivation(self) -> None:
+        class _BrokenIterVfs:
+            def exists(self, _uri: SemanticUri) -> bool:
+                return True
+
+            def bind_uri(self, uri: SemanticUri) -> SemanticUri:
+                return uri
+
+            def iter_entries(self, _uri: SemanticUri, *, recursive: bool = False) -> object:
+                _ = recursive
+                raise PermissionError("transient read error")
+
+        with self.assertRaises(PermissionError):
+            list_files_recursive(_BrokenIterVfs(), SemanticUri("module.source", "demo/sdk"))  # type: ignore[arg-type]
+
+        self.assertEqual(_derive_yscb_abs_from_config("/workspace/proj/yscb/config"), "/workspace/proj/yscb")
+        self.assertEqual(_derive_yscb_abs_from_config("/config"), "/")
+        self.assertEqual(_derive_yscb_abs_from_config("C:\\config"), "C:/")
+        self.assertEqual(_derive_yscb_abs_from_config("C:\\work\\yscb\\config"), "C:/work/yscb")
+        self.assertEqual(_derive_yscb_abs_from_config("/workspace/custom_cfg"), "/workspace/custom_cfg")
 
     def test_permission_retry_and_self_removing_mapper(self) -> None:
         vfs = _FlakyPermissionVfs(fail_times=2)
@@ -277,6 +344,128 @@ class TestWorkspaceProjectorAndBridge(WorkspaceTestFixture):
         hc_warn = self.assert_outcome_ok(c.call(hc_ref, HealthCheckInput()))
         self.assertEqual(hc_warn.status, "warn")
         self.assertIn("vscode sync", hc_warn.items[0].remediation_cmd or "")
+
+    def test_pyproject_conflict_dry_run_invalid_utf8_and_schema_pruning(self) -> None:
+        from sdk import JsonSchemaBindingSpec
+        from vscode_support.schema_projector import project_workspace_schemas
+
+        project_root = self.sandbox.project_dir
+        yscb_root = self.sandbox.yscb_root
+        settings_path = project_root / ".vscode" / "settings.json"
+        schemas_dir = project_root / ".vscode" / "schemas"
+        ext_dir = project_root / ".vscode" / "extensions" / "yscb-vscode"
+        typings_dir = yscb_root / ".cache" / "vscode-support" / "typings"
+        c = self.client()
+        try:
+            # 1. Clean workspace dry_run=True performs zero writes
+            self.assert_outcome_ok(c.call(VSCODE_REVERT_REF, Empty()))
+            if settings_path.exists():
+                settings_path.unlink()
+            dry_rep = self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=True)))
+            self.assertTrue(dry_rep.ok and dry_rep.dry_run and dry_rep.settings_updated and dry_rep.extension_synced)
+            self.assertFalse(settings_path.exists())
+            self.assertFalse(schemas_dir.exists())
+            self.assertFalse(ext_dir.exists())
+            self.assertFalse(typings_dir.exists())
+
+            # 2. pyproject.toml [tool.pyright] stubPath conflict is respected with warning
+            pyproj_path = project_root / "pyproject.toml"
+            pyproj_path.write_text('[tool.pyright]\nstubPath = "./custom_pyproj_stubs"\n', encoding="utf-8")
+            try:
+                rep_conflict = self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=False)))
+                self.assertTrue(any("pyproject.toml" in w for w in rep_conflict.warnings))
+                parsed_settings = parse_jsonc_object(settings_path.read_text(encoding="utf-8"))
+                self.assertNotIn("python.analysis.stubPath", parsed_settings)
+            finally:
+                pyproj_path.unlink(missing_ok=True)
+
+            # 3. Orphan custom schema file is preserved on dry_run=True and pruned on real sync while valid ones remain
+            orphan_custom = schemas_dir / "custom" / "stale_orphan.schema.json"
+            orphan_custom.parent.mkdir(parents=True, exist_ok=True)
+            orphan_custom.write_text('{"type": "object"}\n', encoding="utf-8")
+            self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=True)))
+            self.assertTrue(orphan_custom.is_file())
+            self.assert_outcome_ok(c.call(VSCODE_SYNC_REF, VscodeSyncInput(dry_run=False)))
+            self.assertFalse(orphan_custom.exists())
+            self.assertTrue((schemas_dir / "custom" / "manifest_meta.schema.json").is_file())
+
+            # 4. Corrupt custom json_schemas entries emit warnings and skip cleanly
+            class _NullProfilerScope:
+                def __enter__(self) -> None:
+                    return None
+
+                def __exit__(self, *_args: object) -> bool:
+                    return False
+
+            class _NullProfiler:
+                def scope_relative(self, _name: str) -> _NullProfilerScope:
+                    return _NullProfilerScope()
+
+            class _SchemaAgg:
+                def has_point(self, name: str) -> bool:
+                    return name == "json_schemas"
+
+                def decode_point(self, _name: str, _tp: object) -> dict[str, JsonSchemaBindingSpec]:
+                    return {
+                        "bad-key": JsonSchemaBindingSpec(
+                            file_match=("*.bad.json",),
+                            schema_uri=SemanticUri("project", "schemas/bad.json"),
+                        ),
+                        "corrupt_json": JsonSchemaBindingSpec(
+                            file_match=("*.corrupt.json",),
+                            schema_uri=SemanticUri("project", "schemas/corrupt.json"),
+                        ),
+                        "not_object": JsonSchemaBindingSpec(
+                            file_match=("*.arr.json",),
+                            schema_uri=SemanticUri("project", "schemas/arr.json"),
+                        ),
+                    }
+
+            class _SchemaVfs:
+                def exists(self, _uri: SemanticUri) -> bool:
+                    return False
+
+                def read_bytes(self, uri: SemanticUri) -> bytes:
+                    if uri.rel_path.endswith("corrupt.json"):
+                        return b"{not valid json"
+                    return b"[1, 2, 3]"
+
+            class _FailOutcome:
+                ok = False
+                value = None
+
+            class _SchemaCtx:
+                vfs = _SchemaVfs()
+                profiler = _NullProfiler()
+
+                def call(self, _task_id: str, _payload: object) -> _FailOutcome:
+                    return _FailOutcome()
+
+            proj_res = project_workspace_schemas(
+                _SchemaCtx(), yscb_rel="yscb", dry_run=True, agg=_SchemaAgg()  # type: ignore[arg-type]
+            )
+            self.assertEqual(proj_res.projected_count, 0)
+            self.assertTrue(any("bad-key" in w for w in proj_res.warnings))
+            self.assertTrue(any("corrupt_json" in w for w in proj_res.warnings))
+            self.assertTrue(any("not a JSON object" in w for w in proj_res.warnings))
+
+            # 5. Invalid UTF-8 in .vscode/settings.json raises CONFIG_INVALID cleanly
+            orig_settings = settings_path.read_bytes()
+            try:
+                settings_path.write_bytes(b"\xff\xfe\x00invalid-utf8")
+                for ref, payload in (
+                    (VSCODE_STATUS_REF, Empty()),
+                    (VSCODE_SYNC_REF, VscodeSyncInput(dry_run=True)),
+                    (VSCODE_REVERT_REF, Empty()),
+                ):
+                    outcome = c.call(ref, payload)
+                    self.assertFalse(outcome.ok)
+                    assert outcome.error is not None
+                    self.assertEqual(outcome.error.code, ErrorCode.CONFIG_INVALID)
+            finally:
+                settings_path.write_bytes(orig_settings)
+        finally:
+            self.assert_outcome_ok(c.call(VSCODE_REVERT_REF, Empty()))
 
 
 if __name__ == "__main__":

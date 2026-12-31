@@ -11,7 +11,7 @@ related_docs:
   - "./OVERVIEW.md"
   - "./ARCHITECTURE.md"
   - "./CLI_SPECIFICATION.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-31"
 ---
 
 # YS-Codebase 2.0 母倉研發與維運操作指南 (`GUIDE`)
@@ -22,7 +22,7 @@ last_updated: "2026-12-28"
 
 ## 1. Day-0 母倉冷自舉 (Bootstrap)
 
-全新 Clone 本倉庫且 `yscb/.modules/` 尚未初始化時，先冷種子核心自舉對（`core` + `dev`），再以標準開發工具鏈部署其餘模組：
+全新 Clone 本倉庫且 `yscb/.modules/` 尚未初始化時，透過 `scripts/bootstrap_cabin.py` 執行兩階段冷自舉：Phase 1 隔離自舉 `core` + `dev` 並編譯完整契約包，Phase 2 依拓撲順序預先為 `yscb.config.json` 中其餘 `yscb/source/` 模組編譯對應正式包（`dev build <mod> --release`）或開發包（`dev build <mod>`）並透過 `yscb restore` 完整物化（確保所有模組皆具完整契約且嚴格通過 SHA-256 校驗）：
 
 ```bash
 # 1. 冷種子 core + dev（已存在有效安裝時自動略過並回傳 0）

@@ -25,6 +25,7 @@ import re
 import stat
 import sys
 import threading
+from types import MappingProxyType
 from typing import (
     Callable,
     Final,
@@ -46,9 +47,9 @@ from typing import (
 if sys.version_info >= (3, 12):
     from typing import TypeAliasType
 
-    _TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
+    TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
 else:
-    _TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
+    TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
 
 # 定義嚴格 JSON 遞迴型別別名、跨平台旗標與公開／工具鏈環境變數白名單
 # Python 3.12+ 使用 PEP 695 TypeAliasType 作為不可展開葉節點，避免 Python 3.14 PEP 649 get_type_hints 在消費端模組作用域求值內嵌 ForwardRef("JsonValue")
@@ -126,6 +127,85 @@ PYTHON_LAUNCHER_HIJACK_ENV_KEYS: Final[tuple[str, ...]] = (
     "__PYVENV_LAUNCHER__",
     "PYTHONSTARTUP",
     "PYTHONINSPECT",
+)
+
+WIN_IO_REPARSE_TAG_MOUNT_POINT: Final[int] = 0xA0000003
+WIN_IO_REPARSE_TAG_SYMLINK: Final[int] = 0xA000000C
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT: Final[int] = stat.FILE_ATTRIBUTE_REPARSE_POINT if IS_WINDOWS else 0x0400
+_WIN_BLOCKED_REPARSE_TAGS: Final[frozenset[int]] = frozenset(
+    {WIN_IO_REPARSE_TAG_MOUNT_POINT, WIN_IO_REPARSE_TAG_SYMLINK}
+)
+
+_CI_BOOL_ENV_KEYS: Final[tuple[str, ...]] = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "TF_BUILD",
+    "BUILDKITE",
+    "CIRCLECI",
+    "TRAVIS",
+)
+_CI_NONEMPTY_ENV_KEYS: Final[tuple[str, ...]] = (
+    "JENKINS_URL",
+    "BITBUCKET_BUILD_NUMBER",
+)
+_ANTIGRAVITY_ENV_KEYS: Final[tuple[str, ...]] = (
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_SESSION",
+    "AGY_AGENT",
+    "AGY_SESSION",
+)
+_CLAUDE_ENV_KEYS: Final[tuple[str, ...]] = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SSE_PORT",
+)
+_CODEX_ENV_KEYS: Final[tuple[str, ...]] = (
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CODEX_CI",
+)
+_GEMINI_ENV_KEYS: Final[tuple[str, ...]] = ("GEMINI_CLI",)
+_CURSOR_ENV_KEYS: Final[tuple[str, ...]] = ("CURSOR_AGENT",)
+_OPENCODE_ENV_KEYS: Final[tuple[str, ...]] = ("OPENCODE",)
+_OTHER_AGENT_ENV_KEYS: Final[tuple[str, ...]] = (
+    "AIDER_SESSION",
+    "WINDSURF_AGENT",
+)
+_AGENT_EXACT_ENV_KEYS: Final[tuple[str, ...]] = (
+    *_ANTIGRAVITY_ENV_KEYS,
+    *_CLAUDE_ENV_KEYS,
+    *_CODEX_ENV_KEYS,
+    *_GEMINI_ENV_KEYS,
+    *_CURSOR_ENV_KEYS,
+    *_OPENCODE_ENV_KEYS,
+    *_OTHER_AGENT_ENV_KEYS,
+)
+_FALSY_ENV_TOKENS: Final[frozenset[str]] = frozenset({"", "0", "false", "no", "off"})
+EXPLICIT_CALLER_MODE_ALIASES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "agent": "agent",
+        "ai_agent": "agent",
+        "ci": "ci",
+        "ci_pipeline": "ci_pipeline",
+        "non_tty": "non_tty",
+        "noninteractive": "non_tty",
+        "human": "human",
+        "human_tty": "human",
+    }
+)
+EXPLICIT_CALLER_MODE_RANK: Final[Mapping[str, int]] = MappingProxyType(
+    {
+        "agent": 5,
+        "ci": 4,
+        "ci_pipeline": 4,
+        "__unknown__": 3,
+        "non_tty": 2,
+        "human": 1,
+    }
 )
 
 
@@ -1027,6 +1107,23 @@ class EnvHash:
         return self.value
 
 
+SCALAR_VO_TYPES: Final[frozenset[type[object]]] = frozenset(
+    {
+        ModuleId,
+        TaskId,
+        EventId,
+        HostPath,
+        SemVer4,
+        VersionConstraint,
+        SemanticUri,
+        SpaceId,
+        SpacePath,
+        SnapshotGen,
+        EnvHash,
+    }
+)
+
+
 # HostPath 底層跨平台路徑錨點檢核與保留 .venv 啟動器符號連結之正規化解析
 def _has_unc_slash_prefix(raw: str) -> bool:
     """輸入前提：`raw` 為純 `str` 路徑。核心轉換：檢查是否以雙斜線（正或反斜線）開頭或具 UNC drive 前綴。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
@@ -1277,7 +1374,7 @@ def is_valid_type_annotation(tp_val: object) -> bool:
     return not isinstance(tp_val, bool) and (
         isinstance(tp_val, type)
         or get_origin(tp_val) is not None
-        or isinstance(tp_val, _TYPE_ALIAS_TYPES)
+        or isinstance(tp_val, TYPE_ALIAS_TYPES)
     )
 
 
@@ -1416,7 +1513,7 @@ def _parse_strict_json_float(token: str) -> float:
     return val
 
 
-def _reject_nonfinite_json_constant(token: str) -> None:
+def reject_nonfinite_json_constant(token: str) -> None:
     """json.loads parse_constant 回呼：拒絕 NaN / Infinity / -Infinity。"""
     raise ValueError(f"Non-finite JSON constant rejected: {token}")
 
@@ -1494,29 +1591,42 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, JsonValue]]) -> MutableJs
     return out
 
 
-def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
-    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`。核心轉換／檢查：驗證 `raw_text` 為合法 UTF-8 純字串後呼叫 `json.loads`（掛載重複鍵攔截、int64 範圍限制與 `NaN`/`Infinity` 常數拒絕），確認頂層為 `dict` 並攔截超深巢狀與 `\\uD800` 轉義產生之孤立 surrogate。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；語法、型別、深度或編碼違規一律拋出 `ValueError`。"""
+def strict_parse_json_value(
+    raw_text: str,
+    *,
+    max_depth: int = MAX_PARSE_JSON_DEPTH,
+) -> JsonValue:
+    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`，`max_depth` 為正整數深度上限。核心轉換／檢查：驗證 `raw_text` 為合法 UTF-8 純字串後呼叫 `json.loads`（掛載重複鍵攔截、int64 範圍限制、有限浮點與 `NaN`/`Infinity` 常數拒絕），並驗證巢狀深度與孤立 surrogate。回傳保證與拋錯條件：回傳任意合法 `JsonValue`；語法、型別、深度或編碼違規一律拋出 `ValueError`。"""
     require_pure_str(raw_text, "raw_text")
+    require_pure_int(max_depth, "strict_parse_json_value.max_depth", min_val=1)
     try:
-        decoded = json.loads(
+        decoded: JsonValue = json.loads(
             raw_text,
             object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=_reject_nonfinite_json_constant,
+            parse_constant=reject_nonfinite_json_constant,
             parse_float=_parse_strict_json_float,
             parse_int=_parse_bounded_json_int,
         )
     except RecursionError as exc:
         raise ValueError("JSON nesting depth limit exceeded.") from exc
-    if not isinstance(decoded, dict):
-        raise ValueError("Expected top-level JSON object.")
-    # Why: 無 \u 轉義且原文已驗合法 UTF-8 時，json.loads 絕不會解出孤立 surrogate，僅須驗巢狀深度
     if "\\u" not in raw_text:
         try:
-            _validate_parsed_json_depth_only(decoded, 0, MAX_PARSE_JSON_DEPTH, "JSON")
+            _validate_parsed_json_depth_only(decoded, 0, max_depth, "JSON")
         except RecursionError as exc:
             raise ValueError("JSON exceeded maximum JSON recursion depth.") from exc
     else:
-        validate_wire_json_object(decoded, max_depth=MAX_PARSE_JSON_DEPTH, label="JSON")
+        try:
+            validate_wire_json_object({"v": decoded}, max_depth=max_depth + 1, label="JSON")
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+    return decoded
+
+
+def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
+    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`。核心轉換／檢查：委派 `strict_parse_json_value` 解析並確認頂層為 `dict`。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；非頂層物件、語法、深度或編碼違規一律拋出 `ValueError`。"""
+    decoded = strict_parse_json_value(raw_text, max_depth=MAX_PARSE_JSON_DEPTH)
+    if not isinstance(decoded, dict):
+        raise ValueError("Expected top-level JSON object.")
     return decoded
 
 
@@ -1586,6 +1696,140 @@ def clamp_wait_sec(
     elif not math.isfinite(f_val) or f_val < 0.0:
         raise ValueError(f"{label} must be finite and >= 0, got {timeout_sec!r}")
     return min(MAX_SAFE_WAIT_SEC, max(safe_min, f_val))
+
+def is_stat_symlink_or_reparse(st: os.stat_result) -> bool:
+    """輸入前提：`st` 為既得 `os.lstat` 結果。核心轉換／檢查：跨平台判定是否為符號連結，並於 Windows 依 `st_reparse_tag` 僅攔截 `IO_REPARSE_TAG_SYMLINK`（`0xA000000C`）與 `IO_REPARSE_TAG_MOUNT_POINT`（`0xA0000003`），放行 OneDrive／WOF 雲端佔位符。回傳保證與拋錯條件：回傳純 `bool`，零系統呼叫不拋錯。"""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if not IS_WINDOWS:
+        return False
+    try:
+        attrs = st.st_file_attributes
+        tag = st.st_reparse_tag
+    except AttributeError:
+        return False
+    return (
+        isinstance(attrs, int)
+        and not isinstance(attrs, bool)
+        and bool(attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT)
+        and isinstance(tag, int)
+        and not isinstance(tag, bool)
+        and tag in _WIN_BLOCKED_REPARSE_TAGS
+    )
+
+
+def is_path_symlink_or_reparse(path: str | os.PathLike[str]) -> bool:
+    """輸入前提：`path` 為原始路徑字串或 `os.PathLike`。核心轉換／檢查：單次 `os.lstat` 後委派 `is_stat_symlink_or_reparse` 判定符號連結與危險 Windows 重解析點。回傳保證與拋錯條件：命中回傳 `True`，缺失或異常回傳 `False`，不拋錯。"""
+    try:
+        st = os.lstat(os.fspath(path))
+    except (OSError, ValueError, TypeError):
+        return False
+    return is_stat_symlink_or_reparse(st)
+
+
+def is_env_token_truthy(val: Optional[str]) -> bool:
+    """輸入前提：`val` 為選配環境變數值字串。核心轉換：修剪並轉小寫比對 `_FALSY_ENV_TOKENS`（空、`0`/`false`/`no`/`off` 為假）。回傳保證：回傳純 `bool`，不拋錯。"""
+    if val is None:
+        return False
+    return val.strip().lower() not in _FALSY_ENV_TOKENS
+
+
+def normalize_upper_env(env_map: Mapping[str, str]) -> dict[str, str]:
+    """輸入前提：`env_map` 為原始環境變數映射。核心轉換：正規化為大寫鍵，保留真值優於假值、精確大寫鍵優於混寫鍵。回傳保證：回傳新 `dict[str, str]`。"""
+    out: dict[str, str] = {}
+    exact_seen: set[str] = set()
+    for k, v in env_map.items():
+        if not (isinstance(k, str) and isinstance(v, str)):
+            continue
+        up = k.upper()
+        is_exact = k == up
+        new_truthy = is_env_token_truthy(v)
+        if up not in out:
+            out[up] = v
+            if is_exact:
+                exact_seen.add(up)
+        else:
+            old_truthy = is_env_token_truthy(out[up])
+            if new_truthy and not old_truthy:
+                out[up] = v
+                if is_exact:
+                    exact_seen.add(up)
+            elif new_truthy and old_truthy and is_exact and up not in exact_seen:
+                out[up] = v
+                exact_seen.add(up)
+    return out
+
+
+def _canonical_explicit_caller_mode_token(raw_val: str) -> str:
+    """將 `YSCB_CALLER_MODE` 原始值正規化為標準別名或 `'__unknown__'`（空字串回 `''`）。"""
+    cleaned = raw_val.strip().lower().replace("-", "_")
+    if not cleaned:
+        return ""
+    return EXPLICIT_CALLER_MODE_ALIASES.get(cleaned, "__unknown__")
+
+
+def resolve_explicit_caller_mode_token(env_map: Mapping[str, str]) -> str:
+    """輸入前提：`env_map` 為環境變數映射。核心轉換：精確非空 `YSCB_CALLER_MODE` 優先鎖定，否則依 `EXPLICIT_CALLER_MODE_RANK` 取最嚴格模式權杖。回傳保證：回傳正規化權杖或空字串。"""
+    exact_raw = env_map.get("YSCB_CALLER_MODE")
+    if isinstance(exact_raw, str):
+        exact_tok = _canonical_explicit_caller_mode_token(exact_raw)
+        if exact_tok:
+            return exact_tok
+    best_tok = ""
+    best_rank = 0
+    for k, v in env_map.items():
+        if isinstance(k, str) and isinstance(v, str) and k.upper() == "YSCB_CALLER_MODE":
+            cand = _canonical_explicit_caller_mode_token(v)
+            rank = EXPLICIT_CALLER_MODE_RANK.get(cand, 0)
+            if rank > best_rank:
+                best_rank = rank
+                best_tok = cand
+    return best_tok
+
+
+def detect_host_dialect_from_env(upper_env: Mapping[str, str]) -> Optional[str]:
+    """輸入前提：`upper_env` 為大寫鍵環境映射。核心轉換：依既定優先序比對內建 AI 宿主環境變數鍵群組。回傳保證：命中回傳方言識別字串，否則回傳 `None`。"""
+    if any(is_env_token_truthy(upper_env.get(key)) for key in _ANTIGRAVITY_ENV_KEYS):
+        return "nouns-antigravity"
+    if any(is_env_token_truthy(upper_env.get(key)) for key in _CLAUDE_ENV_KEYS):
+        return "nouns-claude"
+    if any(is_env_token_truthy(upper_env.get(key)) for key in _CODEX_ENV_KEYS):
+        return "nouns-codex"
+    if any(is_env_token_truthy(upper_env.get(key)) for key in _GEMINI_ENV_KEYS):
+        return "nouns-gemini"
+    if any(is_env_token_truthy(upper_env.get(key)) for key in _CURSOR_ENV_KEYS):
+        return "nouns-cursor"
+    if any(is_env_token_truthy(upper_env.get(key)) for key in _OPENCODE_ENV_KEYS):
+        return "nouns-opencode"
+    return None
+
+
+def matches_ci_env(upper_env: Mapping[str, str]) -> bool:
+    """輸入前提：`upper_env` 為大寫鍵環境映射。核心轉換：核對布林型與非空型 CI 環境鍵集合。回傳保證：命中回傳 `True`，否則回傳 `False`。"""
+    for key in _CI_BOOL_ENV_KEYS:
+        if is_env_token_truthy(upper_env.get(key)):
+            return True
+    for key in _CI_NONEMPTY_ENV_KEYS:
+        raw = upper_env.get(key)
+        if raw is not None and raw.strip() and is_env_token_truthy(raw):
+            return True
+    return False
+
+
+def matches_agent_env(upper_env: Mapping[str, str], extra_prefixes_upper: tuple[str, ...] = ()) -> bool:
+    """輸入前提：`upper_env` 為大寫鍵環境映射，`extra_prefixes_upper` 為已大寫化自訂前綴元組。核心轉換：比對內建 Agent 環境鍵與擴充前綴。回傳保證：命中回傳 `True`，否則回傳 `False`。"""
+    for exact_key in _AGENT_EXACT_ENV_KEYS:
+        if is_env_token_truthy(upper_env.get(exact_key)):
+            return True
+    if not extra_prefixes_upper:
+        return False
+    for key, val in upper_env.items():
+        if not is_env_token_truthy(val):
+            continue
+        if any(key.startswith(pfx) for pfx in extra_prefixes_upper if pfx):
+            return True
+    return False
+
 
 def is_allowed_posix_root_symlink(raw_path: str | os.PathLike[str]) -> bool:
     """輸入前提：`raw_path` 為絕對或相對路徑。核心轉換／檢查：僅於非 Windows 平台且路徑為根目錄直接子項 `/tmp`、`/var`、`/etc`、`/run` 時，以 `os.lstat` 確認該連結本身為 `uid == 0`（root 擁有）之 symlink 且目標為真實目錄（相容 macOS `/var -> /private/var` 與 Linux `/run`）。回傳保證與拋錯條件：符合系統根別名條件回傳 `True`，其餘或 `OSError` 回傳 `False`；不拋出例外。"""

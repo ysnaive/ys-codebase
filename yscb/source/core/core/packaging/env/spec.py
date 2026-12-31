@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import stat
 import sys
 from types import MappingProxyType
 from typing import Final, Mapping, Optional, Sequence
@@ -24,6 +23,7 @@ from core.filesystem.fs import (
     read_json_dict,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
+    robust_rmtree_nofollow,
 )
 from core.foundation.errors import YscbError
 from core.foundation.primitives import (
@@ -477,77 +477,7 @@ def env_probe_ready_python(yscb_root: HostPath, spec: EnvSpec) -> Optional[HostP
     return env_find_python_exe(env_dir)
 
 
-def _ensure_dir_writable(raw_dir: str, *, clear_readonly: bool) -> None:
-    """入目錄與旗標->非連結目錄補讀寫權->回None"""
-    if not clear_readonly or is_symlink_or_reparse(raw_dir):
-        return
-    try:
-        st = os.lstat(raw_dir)
-        if stat.S_ISDIR(st.st_mode):
-            extra = (stat.S_IWRITE | stat.S_IREAD) if IS_WINDOWS else (stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
-            os.chmod(raw_dir, stat.S_IMODE(st.st_mode) | extra)
-    except OSError:
-        return
-
-
-def _unlink_file_or_reparse_entry(raw_entry_path: str, *, clear_readonly_files: bool) -> None:
-    """入路徑與旗標->禁跟隨刪檔或重解析點->回None或拋錯"""
-    if is_symlink_or_reparse(raw_entry_path):
-        try:
-            os.unlink(raw_entry_path)
-            return
-        except FileNotFoundError:
-            return
-        except OSError:
-            try:
-                # Why: Windows目錄連結與Junction須改用rmdir僅刪連結
-                os.rmdir(raw_entry_path)
-            except FileNotFoundError:
-                return
-            return
-    try:
-        os.unlink(raw_entry_path)
-    except FileNotFoundError:
-        return
-    except PermissionError:
-        if not clear_readonly_files or is_symlink_or_reparse(raw_entry_path):
-            raise
-        os.chmod(raw_entry_path, stat.S_IWRITE | stat.S_IREAD)
-        os.unlink(raw_entry_path)
-
-
 def env_robust_rmtree(target_dir: Path, *, clear_readonly_files: bool) -> None:
-    """入目錄與旗標->堆疊後序刪樹禁穿透連結->回None或拋錯"""
-    raw_root = str(target_dir)
-    if not os.path.lexists(raw_root):
-        return
-    if is_symlink_or_reparse(raw_root) or not os.path.isdir(raw_root):
-        _ensure_dir_writable(os.path.dirname(raw_root), clear_readonly=clear_readonly_files)
-        _unlink_file_or_reparse_entry(raw_root, clear_readonly_files=clear_readonly_files)
-        return
-    dir_stack: list[tuple[str, bool]] = [(raw_root, False)]
-    while dir_stack:
-        cur_dir, children_visited = dir_stack.pop()
-        if children_visited:
-            _ensure_dir_writable(cur_dir, clear_readonly=clear_readonly_files)
-            try:
-                os.rmdir(cur_dir)
-            except FileNotFoundError:
-                pass
-            continue
-        _ensure_dir_writable(cur_dir, clear_readonly=clear_readonly_files)
-        dir_stack.append((cur_dir, True))
-        try:
-            with os.scandir(cur_dir) as entries_it:
-                entries = list(entries_it)
-        except FileNotFoundError:
-            dir_stack.pop()
-            continue
-        for entry in entries:
-            entry_path = entry.path
-            if entry.is_symlink() or is_symlink_or_reparse(entry_path):
-                _unlink_file_or_reparse_entry(entry_path, clear_readonly_files=clear_readonly_files)
-            elif entry.is_dir(follow_symlinks=False):
-                dir_stack.append((entry_path, False))
-            else:
-                _unlink_file_or_reparse_entry(entry_path, clear_readonly_files=clear_readonly_files)
+    """入目錄與旗標->委派 `robust_rmtree_nofollow` 禁穿透刪樹->回None或拋錯"""
+    _ = clear_readonly_files
+    robust_rmtree_nofollow(target_dir, max_retries=1, ignore_missing=True)

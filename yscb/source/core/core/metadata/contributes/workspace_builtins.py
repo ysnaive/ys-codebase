@@ -542,6 +542,5 @@ __all__ = (
     "discover_installed_manifests_map",
     "is_control_plane_reserved_path",
     "load_workspace_locale_catalog",
-    "parse_locale_chain_tokens",
     "scan_workspace_locale_dictionaries",
 )

@@ -47,6 +47,21 @@ class TestDevSdkPureContract(LogicalTestFixture):
         self.assertEqual(str(dev_sdk.DEV_TEST_REF.task_id), "dev.test")
         for sym_name in dev_sdk.__all__:
             self.assertTrue(hasattr(dev_sdk, sym_name), f"Missing exported SDK symbol: {sym_name}")
+        from core.surface.sdk import DispatchMode
+        import module_entry as dev_entry
+
+        dev_mod = dev_entry.DevModule()
+        dev_tasks = {str(bt.metadata.task_id): bt.metadata for bt in dev_mod.to_yscb_module().tasks()}
+        cold_only_expected = {
+            "dev.create", "dev.check", "dev.build", "dev.test",
+            "dev.change.add", "dev.change.list", "dev.change.clear",
+            "dev.manifest.show", "dev.manifest.set", "dev.manifest.dep", "dev.manifest.pip",
+            "dev.release_check", "dev.bump", "dev.index_patch",
+        }
+        for tid in cold_only_expected:
+            self.assertIn(tid, dev_tasks, f"Missing dev task {tid}")
+            self.assertEqual(dev_tasks[tid].dispatch_mode, DispatchMode.COLD_ONLY, f"Expected {tid} to be COLD_ONLY")
+        self.assertEqual(dev_tasks["dev.health_check"].dispatch_mode, DispatchMode.HYBRID)
         self.assertIs(dev_sdk.JsonValue, CoreJsonValue)
         hints = get_type_hints(dev_sdk.CheckValidatorInput, include_extras=True)
         self.assertIn("tasks_index", hints)
@@ -141,9 +156,6 @@ class TestDevSdkCrossModuleCall(WorkspaceTestFixture):
         build_res = self.run_cli(["dev", "build", "consumer_mod"])
         self.assertEqual(build_res.returncode, 0, f"Build consumer_mod failed: {build_res.stderr}\n{build_res.stdout}")
         inst_res = self.run_cli(["install", "consumer_mod@build", "--force"])
-        if inst_res.returncode == 4 and "--approve=" in inst_res.stderr:
-            token = inst_res.stderr.split("--approve=", 1)[1].split()[0].strip()
-            inst_res = self.run_cli(["install", "consumer_mod@build", "--force", f"--approve={token}"])
         self.assertEqual(inst_res.returncode, 0, f"Install consumer_mod failed: {inst_res.stderr}\n{inst_res.stdout}")
 
         run_res = self.run_cli(["consumer_mod", "scaffold-and-check"])

@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "gdrive-workspace",
-  "version": "1.0.0.0",
+  "version": "1.0.0.1",
   "description": "Low-friction Google Drive collaborative workspace with Model B+ large-file routing, monotonic fast-forward reconciliation, and symmetric quarantine",
   "entry": "module_entry.py",
   "dependencies": {

@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 import json
 from typing import Final, Optional
 
-from core.surface.sdk import SemanticUri, TaskContext, TaskRef, YscbError
-from core.surface.sdk.advanced import JsonValue, TaskId
+from core.surface.sdk import SemanticUri, TaskContext, YscbError
+from core.surface.sdk.advanced import JsonValue
 from yscb.agents_workflow.sdk import (
     AwConfig,
     InsertSpec,
@@ -25,30 +25,10 @@ from yscb.agents_workflow.sdk import (
     WorkflowSpec,
 )
 
+from ._config_inspect import inspect_module_config_live
 from ._vfs_cache import vfs_exists_cached, vfs_read_text_cached, vfs_try_phys_cached
 from .autonum import VALID_NUM_STYLES, format_counter
 from .i18n import format_language_directive, resolve_effective_locale_chain
-
-_CORE_CONFIG_INSPECT_TASK: Final[TaskId] = TaskId("core.config.inspect")
-
-
-@dataclass(frozen=True, slots=True)
-class _CoreConfigInspectReq:
-    module: str
-
-
-@dataclass(frozen=True, slots=True)
-class _CoreSystemViewWire:
-    summary: str
-    data: Mapping[str, JsonValue] = field(default_factory=dict)
-    code: int = 0
-
-
-_CORE_CONFIG_INSPECT_REF: Final[TaskRef[_CoreConfigInspectReq, _CoreSystemViewWire]] = TaskRef(
-    task_id=_CORE_CONFIG_INSPECT_TASK,
-    input_type=_CoreConfigInspectReq,
-    output_type=_CoreSystemViewWire,
-)
 
 
 @dataclass(slots=True)
@@ -65,7 +45,6 @@ class BuiltinMacroContext:
     live_skills: frozenset[str]
     eff_skill_names: Mapping[str, str]
     locale_def_keys: frozenset[str]
-    locale_dialect_keys: Mapping[str, frozenset[str]]
     locale_chain: tuple[str, ...] = ()
     installed_cache: dict[str, bool] = field(default_factory=dict)
     config_cache: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = field(
@@ -88,27 +67,20 @@ def _is_module_installed(mctx: BuiltinMacroContext, mod_id: str) -> bool:
     if mod_id == "core":
         mctx.installed_cache[mod_id] = True
         return True
+    if mctx.donor_uri_remap is not None and mod_id == mctx.donor_uri_remap[0]:
+        src_root = mctx.donor_uri_remap[1]
+        try:
+            exists = vfs_exists_cached(mctx.ctx, src_root.join("manifest.json"))
+        except (ValueError, YscbError):
+            exists = False
+        mctx.installed_cache[mod_id] = exists
+        return exists
     try:
         exists = vfs_exists_cached(mctx.ctx, SemanticUri("module", f"{mod_id}/manifest.json"))
     except (ValueError, YscbError):
         exists = False
     mctx.installed_cache[mod_id] = exists
     return exists
-
-
-def inspect_module_config_live(
-    ctx: TaskContext, mod_id: str
-) -> tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]:
-    """Fetch live (effective_config, schema) for a module via core.config.inspect."""
-    outcome = ctx.call(_CORE_CONFIG_INSPECT_REF, _CoreConfigInspectReq(module=mod_id))
-    if not outcome.ok or outcome.value is None:
-        return ({}, None)
-    data = outcome.value.data
-    raw_eff = data.get("effective")
-    raw_sc = data.get("schema")
-    eff_map: Mapping[str, JsonValue] = raw_eff if isinstance(raw_eff, Mapping) else {}
-    sc_map: Optional[Mapping[str, JsonValue]] = raw_sc if isinstance(raw_sc, Mapping) else None
-    return (eff_map, sc_map)
 
 
 def _inspect_module_config(
@@ -530,15 +502,35 @@ def _resolve_base_phys(mctx: BuiltinMacroContext, item: MacroCallItem, base_raw:
     return _uri_to_posix_phys(mctx, parsed_base)
 
 
+def _split_phys_root(raw_phys: str) -> tuple[tuple[str, ...], str, list[str]]:
+    """Classify POSIX, Windows drive, UNC, or relative physical path without host-OS path APIs."""
+    norm = raw_phys.replace("\\", "/") if "\\" in raw_phys else raw_phys
+    if norm.startswith("//") and not norm.startswith("///"):
+        tail = norm[2:]
+        segs = [p for p in tail.split("/") if p and p != "."]
+        if len(segs) >= 2:
+            server, share = segs[0], segs[1]
+            rest = segs[2:]
+            display = f"//{server}/{share}/{'/'.join(rest)}" if rest else f"//{server}/{share}"
+            return (("unc", server.lower(), share.lower()), display, rest)
+    if len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":":
+        drive = norm[0].upper()
+        rest = [p for p in norm[2:].split("/") if p and p != "."]
+        display = f"{drive}:/{'/'.join(rest)}" if rest else f"{drive}:/"
+        return (("drive", drive), display, rest)
+    if norm.startswith("/"):
+        rest = [p for p in norm.split("/") if p and p != "."]
+        display = "/" + "/".join(rest)
+        return (("posix", "/"), display, rest)
+    rest = [p for p in norm.split("/") if p and p != "."]
+    return (("rel", ""), "/".join(rest) or ".", rest)
+
+
 def _compute_rel_posix(target_phys: str, base_phys: str) -> str:
-    t_norm = target_phys.replace("\\", "/") if "\\" in target_phys else target_phys
-    b_norm = base_phys.replace("\\", "/") if "\\" in base_phys else base_phys
-    t_parts = [p for p in t_norm.split("/") if p and p != "."]
-    b_parts = [p for p in b_norm.split("/") if p and p != "."]
-    if t_norm.startswith("/"):
-        t_parts.insert(0, "/")
-    if b_norm.startswith("/"):
-        b_parts.insert(0, "/")
+    t_root, t_display, t_parts = _split_phys_root(target_phys)
+    b_root, _b_display, b_parts = _split_phys_root(base_phys)
+    if t_root != b_root:
+        return t_display
     common = 0
     limit = min(len(t_parts), len(b_parts))
     while common < limit and t_parts[common] == b_parts[common]:

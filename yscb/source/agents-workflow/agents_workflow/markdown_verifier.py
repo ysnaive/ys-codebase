@@ -12,9 +12,9 @@ regions and headings:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 import re
 from typing import Final, Optional
 
@@ -31,6 +31,7 @@ from .ast_adapter import (
     extract_html_comment_byte_spans,
     query_markdown_regions_chunked,
 )
+from .builtins_macros import _compute_rel_posix
 from ._prof import prof_scope
 
 _H2_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+(.+?)\s*$")
@@ -97,15 +98,15 @@ class _ParsedH2Section:
     h3_headings: tuple[str, ...]
 
 
-def _line_byte_starts(raw_bytes: bytes) -> list[int]:
-    starts = [0]
-    pos = 0
-    while True:
-        nl = raw_bytes.find(b"\n", pos)
-        if nl < 0:
-            break
-        starts.append(nl + 1)
-        pos = nl + 1
+def _line_byte_starts(text: str) -> list[int]:
+    """Compute UTF-8 byte start offsets aligned 1:1 with str.splitlines() (safe for \\r / \\u2028)."""
+    starts: list[int] = []
+    offset = 0
+    for raw_ln in text.splitlines(keepends=True):
+        starts.append(offset)
+        offset += len(raw_ln.encode("utf-8"))
+    if not starts:
+        starts.append(0)
     return starts
 
 
@@ -152,15 +153,7 @@ def _display_uri_rel_to_project(ctx: TaskContext, uri: SemanticUri) -> str:
         return str(uri)
     if t_hp is None or p_hp is None:
         return str(uri)
-    t_parts = [p for p in PurePosixPath(str(t_hp).replace("\\", "/")).parts if p not in ("", ".")]
-    b_parts = [p for p in PurePosixPath(str(p_hp).replace("\\", "/")).parts if p not in ("", ".")]
-    common = 0
-    limit = min(len(t_parts), len(b_parts))
-    while common < limit and t_parts[common] == b_parts[common]:
-        common += 1
-    up = [".."] * (len(b_parts) - common)
-    down = t_parts[common:]
-    return "/".join((*up, *down)) or "."
+    return _compute_rel_posix(str(t_hp), str(p_hp))
 
 
 def _extract_h2_sections(
@@ -168,7 +161,7 @@ def _extract_h2_sections(
     code_spans: Sequence[tuple[int, int]],
 ) -> list[_ParsedH2Section]:
     raw_bytes = text.encode("utf-8")
-    starts = _line_byte_starts(raw_bytes)
+    starts = _line_byte_starts(text)
     lines = text.splitlines()
     sections: list[_ParsedH2Section] = []
     cur_heading: Optional[str] = None
@@ -224,7 +217,7 @@ def _extract_template_placeholders(
     tmpl_code_spans: Sequence[tuple[int, int]],
 ) -> frozenset[str]:
     tmpl_bytes = tmpl_text.encode("utf-8")
-    starts = _line_byte_starts(tmpl_bytes)
+    starts = _line_byte_starts(tmpl_text)
     found: set[str] = set()
     for idx, line in enumerate(tmpl_text.splitlines()):
         lb = starts[idx] if idx < len(starts) else len(tmpl_bytes)
@@ -344,7 +337,7 @@ def verify_markdown_document(
     doc_bytes = doc_text.encode("utf-8")
     doc_code_spans = _collect_excluded_code_spans(doc_regions)
     tmpl_code_spans = _collect_excluded_code_spans(tmpl_regions)
-    doc_line_starts = _line_byte_starts(doc_bytes)
+    doc_line_starts = _line_byte_starts(doc_text)
     doc_lines = doc_text.splitlines()
 
     issues: list[PlanGateIssue] = []
@@ -411,7 +404,7 @@ def verify_markdown_document(
             continue
         if not _overlaps_any(c_start, c_end, active_byte_spans):
             continue
-        line_no = doc_bytes[:c_start].count(b"\n") + 1
+        line_no = max(1, bisect_right(doc_line_starts, c_start))
         issues.append(
             PlanGateIssue(
                 file=file_label,

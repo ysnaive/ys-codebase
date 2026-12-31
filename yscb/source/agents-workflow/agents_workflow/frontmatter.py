@@ -49,21 +49,75 @@ def has_frontmatter_delimiters(text: str) -> bool:
     return _find_frontmatter_block(text) is not None
 
 
+_DQ_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(r'\\(["\\ntr])')
+_DQ_ESCAPE_MAP: Final[dict[str, str]] = {
+    '"': '"',
+    "\\": "\\",
+    "n": "\n",
+    "t": "\t",
+    "r": "\r",
+}
+_INLINE_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+#")
+
+
+def _strip_unquoted_comment(s: str) -> str:
+    """Strip a trailing YAML '#' comment outside single/double quotes before quote parsing."""
+    if not s:
+        return s
+    if s[0] == '"':
+        idx = 1
+        n = len(s)
+        while idx < n:
+            ch = s[idx]
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                tail = s[idx + 1 :]
+                if not tail:
+                    return s
+                if tail[0] in (" ", "\t") and tail.lstrip(" \t").startswith("#"):
+                    return s[: idx + 1]
+                return s
+            idx += 1
+        return s
+    if s[0] == "'":
+        idx = 1
+        n = len(s)
+        while idx < n:
+            if s[idx] == "'":
+                if idx + 1 < n and s[idx + 1] == "'":
+                    idx += 2
+                    continue
+                tail = s[idx + 1 :]
+                if not tail:
+                    return s
+                if tail[0] in (" ", "\t") and tail.lstrip(" \t").startswith("#"):
+                    return s[: idx + 1]
+                return s
+            idx += 1
+        return s
+    if s.startswith("#"):
+        return ""
+    m_c = _INLINE_COMMENT_RE.search(s)
+    if m_c is not None:
+        return s[: m_c.start()].rstrip(" \t")
+    return s
+
+
 def _parse_scalar(raw: str) -> object:
-    s = raw.strip()
+    s = _strip_unquoted_comment(raw.strip())
     if not s:
         return ""
     if s[0] == '"' and len(s) >= 2 and s[-1] == '"':
         inner = s[1:-1]
-        return inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+        return _DQ_ESCAPE_RE.sub(lambda m: _DQ_ESCAPE_MAP[m.group(1)], inner)
     if s[0] == "'" and len(s) >= 2 and s[-1] == "'":
         return s[1:-1].replace("''", "'")
     if s[0] in ("'", '"'):
         raise ValueError(f"Unterminated quoted YAML scalar: {raw!r}")
     if s[0] == "@":
         raise ValueError(f"Unquoted reserved YAML indicator '@' in scalar: {raw!r}")
-    if " #" in s:
-        s = s.split(" #", 1)[0].rstrip()
     if ": " in s or s.endswith(":"):
         raise ValueError(
             f"Unquoted YAML scalar contains ': ' or trailing ':' (invalid in strict YAML 1.2): {raw!r}. "

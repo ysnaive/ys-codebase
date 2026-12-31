@@ -16,22 +16,12 @@ import warnings
 
 warnings.simplefilter("error", ResourceWarning)
 
-def _resolve_boot_host_root(core_src_root: Path) -> Path:
-    """Resolve the nearest ancestor directory hosting `yscb.py` (supports sandbox and host layouts)."""
-    for ancestor in core_src_root.parents:
-        if (ancestor / "yscb.py").is_file():
-            return ancestor
-    if len(core_src_root.parents) > 2:
-        return core_src_root.parents[2]
-    return core_src_root.parents[-1]
+if __name__ == "__main__":
+    from _paths import CORE_SRC_ROOT as _BOOT_CORE_SRC_ROOT, CORE_V2_ROOT as _BOOT_CORE_V2_ROOT
 
-
-_THIS_DIR: Final[Path] = Path(__file__).resolve().parent
-_CORE_SRC_ROOT: Final[Path] = _THIS_DIR.parent
-_CORE_V2_ROOT: Final[Path] = _resolve_boot_host_root(_CORE_SRC_ROOT)
-for _sys_entry in (str(_CORE_V2_ROOT), str(_CORE_SRC_ROOT)):
-    if _sys_entry not in sys.path:
-        sys.path.insert(0, _sys_entry)
+    for _sys_entry in (str(_BOOT_CORE_V2_ROOT), str(_BOOT_CORE_SRC_ROOT)):
+        if _sys_entry not in sys.path:
+            sys.path.insert(0, _sys_entry)
 
 from core.execution.daemon import DaemonWatcherConfig, SingleFlightDaemonSpawner, WorkspaceDaemon, query_daemon_control
 from core.execution.rpc import DaemonConnectionConfig, FrameKind, PersistentRpcSession

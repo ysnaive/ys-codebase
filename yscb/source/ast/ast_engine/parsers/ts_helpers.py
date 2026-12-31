@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import bisect
 import re
-from types import ModuleType
 from typing import Optional
 
+from ..grammar_registry import get_ts
 from ..models import (
     ImportSpec,
     ScopeRulesSpec,
@@ -15,16 +15,6 @@ from ..models import (
     make_span_from_points,
     strip_angle_generics,
 )
-
-_TS_CACHE: list[ModuleType] = []
-
-
-def _get_ts() -> ModuleType:
-    if not _TS_CACHE:
-        import tree_sitter as ts
-
-        _TS_CACHE.append(ts)
-    return _TS_CACHE[0]
 
 _VIS_KEYWORDS: frozenset[str] = frozenset({"public", "private", "protected", "internal"})
 _MOD_KEYWORDS: frozenset[str] = frozenset(
@@ -76,7 +66,7 @@ def clean_doc_summary(raw_doc: str) -> str:
 
 def extract_modifiers_and_decorators(node: object, source_bytes: bytes) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Extract canonical modifier tokens and decorator names from a definition CST node."""
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(node, ts.Node):
         return ((), ())
@@ -139,7 +129,7 @@ def resolve_visibility(
     modifiers: tuple[str, ...],
 ) -> str:
     """Infer symbol visibility strictly from VisibilityRulesSpec without language branches."""
-    ts = _get_ts()
+    ts = get_ts()
 
     mod_set = set(modifiers)
     if "public" in mod_set:
@@ -194,7 +184,7 @@ def extract_param_types_and_arg_count(
     self_aliases: tuple[str, ...],
 ) -> tuple[tuple[str, ...], int]:
     """Extract normalized parameter type tokens and receiver-deducted argument count from a parameter list."""
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(params_node, ts.Node):
         return ((), 0)
@@ -236,7 +226,7 @@ def extract_call_arg_count(
     comment_starts: Optional[list[int]] = None,
 ) -> Optional[int]:
     """Count named argument expressions on a call/invocation CST node, with O(1)/O(log C) comment-free fast path."""
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(call_node, ts.Node):
         return None
@@ -262,7 +252,7 @@ def extract_call_arg_count(
 
 
 def _make_import_span(node: object, source_bytes: bytes) -> Span:
-    ts = _get_ts()
+    ts = get_ts()
 
     if isinstance(node, ts.Node):
         return make_span_from_points(source_bytes, node.start_byte, node.end_byte, node.start_point, node.end_point)
@@ -271,7 +261,7 @@ def _make_import_span(node: object, source_bytes: bytes) -> Span:
 
 def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[ImportSpec]:
     """Extract normalized ImportSpec facts from any language's @import.stmt CST node."""
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(import_node, ts.Node):
         return []
@@ -391,7 +381,7 @@ def extract_imports_from_node(import_node: object, source_bytes: bytes) -> list[
 
 def extract_local_export_names(export_node: object, source_bytes: bytes) -> list[str]:
     """Extract exported symbol names from local export clauses such as `export { a, b as c }` without `from`."""
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(export_node, ts.Node):
         return []
@@ -413,7 +403,7 @@ def extract_local_export_names(export_node: object, source_bytes: bytes) -> list
 
 def extract_dunder_all_names(root_node: object, source_bytes: bytes) -> Optional[list[str]]:
     """Extract explicit module-level `__all__ = [...]` / `(...)` names if declared, else return None."""
-    ts = _get_ts()
+    ts = get_ts()
 
     if not isinstance(root_node, ts.Node):
         return None

@@ -25,24 +25,7 @@ from yscb.agents_workflow.sdk import (
     WorkflowSpec,
 )
 
-from agents_workflow.backlog import (
-    QueueAddInput,
-    QueueItemInput,
-    QueueRemoveInput,
-    QueueStateOutput,
-    RoadmapListOutput,
-    RoadmapPromoteInput,
-    RoadmapPromoteOutput,
-    TodoAddInput,
-    TodoAddOutput,
-    TodoListInput,
-    TodoListOutput,
-    TodoPromoteInput,
-    TodoPromoteOutput,
-)
-from agents_workflow.packaging_cli import ReleaseCliInput
-from agents_workflow.releaser import ReleaseReport
-from agents_workflow.plan_engine import (
+from agents_workflow._cli_dtos import (
     PlanArchiveInput,
     PlanArchiveOutput,
     PlanCheckOutput,
@@ -57,6 +40,21 @@ from agents_workflow.plan_engine import (
     PlanSelectorInput,
     PlanSetActiveInput,
     PlanStatusOutput,
+    QueueAddInput,
+    QueueItemInput,
+    QueueRemoveInput,
+    QueueStateOutput,
+    ReleaseCliInput,
+    ReleaseReport,
+    RoadmapListOutput,
+    RoadmapPromoteInput,
+    RoadmapPromoteOutput,
+    TodoAddInput,
+    TodoAddOutput,
+    TodoListInput,
+    TodoListOutput,
+    TodoPromoteInput,
+    TodoPromoteOutput,
     WorkflowInspectOutput,
     WorkflowShowInput,
 )
@@ -255,7 +253,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         )
         step_snap = LedgerStepSnapshot("demo.multi", "demo.multi", None, None, "active", "Multi")
         with patch(
-            "agents_workflow.plan_engine._invoke_gate",
+            "agents_workflow.plan_queries.invoke_gate",
             side_effect=[
                 PlanGateResult(status="IN_PROGRESS", status_label="WAITING_APPROVAL"),
                 PlanGateResult(status="IN_PROGRESS"),
@@ -264,7 +262,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             v1, _s1, _f1, _i1, lbl1 = _evaluate_step_gates(None, SemanticUri("aw.plans", "p"), step_snap, spec_multi, (step_snap,))  # type: ignore[arg-type]
         self.assertEqual((v1, lbl1), ("IN_PROGRESS", None))
         with patch(
-            "agents_workflow.plan_engine._invoke_gate",
+            "agents_workflow.plan_queries.invoke_gate",
             side_effect=[
                 PlanGateResult(status="IN_PROGRESS", status_label="WAITING_APPROVAL"),
                 PlanGateResult(status="FAIL"),
@@ -346,7 +344,6 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         from core.surface.sdk import SemanticUri, YscbError
         from yscb.agents_workflow.sdk import AwConfig
         from agents_workflow.plan_engine import (
-            PlanArchiveInput,
             _resolve_archive_ym,
             _run_plan_archive_scoped,
         )
@@ -392,8 +389,9 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
             def load_config(self, _cls: object) -> AwConfig:
                 return AwConfig()
 
-        def _fake_copy(_ctx: object, _src: SemanticUri, dst: SemanticUri) -> None:
+        def _fake_copy(_ctx: object, _src: SemanticUri, dst: SemanticUri, **_kw: object) -> None:
             existing.add(str(dst))
+            existing.add(str(dst.join("plan.md")))
 
         with (
             patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
@@ -417,7 +415,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         from unittest.mock import patch
         from core.surface.sdk import SemanticUri, YscbError
         from yscb.agents_workflow.sdk import AwConfig
-        from agents_workflow.plan_engine import PlanArchiveInput, _run_plan_archive_scoped
+        from agents_workflow.plan_engine import _run_plan_archive_scoped
 
         top_rel = "2026_12_27_0320_partial_del"
         top_u = SemanticUri.parse(f"project://plans/{top_rel}")
@@ -427,6 +425,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
 
         def _run_case(*, fail_restore_write: bool) -> tuple[dict[str, bytes], set[str], list[str], list[object]]:
             files: dict[str, bytes] = {
+                str(top_u.join("plan.md")): b"# Plan\n",
                 str(top_u.join("P01.md")): b"# P01\n",
                 str(top_u.join("sub_01/plan.md")): b"# sub\n",
                 str(top_u.join("P07.md")): b"# locked\n",
@@ -523,9 +522,7 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         self.assertEqual(files_fail.get(str(dst_u.join("sub_01/plan.md"))), b"# sub\n")
 
     def test_vscode_dtos_headless_fallback_and_safe_plan_file_uri(self) -> None:
-        """Headless fallback DTOs work without vscode-support and _safe_plan_file_uri rejects unsafe paths."""
-        import importlib
-        import sys
+        """Headless fallback DTOs match ViewProtocol v1 contract without reload and _safe_plan_file_uri rejects unsafe paths."""
         from core.surface.sdk import SemanticUri
         from agents_workflow import vscode_dtos
         from agents_workflow.vscode_providers import _safe_plan_file_uri
@@ -536,26 +533,29 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         for bad in ("", "  ", "../secret.md", "/etc/passwd", "sub\\evil.md", "bad:colon.md"):
             self.assertEqual(str(_safe_plan_file_uri(plan_u, bad)), "aw.plans://2026_12_26_demo/sub_01_ui/plan.md")
 
-        orig_mod = sys.modules.get("yscb.vscode_support.sdk", ...)
-        sys.modules["yscb.vscode_support.sdk"] = None  # type: ignore[assignment]
-        try:
-            reloaded = importlib.reload(vscode_dtos)
-            self.assertFalse(reloaded.HAS_VSCODE_SUPPORT_SDK)
-            resp = reloaded.ViewTreeResponse(
-                nodes=(reloaded.ViewNode(id="n1", label="Plan", command=reloaded.ViewNodeCommand(kind="open_file", target_uri=plan_u)),),
-                empty_message="",
+        resp = vscode_dtos._FallbackViewTreeResponse(
+            nodes=(
+                vscode_dtos._FallbackViewNode(
+                    id="n1",
+                    label="Plan",
+                    command=vscode_dtos._FallbackViewNodeCommand(kind="open_file", target_uri=plan_u),
+                ),
+            ),
+            empty_message="",
+        )
+        diag = vscode_dtos._FallbackWorkspaceDiagnosticsResponse(
+            items=(
+                vscode_dtos._FallbackWorkspaceDiagnosticItem(
+                    file_uri=plan_u.join("plan.md"),
+                    message="missing",
+                    line=3,
+                    severity="warning",
+                    code="aw.discuss:EMPTY",
+                ),
             )
-            diag = reloaded.WorkspaceDiagnosticsResponse(
-                items=(reloaded.WorkspaceDiagnosticItem(file_uri=plan_u.join("plan.md"), message="missing", line=3, severity="warning", code="aw.discuss:EMPTY"),)
-            )
-            self.assertEqual(resp.protocol_version, 1)
-            self.assertEqual(diag.items[0].line, 3)
-        finally:
-            if orig_mod is ...:
-                sys.modules.pop("yscb.vscode_support.sdk", None)
-            else:
-                sys.modules["yscb.vscode_support.sdk"] = orig_mod  # type: ignore[assignment]
-            importlib.reload(vscode_dtos)
+        )
+        self.assertEqual(resp.protocol_version, 1)
+        self.assertEqual(diag.items[0].line, 3)
 
     def test_vscode_plan_dir_context_actions_and_encoding(self) -> None:
         """Verify _plan_dir_actions gates set_active/archive by plan state & hierarchy and _encode_node serializes resource fields."""
@@ -616,6 +616,300 @@ class TestWorkflowDagAndLedgerLogic(LogicalTestFixture):
         self.assertEqual(encoded["resource_kind"], "dir")
         self.assertEqual(encoded["action_ids"], list(ids_c))
 
+    def test_plan_check_output_renders_passed_notes_and_omits_when_empty(self) -> None:
+        out_with_notes = PlanCheckOutput(
+            plan_rel="2026_12_23_demo",
+            verdict="NOT_STARTED",
+            paused=False,
+            completed=False,
+            passed_steps=("code.p06", "kdb.sync-docs"),
+            frontier_step="code.p07",
+            issues=(),
+            message="Advanced 2 step(s); next frontier 'code.p07' is ready to start.",
+            passed_notes=("[kdb.sync-docs] 已通過 172 篇託管文檔連結與錨點有效性檢核; 受波及託管文檔候選(1): docs/README.md",),
+        )
+        rendered = out_with_notes.render_text()
+        self.assertIn("Passed: code.p06, kdb.sync-docs", rendered)
+        self.assertIn("Note: [kdb.sync-docs] 已通過 172 篇託管文檔連結與錨點有效性檢核; 受波及託管文檔候選(1): docs/README.md", rendered)
+        self.assertLess(rendered.index("Passed:"), rendered.index("Note:"))
+        self.assertLess(rendered.index("Note:"), rendered.index("Frontier: code.p07"))
+
+        out_plain = PlanCheckOutput(
+            plan_rel="2026_12_23_demo",
+            verdict="PASS",
+            paused=False,
+            completed=False,
+            passed_steps=("code.p01",),
+            frontier_step=None,
+            issues=(),
+            message="All queued steps passed (IDLE).",
+        )
+        self.assertNotIn("Note:", out_plain.render_text())
+
+    def test_plan_status_subplan_tree_format_omits_parent_prefix(self) -> None:
+        """Sub-plan rows render tree connectors with short sub_XX name while Active plan keeps full path."""
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.plan_engine import run_plan_status
+
+        top_rel = "2026_12_26_0900_umbrella"
+        sub1_rel = f"{top_rel}/sub_01_alpha"
+        sub2_rel = f"{top_rel}/sub_02_beta"
+        top_u = SemanticUri("aw.plans", top_rel)
+        s1_u = SemanticUri("aw.plans", sub1_rel)
+        s2_u = SemanticUri("aw.plans", sub2_rel)
+
+        ld_top = ParsedPlanLedger(top_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.sub-plan@alpha#01", "aw.sub-plan", "alpha", "01", "passed", ""), LedgerStepSnapshot("aw.sub-plan@beta#02", "aw.sub-plan", "beta", "02", "active", "")), ())
+        ld_s1 = ParsedPlanLedger(sub1_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", ""),), ())
+        ld_s2 = ParsedPlanLedger(sub2_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "active", ""),), ())
+        ledgers = {top_rel: ld_top, sub1_rel: ld_s1, sub2_rel: ld_s2}
+
+        class _Ctx:
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
+            patch("agents_workflow.plan_engine.read_active_plan_rel", return_value=sub2_rel),
+            patch("agents_workflow.plan_engine.list_active_plan_dirs", return_value=((top_rel, top_u, ((sub1_rel, s1_u), (sub2_rel, s2_u))),)),
+            patch("agents_workflow.plan_engine._read_plan_ledger", side_effect=lambda _c, _u, rel: ledgers[rel]),
+        ):
+            st = run_plan_status(_Ctx())  # type: ignore[arg-type]
+
+        self.assertEqual(st.active_plan, sub2_rel)
+        self.assertEqual(len(st.rows), 3)
+        self.assertTrue(st.rows[0].startswith(f"  {top_rel} "))
+        self.assertTrue(st.rows[1].startswith("    ├─ sub_01_alpha "))
+        self.assertTrue(st.rows[2].startswith("*   └─ sub_02_beta "))
+        self.assertNotIn(top_rel, st.rows[1])
+        self.assertNotIn(top_rel, st.rows[2])
+        self.assertIn(f"Active plan: {sub2_rel}", st.render_text())
+
+    def test_anti_tamper_and_archive_skip_consumed_on_resume_step(self) -> None:
+        """Plan check and archive anti-tamper loops skip consumed on_resume steps."""
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.plan_engine import _run_plan_check_scoped, _verify_plan_ready_for_archive
+
+        plan_uri = SemanticUri("aw.plans", "2026_12_26_0000_resume_demo")
+        transient_spec = StepSpec(
+            title="Transient Handoff",
+            outputs=(StepOutputSpec(path="transient.md"),),
+            gates=(TaskId("agents-workflow.check_outputs"),),
+            on_resume=TaskId("demo.consume_transient"),
+        )
+        close_spec = StepSpec(title="Close", gates=(TaskId("agents-workflow.check_close"),))
+        step_specs = {"demo.transient": transient_spec, "aw.close": close_spec}
+        consumed_step = LedgerStepSnapshot("demo.transient", "demo.transient", None, None, "passed", "consumed", files=())
+        active_close = LedgerStepSnapshot("aw.close", "aw.close", None, None, "active", "close", files=())
+        passed_close = LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "closed", files=())
+        seen_gate_steps: list[str] = []
+
+        class _FakeCtx:
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+            def emit(self, *_args: object, **_kw: object) -> None:
+                return None
+
+        def _fake_eval(_ctx: object, _pu: object, st: LedgerStepSnapshot, *_args: object, **_kw: object) -> tuple[object, ...]:
+            seen_gate_steps.append(st.step_id)
+            return ("NOT_STARTED", "", (), (), None) if st.step_id == "demo.transient" else ("PASS", "ok", (), (), None)
+
+        check_ledger = ParsedPlanLedger("resume_demo", "2026-12-26", None, (consumed_step, active_close), ())
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=(step_specs, {}, ())),
+            patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=("2026_12_26_0000_resume_demo", plan_uri)),
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=check_ledger),
+            patch("agents_workflow.plan_engine._resolve_model_label", return_value="test-model"),
+            patch("agents_workflow.plan_engine._ensure_frontier_scaffolded", side_effect=lambda _c, _u, _r, steps, _m, **_kw: tuple(steps)),
+            patch("agents_workflow.plan_engine._write_plan_ledger"),
+            patch("agents_workflow.plan_engine._evaluate_step_gates", side_effect=_fake_eval),
+        ):
+            out = _run_plan_check_scoped(_FakeCtx(), PlanSelectorInput(selector="2026_12_26_0000_resume_demo"))  # type: ignore[arg-type]
+        self.assertEqual(out.verdict, "PASS")
+        self.assertNotIn("demo.transient", seen_gate_steps)
+
+        seen_gate_steps.clear()
+        closed_ledger = ParsedPlanLedger("resume_demo", "2026-12-26", None, (consumed_step, passed_close), ())
+        with (
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=closed_ledger),
+            patch("agents_workflow.plan_engine._evaluate_step_gates", side_effect=_fake_eval),
+        ):
+            _verify_plan_ready_for_archive(_FakeCtx(), plan_uri, "2026_12_26_0000_resume_demo", step_specs)  # type: ignore[arg-type]
+        self.assertNotIn("demo.transient", seen_gate_steps)
+
+    def test_archive_preserves_handoff_on_copy_error_and_roadmap_promote_rollback(self) -> None:
+        """Archive keeps source handoff.md if copy fails; roadmap promote cleans new plan dir if move fails."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.backlog import run_roadmap_promote
+        from agents_workflow.plan_engine import _run_plan_archive_scoped
+
+        top_rel = "2026_12_30_1000_keep_handoff"
+        top_u = SemanticUri.parse(f"project://plans/{top_rel}")
+        files: dict[str, bytes] = {
+            str(top_u.join("plan.md")): b"# Plan\n",
+            str(top_u.join("handoff.md")): b"# Crucial handoff\n",
+        }
+        orig_ld = object()
+        written_lds: list[object] = []
+
+        class _FailCopyVfs:
+            def exists(self, u: SemanticUri) -> bool:
+                s = str(u)
+                return s in files or s == str(top_u) or s == "project://plans/archived"
+
+            def stat(self, u: SemanticUri) -> object:
+                s = str(u)
+                if s in files:
+                    return SimpleNamespace(exists=True, is_dir=False)
+                return SimpleNamespace(exists=(s == str(top_u)), is_dir=(s == str(top_u)))
+
+            def mkdir(self, _u: SemanticUri, parents: bool = False) -> None:
+                _ = parents
+
+            def iter_entries(self, u: SemanticUri, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                _ = recursive
+                if u == top_u:
+                    return (top_u.join("handoff.md"), top_u.join("plan.md"))
+                return ()
+
+            def read_bytes(self, u: SemanticUri) -> bytes:
+                return files[str(u)]
+
+            def write_bytes_through_readonly(self, _u: SemanticUri, _data: bytes) -> None:
+                raise OSError("simulated disk full during archive copy")
+
+            def delete(self, u: SemanticUri, recursive: bool = False) -> None:
+                _ = recursive
+                files.pop(str(u), None)
+
+            def delete_through_readonly(self, _u: SemanticUri, recursive: bool = False) -> None:
+                _ = recursive
+                raise OSError("cleanup failure must not hide original copy error")
+
+        class _ArchiveCtx:
+            vfs = _FailCopyVfs()
+            caller_env: dict[str, str] = {}
+
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
+            patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=(top_rel, top_u)),
+            patch("agents_workflow.plan_engine._verify_plan_ready_for_archive", return_value=None),
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=orig_ld),
+            patch("agents_workflow.plan_engine._prepend_audit", return_value=object()),
+            patch("agents_workflow.plan_engine._write_plan_ledger", side_effect=lambda _c, _u, ld: written_lds.append(ld)),
+        ):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                _run_plan_archive_scoped(_ArchiveCtx(), PlanArchiveInput(selector=top_rel))  # type: ignore[arg-type]
+        self.assertIn(str(top_u.join("handoff.md")), files)
+        self.assertEqual(written_lds[-1], orig_ld)
+
+        # Roadmap promote cleans newly created plan directory and restores active_plan if move fails
+        rm_dir = AwConfig().paths.roadmap
+        rm_u = rm_dir.join("feat_x.md")
+        created_rel = "2026_12_30_1001_feat_x"
+        created_u = AwConfig().paths.plans.join(created_rel)
+        deleted_dirs: list[str] = []
+        active_writes: list[object] = []
+
+        class _MoveFailVfs:
+            def exists(self, u: SemanticUri) -> bool:
+                return u in (rm_dir, rm_u, created_u)
+
+            def stat(self, u: SemanticUri) -> object:
+                return SimpleNamespace(exists=(u == rm_u), is_dir=False)
+
+            def iter_entries(self, u: SemanticUri, recursive: bool = False) -> tuple[SemanticUri, ...]:
+                _ = recursive
+                return (rm_u,) if u == rm_dir else ()
+
+            def move(self, _src: SemanticUri, _dst: SemanticUri) -> None:
+                raise OSError("move failed")
+
+            def delete(self, u: SemanticUri, recursive: bool = False) -> None:
+                if recursive:
+                    deleted_dirs.append(str(u))
+
+        class _RmCtx:
+            vfs = _MoveFailVfs()
+
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+        with (
+            patch("agents_workflow.backlog.read_active_plan_rel", return_value="prev_plan"),
+            patch("agents_workflow.backlog.write_active_plan_rel", side_effect=lambda _c, v: active_writes.append(v)),
+            patch(
+                "agents_workflow.backlog.run_plan_new",
+                return_value=PlanMutationOutput(created_rel, "aw.discuss@init", ("aw.discuss@init",), "ok"),
+            ),
+            patch("agents_workflow.backlog.refresh_vscode_plans_snapshot") as m_snap,
+        ):
+            with self.assertRaisesRegex(OSError, "move failed"):
+                run_roadmap_promote(_RmCtx(), RoadmapPromoteInput(topic="feat_x.md"))  # type: ignore[arg-type]
+        self.assertEqual(deleted_dirs, [str(created_u)])
+        self.assertEqual(active_writes, ["prev_plan"])
+        self.assertEqual(m_snap.call_count, 0)
+
+    def test_plan_override_negatives_and_queue_pop_remove_boundaries(self) -> None:
+        """Verify plan_override rejects invalid flag combos/missing frontier and queue handles empty/OOB safely."""
+        from unittest.mock import patch
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import AwConfig
+        from agents_workflow.backlog import run_queue_pop, run_queue_remove
+        from agents_workflow.plan_engine import run_plan_override
+
+        class _EmptyQueueVfs:
+            def exists(self, _u: SemanticUri) -> bool:
+                return False
+
+        class _Ctx:
+            vfs = _EmptyQueueVfs()
+            caller_env: dict[str, str] = {}
+
+            def load_config(self, _cls: object) -> AwConfig:
+                return AwConfig()
+
+        with self.assertRaises(YscbError) as cm_neither:
+            run_plan_override(_Ctx(), PlanOverrideInput(message="reason", skip=False, truncate=False))  # type: ignore[arg-type]
+        self.assertEqual(cm_neither.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+        with self.assertRaises(YscbError) as cm_both:
+            run_plan_override(_Ctx(), PlanOverrideInput(message="reason", skip=True, truncate=True))  # type: ignore[arg-type]
+        self.assertEqual(cm_both.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+        with self.assertRaises(YscbError) as cm_empty_msg:
+            run_plan_override(_Ctx(), PlanOverrideInput(message="   ", skip=True))  # type: ignore[arg-type]
+        self.assertEqual(cm_empty_msg.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
+        idle_ld = ParsedPlanLedger("idle", "2026-12-30", None, (LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "passed", ""),), ())
+        with (
+            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
+            patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=("idle", SemanticUri("aw.plans", "idle"))),
+            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=idle_ld),
+        ):
+            with self.assertRaises(YscbError) as cm_no_front:
+                run_plan_override(_Ctx(), PlanOverrideInput(message="nothing active", skip=True))  # type: ignore[arg-type]
+        self.assertEqual(cm_no_front.exception.detail.code, ErrorCode.BUSINESS_FAILURE)
+
+        pop_empty = run_queue_pop(_Ctx())  # type: ignore[arg-type]
+        self.assertIsNone(pop_empty.popped)
+        self.assertEqual(pop_empty.items, ())
+
+        for bad_idx in (0, 1, 5):
+            with self.assertRaises(YscbError) as cm_oob:
+                run_queue_remove(_Ctx(), QueueRemoveInput(index=bad_idx))  # type: ignore[arg-type]
+            self.assertEqual(cm_oob.exception.detail.code, ErrorCode.CONFIG_INVALID)
+
 
 class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
     """End-to-end sandbox tests for Plan DAG state machine, anti-tamper, handoff, override, archive, and backlog."""
@@ -639,7 +933,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         sch_ref = TaskRef(TaskId("agents-workflow.plan_search"), PlanSearchInput, PlanSearchOutput)
         act_ref = TaskRef(TaskId("agents-workflow.plan_set_active"), PlanSetActiveInput, PlanMutationOutput)
         wfs_ref = TaskRef(TaskId("agents-workflow.workflow_show"), WorkflowShowInput, WorkflowInspectOutput)
-        gated_scope = frozenset({TaskId("agents-workflow.plan_override"), TaskId("agents-workflow.plan_archive")})
+        gated_scope = frozenset({TaskId("agents-workflow.plan_override")})
 
         with self.client() as cli:
             self.assertEqual(assert_outcome_ok(self, cli.call(cur_ref, Empty())).active_plan, "none")
@@ -739,7 +1033,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertFalse(c_idle.completed)
             self.assertEqual(c_idle.plan_state, "IDLE")
             assert_outcome_error(
-                self, cli.call(arc_ref, PlanArchiveInput(selector="alpha"), approval_scope=gated_scope), ErrorCode.BUSINESS_FAILURE
+                self, cli.call(arc_ref, PlanArchiveInput(selector="alpha")), ErrorCode.BUSINESS_FAILURE
             )
 
             # Sub-plan 2-level nesting OK (auto-linked in parent), 3-level forbidden, archive rejects sub-plan
@@ -748,7 +1042,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 self, cli.call(new_ref, PlanNewInput(slug="too_deep", parent=sub.plan_rel)), ErrorCode.BUSINESS_FAILURE
             )
             assert_outcome_error(
-                self, cli.call(arc_ref, PlanArchiveInput(selector="sub_01"), approval_scope=gated_scope), ErrorCode.BUSINESS_FAILURE
+                self, cli.call(arc_ref, PlanArchiveInput(selector="sub_01")), ErrorCode.BUSINESS_FAILURE
             )
             assert_outcome_ok(
                 self, cli.call(ovr_ref, PlanOverrideInput(message="skip sub discuss", skip=True, plan=sub.plan_rel), approval_scope=gated_scope)
@@ -998,7 +1292,6 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         chk_ref = TaskRef(TaskId("agents-workflow.plan_check"), PlanSelectorInput, PlanCheckOutput)
         arc_ref = TaskRef(TaskId("agents-workflow.plan_archive"), PlanArchiveInput, PlanArchiveOutput)
         wfl_ref = TaskRef(TaskId("agents-workflow.workflow_list"), Empty, WorkflowInspectOutput)
-        gated_scope = frozenset({TaskId("agents-workflow.plan_archive")})
 
         with self.client() as cli:
             wfl = assert_outcome_ok(self, cli.call(wfl_ref, Empty()))
@@ -1065,7 +1358,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
             self.assertIn("Note: [aw.sub-plan@engine#01]", c_p_idle.render_text())
             assert_outcome_error(
                 self,
-                cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel), approval_scope=gated_scope),
+                cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel)),
                 ErrorCode.BUSINESS_FAILURE,
             )
 
@@ -1098,39 +1391,9 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
 
             arc = assert_outcome_ok(
                 self,
-                cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel), approval_scope=gated_scope),
+                cli.call(arc_ref, PlanArchiveInput(selector=parent.plan_rel)),
             )
             self.assertIn(parent.plan_rel, arc.archived_uri)
-
-    def test_plan_check_output_renders_passed_notes_and_omits_when_empty(self) -> None:
-        out_with_notes = PlanCheckOutput(
-            plan_rel="2026_12_23_demo",
-            verdict="NOT_STARTED",
-            paused=False,
-            completed=False,
-            passed_steps=("code.p06", "kdb.sync-docs"),
-            frontier_step="code.p07",
-            issues=(),
-            message="Advanced 2 step(s); next frontier 'code.p07' is ready to start.",
-            passed_notes=("[kdb.sync-docs] 已通過 172 篇託管文檔連結與錨點有效性檢核; 受波及託管文檔候選(1): docs/README.md",),
-        )
-        rendered = out_with_notes.render_text()
-        self.assertIn("Passed: code.p06, kdb.sync-docs", rendered)
-        self.assertIn("Note: [kdb.sync-docs] 已通過 172 篇託管文檔連結與錨點有效性檢核; 受波及託管文檔候選(1): docs/README.md", rendered)
-        self.assertLess(rendered.index("Passed:"), rendered.index("Note:"))
-        self.assertLess(rendered.index("Note:"), rendered.index("Frontier: code.p07"))
-
-        out_plain = PlanCheckOutput(
-            plan_rel="2026_12_23_demo",
-            verdict="PASS",
-            paused=False,
-            completed=False,
-            passed_steps=("code.p01",),
-            frontier_step=None,
-            issues=(),
-            message="All queued steps passed (IDLE).",
-        )
-        self.assertNotIn("Note:", out_plain.render_text())
 
     @e2e_test
     @test_timeout(90000)
@@ -1398,7 +1661,7 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
         self.assertEqual(prep_seen[0].outputs[0].path, "normal.md")
         self.assertEqual(prep_seen[1].outputs[0].path, "auto_merged.md")
 
-        with patch("agents_workflow.plan_engine._invoke_gate", side_effect=_cap_gate):
+        with patch("agents_workflow.plan_queries.invoke_gate", side_effect=_cap_gate):
             _evaluate_step_gates(None, plan_uri, snap, spec_with_auto, (snap,), auto=False)  # type: ignore[arg-type]
             _evaluate_step_gates(None, plan_uri, snap, spec_with_auto, (snap,), auto=True)  # type: ignore[arg-type]
         self.assertEqual([r.auto for r in gate_seen], [False, True])
@@ -1435,110 +1698,6 @@ class TestPlanEngineAndBacklogE2E(WorkspaceTestFixture):
                 self, cli.call(chk_ref, PlanSelectorInput(selector=created.plan_rel, auto=True))
             )
             self.assertEqual(chk_out.frontier_step, "aw.discuss@init")
-
-    def test_plan_status_subplan_tree_format_omits_parent_prefix(self) -> None:
-        """DR-04: sub-plan rows render tree connectors with short sub_XX name while Active plan keeps full path."""
-        from unittest.mock import patch
-        from core.surface.sdk import SemanticUri
-        from yscb.agents_workflow.sdk import AwConfig, LedgerStepSnapshot
-        from agents_workflow.plan_engine import run_plan_status
-        from agents_workflow.plan_ledger import ParsedPlanLedger
-
-        top_rel = "2026_12_26_0900_umbrella"
-        sub1_rel = f"{top_rel}/sub_01_alpha"
-        sub2_rel = f"{top_rel}/sub_02_beta"
-        top_u = SemanticUri("plans", top_rel)
-        s1_u = SemanticUri("plans", sub1_rel)
-        s2_u = SemanticUri("plans", sub2_rel)
-
-        ld_top = ParsedPlanLedger(top_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.sub-plan@alpha#01", "aw.sub-plan", "alpha", "01", "passed", ""), LedgerStepSnapshot("aw.sub-plan@beta#02", "aw.sub-plan", "beta", "02", "active", "")), ())
-        ld_s1 = ParsedPlanLedger(sub1_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", ""),), ())
-        ld_s2 = ParsedPlanLedger(sub2_rel, "2026-12-26", None, (LedgerStepSnapshot("aw.discuss@init", "aw.discuss", "init", None, "active", ""),), ())
-        ledgers = {top_rel: ld_top, sub1_rel: ld_s1, sub2_rel: ld_s2}
-
-        class _Ctx:
-            def load_config(self, _cls: object) -> AwConfig:
-                return AwConfig()
-
-        with (
-            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=({}, {}, ())),
-            patch("agents_workflow.plan_engine.read_active_plan_rel", return_value=sub2_rel),
-            patch("agents_workflow.plan_engine.list_active_plan_dirs", return_value=((top_rel, top_u, ((sub1_rel, s1_u), (sub2_rel, s2_u))),)),
-            patch("agents_workflow.plan_engine._read_plan_ledger", side_effect=lambda _c, _u, rel: ledgers[rel]),
-        ):
-            st = run_plan_status(_Ctx())  # type: ignore[arg-type]
-
-        self.assertEqual(st.active_plan, sub2_rel)
-        self.assertEqual(len(st.rows), 3)
-        self.assertTrue(st.rows[0].startswith(f"  {top_rel} "))
-        self.assertTrue(st.rows[1].startswith("    ├─ sub_01_alpha "))
-        self.assertTrue(st.rows[2].startswith("*   └─ sub_02_beta "))
-        self.assertNotIn(top_rel, st.rows[1])
-        self.assertNotIn(top_rel, st.rows[2])
-        rendered = st.render_text()
-        self.assertIn(f"Active plan: {sub2_rel}", rendered)
-
-    def test_anti_tamper_and_archive_skip_consumed_on_resume_step(self) -> None:
-        """W10-BUG-02: plan check & archive anti-tamper loops skip consumed on_resume steps."""
-        from unittest.mock import patch
-        from core.surface.sdk import SemanticUri
-        from core.surface.sdk.advanced import TaskId
-        from yscb.agents_workflow.sdk import AwConfig, LedgerStepSnapshot, StepOutputSpec, StepSpec
-        from agents_workflow.plan_engine import _run_plan_check_scoped, _verify_plan_ready_for_archive
-        from agents_workflow.plan_ledger import ParsedPlanLedger
-
-        plan_uri = SemanticUri("plans", "2026_12_26_0000_resume_demo")
-        transient_spec = StepSpec(
-            title="Transient Handoff",
-            outputs=(StepOutputSpec(path="transient.md"),),
-            gates=(TaskId("agents-workflow.check_outputs"),),
-            on_resume=TaskId("demo.consume_transient"),
-        )
-        close_spec = StepSpec(
-            title="Close",
-            gates=(TaskId("agents-workflow.check_close"),),
-        )
-        step_specs = {"demo.transient": transient_spec, "aw.close": close_spec}
-        consumed_step = LedgerStepSnapshot("demo.transient", "demo.transient", None, None, "passed", "consumed", files=())
-        active_close = LedgerStepSnapshot("aw.close", "aw.close", None, None, "active", "close", files=())
-        passed_close = LedgerStepSnapshot("aw.close", "aw.close", None, None, "passed", "closed", files=())
-        seen_gate_steps: list[str] = []
-
-        class _FakeCtx:
-            def load_config(self, _cls: object) -> AwConfig:
-                return AwConfig()
-
-            def emit(self, *_args: object, **_kw: object) -> None:
-                return None
-
-        def _fake_eval(_ctx: object, _pu: object, st: LedgerStepSnapshot, *_args: object, **_kw: object) -> tuple[object, ...]:
-            seen_gate_steps.append(st.step_id)
-            if st.step_id == "demo.transient":
-                return ("NOT_STARTED", "", (), (), None)
-            return ("PASS", "ok", (), (), None)
-
-        check_ledger = ParsedPlanLedger("resume_demo", "2026-12-26", None, (consumed_step, active_close), ())
-        with (
-            patch("agents_workflow.plan_engine._load_workflow_registries", return_value=(step_specs, {}, ())),
-            patch("agents_workflow.plan_engine.resolve_plan_selector", return_value=("2026_12_26_0000_resume_demo", plan_uri)),
-            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=check_ledger),
-            patch("agents_workflow.plan_engine._resolve_model_label", return_value="test-model"),
-            patch("agents_workflow.plan_engine._ensure_frontier_scaffolded", side_effect=lambda _c, _u, _r, steps, _m, **_kw: tuple(steps)),
-            patch("agents_workflow.plan_engine._write_plan_ledger"),
-            patch("agents_workflow.plan_engine._evaluate_step_gates", side_effect=_fake_eval),
-        ):
-            out = _run_plan_check_scoped(_FakeCtx(), PlanSelectorInput(selector="2026_12_26_0000_resume_demo"))  # type: ignore[arg-type]
-        self.assertEqual(out.verdict, "PASS")
-        self.assertNotIn("demo.transient", seen_gate_steps)
-
-        seen_gate_steps.clear()
-        closed_ledger = ParsedPlanLedger("resume_demo", "2026-12-26", None, (consumed_step, passed_close), ())
-        with (
-            patch("agents_workflow.plan_engine._read_plan_ledger", return_value=closed_ledger),
-            patch("agents_workflow.plan_engine._evaluate_step_gates", side_effect=_fake_eval),
-        ):
-            _verify_plan_ready_for_archive(_FakeCtx(), plan_uri, "2026_12_26_0000_resume_demo", step_specs)  # type: ignore[arg-type]
-        self.assertNotIn("demo.transient", seen_gate_steps)
 
     @e2e_test
     @test_timeout(90000)

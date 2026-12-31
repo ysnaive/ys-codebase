@@ -19,6 +19,7 @@ from core.execution.runtime import (
     DispatchMode,
     MODULES_DIRNAME,
     PeriodicScheduleSpec,
+    RESERVED_GLOBAL_CLI_FLAGS,
     SecurityTier,
     SelfMutationScope,
     SubscriptionRouteSpec,
@@ -60,9 +61,7 @@ from core.metadata.config import discover_installed_modules_with_fingerprint
 
 TASKS_INDEX_SCHEMA_VERSION: Final[int] = 2
 _TASKS_INDEX_FILENAME: Final[str] = "tasks.index.json"
-_RESERVED_GLOBAL_CLI_FLAGS: Final[frozenset[str]] = frozenset(
-    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem", "-y", "--yes"}
-)
+_RESERVED_GLOBAL_CLI_FLAGS: Final[frozenset[str]] = RESERVED_GLOBAL_CLI_FLAGS
 _VALID_CLI_SCALAR_TYPE_NAMES: Final[frozenset[str]] = frozenset(
     {"str", "int", "float", "bool", "dict"}
 )
@@ -916,123 +915,118 @@ class WorkspaceTasksIndexCache:
         ordered_keys = sorted(by_id.keys(), key=lambda m: (0 if m.value == "core" else 1, m.value))
         return tuple(by_id[k] for k in ordered_keys)
 
+    _FAST_LEADING_BOOL_FLAGS: Final[frozenset[str]] = frozenset(
+        {"--json", "--cold", "--profile", "--profile-mem", "--offline", "--no-offline"}
+    )
+    _FAST_LEADING_VALUE_FLAGS: Final[frozenset[str]] = frozenset({"--approve", "--host-dir"})
 
-_FAST_LEADING_BOOL_FLAGS: Final[frozenset[str]] = frozenset(
-    {"--json", "--cold", "--profile", "--profile-mem", "--offline", "--no-offline"}
-)
-_FAST_LEADING_VALUE_FLAGS: Final[frozenset[str]] = frozenset({"--approve", "--host-dir"})
-
-
-def cli_load_index_for_argv(
-    cache: WorkspaceTasksIndexCache,
-    argv: Sequence[str],
-) -> Optional[tuple[ModuleTasksIndex, ...]]:
-    """命中指紋快取時僅解碼 argv 首個目標模組之 ModuleTasksIndex（其餘情況回傳 None 退回全量 load_all）。"""
-    dd_idx = argv.index("--") if "--" in argv else len(argv)
-    pre_dd = argv[:dd_idx]
-    first_tok: Optional[str] = None
-    idx = 0
-    while idx < len(pre_dd):
-        tok = pre_dd[idx]
-        low = tok.lower()
-        if tok in ("-h", "--help"):
-            return None
-        if first_tok is None:
-            if low in _FAST_LEADING_BOOL_FLAGS or low.startswith("--offline="):
-                idx += 1
-                continue
-            if low.startswith(("--approve=", "--host-dir=")):
-                idx += 1
-                continue
-            if low in _FAST_LEADING_VALUE_FLAGS:
-                idx += 2
-                continue
-            if tok.startswith("-"):
+    def load_for_argv(self, argv: Sequence[str]) -> Optional[tuple[ModuleTasksIndex, ...]]:
+        """命中指紋快取時僅解碼 argv 首個目標模組之 ModuleTasksIndex（其餘情況回傳 None 退回全量 load_all）。"""
+        dd_idx = argv.index("--") if "--" in argv else len(argv)
+        pre_dd = argv[:dd_idx]
+        first_tok: Optional[str] = None
+        idx = 0
+        while idx < len(pre_dd):
+            tok = pre_dd[idx]
+            low = tok.lower()
+            if tok in ("-h", "--help"):
                 return None
-            first_tok = tok
-        idx += 1
-    if not first_tok:
-        return None
-    _allowed_mods, host_cfg_stat = cache._resolve_installed_module_filter()
-    disk_fps = cache._scan_disk_fingerprints()
-    expected_fp_doc: MutableJsonObject = {
-        mod_name: fp_vec for mod_name, (_hp, fp_vec) in sorted(disk_fps.items())
-    }
-    cache_hp = try_resolve_contained_subpath(cache._yscb_root, ".cache", _TASKS_INDEX_FILENAME)
-    if cache_hp is None:
-        return None
-    cached = read_json_dict(cache_hp)
-    if (
-        cached is None
-        or cached.get("schema_version") != TASKS_INDEX_SCHEMA_VERSION
-        or cached.get("fingerprints") != expected_fp_doc
-        or cached.get("host_config_fingerprint") != host_cfg_stat
-    ):
-        return None
-    raw_mods = cached.get("modules")
-    raw_skipped = cached.get("skipped_modules", [])
-    if not (
-        isinstance(raw_mods, list)
-        and all(isinstance(m, Mapping) for m in raw_mods)
-        and isinstance(raw_skipped, list)
-        and all(type(s) is str for s in raw_skipped)
-    ):
-        return None
-    loaded_ids: list[str] = []
-    core_doc: Optional[Mapping[str, object]] = None
-    exact_mod_doc: Optional[Mapping[str, object]] = None
-    alias_docs: list[Mapping[str, object]] = []
-    for m in raw_mods:
-        mid = m.get("module_id")
-        if type(mid) is not str or not mid:
+            if first_tok is None:
+                if low in self._FAST_LEADING_BOOL_FLAGS or low.startswith("--offline="):
+                    idx += 1
+                    continue
+                if low.startswith(("--approve=", "--host-dir=")):
+                    idx += 1
+                    continue
+                if low in self._FAST_LEADING_VALUE_FLAGS:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    return None
+                first_tok = tok
+            idx += 1
+        if not first_tok:
             return None
-        loaded_ids.append(mid)
-        if mid == CORE_MODULE_ID.value:
-            core_doc = m
-            continue
-        if mid == first_tok:
-            exact_mod_doc = m
-        else:
-            raw_al = m.get("module_aliases", ())
-            if isinstance(raw_al, list) and first_tok in raw_al:
-                alias_docs.append(m)
-    skipped_set = set(raw_skipped)
-    loaded_set = set(loaded_ids)
-    if (
-        len(loaded_ids) != len(loaded_set)
-        or len(raw_skipped) != len(skipped_set)
-        or not loaded_set.isdisjoint(skipped_set)
-        or (loaded_set | skipped_set) != set(expected_fp_doc.keys())
-    ):
-        return None
-    if core_doc is None:
-        return None
-    core_reserved: set[str] = {"init", "self-update"}
-    raw_core_tasks = core_doc.get("tasks", ())
-    if isinstance(raw_core_tasks, list):
-        for t in raw_core_tasks:
-            if not isinstance(t, Mapping) or t.get("exposure") != TaskExposure.CLI_AND_SDK.value:
+        _allowed_mods, host_cfg_stat = self._resolve_installed_module_filter()
+        disk_fps = self._scan_disk_fingerprints()
+        expected_fp_doc: MutableJsonObject = {
+            mod_name: fp_vec for mod_name, (_hp, fp_vec) in sorted(disk_fps.items())
+        }
+        cache_hp = try_resolve_contained_subpath(self._yscb_root, ".cache", _TASKS_INDEX_FILENAME)
+        if cache_hp is None:
+            return None
+        cached = read_json_dict(cache_hp)
+        if (
+            cached is None
+            or cached.get("schema_version") != TASKS_INDEX_SCHEMA_VERSION
+            or cached.get("fingerprints") != expected_fp_doc
+            or cached.get("host_config_fingerprint") != host_cfg_stat
+        ):
+            return None
+        raw_mods = cached.get("modules")
+        raw_skipped = cached.get("skipped_modules", [])
+        if not (
+            isinstance(raw_mods, list)
+            and all(isinstance(m, Mapping) for m in raw_mods)
+            and isinstance(raw_skipped, list)
+            and all(type(s) is str for s in raw_skipped)
+        ):
+            return None
+        loaded_ids: list[str] = []
+        core_doc: Optional[Mapping[str, object]] = None
+        exact_mod_doc: Optional[Mapping[str, object]] = None
+        alias_docs: list[Mapping[str, object]] = []
+        for m in raw_mods:
+            mid = m.get("module_id")
+            if type(mid) is not str or not mid:
+                return None
+            loaded_ids.append(mid)
+            if mid == CORE_MODULE_ID.value:
+                core_doc = m
                 continue
-            cp = t.get("command_path")
-            if isinstance(cp, list) and cp and type(cp[0]) is str and cp[0]:
-                core_reserved.add(cp[0])
-                if len(cp) == 1:
-                    t_aliases = t.get("aliases")
-                    if isinstance(t_aliases, list):
-                        for al in t_aliases:
-                            if type(al) is str and al:
-                                core_reserved.add(al)
-    if first_tok == CORE_MODULE_ID.value or first_tok in core_reserved:
-        chosen: Mapping[str, object] = core_doc
-    elif exact_mod_doc is not None:
-        chosen = exact_mod_doc
-    elif len(alias_docs) == 1:
-        chosen = alias_docs[0]
-    elif len(alias_docs) >= 2:
-        return None
-    else:
-        chosen = core_doc
-    try:
-        return (ModuleTasksIndex.from_json_dict(chosen),)
-    except (ValueError, YscbError):
-        return None
+            if mid == first_tok:
+                exact_mod_doc = m
+            else:
+                raw_al = m.get("module_aliases", ())
+                if isinstance(raw_al, list) and first_tok in raw_al:
+                    alias_docs.append(m)
+        skipped_set = set(raw_skipped)
+        loaded_set = set(loaded_ids)
+        if (
+            len(loaded_ids) != len(loaded_set)
+            or len(raw_skipped) != len(skipped_set)
+            or not loaded_set.isdisjoint(skipped_set)
+            or (loaded_set | skipped_set) != set(expected_fp_doc.keys())
+        ):
+            return None
+        if core_doc is None:
+            return None
+        core_reserved: set[str] = {"init", "self-update"}
+        raw_core_tasks = core_doc.get("tasks", ())
+        if isinstance(raw_core_tasks, list):
+            for t in raw_core_tasks:
+                if not isinstance(t, Mapping) or t.get("exposure") != TaskExposure.CLI_AND_SDK.value:
+                    continue
+                cp = t.get("command_path")
+                if isinstance(cp, list) and cp and type(cp[0]) is str and cp[0]:
+                    core_reserved.add(cp[0])
+                    if len(cp) == 1:
+                        t_aliases = t.get("aliases")
+                        if isinstance(t_aliases, list):
+                            for al in t_aliases:
+                                if type(al) is str and al:
+                                    core_reserved.add(al)
+        if first_tok == CORE_MODULE_ID.value or first_tok in core_reserved:
+            chosen: Mapping[str, object] = core_doc
+        elif exact_mod_doc is not None:
+            chosen = exact_mod_doc
+        elif len(alias_docs) == 1:
+            chosen = alias_docs[0]
+        elif len(alias_docs) >= 2:
+            return None
+        else:
+            chosen = core_doc
+        try:
+            return (ModuleTasksIndex.from_json_dict(chosen),)
+        except (ValueError, YscbError):
+            return None

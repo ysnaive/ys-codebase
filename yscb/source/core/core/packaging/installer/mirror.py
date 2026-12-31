@@ -25,7 +25,6 @@ from core.packaging.installer.models import (
     ins_assert_not_reserved_module_id,
     ins_encode_remote_index,
     ins_parse_remote_index,
-    ins_verify_zip_archive,
 )
 
 
@@ -66,20 +65,6 @@ class MirrorStore:
             raise ValueError(f"MirrorStore.get_package_path requires SemVer4, got {version!r}")
         ins_assert_not_reserved_module_id(module_id, label="MirrorStore.get_package_path module_id")
         return resolve_contained_subpath(self._mirror_root, module_id.value, f"{version}.zip")
-
-    def verify_zip_integrity(
-        self,
-        zip_path: HostPath,
-        *,
-        expected_sha256: Optional[str] = None,
-        ignore_sha256: bool = False,
-    ) -> None:
-        """入Zip/sha->驗簽防炸彈->拋錯"""
-        ins_verify_zip_archive(
-            zip_path,
-            expected_sha256=expected_sha256,
-            ignore_sha256=ignore_sha256,
-        )
 
     def save_index_cache(self, index: RemoteModuleIndex) -> None:
         """入idx->併舊紀錄原子寫->拋錯"""

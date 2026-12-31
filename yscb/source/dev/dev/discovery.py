@@ -8,18 +8,77 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import fnmatch
+import os
 import re
-import sys
-from typing import Final, Optional, Sequence
+import stat
+from typing import Final, Mapping, Optional, Sequence
 
-from core.surface.sdk import TaskContext
+from core.surface.sdk import TaskContext, YscbError
+from core.surface.sdk.advanced import is_stat_symlink_or_reparse
 
-_IS_WIN: Final[bool] = sys.platform == "win32"
 VENV_GROUP_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
 PEP503_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[-_.]+")
 PEP503_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 PEP440_OP_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"^(===|~=|==|!=|<=|>=|<|>)\s+")
 PEP440_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(r"^(?:===|~=|==|!=|<=|>=|<|>)[0-9A-Za-z][0-9A-Za-z.*+!_-]*$")
+_ATOMIC_STAGING_RE: Final[re.Pattern[str]] = re.compile(r"\.tmp_\d+_[0-9a-f]{12}$")
+_INVALID_SEGMENT_CHAR_RE: Final[re.Pattern[str]] = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+_WIN_RESERVED_DEVICE_STEMS: Final[frozenset[str]] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "clock$",
+        "conin$",
+        "conout$",
+        *(f"com{s}" for s in (*range(1, 10), "\u00b9", "\u00b2", "\u00b3")),
+        *(f"lpt{s}" for s in (*range(1, 10), "\u00b9", "\u00b2", "\u00b3")),
+    }
+)
+
+
+def is_atomic_staging_name(name: str) -> bool:
+    """比對檔名是否為核心原子寫入暫存檔（.tmp_<pid>_<hex12>）。"""
+    return ".tmp_" in name and _ATOMIC_STAGING_RE.search(name) is not None
+
+
+def is_valid_vfs_segment(segment: str) -> bool:
+    """驗證單層目錄項名稱是否符合 Core VFS 跨平台安全區段契約（排除 '@'、非法字元與保留裝置名）。"""
+    if not segment or segment in (".", "..", "@") or segment[-1] in (".", " "):
+        return False
+    if _INVALID_SEGMENT_CHAR_RE.search(segment) is not None:
+        return False
+    if not segment.isascii():
+        try:
+            segment.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return False
+    dot_pos = segment.find(".")
+    raw_stem = segment[:dot_pos] if dot_pos >= 0 else segment
+    if len(raw_stem) > 6 and raw_stem[-1] not in (".", " "):
+        return True
+    return raw_stem.rstrip(". ").lower() not in _WIN_RESERVED_DEVICE_STEMS
+
+
+def try_resolve_physical_dir(ctx: TaskContext, uri: str) -> Optional[str]:
+    """透過 ScopedVfs 驗證讀取權限並解析非符號連結實體目錄路徑；不支援或非實體時回傳 None。"""
+    try:
+        hp = ctx.vfs.try_get_physical_path(uri)
+    except (AttributeError, ValueError, YscbError):
+        return None
+    if hp is None:
+        return None
+    raw = str(hp)
+    if not raw:
+        return None
+    try:
+        st = os.lstat(raw)
+    except OSError:
+        return None
+    if is_stat_symlink_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+        return None
+    return raw
 
 
 def _split_posix_parts(rel_posix: str) -> tuple[str, ...]:
@@ -36,6 +95,30 @@ def _has_glob_meta(pattern: str) -> bool:
 
 def discover_source_modules(ctx: TaskContext) -> tuple[str, ...]:
     """掃描 module.source:// 下所有含 manifest.json 之子目錄，依模組 ID 字典序回傳。"""
+    phys_root = try_resolve_physical_dir(ctx, "module.source://")
+    if phys_root is not None:
+        found_fast: list[str] = []
+        try:
+            with os.scandir(phys_root) as it:
+                for ent in it:
+                    ename = ent.name
+                    if is_atomic_staging_name(ename) or not is_valid_vfs_segment(ename):
+                        continue
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if ent.is_symlink() or is_stat_symlink_or_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                        continue
+                    try:
+                        mf_st = os.lstat(f"{ent.path}{os.sep}manifest.json")
+                    except OSError:
+                        continue
+                    if not is_stat_symlink_or_reparse(mf_st):
+                        found_fast.append(ename)
+            return tuple(sorted(found_fast))
+        except OSError:
+            pass
     if not ctx.vfs.exists("module.source://"):
         return ()
     found: list[str] = []
@@ -110,7 +193,7 @@ def _match_parts_glob(parts: tuple[str, ...], pat_parts: tuple[str, ...]) -> boo
 
 @dataclass(frozen=True, slots=True)
 class CompiledExcludePatterns:
-    """預編譯排除樣式集，將單段精確名與 *.ext 轉為 O(1)/純字串快路徑並保留 100% fnmatch 語意。"""
+    """預編譯排除樣式集，將單段精確名與 *.ext 轉為 O(1)/純字串快路徑並保留跨平台一致之 POSIX fnmatchcase 語意。"""
 
     exact_any: frozenset[str]
     exact_dir: frozenset[str]
@@ -118,18 +201,18 @@ class CompiledExcludePatterns:
     suffix_dir: tuple[str, ...]
     seg_any_globs: tuple[str, ...]
     seg_dir_globs: tuple[str, ...]
-    dir_prefixes: tuple[tuple[str, str], ...]
+    dir_prefixes: tuple[str, ...]
     path_globs: tuple[str, ...]
 
     def matches(self, rel_posix: str) -> bool:
         """檢查相對 POSIX 路徑是否命中已編譯之任一排除樣式。"""
         is_dir_path = rel_posix.endswith("/")
-        for clean, prefix in self.dir_prefixes:
-            if rel_posix.startswith(prefix) or (is_dir_path and rel_posix == clean):
+        for prefix in self.dir_prefixes:
+            if rel_posix.startswith(prefix):
                 return True
         if self.path_globs:
             for p_glob in self.path_globs:
-                if fnmatch.fnmatch(rel_posix, p_glob):
+                if fnmatch.fnmatchcase(rel_posix, p_glob):
                     return True
         parts = _split_posix_parts(rel_posix)
         if not parts:
@@ -138,14 +221,13 @@ class CompiledExcludePatterns:
         suffix_any = self.suffix_any
         seg_any_globs = self.seg_any_globs
         for seg in parts:
-            cmp_seg = seg.lower() if _IS_WIN else seg
-            if cmp_seg in exact_any:
+            if seg in exact_any:
                 return True
-            if suffix_any and cmp_seg.endswith(suffix_any):
+            if suffix_any and seg.endswith(suffix_any):
                 return True
             if seg_any_globs:
                 for g in seg_any_globs:
-                    if fnmatch.fnmatch(seg, g):
+                    if fnmatch.fnmatchcase(seg, g):
                         return True
         dir_segs = parts if is_dir_path else parts[:-1]
         if dir_segs and (self.exact_dir or self.suffix_dir or self.seg_dir_globs):
@@ -153,14 +235,13 @@ class CompiledExcludePatterns:
             suffix_dir = self.suffix_dir
             seg_dir_globs = self.seg_dir_globs
             for seg in dir_segs:
-                cmp_seg = seg.lower() if _IS_WIN else seg
-                if cmp_seg in exact_dir:
+                if seg in exact_dir:
                     return True
-                if suffix_dir and cmp_seg.endswith(suffix_dir):
+                if suffix_dir and seg.endswith(suffix_dir):
                     return True
                 if seg_dir_globs:
                     for g in seg_dir_globs:
-                        if fnmatch.fnmatch(seg, g):
+                        if fnmatch.fnmatchcase(seg, g):
                             return True
         return False
 
@@ -173,7 +254,7 @@ def compile_exclude_patterns(patterns: Sequence[str]) -> CompiledExcludePatterns
     suffix_dir: list[str] = []
     seg_any_globs: list[str] = []
     seg_dir_globs: list[str] = []
-    dir_prefixes: list[tuple[str, str]] = []
+    dir_prefixes: list[str] = []
     path_globs: list[str] = []
     for pat in patterns:
         dir_only = pat.endswith("/")
@@ -185,19 +266,18 @@ def compile_exclude_patterns(patterns: Sequence[str]) -> CompiledExcludePatterns
                 if _has_glob_meta(clean):
                     path_globs.append(f"{clean}/*")
                 else:
-                    dir_prefixes.append((clean, f"{clean}/"))
+                    dir_prefixes.append(f"{clean}/")
             else:
                 path_globs.append(clean)
             continue
         if not _has_glob_meta(clean):
-            tok = clean.lower() if _IS_WIN else clean
             if dir_only:
-                exact_dir.add(tok)
+                exact_dir.add(clean)
             else:
-                exact_any.add(tok)
+                exact_any.add(clean)
             continue
         if clean.startswith("*") and len(clean) > 1 and not _has_glob_meta(clean[1:]):
-            suf = clean[1:].lower() if _IS_WIN else clean[1:]
+            suf = clean[1:]
             if dir_only:
                 suffix_dir.append(suf)
             else:
@@ -235,11 +315,20 @@ def normalize_pep503_token(raw_token: str) -> Optional[str]:
 def parse_pip_key_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
     """將 pip 套件鍵拆分為正規化主名與 extras 集合（供沙盒環境指紋計算使用）。"""
     cleaned = raw_key.strip()
-    if "[" not in cleaned and "]" not in cleaned:
+    if not (cleaned.endswith("]") and cleaned.count("[") == 1 and cleaned.count("]") == 1):
         return (PEP503_SEP_RE.sub("-", cleaned).lower(), frozenset())
     base_part, extras_part = cleaned[:-1].split("[", 1)
     extras = frozenset(PEP503_SEP_RE.sub("-", e.strip()).lower() for e in extras_part.split(",") if e.strip())
     return (PEP503_SEP_RE.sub("-", base_part.strip()).lower(), extras)
+
+
+def thaw_json_value(value: object) -> object:
+    """將唯讀 MappingProxyType / tuple 容器遞迴轉回標準 JSON 可序列化 dict / list。"""
+    if isinstance(value, Mapping):
+        return {str(k): thaw_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [thaw_json_value(item) for item in value]
+    return value
 
 
 def parse_pip_clauses(raw_ver: str) -> tuple[str, ...]:

@@ -324,15 +324,21 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
 
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_isolated_sandbox_mutation_does_not_leak(self) -> None:
+        self.assertIsNotNone(self._worker_ctx.template_dir)
+        if self._worker_ctx.template_dir is not None:
+            self.assertNotEqual(self.sandbox.root_dir.resolve(), self._worker_ctx.template_dir.resolve())
+        if self._worker_ctx.worker_sandbox_dir is not None:
+            self.assertNotEqual(self.sandbox.root_dir.resolve(), self._worker_ctx.worker_sandbox_dir.resolve())
+
         marker = self.sandbox.yscb_root / "isolated_marker.txt"
         marker.write_text("ephemeral", encoding="utf-8")
         self.assertTrue(marker.is_file())
+        if self._worker_ctx.template_dir is not None:
+            self.assertFalse((self._worker_ctx.template_dir / "host" / ".yscb" / "isolated_marker.txt").exists())
+        if self._worker_ctx.worker_sandbox_dir is not None:
+            self.assertFalse((self._worker_ctx.worker_sandbox_dir / "host" / ".yscb" / "isolated_marker.txt").exists())
 
-    def test_sibling_shared_sandbox_has_no_isolated_marker(self) -> None:
-        marker = self.sandbox.yscb_root / "isolated_marker.txt"
-        self.assertFalse(marker.exists(), "ISOLATED_SANDBOX mutation leaked into shared sandbox")
-
-    def test_fast_shadow_venv_and_safe_rmtree_preserve_host_target(self) -> None:
+    def test_fast_shadow_venv_and_fast_copy_tree(self) -> None:
         from dev.testing.sandbox import (
             fast_copy_host_tree,
             fast_materialize_shadow_venv,
@@ -347,13 +353,34 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
 
         sb_root = self.temp_dir / "ephemeral_sandbox"
         shadow_env = sb_root / "host" / ".yscb" / ".venv" / "mod_demo_py312_0000000000000000"
-        ok = fast_materialize_shadow_venv(
-            shadow_env,
-            metadata={"group": "mod_demo", "complete": True},
-            host_site_packages_dirs=(host_sp,),
-            host_python_path=shadow_env / "missing_win_exe",
-        )
-        if sys.platform != "win32":
+        if sys.platform == "win32":
+            mock_scripts = host_venv / "Scripts"
+            mock_scripts.mkdir(parents=True, exist_ok=True)
+            (host_venv / "pyvenv.cfg").write_text("home = C:\\Python\n", encoding="utf-8")
+            mock_py = mock_scripts / "python.exe"
+            mock_py.write_bytes(b"MZ-stub")
+            ok_missing = fast_materialize_shadow_venv(
+                shadow_env,
+                metadata={"group": "mod_demo", "complete": True},
+                host_site_packages_dirs=(host_sp,),
+                host_python_path=shadow_env / "missing_win_exe",
+            )
+            self.assertFalse(ok_missing)
+            ok = fast_materialize_shadow_venv(
+                shadow_env,
+                metadata={"group": "mod_demo", "complete": True},
+                host_site_packages_dirs=(host_sp,),
+                host_python_path=mock_py,
+            )
+            self.assertTrue(ok)
+            self.assertTrue((shadow_env / "Scripts" / "python.exe").is_file())
+        else:
+            ok = fast_materialize_shadow_venv(
+                shadow_env,
+                metadata={"group": "mod_demo", "complete": True},
+                host_site_packages_dirs=(host_sp,),
+                host_python_path=shadow_env / "unused_on_posix",
+            )
             self.assertTrue(ok)
             py_bin = shadow_env / "bin" / "python"
             self.assertTrue(py_bin.exists())
@@ -366,14 +393,6 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
             )
             self.assertEqual(proc.stdout.strip(), "untouched")
 
-        # Also plant a symlink pointing to the real host_venv directory inside sb_root
-        linked_dir = sb_root / "linked_host_venv"
-        try:
-            os.symlink(str(host_venv), str(linked_dir), target_is_directory=True)
-        except OSError:
-            pass
-
-        # Verify fast_copy_host_tree copies regular files and skips __pycache__ and symlinks
         copied_dst = self.temp_dir / "copied_tree"
         (sb_root / "src_dir" / "__pycache__").mkdir(parents=True)
         (sb_root / "src_dir" / "__pycache__" / "skip.pyc").write_bytes(b"pyc")
@@ -383,12 +402,36 @@ class TestWorkspaceIsolatedSandbox(WorkspaceTestFixture):
         self.assertTrue((copied_dst / "keep.py").is_file())
         self.assertFalse((copied_dst / "__pycache__").exists())
 
-        # Deleting the ephemeral sandbox MUST NEVER delete or touch the real host_venv!
         safe_rmtree_sandbox(sb_root)
         self.assertFalse(sb_root.exists())
         self.assertTrue(host_venv.is_dir())
         self.assertTrue(sentinel.is_file())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "SENTINEL = 'untouched'\n")
+
+    @requires(TestRequirement.SYMLINK)
+    def test_safe_rmtree_sandbox_preserves_symlink_target(self) -> None:
+        from dev.testing.sandbox import fast_copy_host_tree, safe_rmtree_sandbox
+
+        host_target = self.temp_dir / "real_host_target"
+        host_target.mkdir(parents=True)
+        sentinel = host_target / "sentinel.txt"
+        sentinel.write_text("untouched", encoding="utf-8")
+
+        sb_root = self.temp_dir / "symlink_sandbox"
+        sb_root.mkdir(parents=True)
+        linked_dir = sb_root / "linked_host_target"
+        os.symlink(str(host_target), str(linked_dir), target_is_directory=True)
+
+        copied_dst = self.temp_dir / "copied_with_symlink"
+        (sb_root / "regular.txt").write_text("ok", encoding="utf-8")
+        copied_n = fast_copy_host_tree(sb_root, copied_dst)
+        self.assertEqual(copied_n, 1)
+        self.assertFalse((copied_dst / "linked_host_target").exists())
+
+        safe_rmtree_sandbox(sb_root)
+        self.assertFalse(sb_root.exists())
+        self.assertTrue(host_target.is_dir())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "untouched")
 
 
 class TestFilterExpr(LogicalTestFixture):
@@ -442,7 +485,7 @@ class TestFilterExpr(LogicalTestFixture):
         self.assertFalse(match_filter_expr("test_alpha", '"or"'))
         self.assertTrue(match_filter_expr("case with space", "'with space' and case"))
 
-    def test_keyword_boundary_protection_ec04(self) -> None:
+    def test_keyword_boundary_protection(self) -> None:
         cases = (
             ("order", "test_order.py::OrderTests.test_create_order", "test_other.py::Other.test_x"),
             ("android", "test_mobile.py::TestAndroid.test_boot", "test_mobile.py::TestIOS.test_boot"),
@@ -465,7 +508,7 @@ class TestFilterExpr(LogicalTestFixture):
         self.assertTrue(match_filter_expr("test_order_android", "order and android and not annotate"))
         self.assertFalse(match_filter_expr("test_order_annotate", "order and android and not annotate"))
 
-    def test_syntax_errors_ec05(self) -> None:
+    def test_syntax_errors(self) -> None:
         invalid_exprs = (
             "()",
             "(a or b",
@@ -488,26 +531,55 @@ class TestFilterExpr(LogicalTestFixture):
                 with self.assertRaises(ValueError):
                     compile_filter_expr(bad)
 
-    def test_compiled_exclude_patterns_dir_only_and_multi_segment_glob(self) -> None:
-        """Verify W4-BUG-03: trailing-slash dir pruning and multi-segment dir_only globs without killing files."""
-        from dev.discovery import compile_exclude_patterns
+    def test_worker_unit_result_preserves_root_cause_on_cleanup_errors(self) -> None:
+        import unittest
+        from dev.testing.worker import _UnitTestResult
 
-        compiled = compile_exclude_patterns(("tests/", "foo/bar/", "foo/*/baz/", "*.egg-info/"))
-        # Single-segment dir_only rules match trailing-slash dir paths and descendants, never plain files
-        self.assertTrue(compiled.matches("tests/"))
-        self.assertTrue(compiled.matches("pkg/tests/"))
-        self.assertTrue(compiled.matches("tests/test_a.py"))
-        self.assertFalse(compiled.matches("tests"))
-        self.assertTrue(compiled.matches("pkg.egg-info/"))
-        self.assertTrue(compiled.matches("pkg.egg-info/PKG-INFO"))
-        self.assertFalse(compiled.matches("pkg.egg-info"))
+        class _MultiErrCase(LogicalTestFixture):
+            def setUp(self) -> None:
+                super().setUp()
+                self.addCleanup(self._boom_cleanup)
 
-        # Multi-segment literal dir_only rules match dir and children, never a file of the same name
-        self.assertTrue(compiled.matches("foo/bar/"))
-        self.assertTrue(compiled.matches("foo/bar/x.py"))
-        self.assertFalse(compiled.matches("foo/bar"))
+            def _boom_cleanup(self) -> None:
+                raise ValueError("cleanup_secondary_boom")
 
-        # Multi-segment glob dir_only rules match dir and children, never a file of the same name
-        self.assertTrue(compiled.matches("foo/x/baz/"))
-        self.assertTrue(compiled.matches("foo/x/baz/y.py"))
-        self.assertFalse(compiled.matches("foo/x/baz"))
+            def tearDown(self) -> None:
+                try:
+                    super().tearDown()
+                finally:
+                    raise RuntimeError("teardown_secondary_boom")
+
+            def test_body_fail(self) -> None:
+                self.fail("root_cause_assertion_failure")
+
+            def test_body_err(self) -> None:
+                raise KeyError("root_cause_key_error")
+
+        c_fail = _MultiErrCase("test_body_fail")
+        c_err = _MultiErrCase("test_body_err")
+        res = _UnitTestResult(
+            {
+                id(c_fail): {"node_id": "t::test_body_fail", "kind": "Logical", "phase": "parallel", "requirements": []},
+                id(c_err): {"node_id": "t::test_body_err", "kind": "Logical", "phase": "parallel", "requirements": []},
+            }
+        )
+        suite = unittest.TestSuite([c_fail, c_err])
+        suite.run(res)
+
+        by_id = {str(r["node_id"]): r for r in res.records}
+        fail_rec = by_id["t::test_body_fail"]
+        self.assertEqual(fail_rec["status"], "failed")
+        self.assertIn("root_cause_assertion_failure", str(fail_rec["message"]))
+        fail_tb = str(fail_rec["traceback"])
+        self.assertIn("root_cause_assertion_failure", fail_tb)
+        self.assertIn("teardown_secondary_boom", fail_tb)
+        self.assertIn("cleanup_secondary_boom", fail_tb)
+        self.assertLess(fail_tb.index("root_cause_assertion_failure"), fail_tb.index("teardown_secondary_boom"))
+
+        err_rec = by_id["t::test_body_err"]
+        self.assertEqual(err_rec["status"], "error")
+        self.assertIn("root_cause_key_error", str(err_rec["message"]))
+        err_tb = str(err_rec["traceback"])
+        self.assertIn("root_cause_key_error", err_tb)
+        self.assertIn("cleanup_secondary_boom", err_tb)
+        self.assertLess(err_tb.index("root_cause_key_error"), err_tb.index("cleanup_secondary_boom"))

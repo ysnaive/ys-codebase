@@ -25,7 +25,6 @@ class SchemaProjectionResult:
 
     projected_count: int
     json_schemas: tuple[dict[str, JsonValue], ...]
-    changed: bool
     warnings: tuple[str, ...]
 
 
@@ -42,21 +41,18 @@ def _prune_orphan_schemas(
     desired_rel_files: frozenset[str],
     *,
     dry_run: bool,
-) -> bool:
+) -> None:
     """Remove stale schema files under project://.vscode/schemas/ not in desired_rel_files."""
-    changed = False
+    if dry_run:
+        return
     for existing in sorted(existing_rel_files - desired_rel_files):
-        changed = True
-        if not dry_run:
-            ctx.vfs.delete(SemanticUri("project", f".vscode/schemas/{existing}"))
-    if not dry_run:
-        for sub in ("config", "contributes", "custom"):
-            sub_prefix = f"{sub}/"
-            if not any(f.startswith(sub_prefix) for f in desired_rel_files):
-                sub_u = SemanticUri("project", f".vscode/schemas/{sub}")
-                if ctx.vfs.exists(sub_u):
-                    ctx.vfs.delete(sub_u, recursive=True)
-    return changed
+        ctx.vfs.delete(SemanticUri("project", f".vscode/schemas/{existing}"))
+    for sub in ("config", "contributes", "custom"):
+        sub_prefix = f"{sub}/"
+        if not any(f.startswith(sub_prefix) for f in desired_rel_files):
+            sub_u = SemanticUri("project", f".vscode/schemas/{sub}")
+            if ctx.vfs.exists(sub_u):
+                ctx.vfs.delete(sub_u, recursive=True)
 
 
 def project_workspace_schemas(
@@ -150,24 +146,20 @@ def project_workspace_schemas(
     with ctx.profiler.scope_relative("Vscode/SchemaProjector/SyncSchemaFiles"):
         schemas_root = SemanticUri("project", ".vscode/schemas")
         existing_schemas = frozenset(list_files_recursive(ctx.vfs, schemas_root))
-        changed = False
         for rel_file in sorted(desired_files.keys()):
             dst_u = SemanticUri("project", f".vscode/schemas/{rel_file}")
-            if zero_touch_write_bytes(
+            zero_touch_write_bytes(
                 ctx.vfs,
                 dst_u,
                 desired_files[rel_file],
                 dry_run=dry_run,
                 exists_hint=(rel_file in existing_schemas),
-            ):
-                changed = True
-        if _prune_orphan_schemas(ctx, existing_schemas, frozenset(desired_files.keys()), dry_run=dry_run):
-            changed = True
+            )
+        _prune_orphan_schemas(ctx, existing_schemas, frozenset(desired_files.keys()), dry_run=dry_run)
         bindings.sort(key=lambda b: str(b.get("url", "")))
     return SchemaProjectionResult(
         projected_count=len(desired_files),
         json_schemas=tuple(bindings),
-        changed=changed,
         warnings=tuple(warnings),
     )
 

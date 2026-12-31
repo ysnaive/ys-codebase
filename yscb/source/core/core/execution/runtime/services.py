@@ -70,7 +70,7 @@ from core.foundation import (
     redact_sensitive_value,
     require_pure_str,
 )
-from core.metadata.config import ConfigStore
+from core.metadata.config import ConfigStore, parse_locale_chain_tokens
 from core.metadata.contributes import (
     AggregatedContributes,
     ContributesAggregator,
@@ -83,7 +83,6 @@ from core.metadata.contributes import (
     hash_workspace_surface_trees,
     is_control_plane_reserved_path,
     is_permitted_contributed_mount_root,
-    parse_locale_chain_tokens,
     resolve_workspace_project_root,
     scan_workspace_locale_dictionaries,
 )
@@ -1124,13 +1123,14 @@ def _create_workspace_services_factory_impl(
         )
         with lock:
             direct_loc: Optional[LocaleCatalog] = None
+            cur_inj_loc: Optional[LocaleCatalog] = None
             is_racy = False
             if injected_mode and locale_getter is not None and contributes_aggregator is not None:
-                cur_loc = locale_getter()
-                base_fp = f"inj:{id(contributes_aggregator)}@{contributes_aggregator.revision}:{id(vfs_hub)}:{id(cur_loc)}:{eff_cfg.fingerprint()}"
+                cur_inj_loc = locale_getter()
+                base_fp = f"inj:{id(contributes_aggregator)}@{contributes_aggregator.revision}:{id(vfs_hub)}:{id(cur_inj_loc)}:{eff_cfg.fingerprint()}"
                 if step_loc is None:
                     fp = f"{base_fp}:default"
-                    direct_loc = cur_loc
+                    direct_loc = cur_inj_loc
                 else:
                     fp = f"{base_fp}:step:{eff_dial or ''}:{eff_raw_env_loc or ''}"
             else:
@@ -1166,8 +1166,8 @@ def _create_workspace_services_factory_impl(
                         for lk_pair in [k for k in loggers_by_module if k[0] not in installed_mids and k[0] != module_id]:
                             loggers_by_module.pop(lk_pair, None)
                     active_base_fp[0] = base_fp
-                    if injected_mode and locale_getter is not None:
-                        pinned_inj_refs[:] = [contributes_aggregator, vfs_hub, locale_getter()]
+                    if injected_mode and cur_inj_loc is not None:
+                        pinned_inj_refs[:] = [contributes_aggregator, vfs_hub, cur_inj_loc]
                     else:
                         pinned_inj_refs.clear()
                 cached = cache.get((module_id, fp))

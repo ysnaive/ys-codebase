@@ -21,14 +21,13 @@ from .checker import (
     MANIFEST_ALLOWED_KEYS,
     OPTIONAL_ALLOWED_KEYS,
     RESERVED_NON_MODULE_IDS,
-    VENV_GROUP_RE,
     check_single_module,
     has_control_chars,
     is_valid_pip_spec,
     normalize_pip_key,
     validate_check_config,
 )
-from .discovery import discover_source_modules
+from .discovery import VENV_GROUP_RE, discover_source_modules
 from .models import (
     DEV_MODULE_RELEASED_EVENT,
     ChangeAddInput,
@@ -1150,17 +1149,21 @@ def release_modules(
         results.append(rec)
 
     launcher_synced = False
+    launcher_dry_run = False
     launcher_uri = ""
-    if req.sync_launcher and not req.dry_run and all(r.ok for r in results):
+    if req.sync_launcher and all(r.ok for r in results):
         src_launcher = "yscb.host://yscb.py"
         if not ctx.vfs.exists(src_launcher) or ctx.vfs.stat(src_launcher).is_dir:
             raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Host launcher not found at {src_launcher}.")
         launcher_uri = "module.release://yscb.py"
-        launcher_bytes = ctx.vfs.read_bytes(src_launcher)
-        ctx.vfs.write_bytes_through_readonly(launcher_uri, launcher_bytes)
-        launcher_sha = hashlib.sha256(launcher_bytes).hexdigest().lower()
-        ctx.vfs.write_text_through_readonly("module.release://yscb.py.sha256", f"{launcher_sha}  yscb.py\n")
-        launcher_synced = True
+        if req.dry_run:
+            launcher_dry_run = True
+        else:
+            launcher_bytes = ctx.vfs.read_bytes(src_launcher)
+            ctx.vfs.write_bytes_through_readonly(launcher_uri, launcher_bytes)
+            launcher_sha = hashlib.sha256(launcher_bytes).hexdigest().lower()
+            ctx.vfs.write_text_through_readonly("module.release://yscb.py.sha256", f"{launcher_sha}  yscb.py\n")
+            launcher_synced = True
 
     ctx.report_progress(
         ProgressEvent(
@@ -1174,6 +1177,7 @@ def release_modules(
         results=tuple(results),
         launcher_synced=launcher_synced,
         launcher_uri=launcher_uri,
+        launcher_dry_run=launcher_dry_run,
     )
 
 

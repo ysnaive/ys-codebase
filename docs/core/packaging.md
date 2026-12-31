@@ -13,7 +13,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-31"
 ---
 
 # `core.packaging`：不可變雜湊虛擬環境池與純離線模組包引擎
@@ -64,7 +64,7 @@ flowchart TD
 ### 2.2 原子 Staging、安全安裝與三層跨進程鎖序
 1. **原子三步建置**：先於 `.venv/.staging_{dirname}_{pid}_{seq}/` 建立虛擬環境與安裝套件 -> 全部成功後以 `atomic_write_json` 寫入 `.yscb_env_meta.json`（含 `"complete": true` 作為提交標記） -> 以 `os.replace` 原子更名為目標 `{dirname}`（若並發已由他進程搶先建成有效環境則清理自身 Staging 並復用）。
 2. **無符號連結降級與純 Wheel 防線**：
-   - 建置前於 `.venv/` 實測符號連結能力，於 `virtiofs` 或無權限之 Windows 環境自動降級 `symlinks=False`（`copies=True`），一律以 `with_pip=False` 建構並優先由宿主 `sys.executable -I -m pip --isolated --python <venv_python> install` 安裝（僅宿主缺 `pip` 時回退 `ensurepip`）。
+   - 建置前於 `.venv/` 實測符號連結能力，於 `virtiofs` 或無權限之 Windows 環境自動降級 `symlinks=False`（`copies=True`），一律以 `with_pip=False` 建構並優先由宿主 `sys.executable -I -m pip --isolated --python <venv_python> install` 安裝（僅宿主缺 `pip` 或版本低於 22.3 時回退 `ensurepip`）。
    - 子進程經 `ManagedProcessTree` 啟動並受 `timeout_sec` 與 `cancel_token` 監管，強制附加 `--only-binary=:all:`、`--no-warn-script-location`、`--disable-pip-version-check`；離線模式或 `YSCB_OFFLINE=1` 時強制附加 `--no-index`（並可指定 `--find-links=<wheel_cache>`）。無預編譯 Wheel 即拋 `YscbError(ErrorCode.ENV_BUILD_FAILED)`。
 3. **固定三層鎖序（防死鎖與使用中誤刪）**：
    - 嚴格遵循 `env_{hash16}.lock`（跨群組雜湊共享租約） -> `env_dir_{dirname}.lock`（Worker 執行期共享租約 vs. 修復／GC 排他鎖） -> `env_build_{dirname}.lock`（單目錄建置／修復互斥鎖）。
@@ -94,7 +94,7 @@ flowchart TD
 | `config.schema.json` | **保留**（選配） | 由模組組態 `@dataclass` 導出之 JSON Schema 與預設值。 |
 | `contributes/_schema.json` | **保留**（選配） | 由 `compile_extension_points` 導出之擴充點靜態契約（供 Tier 1 零匯入聚合）。 |
 | `contributes/<target>.json` | **保留**（選配） | 模組對目標模組的宣告式擴充檔。 |
-| `configurable/*.tmpl` | **部署後無條件整目錄剝離 `configurable/`** | `config.project.json.tmpl` 經 `DeepInfiller` 補齊缺失鍵；其餘 `*.tmpl` 僅於目標不存在時去 `.tmpl` 複製至 `config/<mod>/`。 |
+| `configurable/*.tmpl` | **部署後無條件整目錄剝離 `configurable/`** | `config.project.json.tmpl` 經 `infill_json_object` 補齊缺失鍵；其餘 `*.tmpl` 僅於目標不存在時去 `.tmpl` 複製至 `config/<mod>/`。 |
 | `.yscbignore` | **部署後無條件刪除** | 打包階段忽略清單，不應殘留於運行目錄。 |
 
 ### 3.2 核心元件職責總覽
@@ -105,7 +105,7 @@ flowchart TD
 | `MirrorStore` | `mirror.py` | 管理 `.mirror/` 套件與索引快取；拒收符號連結、強制核驗 Zip CRC（`testzip`）與 SHA-256（`@build` 或顯式 `ignore_sha256=True` 豁免），原子更新索引並保留本機既有 Zip 紀錄防遠端淘汰失聯。 |
 | `DependencySolver` | `solver.py` | 依賴閉包回溯求解與主版本相容檢核（`resolve_install_plan`）、已安裝依賴三態自癒（`reconcile_installed_dependencies`）與 `core` 優先加字典序決定性拓撲排序；本地 `.build` 開發包允許匹配同三元組精確依賴約束以便熱替換驗證。 |
 | `AtomicPackageDeployer` | `deployer.py` | 解壓驗證、部署 `configurable/*.tmpl`、無條件剝除 `configurable/` 與 `.yscbignore`、原子替換 `.modules/<mod>` 與三級清理移除（`remove_module`，保護 `core` 不可移除）。 |
-| `OfflinePackageEngine` | `engine.py` | 統籌 `install`、`update`、`restore`、`validate_remove_targets`、`remove`、`reload_from_mirror`、`rollback` 與 `migration_rollback_scope`；鎖序固定為進程內 `_op_lock` -> `FileLock` -> 依雜湊序取得 `.venv` 租約。 |
+| `OfflinePackageEngine` | `engine.py`、`tx_guard.py` | 統籌 `install`、`update`、`restore`、`validate_remove_targets`、`remove`、`reload_from_mirror`、`rollback` 與 `migration_rollback_scope`（低階工作區備份守衛、鏡像交易日誌與 `MigrationRollbackHandle` 拆置於 `tx_guard.py`）；鎖序固定為進程內 `_op_lock` -> `FileLock` -> 依雜湊序取得 `.venv` 租約。 |
 | `UpdateChecker` | `update_checker.py` | 定期（預設 `DEFAULT_INTERVAL_SEC = 43200.0` 秒、`DEFAULT_TIMEOUT_SEC = 2.0` 秒）檢查模組更新與宿主 `yscb.py` 漂移；離線或沙盒靜音時零 I/O 回傳空報告，網路異常靜默降級不阻斷主流程。 |
 
 ---
@@ -115,7 +115,7 @@ flowchart TD
 ### 4.1 依賴覆寫、同版打包與 `pruned` 自動補位
 1. **事後依賴覆寫不變量**：`index.json["releases"][ver]["dependencies"]` 永遠優先覆寫 Zip 內部 `manifest.json["dependencies"]`，並於 Staging 解壓時同步回寫 `staging/manifest.json`，確保離線 `reload_from_mirror` 與 `rollback` 100% 冪等保留修補後依賴。
 2. **同 Major 鎖定與三態自癒**：`update` 與 `UpdateChecker.evaluate_module_candidate` 預設鎖定同 Major（`^current_version`），並優先評估 `core` 候選版本計算有效 `core` 版本（`core@build` 免過濾）驗證相容性；批次提交前執行 `reconcile_installed_dependencies`：全滿足即短路、缺相依自動補裝、過舊自動交集升級、無交集即拋 `YscbError(ErrorCode.DEPENDENCY_CONFLICT)` 並全量回滾。
-3. **嚴格同版即時打包**：本地 `release/<mod>/` 缺少目標 `<ver>.zip` 時，僅在 `source/<mod>/manifest.json` 的 `version` 與目標版本嚴格相等時即時打包寫入 `.mirror/`，嚴禁版本不符混裝或直接複製源碼至 `.modules/`。
+3. **嚴格同版即時打包與 SHA-256 守門**：本地 `release/<mod>/` 缺少目標 `<ver>.zip` 時，僅在 `source/<mod>/manifest.json` 的 `version` 與目標版本嚴格相等時即時打包寫入 `.mirror/`，嚴禁版本不符混裝或直接複製源碼至 `.modules/`；若 `index.json` 已宣告正式包 `sha256`（含編譯契約）且未傳 `--ignore-sha256`，缺編譯契約之裸源碼打包仍嚴格 Fail-Closed 報 `PACKAGE_INTEGRITY_ERROR` 並提示先以 `dev build <mod> --release` 產出確定性歸檔或改裝 `<mod>@build`。
 4. **`pruned` 自動補位**：`restore` 遇到已被遠端滑動視窗淘汰之 `pruned` 版本且本機無鏡像時，自動補位同 `(major, minor, patch)` 三元組最高 `active` 版本並同步更新 `yscb.config.json`。
 
 ### 4.2 套件安全、目錄鎖降級與交易回滾閉環

@@ -137,7 +137,7 @@ class TestGrammarRegistry(LogicalTestFixture):
                 ),
             },
         )
-        reg = GrammarRegistry.from_contributes(spec)
+        reg = GrammarRegistry(spec)
         self.assertEqual(reg.indexed_extensions(), frozenset({".py", ".ts", ".tsx"}))
         self.assertIsNotNone(reg.get_language_by_id("aw-markdown"))
         self.assertIsNone(reg.match_extension("doc.md"))
@@ -154,7 +154,7 @@ class TestGrammarRegistry(LogicalTestFixture):
                 "missing_demo": LanguageSpec(name="Missing", extensions=(".zzz",), grammar="nonexistent_ts_pkg_xyz"),
             }
         )
-        reg = GrammarRegistry.from_contributes(spec)
+        reg = GrammarRegistry(spec)
         avail, missing = reg.probe_grammars()
         self.assertIn("python", avail)
         self.assertIn("missing_demo", missing)
@@ -166,17 +166,15 @@ class TestGrammarRegistry(LogicalTestFixture):
 
         # Compiled ts.Query and thread-local ts.Parser caching
         q_src = "(function_definition name: (identifier) @name)"
-        self.assertEqual(reg.query_cache_size(), 0)
         q1 = reg.get_compiled_query("tree_sitter_python", q_src)
         q2 = reg.get_compiled_query("tree_sitter_python", q_src)
         self.assertIs(q1, q2)
-        self.assertEqual(reg.query_cache_size(), 1)
         p1 = reg.get_parser("tree_sitter_python")
         p2 = reg.get_parser("tree_sitter_python")
         self.assertIs(p1, p2)
 
         # Space-scoped extension resolution via space_id / space_ids
-        scoped_reg = GrammarRegistry.from_contributes(
+        scoped_reg = GrammarRegistry(
             AstContributesSpec(
                 languages={
                     "docs_md": LanguageSpec(name="Docs MD", extensions=(".md",), spaces=("docs",), grammar="tree_sitter_markdown"),
@@ -187,12 +185,11 @@ class TestGrammarRegistry(LogicalTestFixture):
         self.assertTrue(scoped_reg.has_space_scoped_language("guide.md"))
         self.assertEqual(scoped_reg.match_extension("guide.md", space_id="docs").lang_id, "docs_md")
         self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("project/source", "/docs")).lang_id, "docs_md")
-        # W12-BUG-01: named owner/docs space from match_spaces expands unidirectionally to /docs
         self.assertEqual(scoped_reg.match_extension("guide.md", space_ids=("project/docs",)).lang_id, "docs_md")
         self.assertEqual(scoped_reg.match_extension("guide.md", space_id="project/source").lang_id, "markdown")
 
         # Exact owner/docs beats union /docs, and querying union /docs never mis-matches owner-specific alpha/docs
-        tier_reg = GrammarRegistry.from_contributes(
+        tier_reg = GrammarRegistry(
             AstContributesSpec(
                 languages={
                     "alpha_md": LanguageSpec(name="Alpha MD", extensions=(".md",), spaces=("alpha/docs",), grammar="tree_sitter_markdown"),
@@ -203,7 +200,7 @@ class TestGrammarRegistry(LogicalTestFixture):
         )
         self.assertEqual(tier_reg.match_extension("g.md", space_id="alpha/docs").lang_id, "alpha_md")
         self.assertEqual(tier_reg.match_extension("g.md", space_id="beta/docs").lang_id, "union_md")
-        owner_only_reg = GrammarRegistry.from_contributes(
+        owner_only_reg = GrammarRegistry(
             AstContributesSpec(
                 languages={
                     "alpha_md": LanguageSpec(name="Alpha MD", extensions=(".md",), spaces=("alpha/docs",), grammar="tree_sitter_markdown"),
@@ -212,6 +209,44 @@ class TestGrammarRegistry(LogicalTestFixture):
             )
         )
         self.assertEqual(owner_only_reg.match_extension("g.md", space_id="/docs").lang_id, "markdown")
+
+    def test_selector_params_filtered_before_ordinal_and_query_cache_identity(self) -> None:
+        from ast_engine.selector import _apply_ordinal_and_params
+
+        sp = Span(0, 10, 1, 0, 1, 10)
+        n_int = SymbolNode(
+            "f.py::f(int)", "f", (), "f", "function", "python", sp,
+            detail=CallableDetail(arg_count=1, signature="def f(x: int)"),
+        )
+        n_str = SymbolNode(
+            "f.py::f(str)", "f", (), "f", "function", "python", sp,
+            detail=CallableDetail(arg_count=1, signature="def f(x: str)"),
+        )
+        cands = [(n_int, "f.py", None), (n_str, "f.py", None)]
+        picked = _apply_ordinal_and_params(cands, parse_selector("f(str)#1"))
+        self.assertEqual([c[0].id for c in picked], ["f.py::f(str)"])
+        picked_ord2 = _apply_ordinal_and_params(cands, parse_selector("f#2"))
+        self.assertEqual([c[0].id for c in picked_ord2], ["f.py::f(str)"])
+
+        # Verify global query cache distinguishes distinct ts.Language objects without ABA pollution
+        reg = GrammarRegistry(
+            AstContributesSpec(
+                languages={
+                    "python": LanguageSpec(name="Python", extensions=(".py",), grammar="tree_sitter_python"),
+                    "javascript": LanguageSpec(name="JS", extensions=(".js",), grammar="tree_sitter_javascript"),
+                }
+            )
+        )
+        py_lang = reg.load_ts_language("tree_sitter_python")
+        js_lang = reg.load_ts_language("tree_sitter_javascript")
+        q_src = "(identifier) @id"
+        py_tree = parse_tree_bytes(py_lang, b"alpha = 1\n")
+        js_tree = parse_tree_bytes(js_lang, b"const beta = 2;\n")
+        q_py, m_py = run_query_matches(py_lang, q_src, py_tree.root_node)
+        q_js, m_js = run_query_matches(js_lang, q_src, js_tree.root_node)
+        self.assertIsNot(q_py, q_js)
+        self.assertGreaterEqual(len(m_py), 1)
+        self.assertGreaterEqual(len(m_js), 1)
 
 
 class TestAstStatusWorkspace(WorkspaceTestFixture):

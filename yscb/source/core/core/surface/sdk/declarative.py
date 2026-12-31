@@ -11,7 +11,6 @@ import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum
 import inspect
-import sys
 import threading
 import types
 from types import MappingProxyType
@@ -35,17 +34,11 @@ from typing import (
 )
 import weakref
 
-if sys.version_info >= (3, 12):
-    from typing import TypeAliasType
-
-    _DECL_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
-else:
-    _DECL_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
-
 from core.execution.event import EventMetadata, EventOrdering, EventSubscriptionSpec, normalize_payload_filter
 from core.execution.lifecycle import LifoResourceStack
 from core.execution.runtime import (
     CORE_MODULE_ID,
+    RESERVED_GLOBAL_CLI_FLAGS,
     BoundTask,
     CliBindingSpec,
     ConcurrencyMode,
@@ -65,7 +58,6 @@ from core.execution.runtime import (
 from core.filesystem.storage import BlobVault, ModuleDatabase, SchemaMigration, StorageOpenOptions
 from core.filesystem.vfs import ScopedVfs
 from core.foundation import (
-    EnvHash,
     ErrorCode,
     EventId,
     HostPath,
@@ -75,15 +67,13 @@ from core.foundation import (
     LocaleCatalog,
     ModuleId,
     Profiler,
+    SCALAR_VO_TYPES,
     SchemaExporter,
     SemVer4,
     SemanticUri,
-    SnapshotGen,
-    SpaceId,
-    SpacePath,
     StructuredLogger,
+    TYPE_ALIAS_TYPES,
     TaskId,
-    VersionConstraint,
     YscbError,
     is_valid_type_annotation,
     require_pure_bool,
@@ -102,9 +92,7 @@ TModule_co = TypeVar("TModule_co", bound="Module", covariant=True)
 _TFn = TypeVar("_TFn", bound=Callable[..., object])
 
 _ON_MIGRATE_TASK_SUFFIX = "yscb_on_migrate"
-_RESERVED_GLOBAL_CLI_FLAGS = frozenset(
-    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem", "-y", "--yes"}
-)
+_RESERVED_GLOBAL_CLI_FLAGS: Final[frozenset[str]] = RESERVED_GLOBAL_CLI_FLAGS
 
 
 def _require_token(value: str, label: str) -> str:
@@ -460,7 +448,7 @@ class _CompiledMethodEntry:
 
 
 def _resolve_method_hints(fn: Callable[..., object], fn_label: str) -> dict[str, object]:
-    """入fn->取Annotated提示->回dict|拋錯"""
+    """入fn->先查全域與閉包自由變數，必要時僅掃同源檔有限外層訊框解析Annotated提示->回dict|拋錯"""
     target = fn if isinstance(fn, (types.FunctionType, types.MethodType, types.BuiltinFunctionType)) else type(fn).__call__
     if isinstance(target, types.BuiltinFunctionType):
         return {}
@@ -468,67 +456,110 @@ def _resolve_method_hints(fn: Callable[..., object], fn_label: str) -> dict[str,
         try:
             return get_type_hints(target, include_extras=True)
         except NameError:
+            raw_fn = target.__func__ if isinstance(target, types.MethodType) else target
+            code_obj = raw_fn.__code__ if isinstance(raw_fn, types.FunctionType) else None
+            closure = raw_fn.__closure__ if isinstance(raw_fn, types.FunctionType) else None
+            closure_ns: dict[str, object] = {}
+            if code_obj is not None and closure is not None:
+                for free_name, cell in zip(code_obj.co_freevars, closure):
+                    try:
+                        closure_ns[free_name] = cell.cell_contents
+                    except ValueError:
+                        pass
+            if closure_ns:
+                try:
+                    return get_type_hints(target, localns=closure_ns, include_extras=True)
+                except NameError:
+                    pass
+            target_file = code_obj.co_filename if code_obj is not None else None
             scopes: list[dict[str, object]] = []
-            frame = inspect.currentframe()
-            try:
-                while frame is not None:
-                    if frame.f_code.co_filename != __file__:
-                        scopes.append(dict(frame.f_locals))
-                    frame = frame.f_back
-            finally:
-                del frame
-            return get_type_hints(target, localns={k: v for s in reversed(scopes) for k, v in s.items()}, include_extras=True)
+            if target_file is not None:
+                frame = inspect.currentframe()
+                scanned = 0
+                try:
+                    while frame is not None and scanned < 64:
+                        scanned += 1
+                        f_file = frame.f_code.co_filename
+                        if f_file != __file__ and f_file == target_file:
+                            scopes.append(dict(frame.f_locals))
+                        frame = frame.f_back
+                finally:
+                    del frame
+            merged_ns = {k: v for s in reversed(scopes) for k, v in s.items()}
+            merged_ns.update(closure_ns)
+            return get_type_hints(target, localns=merged_ns, include_extras=True)
     except Exception as exc:
         raise ValueError(f"Invalid type annotation on {fn_label}: {exc}") from exc
 
 
-def _contains_any_type(tp: object) -> bool:
-    """入tp->遞迴檢Any->回bool"""
-    if repr(tp) == "typing.Any" or (origin := get_origin(tp)) is None:
-        return repr(tp) == "typing.Any"
-    args = get_args(tp)
-    return repr(origin) == "typing.Any" or (_contains_any_type(args[0]) if (origin is Annotated and args) else any(_contains_any_type(a) for a in args))
+def _unwrap_annotated_and_aliases(tp: object, *, stop_at_json_value: bool = True) -> object:
+    """入tp->剝除Annotated與非遞迴TypeAliasType->回展開型別|拋錯"""
+    cur = tp
+    seen_aliases: set[int] = set()
+    while True:
+        while get_origin(cur) is Annotated:
+            cur = get_args(cur)[0]
+        if stop_at_json_value and cur is JsonValue:
+            return cur
+        if TYPE_ALIAS_TYPES and isinstance(cur, TYPE_ALIAS_TYPES):
+            aid = id(cur)
+            if aid in seen_aliases:
+                raise ValueError(f"Recursive TypeAlias annotation is unsupported: {cur!r}")
+            seen_aliases.add(aid)
+            cur = cur.__value__
+            continue
+        return cur
 
 
-_SDK_SCALAR_VO_TYPES: frozenset[type[object]] = frozenset(
-    {
-        ModuleId,
-        TaskId,
-        EventId,
-        HostPath,
-        SemVer4,
-        VersionConstraint,
-        SemanticUri,
-        SpaceId,
-        SpacePath,
-        SnapshotGen,
-        EnvHash,
-    }
-)
+def _contains_any_type(tp: object, _seen_aliases: Optional[frozenset[int]] = None) -> bool:
+    """入tp->展開TypeAliasType並遞迴檢Any->回bool"""
+    cur = tp
+    seen = _seen_aliases or frozenset()
+    while True:
+        if repr(cur) == "typing.Any":
+            return True
+        if cur is JsonValue:
+            return False
+        if TYPE_ALIAS_TYPES and isinstance(cur, TYPE_ALIAS_TYPES):
+            aid = id(cur)
+            if aid in seen:
+                return False
+            seen = seen | {aid}
+            cur = cur.__value__
+            continue
+        break
+    origin = get_origin(cur)
+    if origin is None:
+        return False
+    args = get_args(cur)
+    return repr(origin) == "typing.Any" or (
+        _contains_any_type(args[0], seen)
+        if (origin is Annotated and args)
+        else any(_contains_any_type(a, seen) for a in args)
+    )
 
 
 def _is_non_scalar_dataclass_input(tp: object) -> bool:
-    """入tp->判Empty或DTO->回bool"""
-    cur = tp
-    while get_origin(cur) is Annotated:
-        cur = get_args(cur)[0]
+    """入tp->剝Annotated/TypeAliasType判Empty或DTO->回bool"""
+    cur = _unwrap_annotated_and_aliases(tp)
     if cur is Empty:
         return True
     origin = get_origin(cur)
-    if isinstance(cur, type) and dataclasses.is_dataclass(cur) and cur not in _SDK_SCALAR_VO_TYPES:
+    if isinstance(cur, type) and dataclasses.is_dataclass(cur) and cur not in SCALAR_VO_TYPES:
         if Generic in cur.__mro__ and bool(cur.__parameters__):
             return False
         return True
-    if isinstance(origin, type) and dataclasses.is_dataclass(origin) and origin not in _SDK_SCALAR_VO_TYPES:
+    if isinstance(origin, type) and dataclasses.is_dataclass(origin) and origin not in SCALAR_VO_TYPES:
         return True
     return False
 
 
 def _unwrap_cli_dto_field(raw_tp: object) -> tuple[object, object, bool]:
-    """入tp->剝Annotated驗單標記->回tuple|拋錯"""
+    """入tp->剝Annotated、TypeAliasType與Optional驗單標記->回tuple|拋錯"""
     cur = raw_tp
     marker: object = None
     is_opt = False
+    seen_aliases: set[int] = set()
     while True:
         origin = get_origin(cur)
         if origin is Annotated:
@@ -539,6 +570,13 @@ def _unwrap_cli_dto_field(raw_tp: object) -> tuple[object, object, bool]:
                     if marker is not None:
                         raise ValueError(f"Field annotation cannot combine multiple Arg/Option markers: {raw_tp!r}")
                     marker = meta_item
+            continue
+        if cur is not JsonValue and TYPE_ALIAS_TYPES and isinstance(cur, TYPE_ALIAS_TYPES):
+            aid = id(cur)
+            if aid in seen_aliases:
+                raise ValueError(f"Recursive TypeAlias CLI field annotation is unsupported: {raw_tp!r}")
+            seen_aliases.add(aid)
+            cur = cur.__value__
             continue
         if origin in (Union, types.UnionType):
             u_args = get_args(cur)
@@ -560,7 +598,7 @@ def _check_cli_choice_homogeneity_and_is_bool(inner_tp: object) -> tuple[bool, b
             cur = get_args(cur)[0]
         if cur is JsonValue:
             raise ValueError(f"Multi-type Union CLI field annotation is unsupported: {cur!r}")
-        if _DECL_TYPE_ALIAS_TYPES and isinstance(cur, _DECL_TYPE_ALIAS_TYPES):
+        if TYPE_ALIAS_TYPES and isinstance(cur, TYPE_ALIAS_TYPES):
             aid = id(cur)
             if aid in seen_aliases:
                 raise ValueError(f"Recursive TypeAlias CLI field annotation is unsupported: {cur!r}")
@@ -604,9 +642,7 @@ def _check_cli_choice_homogeneity_and_is_bool(inner_tp: object) -> tuple[bool, b
 
 def _validate_cli_dto_option_flags(task_id: TaskId, input_type: object) -> None:
     """入id/tp->驗Arg序與旗標碰撞->無|拋錯"""
-    cur = input_type
-    while get_origin(cur) is Annotated:
-        cur = get_args(cur)[0]
+    cur = _unwrap_annotated_and_aliases(input_type)
     if cur is Empty:
         return
     origin_tp = get_origin(cur)
@@ -668,9 +704,7 @@ def _validate_cli_dto_option_flags(task_id: TaskId, input_type: object) -> None:
 
 def _is_valid_sdk_task_input_type(tp: object) -> bool:
     """入tp->驗可編dict->回bool"""
-    cur = tp
-    while get_origin(cur) is Annotated:
-        cur = get_args(cur)[0]
+    cur = _unwrap_annotated_and_aliases(tp)
     if _is_non_scalar_dataclass_input(cur):
         return True
     if cur in (object, dict, Mapping, cabc.Mapping, JsonObject, JsonValue):

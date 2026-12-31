@@ -176,12 +176,15 @@ def _decode_json_body(raw_bytes: bytes) -> JsonValue:
 
 
 def _extract_http_error_summary(exc: urllib.error.HTTPError) -> tuple[int, str, Mapping[str, str]]:
-    code = int(exc.code)
-    hdrs = _normalize_headers(dict(exc.headers.items())) if exc.headers is not None else MappingProxyType({})
     try:
-        body_bytes = exc.read()
-    except OSError:
-        body_bytes = b""
+        code = int(exc.code)
+        hdrs = _normalize_headers(dict(exc.headers.items())) if exc.headers is not None else MappingProxyType({})
+        try:
+            body_bytes = exc.read()
+        except OSError:
+            body_bytes = b""
+    finally:
+        exc.close()
     detail = body_bytes.decode("utf-8", errors="replace").strip()
     if len(detail) > 512:
         detail = detail[:512] + "..."
@@ -270,6 +273,26 @@ def _encode_json_compact(value: object) -> bytes:
     return json.dumps(_thaw_json(value), separators=(",", ":")).encode("utf-8")
 
 
+def _read_exact_chunk(stream: BinaryIO, expected_len: int, *, offset: int, total_bytes: int) -> bytes:
+    """Read exactly expected_len bytes from stream or fail fast on premature EOF / file truncation."""
+    parts: list[bytes] = []
+    remaining = expected_len
+    while remaining > 0:
+        part = stream.read(remaining)
+        if not part:
+            break
+        parts.append(part)
+        remaining -= len(part)
+    chunk = b"".join(parts)
+    if len(chunk) != expected_len:
+        raise YscbError(
+            ErrorCode.TRANSPORT_LOST,
+            f"Upload source truncated during resumable transfer at offset {offset}: "
+            f"expected {expected_len} bytes, read {len(chunk)} bytes (total {total_bytes}).",
+        )
+    return chunk
+
+
 def _build_multipart_payload(
     metadata: JsonObject,
     content_type: str,
@@ -310,8 +333,8 @@ class GcpTransport:
         now_ms = int(time.time() * 1000)
         cached = self._cached_grant
         if (
-            failed_access_token is None
-            and cached is not None
+            cached is not None
+            and (failed_access_token is None or cached.access_token != failed_access_token)
             and (cached.expires_at_ms - now_ms) >= _TOKEN_PREEMPTIVE_REFRESH_MS
             and set(required_scopes).issubset(set(cached.granted_scopes))
         ):
@@ -324,7 +347,14 @@ class GcpTransport:
             ),
         )
         grant = _unwrap_token_outcome(outcome)
-        self._cached_grant = grant
+        latest = self._cached_grant
+        if (
+            latest is None
+            or latest.access_token == failed_access_token
+            or grant.expires_at_ms >= latest.expires_at_ms
+            or not set(required_scopes).issubset(set(latest.granted_scopes))
+        ):
+            self._cached_grant = grant
         return grant
 
     def _build_auth_headers(
@@ -378,7 +408,7 @@ class GcpTransport:
                 )
             except urllib.error.HTTPError as exc:
                 status, detail, err_hdrs = _extract_http_error_summary(exc)
-                if status == 401 and can_retry and not retried_401:
+                if status == 401 and not retried_401:
                     retried_401 = True
                     grant = self._ensure_grant(ctx, req.required_scopes, failed_access_token=grant.access_token)
                     continue
@@ -417,31 +447,46 @@ class GcpTransport:
         offset = 0
 
         if session_uri:
-            probe_hdrs = self._build_auth_headers(
-                grant,
-                include_quota_project=include_quota_project,
-                extra_headers={"Content-Length": "0", "Content-Range": f"bytes */{total_bytes}"},
-            )
-            probe_req = urllib.request.Request(session_uri, data=b"", headers=probe_hdrs, method="PUT")
-            try:
-                with self._opener(probe_req, timeout) as resp:
-                    status = int(resp.status)
-                    resp_hdrs = _normalize_headers(dict(resp.headers.items()))
-                    raw_body = resp.read()
-                if status in (200, 201):
-                    return GcpRestResponse(status, resp_hdrs, _decode_json_body(raw_body), resp_hdrs.get("etag"))
-                if status == 308:
-                    last = _parse_range_last_byte(resp_hdrs.get("range"))
-                    offset = (last + 1) if last >= 0 else 0
-            except urllib.error.HTTPError as exc:
-                status, detail, err_hdrs = _extract_http_error_summary(exc)
-                if status == 308:
-                    last = _parse_range_last_byte(err_hdrs.get("range"))
-                    offset = (last + 1) if last >= 0 else 0
-                elif status in (404, 410):
-                    raise GcpResumableSessionExpiredError(status, detail or "Resumable session expired.") from exc
-                else:
+            probe_retried_401 = False
+            while True:
+                ctx.cancel_token.raise_if_cancelled()
+                probe_hdrs = self._build_auth_headers(
+                    grant,
+                    include_quota_project=include_quota_project,
+                    extra_headers={"Content-Length": "0", "Content-Range": f"bytes */{total_bytes}"},
+                )
+                probe_req = urllib.request.Request(session_uri, data=b"", headers=probe_hdrs, method="PUT")
+                try:
+                    with self._opener(probe_req, timeout) as resp:
+                        status = int(resp.status)
+                        resp_hdrs = _normalize_headers(dict(resp.headers.items()))
+                        raw_body = resp.read()
+                    if status in (200, 201):
+                        return GcpRestResponse(status, resp_hdrs, _decode_json_body(raw_body), resp_hdrs.get("etag"))
+                    if status == 308:
+                        last = _parse_range_last_byte(resp_hdrs.get("range"))
+                        offset = (last + 1) if last >= 0 else 0
+                    break
+                except urllib.error.HTTPError as exc:
+                    status, detail, err_hdrs = _extract_http_error_summary(exc)
+                    if status == 308:
+                        last = _parse_range_last_byte(err_hdrs.get("range"))
+                        offset = (last + 1) if last >= 0 else 0
+                        break
+                    if status == 401 and not probe_retried_401:
+                        probe_retried_401 = True
+                        grant = self._ensure_grant(ctx, required_scopes, failed_access_token=grant.access_token)
+                        continue
+                    if status in (404, 410):
+                        raise GcpResumableSessionExpiredError(status, detail or "Resumable session expired.") from exc
                     raise _map_http_status_error(status, detail, session_uri) from exc
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    raise YscbError(ErrorCode.TRANSPORT_LOST, f"Resumable probe failed for {session_uri}: {exc}") from exc
+            if offset > total_bytes:
+                raise YscbError(
+                    ErrorCode.TRANSPORT_LOST,
+                    f"Resumable upload server offset {offset} exceeds total_bytes {total_bytes}.",
+                )
         else:
             init_url = _append_query_params(url, {"uploadType": "resumable"})
             init_body = _encode_json_compact(metadata) if metadata is not None else b""
@@ -451,16 +496,26 @@ class GcpTransport:
             }
             if metadata is not None:
                 init_extra["Content-Type"] = "application/json; charset=UTF-8"
-            init_hdrs = self._build_auth_headers(grant, include_quota_project=include_quota_project, extra_headers=init_extra)
-            init_req = urllib.request.Request(init_url, data=init_body, headers=init_hdrs, method=method)
-            try:
-                with self._opener(init_req, timeout) as resp:
-                    resp_hdrs = _normalize_headers(dict(resp.headers.items()))
-                    _ = resp.read()
-                session_uri = resp_hdrs.get("location")
-            except urllib.error.HTTPError as exc:
-                status, detail, _ = _extract_http_error_summary(exc)
-                raise _map_http_status_error(status, detail, init_url) from exc
+            init_retried_401 = False
+            while True:
+                ctx.cancel_token.raise_if_cancelled()
+                init_hdrs = self._build_auth_headers(grant, include_quota_project=include_quota_project, extra_headers=init_extra)
+                init_req = urllib.request.Request(init_url, data=init_body, headers=init_hdrs, method=method)
+                try:
+                    with self._opener(init_req, timeout) as resp:
+                        resp_hdrs = _normalize_headers(dict(resp.headers.items()))
+                        _ = resp.read()
+                    session_uri = resp_hdrs.get("location")
+                    break
+                except urllib.error.HTTPError as exc:
+                    status, detail, _ = _extract_http_error_summary(exc)
+                    if status == 401 and not init_retried_401:
+                        init_retried_401 = True
+                        grant = self._ensure_grant(ctx, required_scopes, failed_access_token=grant.access_token)
+                        continue
+                    raise _map_http_status_error(status, detail, init_url) from exc
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    raise YscbError(ErrorCode.TRANSPORT_LOST, f"Resumable initiation failed for {init_url}: {exc}") from exc
             if not session_uri:
                 raise YscbError(ErrorCode.TRANSPORT_LOST, f"Resumable upload initiation omitted Location header: {init_url}")
             if on_session_created is not None:
@@ -472,43 +527,84 @@ class GcpTransport:
         while True:
             ctx.cancel_token.raise_if_cancelled()
             grant = self._ensure_grant(ctx, required_scopes)
-            chunk = stream.read(chunk_bytes) if total_bytes > 0 else b""
-            end_pos = offset + len(chunk) - 1
-            if total_bytes == 0:
-                content_range = "bytes */0"
+            if total_bytes > 0:
+                if offset >= total_bytes:
+                    raise YscbError(
+                        ErrorCode.TRANSPORT_LOST,
+                        f"Resumable upload offset {offset} reached total_bytes {total_bytes} without completion.",
+                    )
+                expected_len = min(chunk_bytes, total_bytes - offset)
+                chunk = _read_exact_chunk(stream, expected_len, offset=offset, total_bytes=total_bytes)
+                content_range = f"bytes {offset}-{offset + len(chunk) - 1}/{total_bytes}"
             else:
-                content_range = f"bytes {offset}-{end_pos}/{total_bytes}"
-            chunk_hdrs = self._build_auth_headers(
-                grant,
-                include_quota_project=include_quota_project,
-                extra_headers={
-                    "Content-Type": content_type,
-                    "Content-Length": str(len(chunk)),
-                    "Content-Range": content_range,
-                },
-            )
-            put_req = urllib.request.Request(session_uri, data=chunk, headers=chunk_hdrs, method="PUT")
-            try:
-                with self._opener(put_req, timeout) as resp:
-                    status = int(resp.status)
-                    resp_hdrs = _normalize_headers(dict(resp.headers.items()))
-                    raw_body = resp.read()
-            except urllib.error.HTTPError as exc:
-                status, detail, resp_hdrs = _extract_http_error_summary(exc)
-                if status == 308:
-                    raw_body = b""
-                elif status in (404, 410):
-                    raise GcpResumableSessionExpiredError(status, detail or "Resumable session expired during chunk upload.") from exc
-                else:
+                chunk = b""
+                content_range = "bytes */0"
+
+            chunk_extra = {
+                "Content-Type": content_type,
+                "Content-Length": str(len(chunk)),
+                "Content-Range": content_range,
+            }
+            chunk_retried_401 = False
+            attempt = 0
+            while True:
+                ctx.cancel_token.raise_if_cancelled()
+                chunk_hdrs = self._build_auth_headers(
+                    grant,
+                    include_quota_project=include_quota_project,
+                    extra_headers=chunk_extra,
+                )
+                put_req = urllib.request.Request(session_uri, data=chunk, headers=chunk_hdrs, method="PUT")
+                try:
+                    with self._opener(put_req, timeout) as resp:
+                        status = int(resp.status)
+                        resp_hdrs = _normalize_headers(dict(resp.headers.items()))
+                        raw_body = resp.read()
+                    break
+                except urllib.error.HTTPError as exc:
+                    status, detail, resp_hdrs = _extract_http_error_summary(exc)
+                    if status == 308:
+                        raw_body = b""
+                        break
+                    if status in (404, 410):
+                        raise GcpResumableSessionExpiredError(
+                            status, detail or "Resumable session expired during chunk upload."
+                        ) from exc
+                    if status == 401 and not chunk_retried_401:
+                        chunk_retried_401 = True
+                        grant = self._ensure_grant(ctx, required_scopes, failed_access_token=grant.access_token)
+                        continue
+                    if status in _RETRYABLE_STATUS_CODES and attempt < _MAX_RETRY_ATTEMPTS:
+                        _sleep_backoff(ctx, attempt, resp_hdrs.get("retry-after"))
+                        attempt += 1
+                        continue
                     raise _map_http_status_error(status, detail, session_uri) from exc
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    raise YscbError(ErrorCode.TRANSPORT_LOST, f"Resumable chunk upload failed for {session_uri}: {exc}") from exc
 
             if status in (200, 201):
                 if on_chunk_acked is not None:
                     on_chunk_acked(total_bytes, total_bytes)
                 return GcpRestResponse(status, resp_hdrs, _decode_json_body(raw_body), resp_hdrs.get("etag"))
             if status == 308:
+                if total_bytes == 0:
+                    raise YscbError(
+                        ErrorCode.TRANSPORT_LOST,
+                        f"Resumable upload returned HTTP 308 for 0-byte payload: {session_uri}",
+                    )
                 last = _parse_range_last_byte(resp_hdrs.get("range"))
-                offset = (last + 1) if last >= 0 else (offset + len(chunk))
+                if last < 0:
+                    raise YscbError(
+                        ErrorCode.TRANSPORT_LOST,
+                        f"Resumable upload HTTP 308 missing valid Range header: {session_uri}",
+                    )
+                new_offset = last + 1
+                if new_offset <= offset or new_offset > total_bytes:
+                    raise YscbError(
+                        ErrorCode.TRANSPORT_LOST,
+                        f"Resumable upload HTTP 308 did not advance offset cleanly ({offset} -> {new_offset}/{total_bytes}).",
+                    )
+                offset = new_offset
                 stream.seek(offset)
                 if on_chunk_acked is not None:
                     on_chunk_acked(offset, total_bytes)
@@ -584,19 +680,26 @@ class GcpTransport:
             body_bytes = file_bytes
             full_url = _append_query_params(url, {"uploadType": "media"})
             extra = {"Content-Type": content_type, "Content-Length": str(len(body_bytes))}
-        headers = self._build_auth_headers(grant, include_quota_project=include_quota_project, extra_headers=extra)
-        http_req = urllib.request.Request(full_url, data=body_bytes, headers=headers, method=method)
-        try:
-            with self._opener(http_req, timeout) as resp:
-                status = int(resp.status)
-                resp_hdrs = _normalize_headers(dict(resp.headers.items()))
-                raw_body = resp.read()
-            return GcpRestResponse(status, resp_hdrs, _decode_json_body(raw_body), resp_hdrs.get("etag"))
-        except urllib.error.HTTPError as exc:
-            status, detail, _ = _extract_http_error_summary(exc)
-            raise _map_http_status_error(status, detail, full_url) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise YscbError(ErrorCode.TRANSPORT_LOST, f"Upload failed for {full_url}: {exc}") from exc
+        retried_401 = False
+        while True:
+            ctx.cancel_token.raise_if_cancelled()
+            headers = self._build_auth_headers(grant, include_quota_project=include_quota_project, extra_headers=extra)
+            http_req = urllib.request.Request(full_url, data=body_bytes, headers=headers, method=method)
+            try:
+                with self._opener(http_req, timeout) as resp:
+                    status = int(resp.status)
+                    resp_hdrs = _normalize_headers(dict(resp.headers.items()))
+                    raw_body = resp.read()
+                return GcpRestResponse(status, resp_hdrs, _decode_json_body(raw_body), resp_hdrs.get("etag"))
+            except urllib.error.HTTPError as exc:
+                status, detail, _ = _extract_http_error_summary(exc)
+                if status == 401 and not retried_401:
+                    retried_401 = True
+                    grant = self._ensure_grant(ctx, required_scopes, failed_access_token=grant.access_token)
+                    continue
+                raise _map_http_status_error(status, detail, full_url) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise YscbError(ErrorCode.TRANSPORT_LOST, f"Upload failed for {full_url}: {exc}") from exc
 
     def download_to_vfs(
         self,

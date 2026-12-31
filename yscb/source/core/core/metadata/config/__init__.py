@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from core.metadata.config.infill import DeepInfiller
+    from core.metadata.config.infill import infill_json_object
     from core.metadata.config.installed_probe import (
         discover_installed_modules_with_fingerprint,
         extract_registered_module_ids_strict,
@@ -34,14 +34,13 @@ if TYPE_CHECKING:
         ConfigStore,
         HostConfig,
         InstalledModuleRecord,
-        extract_json_schema_defaults,
     )
+    from core.metadata.config.schema_validator import extract_json_schema_defaults
     from core.metadata.config.snapshot import SnapshotMeta, SnapshotRetentionPolicy, SnapshotVault
 
 _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
     {
         "ConfigStore": "core.metadata.config.matrix",
-        "DeepInfiller": "core.metadata.config.infill",
         "HostConfig": "core.metadata.config.matrix",
         "InstalledModuleRecord": "core.metadata.config.matrix",
         "ModuleManifest": "core.metadata.config.manifest",
@@ -52,8 +51,9 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "SnapshotRetentionPolicy": "core.metadata.config.snapshot",
         "SnapshotVault": "core.metadata.config.snapshot",
         "discover_installed_modules_with_fingerprint": "core.metadata.config.installed_probe",
-        "extract_json_schema_defaults": "core.metadata.config.matrix",
+        "extract_json_schema_defaults": "core.metadata.config.schema_validator",
         "extract_registered_module_ids_strict": "core.metadata.config.installed_probe",
+        "infill_json_object": "core.metadata.config.infill",
         "lookup_compiled_module_group_summaries": "core.metadata.config.manifest",
         "lookup_compiled_module_root_default_tasks": "core.metadata.config.manifest",
         "lookup_compiled_module_surface_meta": "core.metadata.config.manifest",
@@ -80,7 +80,6 @@ def __getattr__(name: str) -> object:
 
 __all__ = (
     "ConfigStore",
-    "DeepInfiller",
     "HostConfig",
     "InstalledModuleRecord",
     "ModuleManifest",
@@ -93,6 +92,7 @@ __all__ = (
     "discover_installed_modules_with_fingerprint",
     "extract_json_schema_defaults",
     "extract_registered_module_ids_strict",
+    "infill_json_object",
     "lookup_compiled_module_group_summaries",
     "lookup_compiled_module_root_default_tasks",
     "lookup_compiled_module_surface_meta",

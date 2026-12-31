@@ -32,6 +32,7 @@ from core.filesystem.fs import (
     read_json_dict,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
+    robust_rmtree_nofollow,
     hash_nofollow_regular_sha256,
     silent_unlink,
     sync_tree_from_manifest,
@@ -186,94 +187,14 @@ def _cfg_chmod_writable_best_effort(raw_path: str, *, is_dir: bool) -> None:
         return
 
 
-def _cfg_unlink_link_or_reparse(raw_path: str) -> None:
-    """入 raw_path 連結或 Junction -> 先試 os.unlink，失敗退回 os.rmdir 拆掛載點 -> 回 None。"""
-    try:
-        os.unlink(raw_path)
-        return
-    except FileNotFoundError:
-        return
-    except OSError:
-        try:
-            os.rmdir(raw_path)
-        except OSError:
-            return
-
-
-def _cfg_unlink_nofollow_retry(raw_path: str) -> None:
-    """入 raw_path -> 連結拆本體，一般檔重試 6 次 os.unlink 並補權限退避 -> 回 None，失敗返回。"""
-    if is_symlink_or_reparse(raw_path):
-        _cfg_unlink_link_or_reparse(raw_path)
-        return
-    for attempt in range(6):
-        try:
-            os.unlink(raw_path)
-            return
-        except FileNotFoundError:
-            return
-        except PermissionError:
-            _cfg_chmod_writable_best_effort(raw_path, is_dir=False)
-            if attempt == 5:
-                return
-            if IS_WINDOWS:
-                time.sleep(0.01 * (attempt + 1))
-        except OSError:
-            return
-
-
 def _cfg_rmtree_nofollow_best_effort(root_dir: str) -> None:
-    """入 root_dir -> 不跟隨連結，前序刪檔拆連結後逆序重試 os.rmdir -> 回 None，鎖定容錯。"""
-    if not os.path.lexists(root_dir):
-        return
-    if is_symlink_or_reparse(root_dir):
-        _cfg_unlink_link_or_reparse(root_dir)
+    """入 root_dir -> 委派 `robust_rmtree_nofollow` 執行不跟隨連結刪樹，遇鎖定容錯回 None。"""
+    if not root_dir:
         return
     try:
-        st = os.lstat(root_dir)
+        robust_rmtree_nofollow(Path(root_dir), max_retries=6, ignore_missing=True)
     except OSError:
         return
-    if not stat.S_ISDIR(st.st_mode):
-        _cfg_unlink_nofollow_retry(root_dir)
-        return
-
-    dirs_postorder: list[str] = []
-    stack: list[str] = [root_dir]
-    while stack:
-        cur = stack.pop()
-        dirs_postorder.append(cur)
-        _cfg_chmod_writable_best_effort(cur, is_dir=True)
-        try:
-            with os.scandir(cur) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for ent in entries:
-            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
-                _cfg_unlink_link_or_reparse(ent.path)
-                continue
-            try:
-                if ent.is_dir(follow_symlinks=False):
-                    stack.append(ent.path)
-                else:
-                    _cfg_unlink_nofollow_retry(ent.path)
-            except OSError:
-                _cfg_unlink_nofollow_retry(ent.path)
-
-    for dir_path in reversed(dirs_postorder):
-        for attempt in range(6):
-            try:
-                os.rmdir(dir_path)
-                break
-            except FileNotFoundError:
-                break
-            except PermissionError:
-                _cfg_chmod_writable_best_effort(dir_path, is_dir=True)
-                if IS_WINDOWS and attempt < 5:
-                    time.sleep(0.01 * (attempt + 1))
-                else:
-                    break
-            except OSError:
-                break
 
 
 def _cfg_capture_single_area(
@@ -870,7 +791,7 @@ def _cfg_execute_atomic_restore_swap(
                     _cfg_replace_dir_with_nt_retry(str(bak_hp), str(live_hp))
                 except OSError:
                     pass
-        if isinstance(exc, YscbError):
+        if isinstance(exc, YscbError) or not isinstance(exc, Exception):
             raise
         raise YscbError(
             ErrorCode.CONFIG_INVALID,
@@ -1046,7 +967,7 @@ class SnapshotVault:
                     _cfg_replace_dir_with_nt_retry(str(rec.snap_dir), str(prune_tmp))
                 except OSError:
                     meta_hp = resolve_contained_subpath(rec.snap_dir, _CFG_SNAP_META_FILENAME)
-                    _cfg_unlink_nofollow_retry(str(meta_hp))
+                    _cfg_rmtree_nofollow_best_effort(str(meta_hp))
                     if os.path.lexists(str(meta_hp)):
                         retained_count += 1
                     else:
@@ -1135,6 +1056,9 @@ class SnapshotVault:
                 ErrorCode.CONFIG_INVALID,
                 f"Failed creating workspace snapshot '{snap_id}': {safe_exception_summary(exc)}",
             ) from exc
+        except BaseException:
+            _cfg_rmtree_nofollow_best_effort(str(staging_dir))
+            raise
 
         self._prune_locked(now_epoch, protected_id=snap_id)
         return SnapshotMeta(

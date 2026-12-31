@@ -58,7 +58,7 @@ class ScaffoldGroup(TaskGroup["DevModule"]):
         summary="Scaffold a new Core 2.0 module under module.source://<name>/",
         usage_pros=("快速建立符合 Core 2.0 規範之新模組骨架（manifest.json v2、module_entry.py、configurable 與 tests）",),
         usage_cons=("目標目錄已存在或使用保留模組名時將拒絕覆寫",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
     def create(self, req: CreateModuleInput, ctx: TaskContext) -> CreateModuleOutput:
@@ -79,18 +79,24 @@ class CheckGroup(TaskGroup["DevModule"]):
             "支援透過 config://dev 宣告式覆寫 rule_overrides 與 rule_severities，以及 --static-only / --strict",
         ),
         usage_cons=("預設執行 core.compile_contracts 子行程驗證；未安裝 Tier 1 環境時可改用 --static-only",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.SAFE,
     )
     def check(self, req: CheckModuleInput, ctx: TaskContext) -> CheckModuleOutput:
         """執行單一或全量源碼模組之通用靜態與契約合規檢查。"""
-        from .dev.checker import check_modules
+        from .dev.checker import DevCheckWarmCache, check_modules
 
+        self.module._sync_vfs_generation(ctx)
+        warm_cache = self.module._check_warm_cache
+        if not isinstance(warm_cache, DevCheckWarmCache):
+            warm_cache = DevCheckWarmCache()
+            self.module._check_warm_cache = warm_cache
         return check_modules(
             ctx,
             req,
             py_audit_cache=self.module._py_audit_cache,
             py_stat_memo=self.module._py_stat_memo,
+            warm_cache=warm_cache,
         )
 
 
@@ -105,13 +111,14 @@ class BuildGroup(TaskGroup["DevModule"]):
             "加掛 --release 時依當前 manifest.json 無副作用重現純淨發布包至 module.release://<mod>/<ver>.zip（絕不異動 manifest.json / index.json / .changes/）",
         ),
         usage_cons=("預設模式清空 .build/<mod>/ 舊檔（--no-clean 保留；--release 模式下永不清空目錄）；絕不修改源碼或隱式執行 pip install",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
     def build(self, req: BuildModuleInput, ctx: TaskContext) -> BuildModuleOutput:
         """預檢並編譯模組契約，輸出確定性 .build.zip 封包。"""
         from .dev.builder import build_modules
 
+        self.module._sync_vfs_generation(ctx)
         return build_modules(
             ctx,
             req,
@@ -131,13 +138,14 @@ class TestGroup(TaskGroup["DevModule"]):
             "支援 --e2e / --stress / --perf / --manual / --full / --all-scopes 軌道防火牆、-k 布林表達式篩選（or/and/not/()）、--list 與反零假綠守門",
         ),
         usage_cons=("預設執行前置 dev build 與靜態預檢（可改用 --no-build 或 --no-check）；失敗沙盒將滾動保留至 cache://dev/sandboxes/",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.SAFE,
     )
     def test(self, req: TestModuleInput, ctx: TaskContext) -> TestModuleOutput:
         """執行單一或全量源碼模組之隔離沙盒測試與 Auto-Contract 2.0 驗證。"""
         from .dev.tester import run_tests
 
+        self.module._sync_vfs_generation(ctx)
         return run_tests(
             ctx,
             req,
@@ -155,7 +163,7 @@ class ChangeGroup(TaskGroup["DevModule"]):
         summary="Record a pending change fragment under module.source://<mod>/.changes/",
         usage_pros=("以獨立無衝突碎片檔登記升版幅度（--major/--minor/--patch/--revision）、緊急度與摘要，取代手動改版號",),
         usage_cons=("四個升版旗標互斥必選其一，--summary 不可為空",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
     def change_add(self, req: ChangeAddInput, ctx: TaskContext) -> ChangeAddOutput:
@@ -169,7 +177,7 @@ class ChangeGroup(TaskGroup["DevModule"]):
         name="dev.change.list",
         summary="List pending changes and preview folded target version(s)",
         usage_pros=("預覽待消費變更集與 dev bump 將折疊計算之目標版號",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.SAFE,
     )
     def change_list(self, req: ChangeListInput, ctx: TaskContext) -> ChangeListOutput:
@@ -183,7 +191,7 @@ class ChangeGroup(TaskGroup["DevModule"]):
         name="dev.change.clear",
         summary="Clear all pending change fragments for a source module",
         usage_cons=("會刪除指定模組 .changes/ 內所有未發布變更碎片",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.GATED,
     )
     def change_clear(self, req: ChangeClearInput, ctx: TaskContext) -> ChangeClearOutput:
@@ -200,7 +208,7 @@ class ManifestGroup(TaskGroup["DevModule"]):
         cli=("manifest", "show"),
         name="dev.manifest.show",
         summary="Inspect module.source://<mod>/manifest.json fields",
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.SAFE,
     )
     def manifest_show(self, req: ManifestShowInput, ctx: TaskContext) -> ManifestShowOutput:
@@ -214,7 +222,7 @@ class ManifestGroup(TaskGroup["DevModule"]):
         name="dev.manifest.set",
         summary="Update non-version manifest.json fields through readonly tunnel",
         usage_cons=("嚴禁直接修改 version；版號晉升一律走 dev change add + dev bump",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
     def manifest_set(self, req: ManifestSetInput, ctx: TaskContext) -> ManifestUpdateOutput:
@@ -227,7 +235,7 @@ class ManifestGroup(TaskGroup["DevModule"]):
         cli=("manifest", "dep"),
         name="dev.manifest.dep",
         summary="Add, update, or remove a module dependency in manifest.json",
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
     def manifest_dep(self, req: ManifestDepInput, ctx: TaskContext) -> ManifestUpdateOutput:
@@ -240,7 +248,7 @@ class ManifestGroup(TaskGroup["DevModule"]):
         cli=("manifest", "pip"),
         name="dev.manifest.pip",
         summary="Add, update, or remove a pip dependency in manifest.json",
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
     )
     def manifest_pip(self, req: ManifestPipInput, ctx: TaskContext) -> ManifestUpdateOutput:
@@ -258,13 +266,14 @@ class ReleaseGroup(TaskGroup["DevModule"]):
         name="dev.release_check",
         summary="Run static pre-flight checks, changeset validation, and version monotonicity gates",
         usage_pros=("預設執行靜態快檢（dev check + .changes/ + 版號單調性），選配 --with-tests 觸發測試",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.SAFE,
     )
     def release_check(self, req: ReleaseCheckInput, ctx: TaskContext) -> ReleaseCheckOutput:
         """執行發布預檢。"""
         from .dev.releaser import check_releases
 
+        self.module._sync_vfs_generation(ctx)
         return check_releases(
             ctx,
             req,
@@ -281,13 +290,14 @@ class ReleaseGroup(TaskGroup["DevModule"]):
             "預設全版本保留不刪檔（可於 config://dev 設定 release.retention 二維視窗），支援 --dry-run 與 --sync-launcher",
         ),
         usage_cons=("屬 [GATED] 授權指令；任一階段失敗自動原子回滾 manifest.json 並保留 .changes/",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.GATED,
     )
     def bump(self, req: ReleaseModuleInput, ctx: TaskContext) -> ReleaseModuleOutput:
         """執行宣告式升版組態更新與發布帳本寫入。"""
         from .dev.releaser import release_modules
 
+        self.module._sync_vfs_generation(ctx)
         return release_modules(
             ctx,
             req,
@@ -300,7 +310,7 @@ class ReleaseGroup(TaskGroup["DevModule"]):
         name="dev.index_patch",
         summary="Patch post-release metadata (status, yanked, urgency, summary, dependencies) in module.release://<mod>/index.json",
         usage_cons=("屬 [GATED] 授權指令；透過唯讀穿隧直接更新發布帳本並同步 versions 清單",),
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.GATED,
     )
     def index_patch(self, req: IndexPatchInput, ctx: TaskContext) -> IndexPatchOutput:
@@ -329,6 +339,15 @@ class DevModule(Module):
         super().__init__()
         self._py_audit_cache: dict[tuple[object, ...], tuple[CheckFinding, ...]] = {}
         self._py_stat_memo: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+        self._check_warm_cache: object = None
+        self._vfs_ref: object = None
+
+    def _sync_vfs_generation(self, ctx: TaskContext) -> None:
+        """以強參照追蹤 ScopedVfs 實例生命週期，遇輪換即清空所有 stat/熱檢查快取（零 ABA）。"""
+        if self._vfs_ref is not ctx.vfs:
+            self._vfs_ref = ctx.vfs
+            self._py_stat_memo.clear()
+            self._check_warm_cache = None
 
     @task(
         name="dev.health_check",

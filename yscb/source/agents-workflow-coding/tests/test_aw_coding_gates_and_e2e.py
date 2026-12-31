@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Mapping, Optional
 
 from core.surface.sdk import ErrorCode, TaskRef
@@ -124,7 +125,7 @@ _LIST_REF = TaskRef(TaskId("agents-workflow.list_cmd"), _AwListIn, _AwListOut)
 
 
 class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
-    """Full-chain E2E verification for agents-workflow-coding 2.0 packaging and 10 pure-SDK gates."""
+    """Full-chain E2E verification for agents-workflow-coding 2.0 packaging and 11 pure-SDK gates."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -133,7 +134,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
     @e2e_test
     @test_timeout(120000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_p03_subagents_off_prunes_delegation_keeps_blind_subagent_and_4_hosts_zero_warnings(self) -> None:
+    def test_subagents_modes_prune_delegation_keep_blind_subagent_and_4_hosts_zero_warnings(self) -> None:
         with self.client() as cli:
             r_auto = assert_outcome_ok(
                 self,
@@ -272,7 +273,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
     @e2e_test
     @test_timeout(120000)
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_s01_to_s08_code_full_merged_split_conflict_backprop_p06_and_research(self) -> None:
+    def test_code_full_merged_split_conflict_backprop_p06_and_research(self) -> None:
         with self.client() as cli:
             r0 = assert_outcome_ok(self, cli.call(_REL_REF, _ReleaseIn()))
             self.assertTrue(r0.ok, f"Init release errors: {r0.errors}")
@@ -605,7 +606,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_init.verdict, "NOT_STARTED")
             self.assertEqual(c_init.frontier_step, "code.perf-preflight")
 
-            # 2) gate_perf_preflight: EC-01 (<3 checks + launch -> FAIL), missing stop -> FAIL,
+            # 2) gate_perf_preflight: insufficient readiness checks (<3 + launch -> FAIL), missing stop -> FAIL,
             #    valid awaiting -> WAITING_APPROVAL, abort -> FAIL, both -> FAIL, launch -> PASS
             charter = pdir / "perf_charter.md"
             charter_tpl = (
@@ -628,11 +629,11 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 "- [{launch}] `[授權啟動]`：授權啟動 `code.perf-run`\n"
                 "- [{abort}] `[自檢未過／中止]`：中止閉環\n"
             )
-            # EC-01: checked launch with only 2/3 preflight items -> FAIL
+            # Checked launch with only 2/3 preflight items -> FAIL
             charter.write_text(charter_tpl.format(chk3=" ", stop1="x", launch="x", abort=" "), encoding="utf-8")
-            c_ec01 = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c_ec01.verdict, "FAIL")
-            self.assertTrue(any(i.category == "PREFLIGHT_READINESS" for i in c_ec01.issues))
+            c_incomplete = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_incomplete.verdict, "FAIL")
+            self.assertTrue(any(i.category == "PREFLIGHT_READINESS" for i in c_incomplete.issues))
 
             # Missing stop condition -> FAIL
             charter.write_text(charter_tpl.format(chk3="x", stop1=" ", launch="x", abort=" "), encoding="utf-8")
@@ -664,7 +665,7 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertEqual(c_pre_ok.passed_steps, ("code.perf-preflight",))
             self.assertEqual(c_pre_ok.frontier_step, "code.perf-run")
 
-            # 3) gate_perf_run: missing deferred_audit -> FAIL, EC-02 active -> IN_PROGRESS, complete -> PASS
+            # 3) gate_perf_run: missing deferred_audit -> FAIL, active §3 -> IN_PROGRESS, complete -> PASS
             exp_log = pdir / "experiment_log.md"
             def_audit = pdir / "deferred_audit.md"
             exp_tpl = (
@@ -698,14 +699,14 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
                 "## 2. 詳細條目 (Detailed Entries)\n\n無待審計項目。\n",
                 encoding="utf-8",
             )
-            # EC-02: blank §3 or Pending/placeholder §3 -> IN_PROGRESS
-            c_ec02_blank = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c_ec02_blank.verdict, "IN_PROGRESS")
-            self.assertEqual(c_ec02_blank.frontier_step, "code.perf-run")
+            # Blank §3 or Pending/placeholder §3 -> IN_PROGRESS
+            c_sec3_blank = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_sec3_blank.verdict, "IN_PROGRESS")
+            self.assertEqual(c_sec3_blank.frontier_step, "code.perf-run")
 
             exp_log.write_text(exp_tpl.format(sec3="[待填寫：實驗收官時填寫]"), encoding="utf-8")
-            c_ec02_ph = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
-            self.assertEqual(c_ec02_ph.verdict, "IN_PROGRESS")
+            c_sec3_ph = assert_outcome_ok(self, cli.call(_CHK_REF, _PlanSelIn()))
+            self.assertEqual(c_sec3_ph.verdict, "IN_PROGRESS")
 
             # Unfinished row with prose 'keep' in hypothesis must NOT pass as KEEP verdict
             exp_bad_row = exp_tpl.replace(
@@ -936,21 +937,142 @@ class TestAwCodingPackagingAndGatesE2E(WorkspaceTestFixture):
             self.assertTrue(any("code_auto_fastpath.md" in x for x in chk_auto.frontier_guides))
 
 
+class _MemoryStat:
+    """Minimal stat record returned by _MemoryVfs."""
+
+    def __init__(self, *, exists: bool, is_dir: bool = False) -> None:
+        self.exists = exists
+        self.is_dir = is_dir
+
+
+class _MemoryVfs:
+    """Reusable in-memory VFS stub for fast pure-SDK gate unit tests."""
+
+    def __init__(
+        self,
+        files: Optional[dict[str, str]] = None,
+        *,
+        physical_paths: Optional[dict[str, str]] = None,
+    ) -> None:
+        self.files: dict[str, str] = files if files is not None else {}
+        self._physical_paths = physical_paths or {}
+
+    def exists(self, uri: object) -> bool:
+        s = str(uri)
+        if s in self.files:
+            return True
+        prefix = s.rstrip("/") + "/"
+        return any(k.startswith(prefix) for k in self.files)
+
+    def stat(self, uri: object) -> _MemoryStat:
+        s = str(uri)
+        if s in self.files:
+            return _MemoryStat(exists=True, is_dir=False)
+        prefix = s.rstrip("/") + "/"
+        if any(k.startswith(prefix) for k in self.files):
+            return _MemoryStat(exists=True, is_dir=True)
+        return _MemoryStat(exists=False, is_dir=False)
+
+    def iter_entries(self, uri: object, *, recursive: bool = False) -> list[object]:
+        from core.surface.sdk import SemanticUri
+
+        prefix = str(uri).rstrip("/") + "/"
+        entries: list[object] = []
+        seen: set[str] = set()
+        for key in sorted(self.files):
+            if not key.startswith(prefix):
+                continue
+            rest = key[len(prefix) :]
+            if not recursive and "/" in rest:
+                continue
+            if key not in seen:
+                seen.add(key)
+                entries.append(SemanticUri.parse(key))
+        return entries
+
+    def read_text(self, uri: object) -> str:
+        return self.files[str(uri)]
+
+    def write_text(self, uri: object, text: str) -> None:
+        self.files[str(uri)] = text
+
+    def try_get_physical_path(self, uri: object) -> Optional[str]:
+        s = str(uri)
+        if s in self._physical_paths:
+            return self._physical_paths[s]
+        scheme = getattr(uri, "scheme", "")
+        if scheme in self._physical_paths:
+            return self._physical_paths[scheme]
+        return None
+
+
+class _UnitGateCtx:
+    """Reusable TaskContext stub for pure-SDK coding gate unit tests."""
+
+    def __init__(
+        self,
+        vfs: _MemoryVfs,
+        *,
+        testing: str = "on",
+        verify_issues_by_uri: Optional[dict[str, tuple[PlanGateIssue, ...]]] = None,
+    ) -> None:
+        from core.surface.sdk.advanced import NullProfiler
+
+        self.vfs = vfs
+        self.profiler = NullProfiler()
+        self._testing = testing
+        self._verify_issues_by_uri = verify_issues_by_uri or {}
+        self.seen_ignore_extra: list[bool] = []
+
+    def load_config(self, _cls: object) -> object:
+        from yscb.agents_workflow_coding.sdk import AwCodingConfig
+
+        return AwCodingConfig(testing=self._testing)  # type: ignore[arg-type]
+
+    def call(self, _ref: object, req: object) -> object:
+        from agents_workflow_coding import gates
+        from core.surface.sdk import TaskOutcome
+        from yscb.agents_workflow.sdk import VerifyMarkdownOutput
+
+        self.seen_ignore_extra.append(bool(getattr(req, "ignore_extra_sections", False)))
+        file_uri = str(getattr(req, "file_uri"))
+        text = self.vfs.files[file_uri]
+        sec_bodies: dict[str, str] = {}
+        unchecked_by_sec: dict[str, int] = {}
+        for sec_num, h2_re in (
+            ("0", gates._H2_SEC0_RE),
+            ("1", gates._H2_SEC1_RE),
+            ("2", gates._H2_SEC2_RE),
+            ("3", gates._PERF_SEC3_H2_RE),
+            ("4", re.compile(r"^##\s+4(?:\.|\s|$)")),
+        ):
+            sp = gates._find_h2_section_span(text, h2_re)
+            if sp is not None:
+                lines = text.splitlines()
+                body = "\n".join(lines[sp[0] : (sp[1] - 1 if sp[1] is not None else len(lines))])
+                sec_bodies[sec_num] = body
+                unchecked_by_sec[sec_num] = sum(
+                    1
+                    for ln in gates._strip_fences_and_comments(body).splitlines()
+                    if ln.strip().startswith("- [ ]")
+                )
+        issues = self._verify_issues_by_uri.get(file_uri, ())
+        return TaskOutcome(
+            ok=True,
+            value=VerifyMarkdownOutput(
+                issues=issues,
+                unchecked_count=sum(unchecked_by_sec.values()),
+                unchecked_by_section=unchecked_by_sec,
+                section_bodies=sec_bodies,
+            ),
+        )
+
+
 class TestAwCodingGateUnit(LogicalTestFixture):
-    """Fast unit tests for CommonMark fence tracking and perf-review status matching (W2-BUG-08)."""
+    """Fast unit tests for coding gate validators, fence handling, and doc checkers."""
 
     def test_commonmark_nested_fences_and_perf_review_notes_not_false_positive(self) -> None:
-        import importlib
-        import sys
-        from types import ModuleType
-
-        awc_root = Path(__file__).resolve().parent.parent
-        pkg_name = "_awc_gate_unit_pkg"
-        if pkg_name not in sys.modules:
-            pkg = ModuleType(pkg_name)
-            pkg.__path__ = [str(awc_root)]
-            sys.modules[pkg_name] = pkg
-        gates = importlib.import_module(f"{pkg_name}.agents_workflow_coding.gates")
+        from agents_workflow_coding import gates
 
         # 1. Nested ``` inside ```` or ~~~ must stay inside fence
         nested_md = (
@@ -1003,7 +1125,7 @@ class TestAwCodingGateUnit(LogicalTestFixture):
         )
         self.assertIsNotNone(gates._verify_perf_review_sec1(bad_count))
 
-        # 5. W3-BUG-01: Data row containing '狀態' must NOT be misclassified as header or pass FAILED
+        # 5. Data row containing '狀態' must NOT be misclassified as header or pass FAILED
         data_row_with_status_word = (
             "| Suite | 說明 | 狀態 |\n"
             "| :--- | :--- | :--- |\n"
@@ -1014,23 +1136,13 @@ class TestAwCodingGateUnit(LogicalTestFixture):
 
     def test_check_coding_docs_companion_spec_rules_and_boundaries(self) -> None:
         """Verify coding.spec_companion checker: normal/nested categories, related_docs#anchor, exclusions, custom/empty docs_root, partial path_prefixes, and strict promotion."""
-        import importlib
-        import sys
-        from types import ModuleType
+        from agents_workflow_coding import doc_checkers as checkers
         from yscb.knowledge_db.sdk import (
             DocCheckCategory,
             DocCheckHookRequest,
             DocIssueSeverity,
             ManagedDocRecord,
         )
-
-        awc_root = Path(__file__).resolve().parent.parent
-        pkg_name = "_awc_gate_unit_pkg"
-        if pkg_name not in sys.modules:
-            pkg = ModuleType(pkg_name)
-            pkg.__path__ = [str(awc_root)]
-            sys.modules[pkg_name] = pkg
-        checkers = importlib.import_module(f"{pkg_name}.agents_workflow_coding.doc_checkers")
 
         docs = (
             # Excluded: root README, _project subtree, empty source_paths, non-overview
@@ -1150,31 +1262,29 @@ class TestAwCodingGateUnit(LogicalTestFixture):
         self.assertEqual(issues[0].category, "BACKPROP")
 
         # _format_template_ref resolves aw.template:// to project-relative display path when available
-        class _FakeVfs:
-            def try_get_physical_path(self, uri: SemanticUri) -> object:
-                if uri.scheme == "project":
-                    return "/ws/proj"
-                return f"/ws/proj/yscb/storage.local/agents-workflow/published/templates/{uri.rel_path}"
-
-        class _FakeCtx:
-            vfs = _FakeVfs()
-
+        fake_ctx = _UnitGateCtx(
+            _MemoryVfs(
+                physical_paths={
+                    "project": "/ws/proj",
+                    "aw.template://P06_test_plan.tmpl.md": (
+                        "/ws/proj/yscb/storage.local/agents-workflow/published/templates/P06_test_plan.tmpl.md"
+                    ),
+                }
+            )
+        )
         self.assertEqual(
-            gates._format_template_ref(_FakeCtx(), "P06_test_plan.tmpl.md"),  # type: ignore[arg-type]
+            gates._format_template_ref(fake_ctx, "P06_test_plan.tmpl.md"),  # type: ignore[arg-type]
             "yscb/storage.local/agents-workflow/published/templates/P06_test_plan.tmpl.md",
         )
 
     def test_iterate_dev_painless_upgrade_and_nway_single_rev_exclusion(self) -> None:
         from agents_workflow_coding import gates
-        from core.surface.sdk import SemanticUri, TaskOutcome
-        from core.surface.sdk.advanced import NullProfiler
+        from core.surface.sdk import SemanticUri
         from yscb.agents_workflow.sdk import (
             LedgerStepSnapshot,
             PlanGateRequest,
             PlanPrepareRequest,
-            VerifyMarkdownOutput,
         )
-        from yscb.agents_workflow_coding.sdk import AwCodingConfig
 
         plan_dir = SemanticUri.parse("aw.plans://coexist_plan")
         rev_uri = plan_dir.join("revision_log.md")
@@ -1205,56 +1315,11 @@ class TestAwCodingGateUnit(LogicalTestFixture):
                 "- [x] 完成變更與回歸驗證\n"
             ),
         }
-        seen_ignore_extra: list[bool] = []
-
-        class _Vfs:
-            def exists(self, u: object) -> bool:
-                return str(u) in files
-
-            def read_text(self, u: object) -> str:
-                return files[str(u)]
-
-            def write_text(self, u: object, text: str) -> None:
-                files[str(u)] = text
-
-            def try_get_physical_path(self, _u: object) -> None:
-                return None
-
-        class _Ctx:
-            vfs = _Vfs()
-            profiler = NullProfiler()
-
-            def load_config(self, _cls: object) -> AwCodingConfig:
-                return AwCodingConfig()
-
-            def call(self, _ref: object, req: object) -> TaskOutcome[VerifyMarkdownOutput]:
-                seen_ignore_extra.append(bool(getattr(req, "ignore_extra_sections", False)))
-                text = files[str(getattr(req, "file_uri"))]
-                sec_bodies: dict[str, str] = {}
-                unchecked_by_sec: dict[str, int] = {}
-                for sec_num, h2_re in (
-                    ("0", gates._H2_SEC0_RE),
-                    ("1", gates._H2_SEC1_RE),
-                    ("2", gates._H2_SEC2_RE),
-                    ("3", gates._PERF_SEC3_H2_RE),
-                ):
-                    sp = gates._find_h2_section_span(text, h2_re)
-                    if sp is not None:
-                        lines = text.splitlines()
-                        body = "\n".join(lines[sp[0] : (sp[1] - 1 if sp[1] is not None else len(lines))])
-                        sec_bodies[sec_num] = body
-                        unchecked_by_sec[sec_num] = sum(1 for ln in body.splitlines() if ln.strip().startswith("- [ ]"))
-                return TaskOutcome(
-                    ok=True,
-                    value=VerifyMarkdownOutput(
-                        unchecked_by_section=unchecked_by_sec,
-                        section_bodies=sec_bodies,
-                    ),
-                )
+        ctx = _UnitGateCtx(_MemoryVfs(files))
 
         # 1. Painless in-place upgrade preserves REV-01 and inserts §0 and §2 without injecting placeholders in §1
         prep = gates.run_prepare_iterate_dev(
-            _Ctx(),  # type: ignore[arg-type]
+            ctx,  # type: ignore[arg-type]
             PlanPrepareRequest(plan_dir=plan_dir, step_id="code.iterate-dev", raw_param=None, outputs=(), ledger_steps=()),
         )
         self.assertEqual(prep.files, ("revision_log.md",))
@@ -1276,12 +1341,12 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             LedgerStepSnapshot("docs.rev#04", "docs.rev", None, "04", "pending", "", ("revision_log.md",)),
         )
         res_empty = gates.run_gate_iterate_dev(
-            _Ctx(),  # type: ignore[arg-type]
+            ctx,  # type: ignore[arg-type]
             PlanGateRequest(plan_dir, "code.iterate-dev", "code.iterate-dev", None, (), ledger),
         )
         self.assertEqual(res_empty.status, "FAIL")
         self.assertTrue(any("REV-02" in i.fix_hint for i in res_empty.issues))
-        self.assertTrue(seen_ignore_extra[-1])
+        self.assertTrue(ctx.seen_ignore_extra[-1])
 
         # 3. Add iterate-owned REV-02 + unfilled single-step REV-03 (aw.revision) & REV-04 (3rd-party docs.rev) + extra §3
         files[str(rev_uri)] = (
@@ -1309,7 +1374,7 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             "- [待填寫：other module]\n"
         )
         res_ok = gates.run_gate_iterate_dev(
-            _Ctx(),  # type: ignore[arg-type]
+            ctx,  # type: ignore[arg-type]
             PlanGateRequest(plan_dir, "code.iterate-dev", "code.iterate-dev", None, (), ledger),
         )
         self.assertEqual(res_ok.status, "PASS", f"Unexpected issues: {res_ok.issues}")
@@ -1325,7 +1390,7 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             "- [x] 開發者確認 [測試通過]\n"
         )
         res_p06 = gates.run_gate_p06(
-            _Ctx(),  # type: ignore[arg-type]
+            ctx,  # type: ignore[arg-type]
             PlanGateRequest(plan_dir, "code.p06", "code.p06", None, (), ledger),
         )
         self.assertEqual(res_p06.status, "PASS", f"Unexpected P06 issues: {res_p06.issues}")
@@ -1333,10 +1398,8 @@ class TestAwCodingGateUnit(LogicalTestFixture):
     def test_bilingual_en_templates_gates_and_prepare_iterate_dev(self) -> None:
         """Verify English templates pass P05 BACKPROP, P06 UX verdicts, iterate prepare/gate, and perf-loop gates."""
         from agents_workflow_coding import gates
-        from core.surface.sdk import SemanticUri, TaskOutcome
-        from core.surface.sdk.advanced import NullProfiler
-        from yscb.agents_workflow.sdk import PlanPrepareRequest, VerifyMarkdownOutput
-        from yscb.agents_workflow_coding.sdk import AwCodingConfig
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import PlanPrepareRequest
 
         # 1. English P05 BACKPROP (Severity header + Synced / Back-propagated)
         en_p05_fail = (
@@ -1389,31 +1452,9 @@ class TestAwCodingGateUnit(LogicalTestFixture):
             ),
         }
 
-        class _Vfs:
-            def exists(self, u: object) -> bool:
-                return str(u) in files
-
-            def read_text(self, u: object) -> str:
-                return files[str(u)]
-
-            def write_text(self, u: object, text: str) -> None:
-                files[str(u)] = text
-
-            def try_get_physical_path(self, _u: object) -> None:
-                return None
-
-        class _Ctx:
-            vfs = _Vfs()
-            profiler = NullProfiler()
-
-            def load_config(self, _cls: object) -> AwCodingConfig:
-                return AwCodingConfig()
-
-            def call(self, _ref: object, _req: object) -> TaskOutcome[VerifyMarkdownOutput]:
-                return TaskOutcome(ok=True, value=VerifyMarkdownOutput())
-
+        en_ctx = _UnitGateCtx(_MemoryVfs(files))
         gates.run_prepare_iterate_dev(
-            _Ctx(),  # type: ignore[arg-type]
+            en_ctx,  # type: ignore[arg-type]
             PlanPrepareRequest(plan_dir=plan_dir, step_id="code.iterate-dev", raw_param=None, outputs=(), ledger_steps=()),
         )
         upgraded = files[str(rev_uri)]
@@ -1444,3 +1485,280 @@ class TestAwCodingGateUnit(LogicalTestFixture):
         )
         self.assertTrue(gates._has_perf_experiment_row("All deferred to Exit B; zero keep."))
         self.assertIsNotNone(gates._PERF_PENDING_STOP_RE.search("Still in progress"))
+
+    def test_fenced_signoff_bypass_blocked_in_p06_and_iterate_dev(self) -> None:
+        """Fenced code examples or HTML comments containing checked sign-off boxes must never bypass gates."""
+        from agents_workflow_coding import gates
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import PlanGateRequest
+
+        plan_dir = SemanticUri.parse("aw.plans://fence_bypass_guard")
+        p06_uri = plan_dir.join("P06_test_plan.md")
+        rev_uri = plan_dir.join("revision_log.md")
+
+        p06_head = (
+            "# P06\n\n"
+            "## 1. 測試矩陣\n\n"
+            "| **FT-01** | Unit | Verify guard | FR-01 | unit |\n\n"
+            "## 2. 實測紀錄\n\n"
+            "| **FT-01** | Passed | 5/5 passed | 2026-12-30 |\n\n"
+            "## 3. 驗收簽核\n\n"
+        )
+        for fake_sec3 in (
+            "```markdown\n- [x] **UX-01**: [PASSED]\n```\n",
+            "~~~markdown\n- [x] **UX-01**：[測試通過]\n~~~\n",
+            "````markdown\n```\n- [x] **UX-01**: [PASSED]\n```\n````\n",
+            "<!-- - [x] **UX-01**: [PASSED] -->\n",
+        ):
+            files = {str(p06_uri): p06_head + fake_sec3}
+            res = gates.run_gate_p06(
+                _UnitGateCtx(_MemoryVfs(files)),  # type: ignore[arg-type]
+                PlanGateRequest(plan_dir, "code.p06", "code.p06", None, (), ()),
+            )
+            self.assertEqual(res.status, "FAIL", f"Expected FAIL for fenced P06 §3: {fake_sec3!r}")
+            self.assertTrue(any(i.category == "UX_VERDICT" for i in res.issues), res.issues)
+
+        # Real unfenced sign-off alongside fenced example passes
+        files_ok = {
+            str(p06_uri): p06_head
+            + "```markdown\n- [x] **UX-01**: [PASSED]\n```\n- [x] **UX-01**: [PASSED] confirmed\n"
+        }
+        res_p06_ok = gates.run_gate_p06(
+            _UnitGateCtx(_MemoryVfs(files_ok)),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p06", "code.p06", None, (), ()),
+        )
+        self.assertEqual(res_p06_ok.status, "PASS", res_p06_ok.issues)
+
+        rev_head = (
+            "# Iterate Log\n\n"
+            "## 0. Scope\n\n- Scoped work\n\n"
+            "## 1. Short-Cycle Iterations\n\n"
+            "### [REV-01] Fix fence bypass\n"
+            "- **Modified Files**: `gates.py`\n"
+            "- **Change Summary**: Strip fences before sign-off check\n"
+            "- **Verification Results**: 5/5 passed\n\n"
+            "## 2. Iteration Handoff Gate\n\n"
+        )
+        for fake_sec2 in (
+            "```markdown\n- [x] [PASSED]\n```\n",
+            "~~~markdown\n- [x] 開發者確認高頻迭代結束\n~~~\n",
+            "<!-- - [x] [PASSED] -->\n",
+        ):
+            files = {str(rev_uri): rev_head + fake_sec2}
+            res = gates.run_gate_iterate_dev(
+                _UnitGateCtx(_MemoryVfs(files)),  # type: ignore[arg-type]
+                PlanGateRequest(plan_dir, "code.iterate-dev", "code.iterate-dev", None, (), ()),
+            )
+            self.assertEqual(res.status, "FAIL", f"Expected FAIL for fenced iterate-dev §2: {fake_sec2!r}")
+            self.assertTrue(any(i.category == "SIGN_OFF" for i in res.issues), res.issues)
+
+        files_rev_ok = {
+            str(rev_uri): rev_head
+            + "```markdown\n- [x] [PASSED]\n```\n- [x] 開發者確認高頻迭代結束，進入 code.p06 驗收\n"
+        }
+        res_rev_ok = gates.run_gate_iterate_dev(
+            _UnitGateCtx(_MemoryVfs(files_rev_ok)),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.iterate-dev", "code.iterate-dev", None, (), ()),
+        )
+        self.assertEqual(res_rev_ok.status, "PASS", res_rev_ok.issues)
+
+    def test_zh_tw_failure_terms_and_p06_sec2_all_rows_must_pass(self) -> None:
+        """Traditional Chinese failure/pending words and mixed pass + fail/blank rows in P06 §2 must fail."""
+        from agents_workflow_coding import gates
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import PlanGateRequest
+
+        tbl_hdr = (
+            "| 測試編號 | 執行狀態 | 摘要 | 時間 |\n"
+            "| :--- | :---: | :--- | :---: |\n"
+        )
+        # Every Traditional Chinese failure/pending word fails both standalone and behind a passing row
+        for bad_term in ("失敗", "未通過", "不通過", "待執行", "進行中", "錯誤", "2 項失敗"):
+            single = tbl_hdr + f"| **FT-01** | {bad_term} | detail | 2026-12-30 |\n"
+            self.assertIsNotNone(gates._verify_p06_sec2_execution_log(single), f"Should reject {bad_term!r}")
+            mixed = tbl_hdr + "| **FT-01** | Passed | 5/5 passed | 2026-12-30 |\n" + f"| **FT-02** | {bad_term} | detail | 2026-12-30 |\n"
+            self.assertIsNotNone(gates._verify_p06_sec2_execution_log(mixed), f"Mixed table should reject {bad_term!r}")
+
+        # Passing row must never hide blank, placeholder-dash, or unrecognized status rows
+        for incomplete_row in (
+            "| **FT-02** | | | |\n",
+            "| **FT-02** | — | skipped | 2026-12-30 |\n",
+            "| **FT-02** | TBD | waiting | 2026-12-30 |\n",
+            "| | | | |\n",
+        ):
+            mixed = tbl_hdr + "| **FT-01** | Passed | 5/5 passed | 2026-12-30 |\n" + incomplete_row
+            self.assertIsNotNone(gates._verify_p06_sec2_execution_log(mixed), f"Should reject row {incomplete_row!r}")
+
+        # End-to-end gate check surfaces FAIL [TEST_EXECUTION] on mixed pass + blank row
+        plan_dir = SemanticUri.parse("aw.plans://p06_mixed_rows")
+        p06_uri = plan_dir.join("P06_test_plan.md")
+        files = {
+            str(p06_uri): (
+                "# P06\n\n## 1. 測試矩陣\n\n| **FT-01** | Unit | ok | FR-01 | unit |\n\n"
+                "## 2. 實測紀錄\n\n"
+                + tbl_hdr
+                + "| **FT-01** | Passed | 5/5 passed | 2026-12-30 |\n"
+                + "| **FT-02** | | | |\n\n"
+                + "## 3. 驗收簽核\n\n- [x] **UX-01**：[測試通過]\n"
+            )
+        }
+        res_mixed = gates.run_gate_p06(
+            _UnitGateCtx(_MemoryVfs(files)),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p06", "code.p06", None, (), ()),
+        )
+        self.assertEqual(res_mixed.status, "FAIL")
+        self.assertTrue(any(i.category == "TEST_EXECUTION" for i in res_mixed.issues), res_mixed.issues)
+
+        # Positive Chinese passing rows + zero-failure notes + template blockquote prose pass cleanly
+        all_ok = (
+            tbl_hdr
+            + "| **FT-01** | 通過 | 10/10 通過（0 失敗、0 錯誤） | 2026-12-30 |\n"
+            + "| **FT-02** | Passed | All green | 2026-12-30 |\n"
+        )
+        self.assertIsNone(gates._verify_p06_sec2_execution_log(all_ok))
+        prose_with_quote = "> 若失敗須記錄根因並原地修復重跑\n\n全量回歸 12/12 通過（0 失敗、0 錯誤）。\n"
+        self.assertIsNone(gates._verify_p06_sec2_execution_log(prose_with_quote))
+
+        # perf-review §1 rejects Traditional Chinese failure/pending status and nonzero Chinese fail counts
+        for bad_perf in (
+            "| 模組 | 狀態 | 備註 |\n| :--- | :--- | :--- |\n| core | 未通過 | 需修復 |\n",
+            "| 模組 | 狀態 | 備註 |\n| :--- | :--- | :--- |\n| core | 待執行 | 尚未跑 |\n",
+            "| 模組 | 狀態 | 備註 |\n| :--- | :--- | :--- |\n| core | PASS | 10 通過，2 項失敗 |\n",
+            "| 模組 | 狀態 | 備註 |\n| :--- | :--- | :--- |\n| core | 進行中 | 執行中 |\n",
+        ):
+            self.assertIsNotNone(gates._verify_perf_review_sec1(bad_perf), f"Should reject {bad_perf!r}")
+
+    def test_carrier_invalid_range_p04_split_traceability_and_perf_boundaries(self) -> None:
+        """Cover invalid auto carrier ranges, split P04 traceability/exemption, perf-run missing/placeholder, and host entry residue."""
+        from agents_workflow_coding import gates
+        from core.surface.sdk import SemanticUri
+        from yscb.agents_workflow.sdk import PlanGateRequest
+
+        plan_dir = SemanticUri.parse("aw.plans://boundary_suite")
+
+        # 1. _resolve_phase_carrier rejects invalid auto-merged phase ranges with FAIL [INVALID_CARRIER]
+        for bad_name in ("P05-01_auto.md", "P02-02_auto.md", "P01-06_auto.md", "P00-03_auto.md"):
+            vfs = _MemoryVfs({str(plan_dir.join(bad_name)): "# Invalid\n"})
+            ctx = _UnitGateCtx(vfs)
+            res_car = gates._resolve_phase_carrier(ctx, plan_dir, 1)  # type: ignore[arg-type]
+            self.assertEqual(res_car.status, "FAIL", bad_name)
+            self.assertTrue(any(i.category == "INVALID_CARRIER" for i in res_car.issues), res_car.issues)
+            gate_res = gates.run_gate_p01(
+                ctx,  # type: ignore[arg-type]
+                PlanGateRequest(plan_dir, "code.p01", "code.p01", None, (), ()),
+            )
+            self.assertEqual(gate_res.status, "FAIL")
+            self.assertTrue(any(i.category == "INVALID_CARRIER" for i in gate_res.issues), gate_res.issues)
+
+        # 2. Split run_gate_p04: missing P06 -> COMPANION; missing ID -> TRACEABILITY; testing="off" -> PASS; mapped -> PASS
+        p01_uri = plan_dir.join("P01_requirements_spec.md")
+        p04_uri = plan_dir.join("P04_implementation_plan.md")
+        p06_uri = plan_dir.join("P06_test_plan.md")
+        base_split = {
+            str(p01_uri): "# P01\n\n## 1. Functional\n\n| **FR-01** | Alpha |\n| **FR-02** | Beta |\n",
+            str(p04_uri): "# P04\n\n## 1. Steps\n\n- [x] Ready\n",
+        }
+        res_comp = gates.run_gate_p04(
+            _UnitGateCtx(_MemoryVfs(dict(base_split))),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p04", "code.p04", None, (), ()),
+        )
+        self.assertEqual(res_comp.status, "FAIL")
+        self.assertTrue(any(i.category == "COMPANION" for i in res_comp.issues), res_comp.issues)
+
+        partial_p06 = dict(base_split)
+        partial_p06[str(p06_uri)] = "# P06\n\n## 1. Cases\n\n| **FT-01** | FR-01 |\n"
+        res_trace = gates.run_gate_p04(
+            _UnitGateCtx(_MemoryVfs(partial_p06), testing="on"),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p04", "code.p04", None, (), ()),
+        )
+        self.assertEqual(res_trace.status, "FAIL")
+        self.assertTrue(
+            any(i.category == "TRACEABILITY" and "FR-02" in i.message for i in res_trace.issues),
+            res_trace.issues,
+        )
+
+        res_off = gates.run_gate_p04(
+            _UnitGateCtx(_MemoryVfs(partial_p06), testing="off"),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p04", "code.p04", None, (), ()),
+        )
+        self.assertEqual(res_off.status, "PASS", res_off.issues)
+
+        full_p06 = dict(base_split)
+        full_p06[str(p06_uri)] = "# P06\n\n## 1. Cases\n\n| **FT-01** | FR-01, FR-02 |\n"
+        res_p04_ok = gates.run_gate_p04(
+            _UnitGateCtx(_MemoryVfs(full_p06), testing="on"),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.p04", "code.p04", None, (), ()),
+        )
+        self.assertEqual(res_p04_ok.status, "PASS", res_p04_ok.issues)
+
+        # 3. run_gate_perf_run: missing experiment_log -> COMPANION; placeholder outside §3 -> FAIL; placeholder in §3 -> IN_PROGRESS
+        log_uri = plan_dir.join("experiment_log.md")
+        audit_uri = plan_dir.join("deferred_audit.md")
+        audit_doc = "# Deferred Audit\n\n## 1. Summary\n\n無待審計項目\n"
+        log_doc = (
+            "# Experiment Log\n\n"
+            "## 0. Baseline\n\n- P50 = 20ms\n\n"
+            "## 1. Iterations\n\n"
+            "| Round | Verdict |\n| :--- | :---: |\n| R01 | KEEP |\n\n"
+            "## 2. Notes\n\nDone.\n\n"
+            "## 3. Stop Reason\n\nReached round cap.\n"
+        )
+        res_no_log = gates.run_gate_perf_run(
+            _UnitGateCtx(_MemoryVfs({str(audit_uri): audit_doc})),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.perf-run", "code.perf-run", None, (), ()),
+        )
+        self.assertEqual(res_no_log.status, "FAIL")
+        self.assertTrue(
+            any(i.category == "COMPANION" and i.file == "experiment_log.md" for i in res_no_log.issues),
+            res_no_log.issues,
+        )
+
+        ph_sec1 = PlanGateIssue("experiment_log.md", "PLACEHOLDER", "Unfilled placeholder in §1", "Fill §1", line=7)
+        res_ph_hard = gates.run_gate_perf_run(
+            _UnitGateCtx(_MemoryVfs({str(audit_uri): audit_doc, str(log_uri): log_doc}), verify_issues_by_uri={str(log_uri): (ph_sec1,)}),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.perf-run", "code.perf-run", None, (), ()),
+        )
+        self.assertEqual(res_ph_hard.status, "FAIL")
+        self.assertTrue(any(i.category == "PLACEHOLDER" for i in res_ph_hard.issues), res_ph_hard.issues)
+
+        sec3_line = gates._find_h2_section_span(log_doc, gates._PERF_SEC3_H2_RE)
+        self.assertIsNotNone(sec3_line)
+        ph_sec3 = PlanGateIssue("experiment_log.md", "PLACEHOLDER", "Unfilled stop reason", "Fill §3", line=sec3_line[0] + 1)  # type: ignore[index]
+        res_ph_sec3 = gates.run_gate_perf_run(
+            _UnitGateCtx(_MemoryVfs({str(audit_uri): audit_doc, str(log_uri): log_doc}), verify_issues_by_uri={str(log_uri): (ph_sec3,)}),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.perf-run", "code.perf-run", None, (), ()),
+        )
+        self.assertEqual(res_ph_sec3.status, "IN_PROGRESS")
+        self.assertTrue(any(i.category == "LOOP_ACTIVE" for i in res_ph_sec3.issues), res_ph_sec3.issues)
+
+        # 4. run_gate_perf_review: residual YSCB_TEMP_LOOP_GOAL in CLAUDE.md and GEMINI.md -> FAIL [TEMP_GOAL_RESIDUAL]
+        summary_uri = plan_dir.join("perf_summary.md")
+        summary_doc = (
+            "# Summary\n\n"
+            "## 1. Final Regression\n\n- 48/48 passed, 0 failed\n\n"
+            "## 2. Quantitative Results\n\n- 1 KEEP, -20% latency\n\n"
+            "## 3. Exit B\n\n- None\n\n"
+            "## 4. Sign-Off\n\n- [x] `[ACCEPTED]`: Ship\n"
+        )
+        for host_file in ("CLAUDE.md", "GEMINI.md"):
+            vfs = _MemoryVfs(
+                {
+                    str(summary_uri): summary_doc,
+                    f"project://{host_file}": "<!-- === YSCB_TEMP_LOOP_GOAL BEGIN === -->\nTemp\n",
+                }
+            )
+            res_res = gates.run_gate_perf_review(
+                _UnitGateCtx(vfs),  # type: ignore[arg-type]
+                PlanGateRequest(plan_dir, "code.perf-review", "code.perf-review", None, (), ()),
+            )
+            self.assertEqual(res_res.status, "FAIL", host_file)
+            self.assertTrue(
+                any(i.category == "TEMP_GOAL_RESIDUAL" and i.file == host_file for i in res_res.issues),
+                res_res.issues,
+            )
+
+        res_clean = gates.run_gate_perf_review(
+            _UnitGateCtx(_MemoryVfs({str(summary_uri): summary_doc, "project://CLAUDE.md": "# Clean\n", "project://GEMINI.md": "# Clean\n"})),  # type: ignore[arg-type]
+            PlanGateRequest(plan_dir, "code.perf-review", "code.perf-review", None, (), ()),
+        )
+        self.assertEqual(res_clean.status, "PASS", res_clean.issues)

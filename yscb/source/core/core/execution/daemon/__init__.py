@@ -9,18 +9,19 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from core.execution.daemon.service import (
+    from core.execution.daemon.contracts import (
         DaemonQuiesceControl,
         DaemonReloadControl,
         DaemonResumeControl,
-        DaemonRunState,
         DaemonStatusSnapshot,
         DaemonStopControl,
         DaemonWatcherConfig,
+    )
+    from core.execution.daemon.scheduler import (
         IdleTtlMonitor,
         PeriodicTriggerLoop,
-        WorkspaceDaemon,
     )
+    from core.execution.daemon.service import WorkspaceDaemon
     from core.execution.daemon.spawn_probe import (
         REAP_THRESHOLD,
         SingleFlightDaemonSpawner,
@@ -35,15 +36,14 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
     {
-        "DaemonQuiesceControl": "core.execution.daemon.service",
-        "DaemonReloadControl": "core.execution.daemon.service",
-        "DaemonResumeControl": "core.execution.daemon.service",
-        "DaemonRunState": "core.execution.daemon.service",
-        "DaemonStatusSnapshot": "core.execution.daemon.service",
-        "DaemonStopControl": "core.execution.daemon.service",
-        "DaemonWatcherConfig": "core.execution.daemon.service",
-        "IdleTtlMonitor": "core.execution.daemon.service",
-        "PeriodicTriggerLoop": "core.execution.daemon.service",
+        "DaemonQuiesceControl": "core.execution.daemon.contracts",
+        "DaemonReloadControl": "core.execution.daemon.contracts",
+        "DaemonResumeControl": "core.execution.daemon.contracts",
+        "DaemonStatusSnapshot": "core.execution.daemon.contracts",
+        "DaemonStopControl": "core.execution.daemon.contracts",
+        "DaemonWatcherConfig": "core.execution.daemon.contracts",
+        "IdleTtlMonitor": "core.execution.daemon.scheduler",
+        "PeriodicTriggerLoop": "core.execution.daemon.scheduler",
         "REAP_THRESHOLD": "core.execution.daemon.spawn_probe",
         "SingleFlightDaemonSpawner": "core.execution.daemon.spawn_probe",
         "WorkspaceDaemon": "core.execution.daemon.service",
@@ -77,7 +77,6 @@ __all__ = (
     "DaemonQuiesceControl",
     "DaemonReloadControl",
     "DaemonResumeControl",
-    "DaemonRunState",
     "DaemonStatusSnapshot",
     "DaemonStopControl",
     "DaemonWatcherConfig",

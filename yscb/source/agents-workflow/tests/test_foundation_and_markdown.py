@@ -18,6 +18,7 @@ from dev.testing import (
 
 import yscb.agents_workflow.sdk as aw_sdk
 
+from agents_workflow._cli_dtos import CompileCliInput, CompileCliOutput
 from agents_workflow.affix import normalize_affix_token, resolve_effective_skill_names
 from agents_workflow.builtins_macros import (
     BuiltinMacroContext,
@@ -34,7 +35,6 @@ from agents_workflow.frontmatter import (
 )
 from agents_workflow.macro_parser import parse_macro_invocations
 from agents_workflow.markdown_verifier import _heading_matches
-from agents_workflow.packaging_cli import CompileCliInput, CompileCliOutput
 
 
 class TestAwFoundationPrimitives(LogicalTestFixture):
@@ -176,7 +176,6 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
             live_skills=frozenset({"plan"}),
             eff_skill_names={"plan": "yscb-plan"},
             locale_def_keys=frozenset({"agent_tool.view_file"}),
-            locale_dialect_keys={},
         )
         src_u = SemanticUri.parse("project://doc.md")
         slot_res = eval_macro_slot(
@@ -285,7 +284,6 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
                 live_skills=frozenset(),
                 eff_skill_names={},
                 locale_def_keys=frozenset(),
-                locale_dialect_keys={},
                 donor_tasks_index=donor,
             )
 
@@ -460,7 +458,6 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
             live_skills=frozenset(),
             eff_skill_names={},
             locale_def_keys=frozenset(),
-            locale_dialect_keys={},
         )
         src_u = SemanticUri.parse("module://agents-workflow/assets/standards/AgentsStandards.md")
         r_lang = eval_macro_lang(
@@ -569,11 +566,85 @@ class TestAwFoundationPrimitives(LogicalTestFixture):
         self.assertIn("bogus", n_diags[0].message)
         self.assertIn("circled", n_diags[0].fix_hint)
 
+    def test_frontmatter_strict_quoting_escapes_and_comments(self) -> None:
+        double_quoted = (
+            "---\n"
+            "name: demo-dq\n"
+            'description: "Tool manual: alpha, beta. Trigger when: running checks:" # inline comment\n'
+            'win_path: "C:\\\\new\\\\dir\\t\\"ok\\"" # comment after dq\n'
+            "note: plain_ok # comment: allowed after hash\n"
+            "---\n"
+            "# Demo\n"
+        )
+        pfm_dq = parse_frontmatter(double_quoted)
+        self.assertEqual(
+            pfm_dq.fields["description"],
+            "Tool manual: alpha, beta. Trigger when: running checks:",
+        )
+        self.assertEqual(pfm_dq.fields["win_path"], 'C:\\new\\dir\t"ok"')
+        self.assertEqual(pfm_dq.fields["note"], "plain_ok")
+
+        single_quoted = (
+            "---\n"
+            "name: demo-sq\n"
+            "description: 'Explicit /auto ONLY (NEVER auto-trigger): autonomous cruising.' # trailing\n"
+            "---\n"
+            "# Demo\n"
+        )
+        pfm_sq = parse_frontmatter(single_quoted)
+        self.assertEqual(
+            pfm_sq.fields["description"],
+            "Explicit /auto ONLY (NEVER auto-trigger): autonomous cruising.",
+        )
+
+        block_scalar = (
+            "---\n"
+            "name: demo-blk\n"
+            "description: >\n"
+            "  Trigger when: running multi-line\n"
+            "  folded scalar:\n"
+            "---\n"
+            "# Demo\n"
+        )
+        pfm_blk = parse_frontmatter(block_scalar)
+        self.assertEqual(pfm_blk.fields["description"], "Trigger when: running multi-line folded scalar:")
+
+        for bad_fm in (
+            "---\nname: bad1\ndescription: Foo: bar.\n---\n# Bad\n",
+            "---\nname: bad2\ndescription: Trailing colon:\n---\n# Bad\n",
+            "---\nname: bad3\ndescription: Trailing colon: # inline note\n---\n# Bad\n",
+        ):
+            self.assertTrue(has_frontmatter_delimiters(bad_fm))
+            with self.assertRaisesRegex(ValueError, "quote"):
+                parse_frontmatter(bad_fm)
+
+        pre_stage2 = "---\nname: stage1-ok\ndescription: Trigger when: pre-stage2.\n---\n# Body\n"
+        self.assertTrue(has_frontmatter_delimiters(pre_stage2))
+
+    def test_line_byte_starts_cr_u2028_and_windows_unc_rel_paths(self) -> None:
+        from agents_workflow.builtins_macros import _compute_rel_posix
+        from agents_workflow.markdown_verifier import _line_byte_starts
+
+        text = "first\rsecond\u2028third\nfourth"
+        raw_bytes = text.encode("utf-8")
+        starts = _line_byte_starts(text)
+        lines = text.splitlines()
+        self.assertEqual(len(starts), len(lines))
+        for ln, off in zip(lines, starts):
+            self.assertTrue(raw_bytes[off:].startswith(ln.encode("utf-8")))
+
+        self.assertEqual(_compute_rel_posix(r"c:\repo\docs\a.md", r"C:\repo\plans"), "../docs/a.md")
+        self.assertEqual(_compute_rel_posix(r"D:\ext\file.md", r"C:\repo\plans"), "D:/ext/file.md")
+        self.assertEqual(_compute_rel_posix(r"\\srv\share\repo\a.md", r"\\SRV\SHARE\repo\b"), "../a.md")
+        self.assertEqual(_compute_rel_posix(r"\\srv1\share\a.md", r"\\srv2\share\b"), "//srv1/share/a.md")
+        self.assertEqual(_compute_rel_posix("/ws/repo/docs/a.md", "/ws/repo"), "docs/a.md")
+        self.assertEqual(_compute_rel_posix("/ws/repo", "/ws/repo"), ".")
+
 
 class TestAwVerifyMarkdownService(WorkspaceTestFixture):
     """Live AST 2.0 integration tests for AW_VERIFY_MARKDOWN_REF."""
 
-    @requires(TestRequirement.WORKSPACE)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_verify_markdown_sections_unchecked_and_portability(self) -> None:
         tmpl = (
             "# Test Plan\n\n"
@@ -675,7 +746,7 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             self.assertEqual(len(ph_issues), 1)
             self.assertIn("待填寫：帶冒號提示佔位符", ph_issues[0].message)
 
-    @requires(TestRequirement.WORKSPACE)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
     def test_verify_markdown_section_scoping_dynamic_placeholders_h3_negation_and_portability(self) -> None:
         tmpl = (
             "# 需求規格書 (Requirements Specification)\n\n"
@@ -834,9 +905,12 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
             ),
             encoding="utf-8",
         )
-        from agents_workflow.packaging_cli import ReleaseCliInput
-        from agents_workflow.releaser import ReleaseReport
-        from agents_workflow.dev_validator import DevCheckValidatorInput, DevCheckValidatorOutput
+        from agents_workflow._cli_dtos import (
+            DevCheckValidatorInput,
+            DevCheckValidatorOutput,
+            ReleaseCliInput,
+            ReleaseReport,
+        )
 
         rel_ref = TaskRef(TaskId("agents-workflow.release_cmd"), ReleaseCliInput, ReleaseReport)
         val_ref = TaskRef(
@@ -1074,7 +1148,7 @@ class TestAwVerifyMarkdownService(WorkspaceTestFixture):
 
 
 class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
-    """Verify md_region_cache.json invalidates when AST manifest/contributes fingerprint changes (W2-BUG-02)."""
+    """Verify md_region_cache.json invalidates when AST manifest/contributes fingerprint changes."""
 
     def test_disk_region_cache_invalidates_on_ast_engine_fp_change(self) -> None:
         from core.surface.sdk import TaskOutcome
@@ -1123,7 +1197,7 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         # Second call hits disk cache with matching AST engine_fp
         query_markdown_regions_chunked(ctx, items)  # type: ignore[arg-type]
         self.assertEqual(rpc_calls, 1)
-        # Bumping module://ast/manifest.json invalidates both in-memory RegionCacheState and disk cache (W3-BUG-05)
+        # Bumping module://ast/manifest.json invalidates both in-memory RegionCacheState and disk cache
         from agents_workflow.ast_adapter import RegionCacheState, begin_region_cache_scope
 
         state = RegionCacheState()
@@ -1139,8 +1213,9 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
         self.assertEqual(rpc_calls, 2)
 
     def test_commonmark_fence_stripping_and_backlog_newline_sanitization(self) -> None:
-        from yscb.agents_workflow.sdk import AwConfig, StepSpec, _strip_fenced_blocks
-        from agents_workflow.backlog import QueueAddInput, TodoAddInput, run_queue_add, run_todo_add
+        from yscb.agents_workflow.sdk import AwConfig, mask_fenced_code_lines, strip_fenced_code_blocks
+        from agents_workflow._cli_dtos import QueueAddInput, TodoAddInput
+        from agents_workflow.backlog import run_queue_add, run_todo_add
 
         md_crlf = (
             "## 1. Real Heading\r\n"
@@ -1154,11 +1229,17 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
             "~~~\r\n"
             "### [REV-03] Real revision\r\n"
         )
-        stripped = _strip_fenced_blocks(md_crlf)
+        stripped = strip_fenced_code_blocks(md_crlf)
         self.assertIn("## 1. Real Heading", stripped)
         self.assertIn("### [REV-03] Real revision", stripped)
         self.assertNotIn("[REV-01]", stripped)
         self.assertNotIn("[REV-02]", stripped)
+
+        masked_lines = mask_fenced_code_lines(md_crlf).splitlines()
+        self.assertEqual(len(masked_lines), len(md_crlf.splitlines()))
+        self.assertEqual(masked_lines[0], "## 1. Real Heading")
+        self.assertEqual(masked_lines[-1], "### [REV-03] Real revision")
+        self.assertTrue(all(ln == "" for ln in masked_lines[1:-1]))
 
         files: dict[str, str] = {}
 
@@ -1183,9 +1264,6 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
 
             def write_json(self, u: object, obj: object) -> None:
                 files[str(u)] = json.dumps(obj)
-
-            def read_bytes(self, u: object) -> bytes:
-                return files[str(u)].encode("utf-8")
 
             def write_bytes(self, u: object, data: bytes) -> None:
                 files[str(u)] = data.decode("utf-8")
@@ -1379,14 +1457,17 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
     def test_promote_no_active_and_plan_new_focus_switch_note(self) -> None:
         from types import SimpleNamespace
         from unittest import mock
-        from agents_workflow.backlog import (
+        from agents_workflow._cli_dtos import (
+            PlanMutationOutput,
+            PlanNewInput,
             RoadmapPromoteInput,
             TodoPromoteInput,
+        )
+        from agents_workflow.backlog import (
             run_roadmap_promote,
             run_todo_promote,
         )
-        from agents_workflow.plan_engine import PlanMutationOutput, run_plan_new
-        from agents_workflow._cli_dtos import PlanNewInput
+        from agents_workflow.plan_engine import run_plan_new
         from core.surface.sdk import SemanticUri
         from core.surface.sdk.advanced import NullProfiler
         from yscb.agents_workflow.sdk import AwConfig, StepSpec
@@ -1458,7 +1539,7 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
 
         captured: list[PlanNewInput] = []
 
-        def _fake_plan_new(_ctx: object, req: PlanNewInput) -> PlanMutationOutput:
+        def _fake_plan_new(_ctx: object, req: PlanNewInput, **_kw: object) -> PlanMutationOutput:
             captured.append(req)
             return PlanMutationOutput(
                 plan_rel=f"2026_12_28_0200_{req.slug}",
@@ -1468,11 +1549,12 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
             )
 
         with mock.patch("agents_workflow.backlog.run_plan_new", side_effect=_fake_plan_new), mock.patch(
-            "agents_workflow.vscode_providers.refresh_vscode_plans_snapshot"
-        ):
+            "agents_workflow.backlog.refresh_vscode_plans_snapshot"
+        ) as m_refresh:
             run_todo_promote(_Ctx(), TodoPromoteInput(todo_ids=("TODO-09",), slug="side_todo", no_active=True))  # type: ignore[arg-type]
             run_roadmap_promote(_Ctx(), RoadmapPromoteInput(topic="side_topic.md", slug="side_rm", no_active=True))  # type: ignore[arg-type]
         self.assertEqual([r.no_active for r in captured], [True, True])
+        self.assertEqual(m_refresh.call_count, 1)
 
         # Verify plan_new emits focus-switch note when overwriting an existing active_plan, and stays silent with no_active=True
         fake_steps = {"aw.discuss": StepSpec(title="Discuss", summary="Discuss")}
@@ -1489,66 +1571,3 @@ class TestAstRegionDiskCacheFingerprintUnit(LogicalTestFixture):
             self.assertIn("active_plan switched from '2026_12_28_0100_main_plan'", out_switch.message)
             self.assertIn("--no-active", out_switch.message)
             self.assertIn(out_switch.plan_rel, files[str(active_u)])
-
-
-class TestFrontmatter(LogicalTestFixture):
-    """Strict YAML 1.2 scalar quoting tests for frontmatter._parse_scalar and parse_frontmatter."""
-
-    def test_quoted_colon_space_scalar_passes(self) -> None:
-        double_quoted = (
-            "---\n"
-            "name: demo-dq\n"
-            'description: "Tool manual: alpha, beta. Trigger when: running checks:"\n'
-            "note: plain_ok # comment: allowed after hash\n"
-            "---\n"
-            "# Demo\n"
-        )
-        pfm_dq = parse_frontmatter(double_quoted)
-        self.assertEqual(
-            pfm_dq.fields["description"],
-            "Tool manual: alpha, beta. Trigger when: running checks:",
-        )
-        self.assertEqual(pfm_dq.fields["note"], "plain_ok")
-
-        single_quoted = (
-            "---\n"
-            "name: demo-sq\n"
-            "description: 'Explicit /auto ONLY (NEVER auto-trigger): autonomous cruising.'\n"
-            "---\n"
-            "# Demo\n"
-        )
-        pfm_sq = parse_frontmatter(single_quoted)
-        self.assertEqual(
-            pfm_sq.fields["description"],
-            "Explicit /auto ONLY (NEVER auto-trigger): autonomous cruising.",
-        )
-
-        block_scalar = (
-            "---\n"
-            "name: demo-blk\n"
-            "description: >\n"
-            "  Trigger when: running multi-line\n"
-            "  folded scalar:\n"
-            "---\n"
-            "# Demo\n"
-        )
-        pfm_blk = parse_frontmatter(block_scalar)
-        self.assertEqual(pfm_blk.fields["description"], "Trigger when: running multi-line folded scalar:")
-
-    def test_unquoted_colon_space_and_trailing_colon_rejected(self) -> None:
-        inner_colon = "---\nname: bad1\ndescription: Foo: bar.\n---\n# Bad\n"
-        self.assertTrue(has_frontmatter_delimiters(inner_colon))
-        with self.assertRaisesRegex(ValueError, "quote"):
-            parse_frontmatter(inner_colon)
-
-        trailing_colon = "---\nname: bad2\ndescription: Trailing colon:\n---\n# Bad\n"
-        with self.assertRaisesRegex(ValueError, "quote"):
-            parse_frontmatter(trailing_colon)
-
-        trailing_before_comment = "---\nname: bad3\ndescription: Trailing colon: # inline note\n---\n# Bad\n"
-        with self.assertRaisesRegex(ValueError, "quote"):
-            parse_frontmatter(trailing_before_comment)
-
-        # Stage-1 lightweight delimiter check stays permissive before Stage-2 expansion
-        pre_stage2 = "---\nname: stage1-ok\ndescription: Trigger when: pre-stage2.\n---\n# Body\n"
-        self.assertTrue(has_frontmatter_delimiters(pre_stage2))

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import threading
 import time
@@ -22,7 +24,7 @@ from core.execution.runtime.contracts import ModuleDescriptor
 from core.execution.runtime.daemon_wire import DaemonRpcInvokeReply, InvokeRequest
 from core.execution.runtime.coordinator import PriorityHandle
 from core.execution.runtime.gates import LifecycleReloadGate
-from core.execution.runtime.module_slot import (
+from core.execution.runtime.step_context import (
     LocalStepExecutionSpec,
     StepContextCallbacks,
     build_progress_task_path,
@@ -33,14 +35,18 @@ from core.execution.runtime.context_vars import (
     active_cross_workspace_call_scope,
     active_invocation_correlation_scope,
     active_step_invocation_scope,
+    capture_runtime_tls_snapshot,
+    inherited_runtime_tls_scope,
     resolve_active_correlation,
+    resolve_active_profiler,
 )
 from core.execution.runtime.turn_session import ActiveStepBinding, TurnSessionRegistry, merge_deadlines
 from core.execution.runtime.wire import (
     WorkerCallbackContext, WorkerCallbackEnvelope, WorkerCallbackReply,
     WorkerCommandEnvelope, WorkerCommandKind, WorkerMapBatchReply, WorkerStepReply,
 )
-from core.execution.runtime.worker_pool import HotWorkerPool, WorkerCallSpec
+from core.execution.runtime.worker_handle import WorkerCallSpec
+from core.execution.runtime.worker_pool import HotWorkerPool
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import MAX_SAFE_WAIT_SEC, CancellationToken, DeadlineGuard, ms_to_safe_sec
@@ -758,3 +764,40 @@ class StepHostRunner:
         except (Exception, SystemExit, GeneratorExit) as exc:
             err = ErrorDetail(ErrorCode.BUSINESS_FAILURE, f"Event mapper failed for {task_id}: {safe_exception_summary(exc)}", source_task=str(task_id))
             return WorkerMapBatchReply(ok=False, error=err)
+
+
+def run_parallel_with_inherited_tls(
+    items: Sequence[tuple[str, Callable[[], _TRes]]],
+    *,
+    max_workers: int,
+    thread_name_prefix: str = "yscb-parallel",
+    profile_group: Optional[str] = None,
+) -> list[_TRes]:
+    """入(label,fn)序列與上限->有界平行執行並承繼TLS與獨立Profiler子樹->按原順序回結果清單"""
+    if not items:
+        return []
+    eff_workers = min(max(1, int(max_workers)), len(items))
+    if eff_workers <= 1:
+        return [fn() for _label, fn in items]
+    tls_snap = capture_runtime_tls_snapshot()
+    parent_prof = resolve_active_profiler()
+    collect_prof = isinstance(parent_prof, ProfilerSession)
+    track_mem = bool(parent_prof.track_memory) if collect_prof else False
+
+    def _run_one(label: str, fn: Callable[[], _TRes]) -> tuple[_TRes, Optional[ProfilerNodeSnapshot]]:
+        child_prof = ProfilerSession(label, track_memory=track_mem, capture_callers=True) if collect_prof else None
+        with inherited_runtime_tls_scope(tls_snap, profiler_override=child_prof):
+            val = fn()
+        return (val, child_prof.snapshot() if child_prof is not None else None)
+
+    group_cm = parent_prof.scope_relative(profile_group) if (collect_prof and profile_group) else nullcontext()
+    with group_cm:
+        with ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix=thread_name_prefix) as pool:
+            futures = [pool.submit(_run_one, label, fn) for label, fn in items]
+            completed = [fut.result() for fut in futures]
+
+        if collect_prof:
+            for _val, sub_snap in completed:
+                if sub_snap is not None:
+                    parent_prof.merge_subtree(sub_snap)
+    return [val for val, _sub in completed]

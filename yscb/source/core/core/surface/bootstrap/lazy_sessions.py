@@ -239,18 +239,21 @@ class ChildKernelPool:
         self,
         peer_ws: HostPath,
         *,
-        parent_yscb_root: HostPath,
-        parent_dispatcher: RuntimeDispatcher,
+        parent_yscb_root: Optional[HostPath],
+        parent_dispatcher: Optional[RuntimeDispatcher],
         is_daemon_host: bool,
         yscb_script_path: Optional[HostPath],
         inherit_host_env_locale: bool,
         is_closed_fn: Callable[[], bool],
-        read_dialect_override_fn: Callable[[], tuple[Optional[str], Optional[str]]],
+        read_dialect_override_fn: Optional[Callable[[], tuple[Optional[str], Optional[str]]]],
+        closed_message: str = "Parent WorkspaceKernel is closed.",
+        apply_dialect: bool = True,
+        rebuild_on_reload_error: bool = False,
     ) -> RuntimeDispatcher:
         """入peer與父內核狀態->複用、重載或新建跨倉子核->回派發器或拋錯"""
         if is_closed_fn():
-            raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
-        if peer_ws == parent_yscb_root:
+            raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, closed_message)
+        if parent_yscb_root is not None and parent_dispatcher is not None and peer_ws == parent_yscb_root:
             return parent_dispatcher
         reused = _try_reuse_active_peer_dispatcher(peer_ws, self._kernel_type)
         if reused is not None:
@@ -264,8 +267,10 @@ class ChildKernelPool:
         child_sync_lk: Optional[threading.RLock] = None
         with self._reload_lock:
             if is_closed_fn():
-                raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
-            parent_dial, parent_loc_ovr = read_dialect_override_fn()
+                raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, closed_message)
+            parent_dial, parent_loc_ovr = (
+                read_dialect_override_fn() if read_dialect_override_fn is not None else (None, None)
+            )
             stale_to_close.extend(self._collect_expired_locked(now_mono))
             cached_child = self._owned_kernels.get(key)
             cached_fp = self._owned_fingerprints.get(key)
@@ -284,7 +289,7 @@ class ChildKernelPool:
                 child_sync_lk = self._owned_sync_locks.setdefault(key, threading.RLock())
         close_retired_kernels_safely(stale_to_close)
         if fast_child is not None:
-            if not is_daemon_host:
+            if apply_dialect and not is_daemon_host:
                 fast_child.apply_caller_dialect(parent_dial, parent_loc_ovr)
             return fast_child.dispatcher
 
@@ -294,8 +299,10 @@ class ChildKernelPool:
             matched_cur_child: Optional[ManagedKernelPort] = None
             with self._reload_lock:
                 if is_closed_fn():
-                    raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
-                parent_dial, parent_loc_ovr = read_dialect_override_fn()
+                    raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, closed_message)
+                parent_dial, parent_loc_ovr = (
+                    read_dialect_override_fn() if read_dialect_override_fn is not None else (None, None)
+                )
                 cur_child = self._owned_kernels.get(key)
                 cur_fp = self._owned_fingerprints.get(key)
                 if cur_child is not None:
@@ -325,7 +332,7 @@ class ChildKernelPool:
                                 self._retired_kernels.append(cur_child)
             close_retired_kernels_safely(evicted_to_close)
             if matched_cur_child is not None:
-                if not is_daemon_host:
+                if apply_dialect and not is_daemon_host:
                     matched_cur_child.apply_caller_dialect(parent_dial, parent_loc_ovr)
                 return matched_cur_child.dispatcher
 
@@ -335,11 +342,15 @@ class ChildKernelPool:
                     reload_existing.ensure_installed_tasks_indices()
                     reload_existing.reload_workspace_metadata()
                 except YscbError as exc:
-                    if exc.detail.code == ErrorCode.DAEMON_UNAVAILABLE:
+                    if exc.detail.code == ErrorCode.DAEMON_UNAVAILABLE or rebuild_on_reload_error:
                         child_closed_during_reload = True
                     else:
                         raise
-                refreshed_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
+                refreshed_fp = (
+                    ""
+                    if child_closed_during_reload
+                    else compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
+                )
                 parent_closed_during_reload = False
                 reloaded_usable = False
                 reload_evicted_to_close: list[ManagedKernelPort] = []
@@ -377,9 +388,9 @@ class ChildKernelPool:
                 close_retired_kernels_safely(reload_evicted_to_close)
                 if parent_closed_during_reload:
                     reload_existing.close()
-                    raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
+                    raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, closed_message)
                 if reloaded_usable:
-                    if not is_daemon_host:
+                    if apply_dialect and not is_daemon_host:
                         reload_existing.apply_caller_dialect(parent_dial, parent_loc_ovr)
                     return reload_existing.dispatcher
 
@@ -390,24 +401,31 @@ class ChildKernelPool:
                 force_cold=False,
                 extra_modules=(),
                 yscb_script_path=yscb_script_path,
-                dialect=parent_dial,
+                dialect=(parent_dial if apply_dialect else None),
                 is_managed_child=True,
                 allow_auto_spawn=False,
                 inherit_host_env_locale=((not is_daemon_host) and inherit_host_env_locale),
-                raw_env_locale_override=parent_loc_ovr,
+                raw_env_locale_override=(parent_loc_ovr if apply_dialect else None),
             )
-            built_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
             abort_closed = False
-            with self._reload_lock:
-                if is_closed_fn():
-                    abort_closed = True
-                else:
-                    self._owned_kernels[key] = built_child
-                    self._owned_fingerprints[key] = built_fp
-                    self._last_checkout_mono[id(built_child)] = time.monotonic()
+            try:
+                built_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
+                with self._reload_lock:
+                    if is_closed_fn():
+                        abort_closed = True
+                    else:
+                        self._owned_kernels[key] = built_child
+                        self._owned_fingerprints[key] = built_fp
+                        self._last_checkout_mono[id(built_child)] = time.monotonic()
+            except BaseException:
+                try:
+                    built_child.close()
+                except BaseException:
+                    pass
+                raise
             if abort_closed:
                 built_child.close()
-                raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "Parent WorkspaceKernel is closed.")
+                raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, closed_message)
             return built_child.dispatcher
 
 
@@ -435,7 +453,7 @@ def close_retired_kernels_safely(kernels: Sequence[ManagedKernelPort]) -> None:
 
 
 class _SdkChildDispatcherPool:
-    """SDK跨倉子核池；_lock護快取"""
+    """SDK跨倉子核池；委派ChildKernelPool鎖外建核並定期回收退休子核"""
 
     def __init__(
         self,
@@ -443,57 +461,30 @@ class _SdkChildDispatcherPool:
         kernel_cls: Callable[..., ManagedKernelPort],
         kernel_type: type[object],
     ) -> None:
-        """入p->建_lock容器->回None"""
-        self._kernel_cls = kernel_cls
-        self._kernel_type = kernel_type
+        """入p->建_lock與共享子核池->回None"""
         self._lock = threading.RLock()
         self._closed = False
-        self._children: dict[str, tuple[ManagedKernelPort, str]] = {}
-        self._retired: list[ManagedKernelPort] = []
+        self._pool = ChildKernelPool(
+            kernel_cls=kernel_cls,
+            kernel_type=kernel_type,
+            reload_lock=self._lock,
+        )
 
     def resolve_child(self, peer_ws: HostPath) -> RuntimeDispatcher:
-        """入peer->複用或建子核->回派發器或拋錯"""
-        reused = _try_reuse_active_peer_dispatcher(peer_ws, self._kernel_type)
-        if reused is not None:
-            return reused
-        peer_host_dir = discover_peer_workspace_host_dir(peer_ws)
-        peer_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
-        key = peer_ws.comparison_key
-        with self._lock:
-            if self._closed:
-                raise YscbError(ErrorCode.DAEMON_UNAVAILABLE, "SDK child workspace dispatcher pool is closed.")
-            existing = self._children.get(key)
-            if existing is not None:
-                cur_k, cur_fp = existing
-                cur_stopped = cur_k.dispatcher.container_lifecycle.state == ContainerState.STOPPED
-                if not cur_k.is_closed and not cur_k.is_closing and not cur_stopped and cur_k.host_dir == peer_host_dir:
-                    if cur_fp == peer_fp:
-                        return cur_k.dispatcher
-                    try:
-                        cur_k.ensure_installed_tasks_indices()
-                        cur_k.reload_workspace_metadata()
-                        new_fp = compute_peer_workspace_fingerprint(peer_host_dir, peer_ws)
-                        self._children[key] = (cur_k, new_fp)
-                        return cur_k.dispatcher
-                    except YscbError:
-                        self._children.pop(key, None)
-                        self._retired.append(cur_k)
-                else:
-                    self._children.pop(key, None)
-                    if not cur_k.is_closed and not cur_k.is_closing:
-                        self._retired.append(cur_k)
-            built = self._kernel_cls(
-                host_dir=peer_host_dir,
-                yscb_root=peer_ws,
-                is_daemon_host=False,
-                force_cold=False,
-                extra_modules=(),
-                yscb_script_path=None,
-                is_managed_child=True,
-                allow_auto_spawn=False,
-            )
-            self._children[key] = (built, compute_peer_workspace_fingerprint(peer_host_dir, peer_ws))
-            return built.dispatcher
+        """入peer->鎖外複用、重載或建子核並回收退休子核->回派發器或拋錯"""
+        return self._pool.resolve_child(
+            peer_ws,
+            parent_yscb_root=None,
+            parent_dispatcher=None,
+            is_daemon_host=False,
+            yscb_script_path=None,
+            inherit_host_env_locale=True,
+            is_closed_fn=lambda: self._closed,
+            read_dialect_override_fn=None,
+            closed_message="SDK child workspace dispatcher pool is closed.",
+            apply_dialect=False,
+            rebuild_on_reload_error=True,
+        )
 
     def close(self) -> None:
         """入->清池鎖外關核->回None"""
@@ -501,9 +492,7 @@ class _SdkChildDispatcherPool:
             if self._closed:
                 return
             self._closed = True
-            to_close = [*self._retired, *(k for k, _ in self._children.values())]
-            self._retired.clear()
-            self._children.clear()
+            to_close = self._pool.drain_all_locked(clear_checkout=True)
         close_retired_kernels_safely(to_close)
 
 

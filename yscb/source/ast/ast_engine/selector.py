@@ -9,6 +9,8 @@ from typing import Final, Optional
 
 from core.surface.sdk.advanced import SnapshotReader
 
+from yscb.ast.sdk import _split_selector_params
+
 from .models import (
     CallableDetail,
     ParsedSelector,
@@ -54,13 +56,6 @@ def row_to_symbol_node(row: Sequence[object]) -> SymbolNode:
         semantic_hash=str(row[13]) if row[13] is not None else "",
         detail=decode_detail_json(detail_raw),
     )
-
-
-from yscb.ast.sdk import _split_selector_params
-
-
-def split_top_level_params(inner: str) -> list[str]:
-    return list(_split_selector_params(inner))
 
 
 def _find_matching_paren(sig: str, lpar: int) -> int:
@@ -250,7 +245,7 @@ def _extract_param_segments(signature: str, callable_name: str = "") -> list[str
     inner = extract_signature_param_inner(signature, callable_name)
     if inner is None:
         return []
-    segs = split_top_level_params(inner)
+    segs = list(_split_selector_params(inner))
     if segs and segs[0].split(":", 1)[0].strip() in ("self", "cls", "this"):
         segs = segs[1:]
     return segs

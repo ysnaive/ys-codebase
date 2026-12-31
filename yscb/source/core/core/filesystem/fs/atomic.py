@@ -27,6 +27,7 @@ from core.foundation.primitives import (
     JsonObject,
     MutableJsonObject,
     clone_strict_json_object,
+    is_stat_symlink_or_reparse,
     is_valid_relative_segment,
     normalize_posix_root_alias,
     require_pure_bool,
@@ -56,16 +57,14 @@ def _lstat_nofollow_or_none(raw_path: str) -> Optional[os.stat_result]:
 
 
 def _is_stat_symlink_or_reparse(st: os.stat_result) -> bool:
-    """依既有 lstat 結果判定是否為符號連結或 Windows 重解析點（零額外系統呼叫）。"""
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    return IS_WINDOWS and bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    """依既有 lstat 結果委派 `is_stat_symlink_or_reparse` 判定符號連結與危險 Windows 重解析點（零額外系統呼叫）。"""
+    return is_stat_symlink_or_reparse(st)
 
 
 def is_symlink_or_reparse(raw_path: str) -> bool:
-    """接收原始路徑字串 raw_path，檢查是否為符號連結或 Windows 重解析點（含 Junction）；命中回傳 True，否則回傳 False。"""
+    """接收原始路徑字串 raw_path，檢查是否為符號連結或危險 Windows 重解析點（SYMLINK / MOUNT_POINT）；命中回傳 True，否則回傳 False。"""
     st = _lstat_nofollow_or_none(raw_path)
-    return st is not None and _is_stat_symlink_or_reparse(st)
+    return st is not None and is_stat_symlink_or_reparse(st)
 
 
 def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
@@ -720,6 +719,112 @@ def _rmdir_strict_with_retry(raw_dir: str, label: str) -> None:
         symlink_ctx=label,
         fail_desc=f"{label} '{raw_dir}'",
     )
+
+
+def _unlink_nofollow_or_reparse(raw_entry: str) -> None:
+    """單項移除常規檔或符號連結／Windows Junction（遇唯讀自動補寫入權限，絕不跟隨連結目標）。"""
+    st = _lstat_nofollow_or_none(raw_entry)
+    if st is None:
+        return
+    if is_stat_symlink_or_reparse(st):
+        try:
+            os.unlink(raw_entry)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            try:
+                # Why: Windows 目錄連結與 Junction 須改由 os.rmdir 僅拆連結本體
+                os.rmdir(raw_entry)
+            except FileNotFoundError:
+                return
+            return
+    try:
+        os.unlink(raw_entry)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        _make_entry_writable_nofollow(os.path.dirname(raw_entry))
+        _make_entry_writable_nofollow(raw_entry)
+        try:
+            os.unlink(raw_entry)
+        except FileNotFoundError:
+            return
+
+
+def _rmtree_nofollow_once(raw_root: str) -> None:
+    """單趟後序迭代安全刪樹：絕不跟隨符號連結或 Windows Junction，遇唯讀目錄／檔案自動補寫入權限。"""
+    root_st = _lstat_nofollow_or_none(raw_root)
+    if root_st is None:
+        return
+    if is_stat_symlink_or_reparse(root_st) or not stat.S_ISDIR(root_st.st_mode):
+        _make_entry_writable_nofollow(os.path.dirname(raw_root))
+        _unlink_nofollow_or_reparse(raw_root)
+        return
+    stack: list[tuple[str, bool]] = [(raw_root, False)]
+    while stack:
+        cur_dir, visited = stack.pop()
+        if visited:
+            _make_entry_writable_nofollow(cur_dir)
+            try:
+                os.rmdir(cur_dir)
+            except FileNotFoundError:
+                pass
+            except PermissionError:
+                _make_entry_writable_nofollow(os.path.dirname(cur_dir))
+                _make_entry_writable_nofollow(cur_dir)
+                try:
+                    os.rmdir(cur_dir)
+                except FileNotFoundError:
+                    pass
+            continue
+        _make_entry_writable_nofollow(cur_dir)
+        stack.append((cur_dir, True))
+        try:
+            with os.scandir(cur_dir) as entries_it:
+                entries = list(entries_it)
+        except FileNotFoundError:
+            stack.pop()
+            continue
+        for entry in entries:
+            entry_path = entry.path
+            ent_st = _lstat_nofollow_or_none(entry_path)
+            if ent_st is None:
+                continue
+            if is_stat_symlink_or_reparse(ent_st):
+                _unlink_nofollow_or_reparse(entry_path)
+            elif stat.S_ISDIR(ent_st.st_mode):
+                stack.append((entry_path, False))
+            else:
+                _unlink_nofollow_or_reparse(entry_path)
+
+
+def robust_rmtree_nofollow(
+    target: Path,
+    *,
+    max_retries: int = 6,
+    ignore_missing: bool = True,
+) -> None:
+    """接收目標路徑 `target`，以無遞迴後序迭代安全刪除整棵目錄樹（遇符號連結／Windows Junction 僅拆連結本體絕不穿透，遇唯讀／短暫鎖檔補權限並線性退避重試）；逾重試上限重拋 `OSError`。"""
+    require_pure_int(max_retries, "robust_rmtree_nofollow.max_retries", min_val=1)
+    require_pure_bool(ignore_missing, "robust_rmtree_nofollow.ignore_missing")
+    raw_root = os.fspath(target)
+    if not raw_root or not os.path.lexists(raw_root):
+        if ignore_missing:
+            return
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_root)
+    for attempt in range(max_retries):
+        if not os.path.lexists(raw_root):
+            return
+        try:
+            _rmtree_nofollow_once(raw_root)
+            return
+        except OSError:
+            if not os.path.lexists(raw_root):
+                return
+            if attempt + 1 >= max_retries:
+                raise
+            time.sleep(0.015 * (attempt + 1))
 
 
 def _rmtree_blocking_subdir_strict(raw_dir: str) -> None:

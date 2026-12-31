@@ -12,7 +12,7 @@ import json
 import math
 import re
 from types import MappingProxyType
-from typing import Generic, Mapping, Optional, Protocol, Sequence, TypeVar, runtime_checkable
+from typing import Final, Generic, Mapping, Optional, Protocol, Sequence, TypeVar, runtime_checkable
 
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorDetail
@@ -88,6 +88,9 @@ LOCKS_SUBDIR: str = "locks"
 MODULES_DIRNAME: str = ".modules"
 DEFAULT_CACHE_DIRNAME: str = ".cache"
 CORE_MODULE_ID: ModuleId = ModuleId("core")
+RESERVED_GLOBAL_CLI_FLAGS: Final[frozenset[str]] = frozenset(
+    {"-h", "--help", "--json", "--cold", "--approve", "--host-dir", "--profile", "--profile-mem", "-y", "--yes"}
+)
 
 
 @dataclass(frozen=True, slots=True)

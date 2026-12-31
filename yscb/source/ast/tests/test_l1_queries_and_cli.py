@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 
-from core.surface.sdk import ErrorCode
+from core.surface.sdk import CancellationToken, ErrorCode, SemanticUri
 from core.surface.sdk.advanced import TaskId
-from dev.testing import TestRequirement, WorkspaceTestFixture, requires, test_timeout
+from dev.testing import LogicalTestFixture, TestRequirement, WorkspaceTestFixture, requires, test_timeout
 
 from yscb.ast.sdk import (
     AST_CLEAN_REF,
@@ -36,17 +36,17 @@ from yscb.ast.sdk import (
 from _ast_space_helper import configure_test_ast_space as _configure_l1_query_space
 
 
-class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
-    """End-to-end verification of S02 -m, S05 ambiguity, overload disambiguation, polymorphic callees, and bare slice."""
+class TestL1QueriesAndSelectors(WorkspaceTestFixture):
+    """End-to-end verification of merged partial outline, ambiguity, overload disambiguation, polymorphic callees, and bare slice."""
 
-    def test_s02_s05_partial_merge_ambiguity_polymorphic_and_bare_slice(self) -> None:
+    def test_partial_merge_ambiguity_polymorphic_and_bare_slice(self) -> None:
         _configure_l1_query_space(self.sandbox.yscb_root)
         p = self.sandbox.project_dir
         (p / "ui").mkdir(parents=True, exist_ok=True)
         (p / "billing").mkdir(parents=True, exist_ok=True)
         (p / "core_a").mkdir(parents=True, exist_ok=True)
 
-        # S02: C# partial class across 2 files
+        # C# partial class across 2 files
         (p / "ui" / "Window.Layout.cs").write_text(
             "namespace UITK;\n"
             "public partial class Window {\n"
@@ -66,7 +66,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             encoding="utf-8",
         )
 
-        # S05: Cross-type ambiguous 'close' + polymorphic PaymentGateway.charge
+        # Cross-type ambiguous 'close' + polymorphic PaymentGateway.charge
         (p / "core_a" / "vfs.py").write_text(
             "class ScopedVfs:\n"
             "    def close(self) -> None:\n"
@@ -115,7 +115,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             s0 = cli.call(AST_SYNC_REF, SyncInput())
             self.assertTrue(s0.ok and s0.value is not None)
 
-            # S02: outline -m folds sibling partial methods with source_file
+            # outline -m folds sibling partial methods with source_file
             out_m = cli.call(
                 AST_OUTLINE_REF,
                 OutlineInput(
@@ -132,7 +132,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             self.assertIn("Window.Events.cs", rendered_m)
             self.assertIn("Measure", rendered_m)
 
-            # S05: AMBIGUOUS bare 'close' -> exit_code=1
+            # AMBIGUOUS bare 'close' -> exit_code=1
             amb_out = cli.call("ast.callers", {"seeds": ("close",)}, output_type=TraverseEdgesOutput)
             self.assertTrue(amb_out.ok and amb_out.value is not None)
             amb_val = amb_out.value
@@ -141,7 +141,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             self.assertGreaterEqual(len(amb_val.ambiguous_candidates), 2)
             self.assertIn("[AMBIGUOUS]", amb_val.render_text())
 
-            # S05: Overload disambiguation on Window.Open(string, int) vs Window.Open()
+            # Overload disambiguation on Window.Open(string, int) vs Window.Open()
             res_ov = cli.call(
                 AST_RESOLVE_REF,
                 ResolveInput(selectors=("UITK.Window.Open(string, int)", "UITK.Window.Open()")),
@@ -151,7 +151,7 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             self.assertEqual(res_ov.value.results[1].status, ResolutionStatus.RESOLVED)
             self.assertNotEqual(res_ov.value.results[0].targets[0].id, res_ov.value.results[1].targets[0].id)
 
-            # S05: callees on OrderService.checkout expands PaymentGateway.charge implementations
+            # callees on OrderService.checkout expands PaymentGateway.charge implementations
             cal_out = cli.call("ast.callees", {"seeds": ("OrderService.checkout",)}, output_type=TraverseEdgesOutput)
             self.assertTrue(cal_out.ok and cal_out.value is not None, f"cal_out failed: {cal_out}")
             cal_val = cal_out.value
@@ -172,12 +172,12 @@ class TestS02S05QueriesAndSelectors(WorkspaceTestFixture):
             self.assertIn("self._gw.charge(total)", sl_out.value.items[0].content)
 
 
-class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
-    """End-to-end verification of S07 tri-state catch-up, S08 audit/refs, and ast.clean."""
+class TestL1CatchupAuditAndClean(WorkspaceTestFixture):
+    """End-to-end verification of tri-state catch-up, orphan/unresolved audit, refs, and ast.clean."""
 
     @test_timeout(90_000)
     @requires(TestRequirement.ISOLATED_SANDBOX)
-    def test_s07_s08_tristate_catchup_audit_refs_and_clean(self) -> None:
+    def test_tristate_catchup_audit_refs_and_clean(self) -> None:
         _configure_l1_query_space(self.sandbox.yscb_root)
         with self.client() as cli_init:
             cl0 = cli_init.call(
@@ -233,7 +233,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
         )
 
         with self.client() as cli:
-            # S07 cold start: query_nodes auto-creates DB without prior ast.sync
+            # Cold start: query_nodes auto-creates DB without prior ast.sync
             q0 = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(min_lines=20, kinds=("function",)))
             self.assertTrue(q0.ok and q0.value is not None, f"q0 failed: {q0}")
             self.assertFalse(q0.value.is_stale, f"q0 stale: {q0.value}")
@@ -242,7 +242,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
                 st_dbg = cli.call(AST_STATUS_REF, StatusInput())
                 self.fail(f"q0={q0.value} | all={all_q.value} | status={st_dbg.value}")
 
-            # S08: find --orphans-only catches _orphan_recursive (ignores self-call, excludes exported)
+            # find --orphans-only catches _orphan_recursive (ignores self-call, excludes exported)
             q_orph = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(orphans_only=True, kinds=("function",)))
             self.assertTrue(q_orph.ok and q_orph.value is not None, f"q_orph failed: {q_orph}")
             orph_names = {n.name for n in q_orph.value.nodes}
@@ -254,7 +254,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(self_call.ok and self_call.value is not None)
             self.assertTrue(any(e.source_id == t for e in self_call.value.edges for t in e.resolved_target_ids))
 
-            # S08: traverse --status-filter unresolved catches broken self._stack.close_all()
+            # traverse --status-filter unresolved catches broken self._stack.close_all()
             unres = cli.call(
                 AST_TRAVERSE_EDGES_REF,
                 TraverseEdgesInput(
@@ -269,13 +269,13 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(any("close_all" in e.target_expr for e in unres.value.edges))
             self.assertIn("status=unresolved", unres.value.render_text())
 
-            # S08: ast refs detects cross-space Markdown reference to _orphan_recursive
+            # ast refs detects cross-space Markdown reference to _orphan_recursive
             refs_out = cli.call("ast.refs", {"seeds": ("_orphan_recursive",)}, output_type=TraverseEdgesOutput)
             self.assertTrue(refs_out.ok and refs_out.value is not None)
             ref_files = {n.file_path for layer in refs_out.value.layers for n in layer.nodes}
             self.assertIn("docs/notes.md", ref_files)
 
-            # S07: 2 dirty files (<= 5) -> auto catch-up sync inside lock=None query (zero lock reentrancy!)
+            # 2 dirty files (<= 5) -> auto catch-up sync inside lock=None query (zero lock reentrancy!)
             (p / "pkg" / "extra_1.py").write_text("def extra_one() -> int:\n    return 1\n", encoding="utf-8")
             (p / "pkg" / "extra_2.py").write_text("def extra_two() -> int:\n    return 2\n", encoding="utf-8")
             sc1 = cli.call("core.space.scan", {"space_id": "project/source", "force": True})
@@ -285,7 +285,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertFalse(q_auto.value.is_stale)
             self.assertEqual([n.name for n in q_auto.value.nodes], ["extra_two"])
 
-            # S07: 7 dirty files (> 5) -> stale snapshot without sync; --sync catches up
+            # 7 dirty files (> 5) -> stale snapshot without sync; --sync catches up
             for idx in range(7):
                 (p / "pkg" / f"bulk_{idx}.py").write_text(f"def bulk_fn_{idx}() -> int:\n    return {idx}\n", encoding="utf-8")
             sc2 = cli.call("core.space.scan", {"space_id": "project/source", "force": True})
@@ -322,7 +322,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertEqual(re_s.value.relink_mode, "rebuild")
 
     @requires(TestRequirement.ISOLATED_SANDBOX)
-    def test_track8b_file_traversal_internal_vis_fn_alias_overload_slice_and_direction_filter(self) -> None:
+    def test_file_traversal_internal_vis_fn_alias_overload_slice_and_direction_filter(self) -> None:
         _configure_l1_query_space(self.sandbox.yscb_root)
         from yscb.ast.sdk import parse_selector
 
@@ -331,8 +331,8 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
         self.assertEqual(sel_gen.param_types, ("Dictionary<string, int>", "bool"))
 
         p = self.sandbox.project_dir
-        (p / "t8b").mkdir(parents=True, exist_ok=True)
-        (p / "t8b" / "provider.py").write_text(
+        (p / "part_ns").mkdir(parents=True, exist_ok=True)
+        (p / "part_ns" / "provider.py").write_text(
             "def helper_top() -> int:\n    return 1\n\n"
             "def self_rec(n: int) -> int:\n    return self_rec(n - 1) if n > 0 else 0\n\n"
             "def ping(n: int) -> int:\n    return pong(n - 1) if n > 0 else 0\n\n"
@@ -340,22 +340,22 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             encoding="utf-8",
             newline="\n",
         )
-        (p / "t8b" / "consumer.py").write_text(
-            "from t8b.provider import helper_top\n\n"
+        (p / "part_ns" / "consumer.py").write_text(
+            "from part_ns.provider import helper_top\n\n"
             "RESULT = helper_top()\n"
             "helper_top()\n",
             encoding="utf-8",
             newline="\n",
         )
         # Headingless Markdown referencing helper_top
-        (p / "t8b" / "headless.md").write_text(
+        (p / "part_ns" / "headless.md").write_text(
             "This doc has no heading and mentions `helper_top` directly.\n",
             encoding="utf-8",
             newline="\n",
         )
         # C# internal class + partial class where primary has ONLY private method and sibling has public method + overloads
-        (p / "t8b" / "PartA.cs").write_text(
-            "namespace T8B;\n"
+        (p / "part_ns" / "PartA.cs").write_text(
+            "namespace PartNs;\n"
             "internal class InternalBox {\n"
             "    internal void HiddenWork() {}\n"
             "}\n"
@@ -367,8 +367,8 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             encoding="utf-8",
             newline="\n",
         )
-        (p / "t8b" / "PartB.cs").write_text(
-            "namespace T8B;\n"
+        (p / "part_ns" / "PartB.cs").write_text(
+            "namespace PartNs;\n"
             "public partial class Panel {\n"
             "    public void ShowPublic() {}\n"
             "}\n",
@@ -381,18 +381,18 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(s0.ok and s0.value is not None)
 
             # __file__ excluded from default find, included when kind='file'
-            q_def = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("t8b/consumer.py",)))
+            q_def = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("part_ns/consumer.py",)))
             self.assertTrue(q_def.ok and q_def.value is not None)
             self.assertFalse(any(n.kind == "file" for n in q_def.value.nodes))
-            q_file = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("t8b/consumer.py",), kinds=("file",)))
+            q_file = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("part_ns/consumer.py",), kinds=("file",)))
             self.assertTrue(q_file.ok and q_file.value is not None)
-            self.assertEqual([n.id for n in q_file.value.nodes], ["t8b/consumer.py::__file__"])
+            self.assertEqual([n.id for n in q_file.value.nodes], ["part_ns/consumer.py::__file__"])
 
             # __file__ IMPORTS traversal from bare file path
             tr_imp = cli.call(
                 AST_TRAVERSE_EDGES_REF,
                 TraverseEdgesInput(
-                    seeds=("t8b/consumer.py",),
+                    seeds=("part_ns/consumer.py",),
                     direction=TraverseDirection.OUT,
                     edge_kinds=(EdgeKind.IMPORTS,),
                 ),
@@ -400,19 +400,19 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertTrue(tr_imp.ok and tr_imp.value is not None)
             self.assertEqual(tr_imp.value.resolution_status, ResolutionStatus.RESOLVED)
             imp_targets = {n.id for layer in tr_imp.value.layers for n in layer.nodes}
-            self.assertIn("t8b/provider.py::__file__", imp_targets)
+            self.assertIn("part_ns/provider.py::__file__", imp_targets)
 
             # Top-level CALLS (__file__) and headingless Markdown REFERENCES both resolve cleanly
             refs_top = cli.call("ast.refs", {"seeds": ("helper_top",)}, output_type=TraverseEdgesOutput)
             self.assertTrue(refs_top.ok and refs_top.value is not None)
             ref_ids = {n.id for layer in refs_top.value.layers for n in layer.nodes}
             ref_files = {n.file_path for layer in refs_top.value.layers for n in layer.nodes}
-            self.assertIn("t8b/consumer.py::RESULT", ref_ids)
-            self.assertIn("t8b/consumer.py::__file__", ref_ids)
-            self.assertIn("t8b/headless.md", ref_files)
+            self.assertIn("part_ns/consumer.py::RESULT", ref_ids)
+            self.assertIn("part_ns/consumer.py::__file__", ref_ids)
+            self.assertIn("part_ns/headless.md", ref_files)
 
             # -v internal filter
-            q_int = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("t8b/PartA.cs",), visibility="internal"))
+            q_int = cli.call(AST_QUERY_NODES_REF, QueryNodesInput(files=("part_ns/PartA.cs",), visibility="internal"))
             self.assertTrue(q_int.ok and q_int.value is not None)
             int_names = {n.name for n in q_int.value.nodes}
             self.assertIn("InternalBox", int_names)
@@ -426,7 +426,7 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             self.assertEqual(res_fn.value.results[1].status, ResolutionStatus.RESOLVED)
 
             # Bare-selector overload slicing slices both overloads distinctly
-            sl_ov = cli.call(AST_SLICE_PARTS_REF, SlicePartsInput(targets=("T8B.Panel.Open",), part=SlicePartKind.OUTER))
+            sl_ov = cli.call(AST_SLICE_PARTS_REF, SlicePartsInput(targets=("PartNs.Panel.Open",), part=SlicePartKind.OUTER))
             self.assertTrue(sl_ov.ok and sl_ov.value is not None)
             self.assertEqual(len(sl_ov.value.items), 2)
             self.assertNotEqual(sl_ov.value.items[0].symbol_id, sl_ov.value.items[1].symbol_id)
@@ -441,12 +441,12 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             cal_in = cli.call("ast.callers", {"seeds": ("pong",)}, output_type=TraverseEdgesOutput)
             self.assertTrue(cal_in.ok and cal_in.value is not None)
             for edge in cal_in.value.edges:
-                self.assertEqual(edge.resolved_target_ids, ("t8b/provider.py::pong",))
+                self.assertEqual(edge.resolved_target_ids, ("part_ns/provider.py::pong",))
 
             # outline -m with filters keeps partial sibling ShowPublic even when PartA only has private InitPriv
             out_m = cli.call(
                 AST_OUTLINE_REF,
-                OutlineInput(files=("t8b/PartA.cs",), visibility="public", kind="methods", merged=True),
+                OutlineInput(files=("part_ns/PartA.cs",), visibility="public", kind="methods", merged=True),
             )
             self.assertTrue(out_m.ok and out_m.value is not None)
             self.assertIn("ShowPublic", out_m.value.render_text())
@@ -777,3 +777,622 @@ class TestS07S08CatchupAuditAndClean(WorkspaceTestFixture):
             g_empty = cli.call(AST_GREP_REF, GrepInput())
             self.assertFalse(g_empty.ok)
             self.assertEqual(g_empty.error.code, ErrorCode.CODEC_VALIDATION_FAILED)
+
+
+class TestL1QueryAndGrepLogical(LogicalTestFixture):
+    """Logical unit tests for L1 query/traversal chunking, polymorphic BFS, selector edge cases, and multi-space grep."""
+
+    def test_traverse_and_query_nodes_over_1000_symbols_chunking(self) -> None:
+        import sqlite3
+        from types import SimpleNamespace
+        from ast_engine.find_query import _resolve_file_filters, query_nodes_from_snapshot
+        from ast_engine.graph_traversal import traverse_edges_from_snapshot
+        from ast_engine.models import AstConfig
+        from ast_engine.selector import _load_symbol_group_keys
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            n_targets = 1150
+            file_rows = [("pkg/hub.py", "/source", "python", 1, "h_hub", "d_hub", "s_hub", 0, "", "[]", "[]", 1, 1)]
+            sym_rows = [
+                ("pkg/hub.py::hub", "pkg/hub.py", None, "hub", "hub", "[]", "function", "python",
+                 1, "public", 1, 0, 0, 20, 1, 0, 2, 0, 2, "", "", None)
+            ]
+            edge_rows = []
+            for i in range(n_targets):
+                fp = f"pkg/f{i:04d}.py"
+                fn = f"fn_{i}"
+                sid = f"{fp}::{fn}"
+                file_rows.append((fp, "/source", "python", 1, f"h{i}", f"d{i}", f"s{i}", 0, "", "[]", "[]", 1, 1))
+                sym_rows.append(
+                    (sid, fp, None, fn, fn, "[]", "function", "python", 1, "public", 1, 0, 0, 10, 1, 0, 1, 10, 1, "", "", None)
+                )
+                edge_rows.append(
+                    ("pkg/hub.py", 0, i, 0, "pkg/hub.py::hub", sid, fp, "calls", 1, fn, 0, "resolved", 0, 10, 1, 0, 1, 10, fn)
+                )
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                file_rows,
+            )
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                sym_rows,
+            )
+            conn.executemany(
+                "INSERT INTO edges (source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, start_byte, end_byte, start_line, "
+                "start_col, end_line, end_col, snippet) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                edge_rows,
+            )
+            conn.executemany(
+                "INSERT INTO folded_groups (group_key, symbol_id, file_path, is_primary) VALUES (?, ?, ?, ?)",
+                [("g0", "pkg/f0000.py::fn_0", "pkg/f0000.py", 1), ("g_last", f"pkg/f{n_targets - 1:04d}.py::fn_{n_targets - 1}", f"pkg/f{n_targets - 1:04d}.py", 1)],
+            )
+            conn.commit()
+
+            class _MemReader:
+                def committed_gen(self) -> object:
+                    return SimpleNamespace(value=1)
+
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+                def query_one(self, sql: str, params: tuple[object, ...] = ()) -> tuple[object, ...] | None:
+                    return conn.execute(sql, params).fetchone()
+
+            rd = _MemReader()
+            tr_out = traverse_edges_from_snapshot(
+                rd,  # type: ignore[arg-type]
+                TraverseEdgesInput(seeds=("pkg/hub.py::hub",), direction=TraverseDirection.OUT, edge_kinds=(EdgeKind.CALLS,), depth=2, limit=1500),
+                AstConfig(max_traverse_nodes=1500),
+                (),
+                is_stale=False,
+                pending_dirty=0,
+            )
+            self.assertEqual(tr_out.resolution_status, ResolutionStatus.RESOLVED)
+            self.assertFalse(tr_out.truncated)
+            self.assertEqual(len(tr_out.layers[0].nodes), n_targets)
+            self.assertEqual(len(tr_out.edges), n_targets)
+
+            all_paths = tuple(f"pkg/f{i:04d}.py" for i in range(n_targets))
+            resolved, unmatched = _resolve_file_filters(rd, all_paths)  # type: ignore[arg-type]
+            self.assertEqual(len(resolved), n_targets)
+            self.assertEqual(unmatched, ())
+            total_m, nodes, *_ = query_nodes_from_snapshot(rd, QueryNodesInput(files=all_paths, limit=2000), ())  # type: ignore[arg-type]
+            self.assertEqual(total_m, n_targets)
+            self.assertEqual(len(nodes), n_targets)
+            gkeys = _load_symbol_group_keys(rd, [f"pkg/f{i:04d}.py::fn_{i}" for i in range(n_targets)])  # type: ignore[arg-type]
+            self.assertEqual(set(gkeys.keys()), {"pkg/f0000.py::fn_0", f"pkg/f{n_targets - 1:04d}.py::fn_{n_targets - 1}"})
+        finally:
+            conn.close()
+
+    def test_polymorphic_bfs_unresolved_pushdown_and_literal_bracket_selector(self) -> None:
+        import sqlite3
+        from ast_engine.graph_traversal import expand_polymorphic_overrides, query_unresolved_edges_for_seeds
+        from ast_engine.models import CallableDetail, Span, SymbolNode, TypeDetail, ValueDetail
+        from ast_engine.selector import resolve_selectors
+        from ast_engine.store import AST_SCHEMA_MIGRATIONS, encode_detail_json
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            for mig in AST_SCHEMA_MIGRATIONS:
+                for stmt in mig.sql_statements:
+                    conn.execute(stmt)
+            sp = Span(0, 10, 1, 0, 1, 10)
+            conn.executemany(
+                "INSERT INTO files (file_path, space_key, language, is_code_domain, content_hash, decl_sig_hash, "
+                "semantic_hash, is_barrel, module_doc_summary, exported_json, raw_imports_json, file_gen, updated_at_ns) "
+                "VALUES (?, '/source', ?, 1, 'h', 'd', 's', 0, '', '[]', '[]', 1, 1)",
+                [
+                    ("gw.py", "python"), ("stripe.py", "python"), ("svc.py", "python"),
+                    ("app/users/[id]/page.tsx", "typescript"), ("app/users/i/page.tsx", "typescript"), ("src/Foo.py", "python"),
+                ],
+            )
+            abs_det = encode_detail_json(CallableDetail(arg_count=1, modifiers=("abstract",)))
+            con_det = encode_detail_json(CallableDetail(arg_count=1))
+            fld_det = encode_detail_json(ValueDetail(type_expr="PaymentGateway"))
+            typ_det = encode_detail_json(TypeDetail(modifiers=("abstract",)))
+            conn.executemany(
+                "INSERT INTO symbols (symbol_id, file_path, parent_id, name, fqn, scope_json, kind, language, "
+                "is_code_domain, visibility, is_exported, is_partial, start_byte, end_byte, start_line, start_col, "
+                "end_line, end_col, line_count, doc_summary, semantic_hash, detail_json) "
+                "VALUES (?, ?, ?, ?, ?, '[]', ?, ?, 1, 'public', 1, 0, 0, 10, 1, 0, 1, 10, 1, '', '', ?)",
+                [
+                    ("gw.py::PaymentGateway", "gw.py", None, "PaymentGateway", "PaymentGateway", "class", "python", typ_det),
+                    ("gw.py::PaymentGateway.charge", "gw.py", "gw.py::PaymentGateway", "charge", "PaymentGateway.charge", "method", "python", abs_det),
+                    ("stripe.py::StripeGateway", "stripe.py", None, "StripeGateway", "StripeGateway", "class", "python", None),
+                    ("stripe.py::StripeGateway.charge", "stripe.py", "stripe.py::StripeGateway", "charge", "StripeGateway.charge", "method", "python", con_det),
+                    ("svc.py::OrderService", "svc.py", None, "OrderService", "OrderService", "class", "python", None),
+                    ("svc.py::OrderService._gw", "svc.py", "svc.py::OrderService", "_gw", "OrderService._gw", "field", "python", fld_det),
+                    ("svc.py::OrderService.checkout", "svc.py", "svc.py::OrderService", "checkout", "OrderService.checkout", "method", "python", con_det),
+                    ("app/users/[id]/page.tsx::__file__", "app/users/[id]/page.tsx", None, "page.tsx", "__file__", "file", "typescript", None),
+                    ("app/users/i/page.tsx::__file__", "app/users/i/page.tsx", None, "page.tsx", "__file__", "file", "typescript", None),
+                    ("src/Foo.py::__file__", "src/Foo.py", None, "Foo.py", "__file__", "file", "python", None),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO import_bindings (source_file, local_alias, target_expr, is_wildcard, is_reexport, "
+                "target_file, target_ids_json, resolution_status) "
+                "VALUES ('svc.py', 'PaymentGateway', 'gw.PaymentGateway', 0, 0, 'gw.py', '[\"gw.py::PaymentGateway\"]', 'resolved')"
+            )
+            conn.executemany(
+                "INSERT INTO edges (source_file, is_synthetic, edge_ord, target_ord, source_id, target_id, target_file, "
+                "edge_kind, is_code_edge, target_expr, arg_count, resolution_status, start_byte, end_byte, start_line, "
+                "start_col, end_line, end_col, snippet) VALUES (?, 0, ?, 0, ?, ?, ?, ?, 1, ?, 1, ?, 0, 10, 1, 0, 1, 10, '')",
+                [
+                    ("stripe.py", 0, "stripe.py::StripeGateway", "gw.py::PaymentGateway", "gw.py", "inherits", "PaymentGateway", "resolved"),
+                    ("svc.py", 0, "svc.py::OrderService.checkout", None, None, "calls", "self._gw.charge_old", "unresolved"),
+                ],
+            )
+            conn.commit()
+
+            class _MemReader:
+                def query_all(self, sql: str, params: tuple[object, ...] = ()) -> list[tuple[object, ...]]:
+                    return conn.execute(sql, params).fetchall()
+
+            rd = _MemReader()
+            charge_node = SymbolNode(
+                "gw.py::PaymentGateway.charge", "charge", ("PaymentGateway",), "PaymentGateway.charge",
+                "method", "python", sp, detail=CallableDetail(arg_count=1, modifiers=("abstract",)),
+            )
+            poly = expand_polymorphic_overrides(rd, (charge_node,))  # type: ignore[arg-type]
+            self.assertEqual([n.id for n in poly["gw.py::PaymentGateway.charge"]], ["stripe.py::StripeGateway.charge"])
+
+            gw_seed = SymbolNode("gw.py::PaymentGateway", "PaymentGateway", (), "PaymentGateway", "class", "python", sp)
+            unres_in = query_unresolved_edges_for_seeds(rd, (gw_seed,), TraverseDirection.IN, (EdgeKind.CALLS,), ())  # type: ignore[arg-type]
+            self.assertEqual([e.target_expr for e in unres_in], ["self._gw.charge_old"])
+            chk_seed = SymbolNode("svc.py::OrderService.checkout", "checkout", ("OrderService",), "OrderService.checkout", "method", "python", sp)
+            unres_out = query_unresolved_edges_for_seeds(rd, (chk_seed,), TraverseDirection.OUT, (EdgeKind.CALLS,), ())  # type: ignore[arg-type]
+            self.assertEqual([e.target_expr for e in unres_out], ["self._gw.charge_old"])
+
+            res_bracket = resolve_selectors(rd, ("[id]/page.tsx",))  # type: ignore[arg-type]
+            self.assertEqual(res_bracket[0].status, ResolutionStatus.RESOLVED)
+            self.assertEqual([t.id for t in res_bracket[0].targets], ["app/users/[id]/page.tsx::__file__"])
+            res_case = resolve_selectors(rd, ("foo.py",))  # type: ignore[arg-type]
+            self.assertEqual(res_case[0].status, ResolutionStatus.NOT_FOUND)
+        finally:
+            conn.close()
+
+    def test_grep_bytes_fast_path_and_multi_space_same_rel_parity(self) -> None:
+        from types import SimpleNamespace
+        from ast_engine.grep_service import (
+            _can_use_bytes_fast_path,
+            _has_special_splitlines_eol,
+            _scan_bytes_literal_hits,
+            execute_space_grep,
+        )
+        from yscb.ast.sdk import GrepInput
+
+        self.assertIsNotNone(_can_use_bytes_fast_path(("foo", "bar"), False))
+        self.assertIsNone(_can_use_bytes_fast_path(("foo",), True))
+        self.assertIsNone(_can_use_bytes_fast_path(("a\nb",), False))
+        self.assertIsNone(_can_use_bytes_fast_path(("bad\ufffd",), False))
+        for special_b in (b"a\rb\n", b"a\x0bb\n", b"a\x0cb\n", b"a\x1cb\n", b"a\xc2\x85b\n", b"a\xe2\x80\xa8b\n"):
+            self.assertTrue(_has_special_splitlines_eol(special_b))
+        normal_b = b"\xef\xbb\xbfalpha foo foo\r\nsecond\r\n  third foo  \nfourth foo"
+        self.assertFalse(_has_special_splitlines_eol(normal_b))
+        self.assertEqual(_scan_bytes_literal_hits(normal_b, b"foo"), (4, (1, 3, 4), "\ufeffalpha foo foo"))
+
+        # Multi-space identical relative path ('README.md') across two distinct spaces must NEVER silently drop the second
+        file_contents = {
+            "project://sp_a/README.md": b"SHARED_TOKEN in space A\n",
+            "project://sp_b/README.md": b"SHARED_TOKEN in space B\n",
+        }
+        entries_by_space = {
+            "mod_a/docs": [SimpleNamespace(rel_path="README.md", abs_path="/ws/sp_a/README.md", size_bytes=24)],
+            "mod_b/docs": [SimpleNamespace(rel_path="README.md", abs_path="/ws/sp_b/README.md", size_bytes=24)],
+            "alias_a/docs": [SimpleNamespace(rel_path="README.md", abs_path="/ws/sp_a/README.md", size_bytes=24)],
+        }
+        abs_to_uri = {
+            "/ws/sp_a": SemanticUri.parse("project://sp_a"),
+            "/ws/sp_b": SemanticUri.parse("project://sp_b"),
+            "/ws/sp_a/README.md": SemanticUri.parse("project://sp_a/README.md"),
+            "/ws/sp_b/README.md": SemanticUri.parse("project://sp_b/README.md"),
+        }
+
+        class _MultiSpaceCtx:
+            def __init__(self) -> None:
+                self.cancel_token = CancellationToken()
+                self.spaces = SimpleNamespace(
+                    list_files=lambda sp, include_hashes=False: entries_by_space[sp],
+                    list_files_many=lambda sps, include_hashes=False: tuple(entries_by_space[sp] for sp in sps),
+                    resolve_uri=lambda sp, rel: SemanticUri.parse(f"project://{sp}/{rel}"),
+                )
+                self.vfs = SimpleNamespace(read_bytes=lambda uri: file_contents[str(uri)])
+
+            def resolve_uri(self, raw: str) -> SemanticUri:
+                return abs_to_uri[raw]
+
+        g_out = execute_space_grep(
+            _MultiSpaceCtx(),  # type: ignore[arg-type]
+            GrepInput(patterns=("SHARED_TOKEN",)),
+            ("mod_a/docs", "mod_b/docs", "alias_a/docs"),
+            (),
+        )
+        # Distinct physical files from mod_a/docs and mod_b/docs are both scanned; duplicate abs_path in alias_a/docs deduped
+        self.assertEqual(g_out.scanned_files, 2)
+        self.assertEqual(g_out.results[0].total_files, 2)
+        self.assertEqual(g_out.results[0].total_matches, 2)
+        hit_paths = {h.file_path for h in g_out.results[0].hits}
+        self.assertEqual(hit_paths, {"mod_a/docs:README.md", "mod_b/docs:README.md"})
+
+    def test_grep_cache_vfs_generation_racy_clean_binary_and_fallback(self) -> None:
+        import time
+        from types import SimpleNamespace
+        from core.surface.sdk import ErrorCode, YscbError
+        from ast_engine.grep_service import GrepCache, execute_space_grep
+        from yscb.ast.sdk import GrepInput
+
+        old_mtime = time.time_ns() - 10_000_000_000
+        fresh_mtime = time.time_ns()
+        file_contents: dict[str, bytes] = {
+            "project://sp/a.py": b"ALPHA_TOKEN = 1\n",
+            "project://sp/bin.dat": b"\x00\x01ALPHA_TOKEN\x00",
+            "project://sp/racy.py": b"RACY_TOKEN = 1\n",
+            "fallback://sp/sub.py": b"FALLBACK_TOKEN = 1\n",
+        }
+        entries: list[SimpleNamespace] = [
+            SimpleNamespace(rel_path="a.py", abs_path="/ws/sp/a.py", size_bytes=len(file_contents["project://sp/a.py"]), mtime_ns=old_mtime),
+            SimpleNamespace(rel_path="bin.dat", abs_path="/ws/sp/bin.dat", size_bytes=len(file_contents["project://sp/bin.dat"]), mtime_ns=old_mtime),
+            SimpleNamespace(rel_path="racy.py", abs_path="/ws/sp/racy.py", size_bytes=len(file_contents["project://sp/racy.py"]), mtime_ns=fresh_mtime),
+            SimpleNamespace(rel_path="sub.py", abs_path="/ws/sp/sub.py", size_bytes=len(file_contents["fallback://sp/sub.py"]), mtime_ns=old_mtime),
+        ]
+        read_calls: list[str] = []
+        resolve_calls: list[str] = []
+
+        def _make_vfs() -> SimpleNamespace:
+            def _read(uri: SemanticUri) -> bytes:
+                s = str(uri)
+                read_calls.append(s)
+                if s == "project://sp/sub.py":
+                    raise YscbError(ErrorCode.ACCESS_DENIED, "submount denied via root prefix")
+                return file_contents[s]
+
+            return SimpleNamespace(read_bytes=_read)
+
+        class _CachedCtx:
+            def __init__(self, vfs_obj: SimpleNamespace) -> None:
+                self.cancel_token = CancellationToken()
+                self.vfs = vfs_obj
+                self.spaces = SimpleNamespace(
+                    list_files=lambda sp, include_hashes=False: entries,
+                    list_files_many=lambda sps, include_hashes=False: tuple(entries for _ in sps),
+                    resolve_uri=lambda sp, rel: SemanticUri.parse(f"project://{sp}/{rel}"),
+                )
+
+            def resolve_uri(self, raw: str) -> SemanticUri:
+                resolve_calls.append(raw)
+                if raw == "/ws/sp":
+                    return SemanticUri.parse("project://sp")
+                if raw == "/ws/sp/sub.py":
+                    return SemanticUri.parse("fallback://sp/sub.py")
+                raise YscbError(ErrorCode.URI_UNDEFINED, raw)
+
+        cache = GrepCache(max_files=8, max_bytes=1024)
+        vfs1 = _make_vfs()
+        ctx1 = _CachedCtx(vfs1)
+
+        # Cold run: reads all 4 files (+ fallback retry for sub.py)
+        out1 = execute_space_grep(
+            ctx1,  # type: ignore[arg-type]
+            GrepInput(patterns=("ALPHA_TOKEN", "RACY_TOKEN", "FALLBACK_TOKEN")),
+            ("sp",),
+            (),
+            cache=cache,
+        )
+        self.assertEqual(out1.scanned_files, 4)
+        self.assertEqual([r.total_matches for r in out1.results], [1, 1, 1])
+        self.assertEqual(len(read_calls), 5)
+
+        # Warm run on same VFS: only racy.py (< 2s mtime) re-reads; a.py, bin.dat, and fallback sub.py hit cache
+        read_calls.clear()
+        resolve_calls.clear()
+        out2 = execute_space_grep(
+            ctx1,  # type: ignore[arg-type]
+            GrepInput(patterns=("ALPHA_TOKEN", "RACY_TOKEN", "FALLBACK_TOKEN")),
+            ("sp",),
+            (),
+            cache=cache,
+        )
+        self.assertEqual(out2, out1)
+        self.assertEqual(read_calls, ["project://sp/racy.py"])
+        self.assertEqual(resolve_calls, [])
+
+        # Modify a.py with new mtime_ns -> cache invalidates and reads fresh content
+        file_contents["project://sp/a.py"] = b"ALPHA_TOKEN = 2\nALPHA_TOKEN = 3\n"
+        entries[0] = SimpleNamespace(
+            rel_path="a.py",
+            abs_path="/ws/sp/a.py",
+            size_bytes=len(file_contents["project://sp/a.py"]),
+            mtime_ns=old_mtime + 1_000_000_000,
+        )
+        read_calls.clear()
+        out3 = execute_space_grep(
+            ctx1,  # type: ignore[arg-type]
+            GrepInput(patterns=("ALPHA_TOKEN",)),
+            ("sp",),
+            (),
+            cache=cache,
+        )
+        self.assertEqual(out3.results[0].total_matches, 2)
+        self.assertIn("project://sp/a.py", read_calls)
+        self.assertNotIn("project://sp/bin.dat", read_calls)
+
+        # New ScopedVfs generation invalidates entire URI + blob cache atomically
+        vfs2 = _make_vfs()
+        ctx2 = _CachedCtx(vfs2)
+        read_calls.clear()
+        resolve_calls.clear()
+        out4 = execute_space_grep(
+            ctx2,  # type: ignore[arg-type]
+            GrepInput(patterns=("ALPHA_TOKEN", "FALLBACK_TOKEN")),
+            ("sp",),
+            (),
+            cache=cache,
+        )
+        self.assertEqual([r.total_matches for r in out4.results], [2, 1])
+        self.assertEqual(len(read_calls), 5)
+        self.assertTrue(len(resolve_calls) >= 2)
+
+        # Byte-cap eviction and size-mismatch TOCTOU guard
+        tiny_cache = GrepCache(max_files=2, max_bytes=20)
+        file_contents["project://sp/a.py"] = b"ALPHA_TOKEN = 2\n"  # 16 bytes
+        entries[:] = [
+            SimpleNamespace(rel_path="a.py", abs_path="/ws/sp/a.py", size_bytes=16, mtime_ns=old_mtime),
+            SimpleNamespace(rel_path="racy.py", abs_path="/ws/sp/racy.py", size_bytes=999, mtime_ns=old_mtime),
+        ]
+        read_calls.clear()
+        execute_space_grep(ctx2, GrepInput(patterns=("ALPHA_TOKEN",)), ("sp",), (), cache=tiny_cache)  # type: ignore[arg-type]
+        read_calls.clear()
+        execute_space_grep(ctx2, GrepInput(patterns=("ALPHA_TOKEN",)), ("sp",), (), cache=tiny_cache)  # type: ignore[arg-type]
+        # a.py hit cache (len==entry_size==16<=20); racy.py had size mismatch (len!=999) so not cached
+        self.assertEqual(read_calls, ["project://sp/racy.py"])
+
+    def test_grep_cache_state_overwrite_eviction_max_files_and_drift_recovery(self) -> None:
+        from ast_engine.grep_service import _CachedFileBlob, _GrepCacheState
+
+        def _blob(name: str, size: int) -> _CachedFileBlob:
+            return _CachedFileBlob(
+                file_uri=SemanticUri.parse(f"project://sp/{name}"),
+                size_bytes=size,
+                mtime_ns=1,
+                raw_bytes=b"x" * size,
+            )
+
+        # Overwrite inflation must keep the overwritten key tracked in FIFO order
+        st = _GrepCacheState(object(), max_files=4, max_bytes=100)
+        st.put_blob("A", _blob("a.py", 60))
+        st.put_blob("B", _blob("b.py", 30))
+        self.assertEqual(set(st.blobs.keys()), {"A", "B"})
+        self.assertEqual(list(st._blob_order), ["A", "B"])
+        self.assertEqual(st._approx_bytes, 90)
+
+        # Growing A to 80B evicts B, retains A, and re-enqueues A in _blob_order
+        st.put_blob("A", _blob("a.py", 80))
+        self.assertEqual(set(st.blobs.keys()), {"A"})
+        self.assertEqual(list(st._blob_order), ["A"])
+        self.assertEqual(st._approx_bytes, 80)
+
+        # Subsequent C(30B) evicts A cleanly instead of hitting IndexError and wiping C
+        st.put_blob("C", _blob("c.py", 30))
+        self.assertEqual(set(st.blobs.keys()), {"C"})
+        self.assertEqual(list(st._blob_order), ["C"])
+        self.assertEqual(st._approx_bytes, 30)
+
+        # Single-key overwrite exceeding max_bytes evicts the key without leaving residue
+        st.put_blob("C", _blob("c.py", 120))
+        self.assertEqual(st.blobs, {})
+        self.assertEqual(st._approx_bytes, 0)
+
+        # max_files cap evicts oldest entry in FIFO order
+        st_files = _GrepCacheState(object(), max_files=2, max_bytes=1000)
+        st_files.put_blob("F1", _blob("f1.py", 10))
+        st_files.put_blob("F2", _blob("f2.py", 10))
+        st_files.put_blob("F3", _blob("f3.py", 10))
+        self.assertEqual(set(st_files.blobs.keys()), {"F2", "F3"})
+        self.assertEqual(list(st_files._blob_order), ["F2", "F3"])
+        self.assertEqual(st_files._approx_bytes, 20)
+
+        st_files.put_blob("F2", _blob("f2.py", 15))
+        self.assertEqual(set(st_files.blobs.keys()), {"F2", "F3"})
+        self.assertEqual(st_files._approx_bytes, 25)
+        st_files.put_blob("F4", _blob("f4.py", 10))
+        self.assertEqual(set(st_files.blobs.keys()), {"F3", "F4"})
+        self.assertEqual(list(st_files._blob_order), ["F3", "F4"])
+        self.assertEqual(st_files._approx_bytes, 20)
+
+        # Positive _approx_bytes drift recalculates exact bytes and preserves the newly written key
+        st_drift = _GrepCacheState(object(), max_files=4, max_bytes=100)
+        st_drift.put_blob("D1", _blob("d1.py", 20))
+        st_drift.put_blob("D2", _blob("d2.py", 20))
+        st_drift._approx_bytes = 500
+        st_drift.put_blob("D3", _blob("d3.py", 30))
+        self.assertEqual(set(st_drift.blobs.keys()), {"D3"})
+        self.assertEqual(list(st_drift._blob_order), ["D3"])
+        self.assertEqual(st_drift._approx_bytes, 30)
+
+        # Drift combined with orphaned keys still over max_bytes evicts non-target keys and resyncs FIFO
+        st_orphan = _GrepCacheState(object(), max_files=4, max_bytes=100)
+        st_orphan.put_blob("O1", _blob("o1.py", 60))
+        st_orphan.put_blob("O2", _blob("o2.py", 30))
+        st_orphan._blob_order.clear()
+        st_orphan._approx_bytes = 300
+        st_orphan.put_blob("O3", _blob("o3.py", 50))
+        self.assertIn("O3", st_orphan.blobs)
+        self.assertEqual(set(st_orphan.blobs.keys()), {"O2", "O3"})
+        self.assertEqual(list(st_orphan._blob_order), ["O2", "O3"])
+        self.assertEqual(st_orphan._approx_bytes, 80)
+
+    def test_grep_stage_helpers_collect_cached_read_and_scan_boundaries(self) -> None:
+        from types import SimpleNamespace
+        from core.surface.sdk import ErrorCode, YscbError
+        from ast_engine.grep_service import (
+            _MAX_GREP_FILE_BYTES,
+            _CachedFileBlob,
+            _GrepCacheState,
+            _build_grep_results,
+            _collect_grep_targets,
+            _read_file_bytes_cached,
+            _scan_file_patterns,
+        )
+
+        # 1. _collect_grep_targets: multi-dir/ext/prefix filters, size bounds, missing space skip, URI fallbacks
+        resolve_log: list[str] = []
+        entries_map = {
+            "sp_main": [
+                SimpleNamespace(rel_path="pkg\\keep.py", abs_path="/ws/root/pkg\\keep.py", size_bytes=20, mtime_ns=100),
+                SimpleNamespace(rel_path="pkg/empty.py", abs_path="/ws/root/pkg/empty.py", size_bytes=0, mtime_ns=100),
+                SimpleNamespace(rel_path="pkg/huge.py", abs_path="/ws/root/pkg/huge.py", size_bytes=_MAX_GREP_FILE_BYTES + 1, mtime_ns=100),
+                SimpleNamespace(rel_path="pkg/skip.md", abs_path="/ws/root/pkg/skip.md", size_bytes=12, mtime_ns=100),
+                SimpleNamespace(rel_path="other/drop.py", abs_path="/ws/root/other/drop.py", size_bytes=12, mtime_ns=100),
+                SimpleNamespace(rel_path="pkg/dir_fb1.py", abs_path="/alt/sub/dir_fb1.py", size_bytes=15, mtime_ns=100),
+                SimpleNamespace(rel_path="pkg/dir_fb2.py", abs_path="/alt/sub/dir_fb2.py", size_bytes=15, mtime_ns=100),
+                SimpleNamespace(rel_path="pkg/space_fb.py", abs_path="/unmapped/space_fb.py", size_bytes=15, mtime_ns=100),
+            ],
+        }
+
+        def _list_files(sp: str, include_hashes: bool = False) -> list[SimpleNamespace]:
+            if sp == "sp_missing":
+                raise YscbError(ErrorCode.SPACE_NOT_FOUND, sp)
+            return entries_map[sp]
+
+        def _resolve_uri(raw: str) -> SemanticUri:
+            resolve_log.append(raw)
+            if raw == "/ws/root":
+                return SemanticUri.parse("project://root")
+            if raw == "/alt/sub":
+                return SemanticUri.parse("project://alt_sub")
+            raise YscbError(ErrorCode.URI_UNDEFINED, raw)
+
+        ctx = SimpleNamespace(
+            cancel_token=CancellationToken(),
+            spaces=SimpleNamespace(
+                list_files=_list_files,
+                list_files_many=lambda sps, include_hashes=False: tuple(_list_files(sp, include_hashes=include_hashes) for sp in sps),
+                resolve_uri=lambda sp, rel: SemanticUri.parse(f"project://{sp}/{rel}"),
+            ),
+            vfs=SimpleNamespace(read_bytes=lambda uri: b""),
+            resolve_uri=_resolve_uri,
+        )
+        cache_state = _GrepCacheState(ctx.vfs, max_files=16, max_bytes=4096)
+        targets = _collect_grep_targets(
+            ctx,  # type: ignore[arg-type]
+            ("sp_missing", "sp_main"),
+            ("pkg/",),
+            ("py",),
+            cache_state,
+        )
+        self.assertEqual(
+            set(targets.keys()),
+            {
+                ("sp_main", "pkg/keep.py"),
+                ("sp_main", "pkg/dir_fb1.py"),
+                ("sp_main", "pkg/dir_fb2.py"),
+                ("sp_main", "pkg/space_fb.py"),
+            },
+        )
+        self.assertEqual(str(targets[("sp_main", "pkg/keep.py")][0]), "project://root/pkg/keep.py")
+        self.assertTrue(targets[("sp_main", "pkg/keep.py")][5])
+        self.assertEqual(str(targets[("sp_main", "pkg/dir_fb1.py")][0]), "project://alt_sub/dir_fb1.py")
+        self.assertFalse(targets[("sp_main", "pkg/dir_fb1.py")][5])
+        self.assertEqual(resolve_log.count("/alt/sub"), 1)
+        self.assertEqual(str(targets[("sp_main", "pkg/space_fb.py")][0]), "project://sp_main/pkg/space_fb.py")
+
+        # 2. _read_file_bytes_cached: binary cache hit, late NUL (>4096B), racy-clean eviction, TOCTOU & read-error eviction
+        vfs_reads: list[str] = []
+        payloads: dict[str, bytes] = {
+            "project://sp/bin.dat": b"abc\x00def",
+            "project://sp/late_nul.txt": (b"a" * 4100) + b"\x00tail",
+            "project://sp/racy.py": b"fresh_racy",
+            "project://sp/toctou.py": b"changed_size",
+        }
+
+        def _vfs_read(uri: SemanticUri) -> bytes:
+            s = str(uri)
+            vfs_reads.append(s)
+            if s == "project://sp/gone.py":
+                raise YscbError(ErrorCode.URI_UNDEFINED, s)
+            return payloads[s]
+
+        read_ctx = SimpleNamespace(
+            vfs=SimpleNamespace(read_bytes=_vfs_read),
+            resolve_uri=lambda raw: SemanticUri.parse(f"project://{raw}"),
+        )
+        r_state = _GrepCacheState(read_ctx.vfs, max_files=16, max_bytes=16384)
+        cutoff = 10_000
+
+        bin_target = (SemanticUri.parse("project://sp/bin.dat"), "/ws/bin.dat", "/ws/bin.dat", 7, 5_000, False)
+        self.assertIsNone(_read_file_bytes_cached(read_ctx, "sp", "bin.dat", bin_target, r_state, r_state.blobs, cutoff))  # type: ignore[arg-type]
+        self.assertIn("/ws/bin.dat", r_state.blobs)
+        self.assertIsNone(r_state.blobs["/ws/bin.dat"].raw_bytes)
+        vfs_reads.clear()
+        self.assertIsNone(_read_file_bytes_cached(read_ctx, "sp", "bin.dat", bin_target, r_state, r_state.blobs, cutoff))  # type: ignore[arg-type]
+        self.assertEqual(vfs_reads, [])
+
+        late_target = (SemanticUri.parse("project://sp/late_nul.txt"), "/ws/late.txt", "/ws/late.txt", 4105, 5_000, False)
+        late_bytes = _read_file_bytes_cached(read_ctx, "sp", "late_nul.txt", late_target, r_state, r_state.blobs, cutoff)  # type: ignore[arg-type]
+        self.assertEqual(late_bytes, payloads["project://sp/late_nul.txt"])
+
+        r_state.put_blob("/ws/racy.py", _CachedFileBlob(SemanticUri.parse("project://sp/racy.py"), 10, 5_000, b"stale_racy"))
+        racy_target = (SemanticUri.parse("project://sp/racy.py"), "/ws/racy.py", "/ws/racy.py", 10, 15_000, False)
+        self.assertEqual(_read_file_bytes_cached(read_ctx, "sp", "racy.py", racy_target, r_state, r_state.blobs, cutoff), b"fresh_racy")  # type: ignore[arg-type]
+        self.assertNotIn("/ws/racy.py", r_state.blobs)
+
+        r_state.put_blob("/ws/toctou.py", _CachedFileBlob(SemanticUri.parse("project://sp/toctou.py"), 5, 5_000, b"stale"))
+        toctou_target = (SemanticUri.parse("project://sp/toctou.py"), "/ws/toctou.py", "/ws/toctou.py", 99, 5_000, False)
+        self.assertEqual(_read_file_bytes_cached(read_ctx, "sp", "toctou.py", toctou_target, r_state, r_state.blobs, cutoff), b"changed_size")  # type: ignore[arg-type]
+        self.assertNotIn("/ws/toctou.py", r_state.blobs)
+
+        r_state.put_blob("/ws/gone.py", _CachedFileBlob(SemanticUri.parse("project://sp/gone.py"), 4, 4_000, b"old!"))
+        gone_target = (SemanticUri.parse("project://sp/gone.py"), "/ws/gone.py", "/ws/gone.py", 4, 5_000, False)
+        self.assertIsNone(_read_file_bytes_cached(read_ctx, "sp", "gone.py", gone_target, r_state, r_state.blobs, cutoff))  # type: ignore[arg-type]
+        self.assertNotIn("/ws/gone.py", r_state.blobs)
+
+        # 3. _scan_file_patterns (special bare-CR multi-pattern + ignore_case) & _build_grep_results limit
+        per_pat = {"Alpha": 0, "Beta": 0}
+        raw_hits: dict[str, list[object]] = {"Alpha": [], "Beta": []}
+        _scan_file_patterns(
+            b"Alpha one\rBeta two\rAlpha Beta",
+            "sp",
+            "cr.py",
+            {"cr.py": 1},
+            None,
+            (("Alpha", b"Alpha"), ("Beta", b"Beta")),
+            (("Alpha", "Alpha"), ("Beta", "Beta")),
+            False,
+            per_pat,
+            raw_hits,  # type: ignore[arg-type]
+        )
+        self.assertEqual(per_pat, {"Alpha": 2, "Beta": 2})
+        self.assertEqual(raw_hits["Alpha"][0].lines, (1, 3))  # type: ignore[attr-defined]
+        self.assertEqual(raw_hits["Beta"][0].lines, (2, 3))  # type: ignore[attr-defined]
+
+        per_ic = {"Alpha": 0}
+        hits_ic: dict[str, list[object]] = {"Alpha": []}
+        _scan_file_patterns(
+            b"alpha line\nALPHA line\n",
+            "sp",
+            "ic.py",
+            {"ic.py": 2},
+            None,
+            None,
+            (("Alpha", "alpha"),),
+            True,
+            per_ic,
+            hits_ic,  # type: ignore[arg-type]
+        )
+        self.assertEqual(per_ic["Alpha"], 2)
+        self.assertEqual(hits_ic["Alpha"][0].file_path, "sp:ic.py")  # type: ignore[attr-defined]
+        res = _build_grep_results(("Alpha", "Beta"), raw_hits, per_pat, limit=1)  # type: ignore[arg-type]
+        self.assertEqual([r.total_matches for r in res], [2, 2])
+        self.assertEqual([r.omitted_files for r in res], [0, 0])

@@ -18,7 +18,7 @@ related_docs:
   - "./packaging.md"
   - "./execution.md"
   - "./surface.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-30"
 ---
 
 # `core` 微內核總覽
@@ -69,7 +69,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Domain 1** | `yscb/source/core/core/foundation/` | [foundation.md](./foundation.md) | 強型別值物件、嚴格 JSON Codec、錯誤階層、確定性 DAG、協作取消、日誌輪替、階層剖析與進程樹監管 |
 | **Domain 2** | `yscb/source/core/core/filesystem/` | [filesystem.md](./filesystem.md) | 原子寫入與升降級 `FileLock`、能力遮罩 `ScopedVfs`、SQLite WAL MVCC 與 `BlobVault`、邏輯空間代數與增量游標 |
-| **Domain 3** | `yscb/source/core/core/metadata/` | [metadata.md](./metadata.md) | `manifest.json` 2.0 解析、2×2 組態合併與 `DeepInfiller`、`SnapshotVault`、Contributes 2.0 聚合與 `ProvenanceGraph` |
+| **Domain 3** | `yscb/source/core/core/metadata/` | [metadata.md](./metadata.md) | `manifest.json` 2.0 解析、2×2 組態合併與 `infill_json_object`、`SnapshotVault`、Contributes 2.0 聚合與 `ProvenanceGraph` |
 | **Domain 4** | `yscb/source/core/core/packaging/` | [packaging.md](./packaging.md) | 內容定址不可變 `.venv` 池、依賴回溯求解、SHA-256 離線部署、鎖重試與就地同步降級及更新節流 |
 | **Domain 5** | `yscb/source/core/core/execution/` | [execution.md](./execution.md) | 雙緩衝事件佇列與因果環偵測、冷／熱／常駐生命週期、64 MiB 全雙工 RPC、統一派發與每專案 `WorkspaceDaemon` |
 | **Domain 6** | `yscb/source/core/core/surface/` 與 `yscb.py` | [surface.md](./surface.md) | 宣告式零反射 SDK 編譯、靜態索引 CLI 路由、安全閘門管線、`WorkspaceKernelFactory` 與純標準庫啟動器 |

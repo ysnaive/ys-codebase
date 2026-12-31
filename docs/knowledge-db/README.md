@@ -17,7 +17,7 @@ related_docs:
   - "./governance.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-30"
 ---
 
 # `knowledge-db` 模組概覽 (`kdb`)

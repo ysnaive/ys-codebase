@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import errno
 import json
+import math
 import os
 from pathlib import Path
 from queue import SimpleQueue
@@ -272,7 +273,7 @@ class HostMemorySnapshot:
         require_pure_int(self.total_kb, "HostMemorySnapshot.total_kb", min_val=0)
         require_pure_int(self.available_kb, "HostMemorySnapshot.available_kb", min_val=0)
         ratio = safe_real_to_float(self.available_ratio, label="HostMemorySnapshot.available_ratio")
-        if ratio < 0.0 or ratio > 1.0:
+        if not math.isfinite(ratio) or ratio < 0.0 or ratio > 1.0:
             raise ValueError(f"HostMemorySnapshot.available_ratio must be in [0.0, 1.0], got {self.available_ratio!r}")
         if type(self.available_ratio) is not float:
             object.__setattr__(self, "available_ratio", ratio)
@@ -769,7 +770,7 @@ def _snapshot_ps_tree_maps() -> _PosixPsSnapshot:
             timeout=2.0,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return _PosixPsSnapshot({}, {})
     by_ppid: dict[int, list[int]] = {}
     by_pgid: dict[int, list[int]] = {}
@@ -1073,7 +1074,7 @@ def _collect_ps_env_token_roots_fallback(
             timeout=1.5,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return []
     roots: list[int] = []
     for line in cp.stdout.splitlines():

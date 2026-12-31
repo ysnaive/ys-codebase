@@ -8,7 +8,7 @@ import yscb.ast.sdk as ast_sdk
 
 
 class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
-    """Verify self-injected parser_task, post_parse_tasks, outline filters, and S01 skeleton slicing."""
+    """Verify self-injected parser_task, post_parse_tasks, outline filters, and skeleton slicing."""
 
     def test_html_css_spice_and_markdown_refiner(self) -> None:
         html_src = "<title>Portal</title>\n<h1>Overview</h1>\n<div id=\"app\"></div>\n<main></main>\n"
@@ -82,7 +82,7 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
             self.assertNotIn("./nope.md", ref_targets)
             self.assertNotIn("Ignored.InFence", ref_targets)
 
-    def test_outline_filters_and_s01_skeleton_true_line_numbers(self) -> None:
+    def test_outline_filters_and_skeleton_true_line_numbers(self) -> None:
         sample_py = (
             '"""Scoped VFS demo."""\n'
             "class ScopedVfs:\n"
@@ -263,7 +263,7 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
             self.assertEqual(sl_sig.items[0].content, "def static_op(x: int) -> int:")
             self.assertEqual(sl_sig.items[0].span.start_line, sl_sig.items[0].span.end_line)
 
-            # Strict overload matching rejects wrong param type on arg_count tie
+            # Strict overload matching rejects wrong param type on arg_count tie; bare overload slices all overloads in L0
             sl_ok = assert_outcome_ok(
                 self,
                 cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=("core/Overloads.cs::Box.Open(int)",))),
@@ -275,6 +275,13 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
                 cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=("core/Overloads.cs::Box.Open(float)",))),
             )
             self.assertEqual(sl_bad.exit_code(), 1)
+            sl_all_ov = assert_outcome_ok(
+                self,
+                cli.call(ast_sdk.AST_SLICE_PARTS_REF, ast_sdk.SlicePartsInput(targets=("method core/Overloads.cs::Box.Open",))),
+            )
+            self.assertEqual(sl_all_ov.exit_code(), 0)
+            self.assertEqual(len(sl_all_ov.items), 2)
+            self.assertNotEqual(sl_all_ov.items[0].symbol_id, sl_all_ov.items[1].symbol_id)
 
             # outline -k properties & comma-separated multi-category filter + negative invalid choice rejection
             props_cs = self.sandbox.project_dir / "core" / "Props.cs"
@@ -374,3 +381,113 @@ class TestL0CustomParsersOutlineAndSlicer(WorkspaceTestFixture):
         _skel, _sp, line_nums = _build_skeleton(src, cls_node)
         self.assertEqual(line_nums, (1, 2, 3))
         self.assertEqual(len(line_nums), len(set(line_nums)))
+
+
+    def test_balanced_sig_param_extraction_and_non_lf_custom_parser_offsets(self) -> None:
+        from ast_engine.parsers.custom_parsers import (
+            parse_css_items,
+            parse_html_items,
+            parse_spice_items,
+            refine_markdown_items,
+        )
+        from ast_engine.selector import _extract_param_segments, extract_signature_param_inner
+        from ast_engine.slicer import _callable_matches_param_types, _extract_sig_param_types
+
+        cases = [
+            ("def foo(a: int) -> tuple[()]:", "foo", 1, ("int",)),
+            ("def f[T: (int, str)](x: T) -> None:", "f", 1, ("T",)),
+            ("function make(x: number): (ev: string) => void", "make", 1, ("number",)),
+            ("const make = <T extends (a: int) => void>(x: T): (b: string) => void", "make", 1, ("T",)),
+            ("void foo(int x) noexcept(true)", "foo", 1, ("int",)),
+            ("[Attr(Foo)] public (Foo a, int b) Foo(string s)", "Foo", 1, ("string",)),
+            ("int operator () (int v) const", "operator()", 1, ("int",)),
+            ("int (*get_cb(int a))(double)", "get_cb", 1, ("int",)),
+            ('def g(s: str = ")") -> int:', "g", 1, ("str",)),
+        ]
+        for sig, name, argc, want_t in cases:
+            inner = extract_signature_param_inner(sig, name)
+            self.assertIsNotNone(inner, f"failed to extract params from {sig!r}")
+            self.assertEqual(
+                _extract_sig_param_types(sig, argc, name),
+                want_t,
+                f"param type mismatch for {sig!r} (segs={_extract_param_segments(sig, name)!r})",
+            )
+
+        sp = ast_sdk.Span(0, 20, 1, 0, 1, 20)
+        nd = ast_sdk.SymbolNode(
+            id="f.py::foo(tuple[()])",
+            name="foo",
+            scope_path=(),
+            fqn="foo",
+            kind="function",
+            language="python",
+            span=sp,
+            detail=ast_sdk.CallableDetail(signature="def foo(x: tuple[()]) -> None:", arg_count=1),
+        )
+        self.assertTrue(_callable_matches_param_types(nd, ("tuple[()]",)))
+        self.assertFalse(_callable_matches_param_types(nd, ("int",)))
+
+        # Non-LF line terminators (\r and \u2028) must produce exact UTF-8 byte offsets
+        html_text = "<h1>First</h1>\r<h2>Second</h2>\u2028<h3>Third</h3>"
+        html_bytes = html_text.encode("utf-8")
+        html_out = parse_html_items(
+            ast_sdk.CustomParseInput(
+                items=(ast_sdk.CustomParseItem("a.html", "html", html_text, "", include_parts=True),)
+            )
+        )
+        html_by_name = {n.name: n for n in html_out.graphs[0].root_nodes}
+        self.assertEqual(set(html_by_name.keys()), {"First", "Second", "Third"})
+        self.assertIn("<h2>Second</h2>", html_by_name["Second"].span.slice_text(html_bytes))
+        self.assertEqual(html_by_name["Third"].span.slice_text(html_bytes), "<h3>Third</h3>")
+
+        css_text = ".alpha {\r}\u2028.beta { color: red; }"
+        css_bytes = css_text.encode("utf-8")
+        css_out = parse_css_items(
+            ast_sdk.CustomParseInput(items=(ast_sdk.CustomParseItem("a.css", "css", css_text, ""),))
+        )
+        css_by_name = {n.name: n for n in css_out.graphs[0].root_nodes}
+        self.assertIn(".beta", css_by_name)
+        self.assertEqual(css_by_name[".beta"].span.slice_text(css_bytes), ".beta { color: red; }")
+
+        spice_text = ".subckt A in out\r.param K=1\u2028.ends"
+        spice_bytes = spice_text.encode("utf-8")
+        spice_out = parse_spice_items(
+            ast_sdk.CustomParseInput(items=(ast_sdk.CustomParseItem("a.cir", "spice", spice_text, ""),))
+        )
+        sub_a = spice_out.graphs[0].root_nodes[0]
+        self.assertEqual(sub_a.span.slice_text(spice_bytes), spice_text)
+        self.assertIn(".param K=1", sub_a.children[0].span.slice_text(spice_bytes))
+
+        md_text = "# Intro\nLine\u2028Split\nSee `MyService.run` and [Spec](./spec.md)\n"
+        md_bytes = md_text.encode("utf-8")
+        intro_sp = ast_sdk.Span(0, 7, 1, 0, 1, 7)
+        base_md_graph = ast_sdk.FileSymbolGraph(
+            file_path="docs/nonlf.md",
+            language="markdown",
+            content_hash="h",
+            decl_sig_hash="d",
+            semantic_hash="s",
+            root_nodes=(
+                ast_sdk.SymbolNode(
+                    id="docs/nonlf.md::Intro",
+                    name="Intro",
+                    scope_path=(),
+                    fqn="Intro",
+                    kind="section",
+                    language="markdown",
+                    span=intro_sp,
+                    detail=ast_sdk.SectionDetail(level=1),
+                ),
+            ),
+        )
+        md_ref = refine_markdown_items(
+            ast_sdk.PostParseRefineInput(items=(ast_sdk.PostParseRefineItem("docs/nonlf.md", md_text, base_md_graph),))
+        )
+        ref_edges = {e.target_expr: e for e in md_ref.graphs[0].outgoing_edges}
+        self.assertIn("MyService.run", ref_edges)
+        self.assertIn("./spec.md", ref_edges)
+        self.assertEqual(ref_edges["MyService.run"].source_id, "docs/nonlf.md::Intro")
+        self.assertEqual(
+            ref_edges["MyService.run"].span.slice_text(md_bytes),
+            "See `MyService.run` and [Spec](./spec.md)\n",
+        )

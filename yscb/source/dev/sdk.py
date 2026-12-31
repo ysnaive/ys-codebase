@@ -716,13 +716,14 @@ class ReleaseModuleOutput:
     results: tuple[ReleasedModuleRecord, ...]
     launcher_synced: bool = False
     launcher_uri: str = ""
+    launcher_dry_run: bool = False
 
     @property
     def all_ok(self) -> bool:
-        """全部目標模組發布成功（或單獨同步啟動器成功）時回傳 True。"""
+        """全部目標模組發布成功（或單獨同步／演練同步啟動器成功）時回傳 True。"""
         if self.results:
             return all(item.ok for item in self.results)
-        return self.launcher_synced
+        return self.launcher_synced or self.launcher_dry_run
 
     def exit_code(self) -> int:
         """全部成功回傳 0，否則回傳 1。"""
@@ -744,6 +745,8 @@ class ReleaseModuleOutput:
                 lines.append(f"[FAIL] {item.module_id}: {item.error}")
         if self.launcher_synced and self.launcher_uri:
             lines.append(f"[OK] Synced launcher -> {self.launcher_uri}")
+        elif self.launcher_dry_run and self.launcher_uri:
+            lines.append(f"[DRY-RUN] Would sync launcher -> {self.launcher_uri}")
         return "\n".join(lines)
 
 

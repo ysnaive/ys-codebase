@@ -18,43 +18,36 @@ from core.surface.sdk.advanced import TaskId
 from yscb.agents_workflow.sdk import AwConfig, TargetSpec
 
 from ._cli_dtos import (
-    RELEASE_LOCK,
     AwListInput,
     AwListOutput,
     CompileCliInput,
     CompileCliOutput,
-    ReleaseCliInput,
+    ReleaseReport,
     TargetListOutput,
     TargetMutateInput,
 )
 
 __all__ = [
-    "RELEASE_LOCK",
-    "AwListInput",
-    "AwListOutput",
-    "CompileCliInput",
-    "CompileCliOutput",
-    "ReleaseCliInput",
-    "TargetListOutput",
-    "TargetMutateInput",
     "build_standalone_macro_context",
     "run_aw_list",
     "run_compile_cli",
     "run_target_list",
     "run_target_mutate",
 ]
+from ._config_inspect import _CoreSystemViewWire
 from .affix import resolve_effective_skill_names
-from .builtins_macros import BuiltinMacroContext, _CoreSystemViewWire
+from .builtins_macros import BuiltinMacroContext
 from .compiler import (
     _load_locale_key_sets,
     _load_packaging_state,
     _standard_output_name,
     _template_output_name,
     compile_workspace_bundle,
+    invalidate_active_compile_vfs_gen,
 )
 from .i18n import resolve_effective_locale_chain
 from .markdown_verifier import _display_uri_rel_to_project
-from .releaser import ReleaseReport, materialize_workspace_bundle
+from .releaser import materialize_workspace_bundle
 
 _PROJECT_CONFIG_URI: Final[SemanticUri] = SemanticUri("config", "agents-workflow/config.project.json")
 
@@ -78,7 +71,7 @@ def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:
     """Build a fresh BuiltinMacroContext for standalone @task macro calls."""
     aw_cfg = ctx.load_config(AwConfig)
     state = _load_packaging_state(ctx)
-    def_keys, dialect_keys, _diags = _load_locale_key_sets(ctx, state.targets, aw_cfg.release_targets)
+    def_keys, _diags = _load_locale_key_sets(ctx, state.targets, aw_cfg.release_targets)
     all_skills = frozenset(state.skills.keys())
     try:
         eff_names = resolve_effective_skill_names(
@@ -100,7 +93,6 @@ def build_standalone_macro_context(ctx: TaskContext) -> BuiltinMacroContext:
         live_skills=all_skills,
         eff_skill_names=eff_names,
         locale_def_keys=def_keys,
-        locale_dialect_keys=dialect_keys,
         locale_chain=locale_chain,
     )
 
@@ -214,6 +206,7 @@ def run_target_mutate(
     if not outcome.ok:
         msg = outcome.error.message if outcome.error is not None else "core.config.set failed"
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Failed to update release_targets: {msg}")
+    invalidate_active_compile_vfs_gen()
     return materialize_workspace_bundle(ctx, force=False, dry_run=False)
 
 

@@ -51,7 +51,6 @@ class LexiconEntry:
     aliases: tuple[str, ...] = ()
     related: tuple[str, ...] = ()
     source: LexiconSourceKind = "project"
-    contributors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,10 +75,6 @@ class MeansOutput(HumanRenderable):
     exact_matches: tuple[LexiconEntry, ...]
     related_matches: tuple[LexiconEntry, ...] = ()
     unmatched_terms: tuple[str, ...] = ()
-
-    @property
-    def query(self) -> str:
-        return self.queries[0] if self.queries else ""
 
     def render_text(self) -> str:
         lines: list[str] = []

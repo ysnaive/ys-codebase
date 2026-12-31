@@ -1,4 +1,4 @@
-"""職責:進階SDK 45符號門面
+"""職責:進階SDK 46符號門面
 信任:特權入口驗沙盒權限
 並發:唯讀零I/O
 """
@@ -36,14 +36,15 @@ from core.foundation import (
     StructuredLogger,
     TaskId,
     VersionConstraint,
+    is_stat_symlink_or_reparse,
     render_profiler_tree,
 )
 from core.metadata.contributes import AggregatedContributes, ProvenanceGraph
-from core.surface.sdk.client import (
+from core.surface.sdk.client import YscbClient
+from core.surface.sdk.client_support import (
     SdkChildDispatcherFactory,
     SdkCoreSessionFactory,
     SdkCoreSessionHandle,
-    YscbClient,
     register_sdk_child_dispatcher_factory,
     register_sdk_core_session_factory,
 )
@@ -91,6 +92,7 @@ __all__: tuple[str, ...] = (
     "YscbClient",
     "YscbModule",
     "format_output",
+    "is_stat_symlink_or_reparse",
     "lookup_compiled_module_contracts",
     "register_sdk_child_dispatcher_factory",
     "register_sdk_core_session_factory",

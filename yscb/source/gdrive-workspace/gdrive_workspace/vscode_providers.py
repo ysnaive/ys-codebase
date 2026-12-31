@@ -16,8 +16,8 @@ from .classifier import CompiledEligibilityClassifier, normalize_rel_path
 from .config import GdriveWorkspaceConfig, STATE_DB_URI, SYNC_SPACE_ID
 from .git_probe import probe_git_branch
 from .quarantine import inspect_local_quarantine, resolve_workspace_uri
-from .reconciler import compute_status_with_details
 from .state_store import open_state_db
+from .status_projector import compute_status_with_details
 from .vscode_dtos import (
     StatusBarBadgeResponse,
     ViewHeaderCard,

@@ -19,7 +19,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 import time
 import traceback
@@ -33,15 +32,13 @@ _MOD_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 def _is_link_or_reparse(path: Path) -> bool:
     """檢查路徑是否為符號連結或 Windows 重解析點（含 NTFS Junction）。"""
+    from core.surface.sdk.advanced import is_stat_symlink_or_reparse
+
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if os.name == "nt":
-        return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-    return False
+    return is_stat_symlink_or_reparse(st)
 
 
 class _SandboxSdkMetaFinder(importlib.abc.MetaPathFinder):
@@ -475,9 +472,15 @@ class _UnitTestResult(unittest.TestResult):
     ) -> None:
         msg = tb_txt.strip().splitlines()[-1] if tb_txt.strip() else default_msg
         if id(test) == self._active_test_id:
-            self._active_status = status
-            self._active_tb = tb_txt
-            self._active_message = msg
+            if self._active_status == "passed":
+                self._active_status = status
+                self._active_tb = tb_txt
+                self._active_message = msg
+            else:
+                extra_tb = tb_txt.strip()
+                if extra_tb:
+                    sep = f"\n\n--- Additional {status} during cleanup/tearDown ---\n"
+                    self._active_tb = f"{self._active_tb.rstrip()}{sep}{extra_tb}" if self._active_tb else extra_tb
         else:
             self.records.append(
                 {

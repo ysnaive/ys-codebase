@@ -10,6 +10,7 @@ import datetime
 from enum import Enum
 import hashlib
 import os
+from pathlib import Path
 import re
 import stat
 import time
@@ -23,6 +24,7 @@ from core.filesystem.fs import (
     has_symlink_raw_path,
     is_symlink_or_reparse,
     read_nofollow_regular_bytes,
+    robust_rmtree_nofollow,
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import (
@@ -1100,97 +1102,8 @@ def ins_read_manifest_file(
     return ins_parse_manifest_dict(doc, expected_module_id=expected_module_id)
 
 
-def _make_path_writable(raw_path: str) -> None:
-    """入path->補寫權->吞錯"""
-    if not raw_path or is_symlink_or_reparse(raw_path):
-        return
-    try:
-        st = os.lstat(raw_path)
-        if stat.S_ISLNK(st.st_mode):
-            return
-        cur_mode = stat.S_IMODE(st.st_mode)
-        if stat.S_ISDIR(st.st_mode):
-            extra = (stat.S_IWRITE | stat.S_IREAD) if IS_WINDOWS else (stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
-        else:
-            extra = stat.S_IWRITE | stat.S_IREAD
-        os.chmod(raw_path, cur_mode | extra)
-    except OSError:
-        return
-
-
-def _unlink_single_nonsymlink_or_link(raw_entry: str) -> None:
-    """入path->不隨連結刪->回None"""
-    if is_symlink_or_reparse(raw_entry):
-        try:
-            os.unlink(raw_entry)
-            return
-        except FileNotFoundError:
-            return
-        except OSError:
-            try:
-                os.rmdir(raw_entry)
-            except FileNotFoundError:
-                return
-            return
-    try:
-        os.unlink(raw_entry)
-    except FileNotFoundError:
-        return
-    except PermissionError:
-        _make_path_writable(os.path.dirname(raw_entry))
-        _make_path_writable(raw_entry)
-        try:
-            os.unlink(raw_entry)
-        except FileNotFoundError:
-            return
-
-
-def _iterative_rmtree_once(raw_root: str) -> None:
-    """入root->清唯讀刪樹->拋錯"""
-    if not os.path.lexists(raw_root):
-        return
-    if is_symlink_or_reparse(raw_root) or not os.path.isdir(raw_root):
-        _unlink_single_nonsymlink_or_link(raw_root)
-        return
-    stack: list[tuple[str, bool]] = [(raw_root, False)]
-    while stack:
-        cur_dir, visited = stack.pop()
-        if visited:
-            _make_path_writable(cur_dir)
-            try:
-                os.rmdir(cur_dir)
-            except FileNotFoundError:
-                pass
-            continue
-        _make_path_writable(cur_dir)
-        stack.append((cur_dir, True))
-        try:
-            with os.scandir(cur_dir) as it:
-                entries = list(it)
-        except FileNotFoundError:
-            stack.pop()
-            continue
-        for ent in entries:
-            ent_path = ent.path
-            if not ent.is_symlink() and not is_symlink_or_reparse(ent_path) and ent.is_dir(follow_symlinks=False):
-                stack.append((ent_path, False))
-            else:
-                _unlink_single_nonsymlink_or_link(ent_path)
-
-
 def ins_robust_rmtree(raw_dir: str) -> None:
-    """入dir->退避刪樹->重拋"""
-    if not raw_dir or not os.path.lexists(raw_dir):
+    """入dir->委派 `robust_rmtree_nofollow` 退避刪樹->重拋"""
+    if not raw_dir:
         return
-    for attempt in range(4):
-        if not os.path.lexists(raw_dir):
-            return
-        try:
-            _iterative_rmtree_once(raw_dir)
-            return
-        except OSError:
-            if not os.path.lexists(raw_dir):
-                return
-            if attempt == 3:
-                raise
-            time.sleep(0.02 * (attempt + 1))
+    robust_rmtree_nofollow(Path(raw_dir), max_retries=4, ignore_missing=True)

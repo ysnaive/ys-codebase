@@ -20,6 +20,8 @@ from yscb.agents_workflow.sdk import (
     VerifyMarkdownInput,
     VerifyMarkdownOutput,
     extract_active_requirement_ids,
+    mask_fenced_code_lines,
+    strip_fenced_code_blocks,
 )
 
 _AUTO_CARRIER_RE: Final[re.Pattern[str]] = re.compile(r"^P(\d{2})-(\d{2})_auto\.md$")
@@ -27,7 +29,8 @@ _TEST_CASE_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FT|ET|RT)-\d{2,}\b"
 _UNESCAPED_PIPE_RE: Final[re.Pattern[str]] = re.compile(r"(?<!\\)\|")
 _TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
 _SEC2_BAD_STATUS_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:pending|failed|fail|error)(?![A-Za-z0-9_-]|::)",
+    r"(?<![A-Za-z0-9_-])(?:pending|failed|fail|error)(?![A-Za-z0-9_-]|::)"
+    r"|(?:失敗|未通過|不通過|待執行|未執行|待驗證|待測|進行中|錯誤)",
     re.IGNORECASE,
 )
 _PYTHON_W_FLAG_RE: Final[re.Pattern[str]] = re.compile(
@@ -41,8 +44,10 @@ _PERF_STATUS_COL_HEADER_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:執行狀態|狀態|結果|status|result|verdict)",
     re.IGNORECASE,
 )
-_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
-_SEC2_PASS_STATUS_RE: Final[re.Pattern[str]] = re.compile(r"(?:\b(?:passed|pass|ok)\b|通過)", re.IGNORECASE)
+_SEC2_PASS_STATUS_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b(?:passed|pass|ok)\b|(?<!未)(?<!不)通過)",
+    re.IGNORECASE,
+)
 _CHECKED_UX_VERDICT_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*[-*]\s+\[[xX]\].*\[(?:測試通過|跳過/免測|PASSED|SKIPPED/WAIVED)\]",
     re.MULTILINE | re.IGNORECASE,
@@ -97,11 +102,17 @@ _PERF_PENDING_STOP_RE: Final[re.Pattern[str]] = re.compile(
 _PERF_SEC3_H2_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+3(?:\.|\s|$)")
 _H2_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+\S")
 _PERF_ZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\b0\s*(?:failed|fail|errors?)\b|\b(?:failed|fail|errors?)\s*[=:]\s*0\b|(?:0|零|無)\s*(?:失敗|錯誤|errors?|fail(?:ed)?))",
+    r"(?:\b0\s*(?:failed|fail|errors?)\b"
+    r"|\b(?:failed|fail|errors?)\s*[=:]\s*0\b"
+    r"|(?:(?<!\d)0|零|無)\s*(?:項|筆|個|件)?\s*(?:失敗|未通過|錯誤|errors?|fail(?:ed)?)"
+    r"|(?:失敗|未通過|錯誤)\s*[=:：]\s*0(?![0-9]))",
     re.IGNORECASE,
 )
 _PERF_NONZERO_FAIL_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\b[1-9]\d*\s*(?:failed|fail|errors?)\b|\b(?:failed|fail|errors?)\s*[=:]\s*[1-9]\d*\b)",
+    r"(?:\b[1-9]\d*\s*(?:failed|fail|errors?)\b"
+    r"|\b(?:failed|fail|errors?)\s*[=:]\s*[1-9]\d*\b"
+    r"|(?<!\d)[1-9]\d*\s*(?:項|筆|個|件)?\s*(?:失敗|未通過|錯誤)"
+    r"|(?:失敗|未通過|錯誤)\s*[=:：]\s*[1-9]\d*)",
     re.IGNORECASE,
 )
 _PERF_TEMP_GOAL_MARKER: Final[str] = "YSCB_TEMP_LOOP_GOAL"
@@ -122,10 +133,6 @@ class _CarrierResolution:
     filename: str = ""
     is_auto: bool = False
     issues: tuple[PlanGateIssue, ...] = ()
-
-
-def _is_sub_plan_dir(plan_dir: SemanticUri) -> bool:
-    return plan_dir.name.startswith("sub_")
 
 
 def _resolve_phase_carrier(ctx: TaskContext, plan_dir: SemanticUri, phase_num: int) -> _CarrierResolution:
@@ -186,7 +193,6 @@ def _call_verify_md(
     file_uri: SemanticUri,
     template_name: str,
     *,
-    is_sub_plan: bool,
     section_prefix: Optional[str] = None,
     ignore_extra_sections: bool = False,
 ) -> tuple[Optional[VerifyMarkdownOutput], tuple[PlanGateIssue, ...]]:
@@ -196,7 +202,6 @@ def _call_verify_md(
             VerifyMarkdownInput(
                 file_uri=file_uri,
                 template_uri=SemanticUri("aw.template", template_name),
-                is_sub_plan=is_sub_plan,
                 section_heading_prefix=section_prefix,
                 check_portability=True,
                 ignore_extra_sections=ignore_extra_sections,
@@ -228,7 +233,6 @@ def _verify_phase_carrier(
         ctx,
         req.plan_dir.join(car.filename),
         tpl_name,
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
         section_prefix=sec_pfx,
     )
     if call_errs or md_out is None:
@@ -254,7 +258,6 @@ def _verify_single_doc(
         ctx,
         doc_uri,
         template_name,
-        is_sub_plan=_is_sub_plan_dir(req.plan_dir),
         ignore_extra_sections=ignore_extra_sections,
     )
     if call_errs or md_out is None:
@@ -290,14 +293,10 @@ def _extract_p01_text(ctx: TaskContext, req: PlanGateRequest) -> tuple[Optional[
 def _check_backprop_deviations(filename: str, text: str) -> tuple[PlanGateIssue, ...]:
     """Require explicit 'Synced' / '已回寫' annotation on every Major/Critical deviation table row."""
     issues: list[PlanGateIssue] = []
-    fence: Optional[tuple[str, int]] = None
     in_table = False
     severity_col_idx: Optional[int] = None
     has_header = False
-    for line_no, raw_ln in enumerate(text.splitlines(), start=1):
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
+    for line_no, raw_ln in enumerate(mask_fenced_code_lines(text).splitlines(), start=1):
         stripped = raw_ln.strip()
         if not stripped.startswith("|"):
             in_table = False
@@ -490,64 +489,43 @@ def run_gate_p05(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
     return PlanGateResult(status="PASS", summary="任務實作與偏差紀錄", files=(car.filename,), issues=md_out.warnings)
 
 
-def _update_fence_state(
-    raw_ln: str,
-    active_fence: Optional[tuple[str, int]],
-) -> tuple[Optional[tuple[str, int]], bool]:
-    """Track CommonMark code fences by (char, min_len) so nested ``` inside ```` or ~~~ stay enclosed."""
-    stripped = raw_ln.strip()
-    if active_fence is None:
-        m = _FENCE_OPEN_RE.match(raw_ln)
-        if m is None:
-            return (None, False)
-        marker = m.group(1)
-        info = m.group(2)
-        if marker[0] == "`" and "`" in info:
-            return (None, False)
-        return ((marker[0], len(marker)), True)
-    f_char, f_len = active_fence
-    if stripped and len(stripped) >= f_len and all(ch == f_char for ch in stripped):
-        return (None, True)
-    return (active_fence, False)
-
-
-def _strip_fenced_blocks(text: str) -> str:
-    """Remove CommonMark fenced code blocks line-by-line preserving non-fenced text."""
-    out: list[str] = []
-    fence: Optional[tuple[str, int]] = None
-    for raw_ln in text.splitlines(keepends=True):
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
-        out.append(raw_ln)
-    return "".join(out)
-
-
 def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
     """Validate P06 §2 execution log table status column (2nd cell) or non-table pass evidence."""
-    stripped_all = sec2_text.strip()
-    if not stripped_all:
+    cleaned = _strip_fences_and_comments(sec2_text).strip()
+    if not cleaned:
+        return "§2 automated test execution log is empty."
+
+    non_empty = [
+        ln.strip()
+        for ln in cleaned.splitlines()
+        if ln.strip() and not ln.strip().startswith(">") and ln.strip() not in ("---", "***", "___")
+    ]
+    if not non_empty:
         return "§2 automated test execution log is empty."
 
     table_data_rows = 0
     pass_rows = 0
     bad_rows: list[str] = []
     prose_lines: list[str] = []
-    fence: Optional[tuple[str, int]] = None
+    n_lines = len(non_empty)
 
-    for raw_ln in stripped_all.splitlines():
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
-        stripped = raw_ln.strip()
+    for idx, stripped in enumerate(non_empty):
         if stripped.startswith("|") and stripped.endswith("|") and len(stripped) > 2:
             cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(stripped[1:-1])]
             if len(cells) >= 2:
-                if all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
+                if any(cells) and all(_TABLE_SEP_CELL_RE.match(c) is not None for c in cells if c):
                     continue
+                next_is_sep = False
+                if idx + 1 < n_lines:
+                    nxt = non_empty[idx + 1]
+                    if nxt.startswith("|") and nxt.endswith("|") and len(nxt) > 2:
+                        nxt_cells = [c.strip() for c in _UNESCAPED_PIPE_RE.split(nxt[1:-1])]
+                        next_is_sep = any(nxt_cells) and all(
+                            _TABLE_SEP_CELL_RE.match(c) is not None for c in nxt_cells if c
+                        )
                 first_low = cells[0].lower()
                 second_low = cells[1].lower()
-                if (
+                if next_is_sep or (
                     "測試編號" in cells[0]
                     or "執行狀態" in cells[1]
                     or first_low in ("id", "test id", "check id", "case id", "suite", "check")
@@ -555,26 +533,31 @@ def _verify_p06_sec2_execution_log(sec2_text: str) -> Optional[str]:
                 ):
                     continue
                 table_data_rows += 1
+                row_label = cells[0].strip().strip("`*_ ") or f"row#{table_data_rows}"
                 status_val = cells[1].strip().strip("`*_[] ").strip()
-                if _has_unresolved_regression_marker(status_val):
-                    bad_rows.append(f"{cells[0]}={status_val}")
-                elif _SEC2_PASS_STATUS_RE.search(status_val) is not None:
+                if (
+                    not status_val
+                    or _has_unresolved_regression_marker(status_val)
+                    or _SEC2_PASS_STATUS_RE.search(status_val) is None
+                ):
+                    bad_rows.append(f"{row_label}={status_val or '<blank>'}")
+                else:
                     pass_rows += 1
                 continue
         prose_lines.append(stripped)
 
     if table_data_rows > 0:
         if bad_rows:
-            return f"§2 automated test execution log contains unresolved status row(s): {', '.join(bad_rows)}."
-        if pass_rows == 0:
-            return "§2 automated test execution log requires at least one Passed/PASS status row."
+            return f"§2 automated test execution log contains unresolved or non-passing status row(s): {', '.join(bad_rows)}."
+        if pass_rows < table_data_rows:
+            return "§2 automated test execution log requires every data row to record a passing status."
         return None
 
     prose_body = "\n".join(prose_lines).strip()
     if not prose_body or _SEC2_PASS_STATUS_RE.search(prose_body) is None:
         return "§2 automated test execution log lacks Passed/PASS execution evidence."
     if _has_unresolved_regression_marker(prose_body):
-        return "§2 automated test execution log prose contains unresolved Pending/Failed/Error status."
+        return "§2 automated test execution log prose contains unresolved failure/pending status."
     return None
 
 
@@ -720,8 +703,8 @@ def run_gate_p06(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             ),
         )
 
-    sec3_text = md_out.section_bodies.get("3", "")
-    if _CHECKED_UX_VERDICT_RE.search(sec3_text) is None:
+    sec3_clean = _strip_fences_and_comments(md_out.section_bodies.get("3", ""))
+    if _CHECKED_UX_VERDICT_RE.search(sec3_clean) is None:
         return PlanGateResult(
             status="FAIL",
             files=("P06_test_plan.md",),
@@ -754,7 +737,7 @@ def run_gate_p07(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
 
 def _extract_active_rev_ids(text: str) -> frozenset[str]:
     """Extract active REV-XX IDs after stripping code fences, HTML comments, and strikethrough."""
-    cleaned = _strip_fenced_blocks(text)
+    cleaned = strip_fenced_code_blocks(text)
     cleaned = _HTML_COMMENT_STRIP_RE.sub("", cleaned)
     cleaned = _STRIKE_STRIP_RE.sub("", cleaned)
     return frozenset(_REV_ID_RE.findall(cleaned))
@@ -852,29 +835,26 @@ def _verify_iterate_rev_sections(
     skip_rev_ids: frozenset[str] = frozenset(),
 ) -> tuple[PlanGateIssue, ...]:
     """Ensure §1 contains >=1 iterate-owned '### [REV-XX]' section and each has non-empty bullet fields."""
-    rev_sections: list[tuple[str, list[str]]] = []
+    rev_sections: list[tuple[str, list[tuple[str, str]]]] = []
     cur_rev: Optional[str] = None
-    cur_lines: list[str] = []
-    fence: Optional[tuple[str, int]] = None
+    cur_lines: list[tuple[str, str]] = []
+    raw_lines = sec1_text.splitlines()
+    masked_lines = mask_fenced_code_lines(sec1_text).splitlines()
 
-    for raw_ln in sec1_text.splitlines():
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln:
-            if cur_rev is not None:
-                cur_lines.append(raw_ln)
-            continue
-        if fence is None and raw_ln.startswith("### "):
+    for idx_ln, raw_ln in enumerate(raw_lines):
+        masked_ln = masked_lines[idx_ln] if idx_ln < len(masked_lines) else ""
+        if masked_ln.startswith("### "):
             if cur_rev is not None:
                 rev_sections.append((cur_rev, cur_lines))
                 cur_rev = None
                 cur_lines = []
-            m_rev = _REV_H3_RE.match(raw_ln.strip())
+            m_rev = _REV_H3_RE.match(masked_ln.strip())
             if m_rev is not None:
                 cur_rev = m_rev.group(1)
                 cur_lines = []
             continue
         if cur_rev is not None:
-            cur_lines.append(raw_ln)
+            cur_lines.append((raw_ln, masked_ln))
 
     if cur_rev is not None:
         rev_sections.append((cur_rev, cur_lines))
@@ -897,21 +877,19 @@ def _verify_iterate_rev_sections(
         )
 
     issues: list[PlanGateIssue] = []
-    for rev_id, body_lines in own_rev_sections:
+    for rev_id, body_pairs in own_rev_sections:
         has_non_empty_bullet = False
         rev_empty_fields = 0
-        sec_fence: Optional[tuple[str, int]] = None
-        for idx, ln in enumerate(body_lines):
-            sec_fence, is_sec_fence = _update_fence_state(ln, sec_fence)
-            if is_sec_fence or sec_fence is not None:
+        for idx, (_raw_ln, masked_ln) in enumerate(body_pairs):
+            if not masked_ln:
                 continue
-            m_empty = _EMPTY_FIELD_LINE_RE.match(ln)
+            m_empty = _EMPTY_FIELD_LINE_RE.match(masked_ln)
             if m_empty is not None:
                 has_sub = False
-                for nxt in body_lines[idx + 1 :]:
-                    if not nxt.strip():
+                for nxt_raw, _nxt_masked in body_pairs[idx + 1 :]:
+                    if not nxt_raw.strip():
                         continue
-                    if nxt.startswith(("  ", "\t")) and not nxt.lstrip().startswith("###"):
+                    if nxt_raw.startswith(("  ", "\t")) and not nxt_raw.lstrip().startswith("###"):
                         has_sub = True
                     break
                 if has_sub:
@@ -928,7 +906,7 @@ def _verify_iterate_rev_sections(
                         )
                     )
                 continue
-            if _BULLET_LINE_RE.match(ln) is not None:
+            if _BULLET_LINE_RE.match(masked_ln) is not None:
                 has_non_empty_bullet = True
 
         if not has_non_empty_bullet and rev_empty_fields == 0:
@@ -980,8 +958,8 @@ def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
             summary="高頻短循環迭代進行中，待開發者勾選結束確認項進入 code.p06",
         )
 
-    sec2_text = md_out.section_bodies.get("2", "")
-    if _CHECKED_BOX_RE.search(sec2_text) is None:
+    sec2_clean = _strip_fences_and_comments(md_out.section_bodies.get("2", ""))
+    if _CHECKED_BOX_RE.search(sec2_clean) is None:
         return PlanGateResult(
             status="FAIL",
             files=("revision_log.md",),
@@ -1005,7 +983,7 @@ def run_gate_iterate_dev(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
 
 
 def _strip_fences_and_comments(text: str) -> str:
-    return _HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(text))
+    return _HTML_COMMENT_STRIP_RE.sub("", strip_fenced_code_blocks(text))
 
 
 def _meaningful_section_lines(section_text: str) -> tuple[str, ...]:
@@ -1020,13 +998,9 @@ def _meaningful_section_lines(section_text: str) -> tuple[str, ...]:
 
 
 def _find_h2_section_span(doc_text: str, heading_re: re.Pattern[str]) -> Optional[tuple[int, Optional[int]]]:
-    fence: Optional[tuple[str, int]] = None
     start_line: Optional[int] = None
-    for idx, raw_ln in enumerate(doc_text.splitlines(), start=1):
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
-        stripped = raw_ln.strip()
+    for idx, masked_ln in enumerate(mask_fenced_code_lines(doc_text).splitlines(), start=1):
+        stripped = masked_ln.strip()
         if start_line is None:
             if heading_re.match(stripped) is not None:
                 start_line = idx
@@ -1302,8 +1276,7 @@ def run_gate_perf_run(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             ),
         )
 
-    is_sub = _is_sub_plan_dir(req.plan_dir)
-    audit_out, audit_errs = _call_verify_md(ctx, audit_uri, "perf_deferred_audit.tmpl.md", is_sub_plan=is_sub)
+    audit_out, audit_errs = _call_verify_md(ctx, audit_uri, "perf_deferred_audit.tmpl.md")
     if audit_errs or audit_out is None:
         return PlanGateResult(status="FAIL", files=("experiment_log.md", "deferred_audit.md"), issues=audit_errs)
     if audit_out.issues:
@@ -1313,7 +1286,7 @@ def run_gate_perf_run(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult:
             issues=(*audit_out.issues, *audit_out.warnings),
         )
 
-    log_out, log_errs = _call_verify_md(ctx, log_uri, "perf_experiment_log.tmpl.md", is_sub_plan=is_sub)
+    log_out, log_errs = _call_verify_md(ctx, log_uri, "perf_experiment_log.tmpl.md")
     if log_errs or log_out is None:
         return PlanGateResult(status="FAIL", files=("experiment_log.md", "deferred_audit.md"), issues=log_errs)
 

@@ -13,7 +13,7 @@ related_docs:
   - "./filesystem.md"
   - "./packaging.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-30"
 ---
 
 # `core.metadata`：強型別組態矩陣、智能快照與 Contributes 2.0 擴充引擎
@@ -67,15 +67,15 @@ flowchart TD
 > [!NOTE]
 > `metadata.config.manifest` 另透過弱引用旁路表提供 `register_compiled_module_surface_meta` 與 `lookup_compiled_module_*` 輔助函式，供編譯期安全掛載模組別名、描述、根預設任務與指令群組摘要而不阻礙模組 GC。
 
-### 2.2 2×2 組態合併、型別載入與原地補齊（`ConfigStore` & `DeepInfiller`）
+### 2.2 2×2 組態合併、型別載入與原地補齊（`ConfigStore` & `infill_json_object`）
 
-2×2 檔案落點與 `core` 組態鍵清單見 [reference.md](./reference.md)；內部處理管線遵循以下不變量：
+2×2 檔案落點與 `core` 組態鍵清單見 [reference.md](./reference.md)；實作上由 `matrix.py` 承載 `ConfigStore` 2×2 快取狀態機，並將 JSON Schema 驗證（`schema_validator.py`）、機密路徑遮罩與剔除（`secrets.py`）及 `.tmpl`／目錄指紋輔助（`templates.py`）拆分為正交內部模組。內部處理管線遵循以下不變量：
 
 - **有效值合併優先序**：`模組 @dataclass 預設值` -> `config.project.json` -> `config.local.json`（雙邊皆為 JSON 物件時遞迴合併；串列與純量由後層整筆取代）。
 - **型別載入與寫前驗證**：`ConfigStore.load_typed` 透過 `DataclassCodec` 還原強型別設定物件；`ConfigStore.set_value` 若傳入 `schema_cls` 會於寫盤前先執行型別／Schema 驗證，非法即拋 `CONFIG_INVALID`。
 - **安全脫敏視圖與雙層來源溯源**：`ConfigStore.get_module_redacted_dict` 僅針對 `secret_field` 標記鍵、點號私密路徑、敏感鍵名與內嵌憑證字串進行遮罩，同時保持 `config.local.json` 中非機密覆寫明文可見；`ConfigStore.inspect_module_layers` 則於 `_guard` 內回傳 `ModuleConfigLayersSnapshot`（含脫敏 `project_layer`、徹底剔除機密鍵之非機密 `local_layer`，以及排序之已設定本機機密鍵名 `configured_local_secrets`），僅供本機頂層 CLI/RPC 或模組自查使用。
 - **原地補齊與 `configurable/*.tmpl` 部署**：
-  - `DeepInfiller.infill(existing, template)` 僅遞迴補齊缺失鍵，使用者已修改值 100% 原地保留。
+  - `infill_json_object(existing, template)` 僅遞迴補齊缺失鍵，使用者已修改值 100% 原地保留。
   - `ConfigStore.deploy_configurable` 結合 `extract_json_schema_defaults` 或 `configurable/config.project.json.tmpl` 補齊主組態檔；其餘 `configurable/<rel>.tmpl` 僅於目標不存在時去除 `.tmpl` 複製至 `config/<mod>/<rel>`，已存在則絕不覆蓋。
 
 ---
@@ -95,7 +95,7 @@ flowchart TD
 
 ## 4. Contributes 2.0 強型別擴充引擎（`core.metadata.contributes`）
 
-`core.metadata.contributes` 實作免改宿主源碼的宣告式依賴注入與雙重驗證引擎，所有編譯、驗證、合併與溯源邏輯集中於 `core`，上層工具（如 `dev`、`vscode-support`）皆直接消費其公開契約。
+`core.metadata.contributes` 實作免改宿主源碼的宣告式依賴注入與雙重驗證引擎，所有編譯、驗證、合併與溯源邏輯集中於 `core`（內部正交拆分為 `aggregator.py` 快取調度門面、`merger.py` 五大合併策略引擎、`core_policy.py` Core 內建安全策略校驗、`validator.py` 零 I/O JSON Schema Draft 2020-12 驗證器與 `locale_validator.py` 磁碟語系包驗證器），上層工具（如 `dev`、`vscode-support`）皆直接消費其公開契約。
 
 ### 4.1 Python `@dataclass` SSOT 與跨 Tier 同源契約
 - **單一真理來源**：宿主模組以 `@dataclass(frozen=True, slots=True)` + `Annotated[T, ContribField(merge=..., description=..., dedupe=...)]` 定義 `ExtensionPointSpec`，由 `compile_extension_points` 編譯為不可變 `ContributesSchemaBundle`（JSON Schema Draft 2020-12 附 `x-yscb-merge` / `x-yscb-bucket-by-donor` / `x-yscb-dedupe` 擴充鍵；頂層保留 `$schema` 禁止宣告同名擴充點）。

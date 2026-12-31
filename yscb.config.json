@@ -3,48 +3,48 @@
   "default_provider": "./yscb/release",
   "installed_modules": {
     "core": {
-      "version": "2.0.0.1",
-      "installed_at": "2026-12-29T16:45:06Z",
+      "version": "2.0.1.0",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "dev": {
-      "version": "2.0.0.1",
-      "installed_at": "2026-12-29T16:45:06Z",
+      "version": "2.0.1.0",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "ast": {
-      "version": "2.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "2.0.0.1",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "agents-workflow": {
-      "version": "2.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "2.0.1.0",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "agents-workflow-coding": {
-      "version": "2.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "2.0.0.1",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "knowledge-db": {
-      "version": "2.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "2.0.1.0",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "vscode-support": {
-      "version": "2.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "2.0.0.1",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "gcp-support": {
-      "version": "1.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "1.0.0.1",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     },
     "gdrive-workspace": {
-      "version": "1.0.0.0",
-      "installed_at": "2026-12-28T15:40:33Z",
+      "version": "1.0.0.1",
+      "installed_at": "2026-12-31T07:11:51Z",
       "provider": "./yscb/release"
     }
   }

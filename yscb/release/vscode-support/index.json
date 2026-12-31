@@ -2,7 +2,8 @@
   "module_id": "vscode-support",
   "description": "YS-Codebase 2.0 VS Code workspace projection, Pylance SDK stub bridge, and Route A local workspace extension",
   "versions": [
-    "2.0.0.0"
+    "2.0.0.0",
+    "2.0.0.1"
   ],
   "releases": {
     "2.0.0.0": {
@@ -16,6 +17,18 @@
       "summary": "YS-Codebase 2.0.0.0 initial release",
       "yanked": false,
       "released_at": "2026-12-28T15:30:46Z"
+    },
+    "2.0.0.1": {
+      "version": "2.0.0.1",
+      "sha256": "b1dfb1f502d14718290e29062986622f6f74162c23b0e4a7774049553674d180",
+      "status": "active",
+      "dependencies": {
+        "core": ">=2.0.0.0"
+      },
+      "urgency": "optional",
+      "summary": "Harden path/JSONC/validator boundary edge cases and expand unit test coverage",
+      "yanked": false,
+      "released_at": "2026-12-31T07:11:32Z"
     }
   }
 }

@@ -64,14 +64,18 @@ from core.surface.bootstrap.system_contracts import (
     SetDynamicSpaceInput,
     ClearDynamicSpaceInput,
     SpaceScanInput,
+    SpaceScanBatchInput,
     SpaceResetCursorInput,
     CompileContractsInput,
     CompileContractsOutput,
     TasksListInput,
     SpaceListInput,
     SpaceStatusInput,
+    SpaceStatusBatchInput,
     SpaceFilesInput,
+    SpaceFilesBatchInput,
     SpaceDiffInput,
+    SpaceDiffBatchInput,
     SpaceResolveUriInput,
     SpaceResolveUrisInput,
     SpaceMatchSpacesInput,
@@ -99,6 +103,7 @@ from core.surface.bootstrap.system_pkg_ops import (
 )
 from core.surface.bootstrap.system_groups import (
     run_space_scan_batches,
+    run_space_scan_batch_list,
     ConfigContributesTaskGroup,
     VfsReadonlyTaskGroup,
     SpaceGitignoreTaskGroup,
@@ -299,7 +304,12 @@ class CoreSystemModule(Module):
         security=SecurityTier.SAFE,
     )
     def compile_contracts(self, req: CompileContractsInput, ctx: TaskContext) -> CompileContractsOutput:
-        """入req,ctx->隔離VFS定位源碼並委派內核編譯契約->回CompileContractsOutput"""
+        """入req,ctx->攔截跨倉呼叫並以隔離VFS定位源碼委派內核編譯契約->回CompileContractsOutput"""
+        if is_active_cross_workspace_call():
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                "Cross-workspace caller is not permitted to invoke 'core.compile_contracts'.",
+            )
         raw_mid = require_pure_str(req.module_id, "CompileContractsInput.module_id", non_empty=True).strip()
         try:
             mid = ModuleId(raw_mid)
@@ -397,6 +407,23 @@ class CoreSystemModule(Module):
         return resolve_visible_space_status(kernel, req.space_id)
 
     @task(
+        name="core.space.status_batch",
+        summary="Inspect SQLite WAL generation, Merkle root, and consumer cursors for multiple spaces via SDK",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def get_space_status_batch(self, req: SpaceStatusBatchInput, ctx: TaskContext) -> tuple[SpaceStatusSnapshot, ...]:
+        """入req,ctx->批次驗可見回保序快照元組->回元組"""
+        if not req.space_ids:
+            return ()
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        results: list[SpaceStatusSnapshot] = []
+        for sid in req.space_ids:
+            ctx.cancel_token.raise_if_cancelled()
+            results.append(resolve_visible_space_status(kernel, sid))
+        return tuple(results)
+
+    @task(
         name="core.space.files",
         summary="Enumerate matched files inside a logical space via SDK",
         dispatch_mode=DispatchMode.HYBRID,
@@ -419,6 +446,36 @@ class CoreSystemModule(Module):
         return tuple(filtered)
 
     @task(
+        name="core.space.files_batch",
+        summary="Enumerate matched files across multiple logical spaces via SDK",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def list_space_files_batch(
+        self, req: SpaceFilesBatchInput, ctx: TaskContext
+    ) -> tuple[tuple[SpaceFileEntry, ...], ...]:
+        """入req,ctx->禁跨倉逐空間驗權濾控制面->回保序巢狀元組"""
+        if is_active_cross_workspace_call():
+            raise YscbError(ErrorCode.ACCESS_DENIED, "Cross-workspace caller cannot enumerate physical SpaceFileEntry records.")
+        if not req.space_ids:
+            return ()
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        results: list[tuple[SpaceFileEntry, ...]] = []
+        for sid in req.space_ids:
+            ctx.cancel_token.raise_if_cancelled()
+            _ = require_visible_space_spec(kernel, sid)
+            raw_entries = list(
+                kernel.space_registry.iter_files(
+                    sid,
+                    pattern=req.pattern,
+                    include_hashes=req.include_hashes,
+                )
+            )
+            filtered, _cross = filter_caller_space_entries(kernel, sid, raw_entries)
+            results.append(tuple(filtered))
+        return tuple(results)
+
+    @task(
         name="core.space.diff",
         summary="Read unacknowledged delta batch for a consumer cursor via SDK",
         dispatch_mode=DispatchMode.HYBRID,
@@ -430,6 +487,25 @@ class CoreSystemModule(Module):
         _ = require_visible_space_spec(kernel, req.space_id)
         verify_space_cursor_read_access(req.consumer)
         return filter_caller_diff_batch(kernel, kernel.space_scanner.diff(req.space_id, req.consumer))
+
+    @task(
+        name="core.space.diff_batch",
+        summary="Read unacknowledged delta batches for multiple spaces and one consumer cursor via SDK",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+    )
+    def diff_space_batch(self, req: SpaceDiffBatchInput, ctx: TaskContext) -> tuple[SpaceDiffBatch, ...]:
+        """入req,ctx->驗權批次讀差異->回保序SpaceDiffBatch元組"""
+        verify_space_cursor_read_access(req.consumer)
+        if not req.space_ids:
+            return ()
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        batches: list[SpaceDiffBatch] = []
+        for sid in req.space_ids:
+            ctx.cancel_token.raise_if_cancelled()
+            _ = require_visible_space_spec(kernel, sid)
+            batches.append(filter_caller_diff_batch(kernel, kernel.space_scanner.diff(sid, req.consumer)))
+        return tuple(batches)
 
     @task(
         name="core.space.resolve_uri",
@@ -538,6 +614,19 @@ class CoreSystemModule(Module):
         reject_cross_workspace_mutation("scan workspace spaces")
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         return run_space_scan_batches(kernel, ctx, space_id=req.space_id, force=req.force)
+
+    @task(
+        name="core.space.scan_batch",
+        summary="Run incremental two-stage SQLite WAL scan across multiple spaces via SDK with single-point space mutex",
+        dispatch_mode=DispatchMode.HYBRID,
+        security=SecurityTier.SAFE,
+        lock=SPACE_MUTATION_LOCK,
+    )
+    def scan_space_batch(self, req: SpaceScanBatchInput, ctx: TaskContext) -> tuple[SpaceDiffBatch, ...]:
+        """入req,ctx->單鎖批次增量掃描->回保序批次元組"""
+        reject_cross_workspace_mutation("scan workspace spaces")
+        kernel = resolve_bound_kernel(self, ctx.workspace_root)
+        return run_space_scan_batch_list(kernel, ctx, space_ids=req.space_ids, force=req.force)
 
     @task(
         name="core.space.reset_cursor",

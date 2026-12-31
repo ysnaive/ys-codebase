@@ -37,14 +37,39 @@ from core.packaging.installer.provider import (
     ProviderClient,
     ins_collect_build_candidate_roots,
     ins_find_matching_dot_build_zip,
-    ins_get_default_provider,
     ins_is_http_provider,
-    ins_is_provider_offline,
 )
 
 _CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
 _MAX_SOLVER_STEPS: Final[int] = 4096
 _RANGE_OP_PREFIXES: Final[tuple[str, ...]] = (">=", "<=", "!=", "~=", "^=", "^", ">", "<")
+
+
+def ins_is_module_healthy_on_disk(
+    yscb_root: HostPath,
+    module_id: ModuleId,
+    expected_version: SemVer4,
+) -> bool:
+    """入yscb_root、ModuleId與SemVer4 -> 無連結檢查.modules下manifest版號與入口檔（含core/__init__.py回退） -> 完好回True，否則回False。"""
+    mod_dir_hp = try_resolve_contained_subpath(yscb_root, ".modules", module_id.value)
+    if mod_dir_hp is None or not os.path.isdir(str(mod_dir_hp)) or is_symlink_or_reparse(str(mod_dir_hp)):
+        return False
+    mod_mf_hp = try_resolve_contained_subpath(mod_dir_hp, "manifest.json")
+    if mod_mf_hp is None:
+        return False
+    try:
+        mf = ins_read_manifest_file(mod_mf_hp, expected_module_id=module_id)
+    except YscbError:
+        return False
+    if mf is None or mf.version != expected_version:
+        return False
+    entry_parts = tuple(p for p in mf.entry.replace("\\", "/").split("/") if p)
+    entry_hp = try_resolve_contained_subpath(mod_dir_hp, *entry_parts) if entry_parts else None
+    has_entry = entry_hp is not None and os.path.isfile(str(entry_hp)) and not is_symlink_or_reparse(str(entry_hp))
+    if module_id == _CORE_MODULE_ID and mf.entry == "module_entry.py" and not has_entry:
+        init_hp = try_resolve_contained_subpath(mod_dir_hp, "core", "__init__.py")
+        return init_hp is not None and os.path.isfile(str(init_hp)) and not is_symlink_or_reparse(str(init_hp))
+    return has_entry
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,29 +176,14 @@ class _InsSolverContext:
 
     def is_offline_remote_module(self, module_id: ModuleId) -> bool:
         """入ModuleId -> 檢查客戶端離線態且有效來源屬HTTP協議（無I/O） -> 離線遠端回True，否則回False。"""
-        if not ins_is_provider_offline(self.provider):
+        if not self.provider.is_offline:
             return False
-        eff_prov = self.provider_overrides.get(module_id) or ins_get_default_provider(self.provider)
+        eff_prov = self.provider_overrides.get(module_id) or self.provider.default_provider
         return ins_is_http_provider(eff_prov)
 
     def has_healthy_materialized_version(self, module_id: ModuleId, version: SemVer4) -> bool:
-        """入ModuleId與SemVer4 -> 無連結檢查.modules下manifest版號與入口檔存在 -> 完好回True，否則回False。"""
-        mod_dir_hp = try_resolve_contained_subpath(self.yscb_root, ".modules", module_id.value)
-        if mod_dir_hp is None or not os.path.isdir(str(mod_dir_hp)) or is_symlink_or_reparse(str(mod_dir_hp)):
-            return False
-        mod_mf_hp = try_resolve_contained_subpath(mod_dir_hp, "manifest.json")
-        if mod_mf_hp is None:
-            return False
-        mf = ins_read_manifest_file(mod_mf_hp, expected_module_id=module_id)
-        if mf is None or mf.version != version:
-            return False
-        entry_parts = tuple(p for p in mf.entry.replace("\\", "/").split("/") if p)
-        entry_hp = try_resolve_contained_subpath(mod_dir_hp, *entry_parts) if entry_parts else None
-        has_entry = entry_hp is not None and os.path.isfile(str(entry_hp)) and not is_symlink_or_reparse(str(entry_hp))
-        if module_id == _CORE_MODULE_ID and mf.entry == "module_entry.py" and not has_entry:
-            init_hp = try_resolve_contained_subpath(mod_dir_hp, "core", "__init__.py")
-            return init_hp is not None and os.path.isfile(str(init_hp)) and not is_symlink_or_reparse(str(init_hp))
-        return has_entry
+        """入ModuleId與SemVer4 -> 委派共用磁碟健康檢查（含symlink防禦與core/__init__.py回退） -> 完好回True，否則回False。"""
+        return ins_is_module_healthy_on_disk(self.yscb_root, module_id, version)
 
     def read_effective_dependencies(
         self,
@@ -786,15 +796,16 @@ class DependencySolver:
         mirror: MirrorStore,
         *,
         same_major_only: bool = False,
+        provider_overrides: Optional[Mapping[ModuleId, str]] = None,
     ) -> Mapping[ModuleId, tuple[SemVer4, Optional[IndexReleaseRecord]]]:
-        """入requests、installed、provider與mirror -> 委派無覆寫求解拓撲安裝計畫 -> 回唯讀計畫映射或拋錯。"""
+        """入requests、installed、provider與mirror -> 委派求解拓撲安裝計畫 -> 回唯讀計畫映射或拋錯。"""
         _ = self
         return ins_resolve_install_plan_with_overrides(
             requests,
             installed,
             provider,
             mirror,
-            {},
+            provider_overrides or {},
             same_major_only=same_major_only,
         )
 
@@ -803,6 +814,9 @@ class DependencySolver:
         installed: Mapping[ModuleId, SemVer4],
         provider: ProviderClient,
         mirror: MirrorStore,
+        *,
+        same_major_only: bool = False,
+        provider_overrides: Optional[Mapping[ModuleId, str]] = None,
     ) -> Mapping[ModuleId, SemVer4]:
         """入installed、provider與mirror -> 委派跨版本修補已安裝模組相依閉包 -> 回唯讀版本映射或拋錯。"""
         _ = self
@@ -810,6 +824,6 @@ class DependencySolver:
             installed,
             provider,
             mirror,
-            {},
-            same_major_only=False,
+            provider_overrides or {},
+            same_major_only=same_major_only,
         )

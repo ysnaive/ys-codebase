@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import importlib.util
+from importlib import metadata as _importlib_metadata, util as _importlib_util
 import os
 from pathlib import Path
 import sys
@@ -156,12 +156,29 @@ def _create_stdlib_staging_venv(staging_dir: HostPath, *, can_symlink: bool) -> 
         ) from retry_exc
 
 
-def _host_python_has_pip() -> bool:
-    """入無->探測宿主pip->回bool"""
+def _host_pip_supports_python_flag() -> bool:
+    """入無->探測宿主pip存在且版本達22.3以上以支援--python參數->回bool"""
     try:
-        return importlib.util.find_spec("pip") is not None
-    except (ImportError, ValueError):
+        if _importlib_util.find_spec("pip") is None:
+            return False
+        raw_ver = _importlib_metadata.version("pip")
+    except (ImportError, ValueError, _importlib_metadata.PackageNotFoundError, OSError):
         return False
+    parts = raw_ver.split(".")
+    if len(parts) < 2:
+        return False
+    parsed: list[int] = []
+    for part in parts[:2]:
+        digits = ""
+        for ch in part:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            return False
+        parsed.append(int(digits))
+    return (parsed[0], parsed[1]) >= (22, 3)
 
 
 def _build_pip_install_argv(
@@ -268,7 +285,7 @@ def _populate_verified_staging_venv(
             f"Staging virtual environment missing Python interpreter: {staging_dir}",
         )
     if spec.pip_specs:
-        use_staging_pip = not _host_python_has_pip()
+        use_staging_pip = not _host_pip_supports_python_flag()
         if use_staging_pip:
             _run_pip_install_supervised(
                 [str(staging_py), "-I", "-m", "ensurepip", "--upgrade"],
@@ -385,6 +402,11 @@ class ImmutableVenvPool:
         self._seq_lock = threading.Lock()
         self._staging_seq = 0
 
+    @property
+    def venv_root(self) -> HostPath:
+        """入self->解析並回傳.venv根目錄HostPath"""
+        return resolve_contained_subpath(self._yscb_root, _VENV_DIRNAME)
+
     def _next_staging_seq(self) -> int:
         """入self->持鎖遞增序號->回int"""
         with self._seq_lock:
@@ -415,7 +437,7 @@ class ImmutableVenvPool:
                 # Why: 嚴守雜湊->目錄->建置鎖順序；ensure_env 已持 build_lock，故僅以非阻塞排他探測 env_dir 租約，遇活躍行程立即拒刪防死鎖與誤刪。
                 acquired = cand_lock.acquire(shared=False, blocking=False)
             except YscbError as exc:
-                if exc.code == ErrorCode.TASK_TIMEOUT:
+                if exc.detail.code == ErrorCode.TASK_TIMEOUT:
                     acquired = False
                 else:
                     raise
@@ -707,19 +729,6 @@ class ImmutableVenvPool:
                 build_lock.release()
             finally:
                 hash_guard_lock.release()
-
-
-def env_resolve_venv_root(pool: ImmutableVenvPool) -> HostPath:
-    """入pool->經哨兵EnvSpec推父目錄->回HostPath"""
-    sentinel = EnvSpec(
-        group="probe",
-        py_tag="py312",
-        platform_tag="probe",
-        pip_specs=("probe",),
-        env_hash=EnvHash("0" * 16),
-    )
-    sentinel_dir = pool.get_env_dir(sentinel)
-    return HostPath(sentinel_dir.path.parent)
 
 
 def env_extract_dirname_tail_hash(dirname: str) -> Optional[EnvHash]:

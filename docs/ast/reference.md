@@ -15,7 +15,7 @@ related_docs:
   - "./spec.md"
   - "./engine.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-30"
 ---
 
 # `ast 2.0` 精確查表手冊 (`reference`)
@@ -163,7 +163,7 @@ ordinal        := [1-9][0-9]*
 | :--- | :--- | :--- | :--- |
 | `default_spaces` | `tuple[str, ...]` | `()` | 無 `contributes` 宣告時之 L1 回退空間清單（零硬編碼） |
 | `auto_sync_max_dirty_files` | `int` | `5` | L1 查詢前置透明自動追平之髒檔數上限 |
-| `max_batch_size` | `int` | `256` | `ast.parse_files` / `ast.query_regions` 單次批次上限 |
+| `max_batch_size` | `int` | `256` | `ast.parse_files` / `ast.query_regions` / `ast.outline` / `ast.slice_parts` 單次批次上限 |
 | `max_traverse_depth` | `int` | `16` | 圖譜 BFS 最大跳數上限 |
 | `max_traverse_nodes` | `int` | `2000` | 圖譜單次遍歷回傳節點數上限 |
 

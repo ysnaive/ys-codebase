@@ -96,8 +96,15 @@ def ensure_access_grant_data(
         access_token=refreshed.access_token,
         new_refresh_token=refreshed.refresh_token,
         expires_at_ms=refreshed.expires_at_ms,
-        granted_scopes=tuple(sorted(set(creds.granted_scopes) | set(refreshed.granted_scopes))),
+        granted_scopes=refreshed.granted_scopes or creds.granted_scopes,
         token_uri=client.token_uri,
         client_id=client.client_id,
     )
+    missing_after = sorted(s for s in all_required if s not in set(saved.granted_scopes))
+    if missing_after:
+        raise YscbError(
+            ErrorCode.ACCESS_DENIED,
+            f"Missing required Google OAuth scope(s) after token refresh: {', '.join(missing_after)}. "
+            "Run 'yscb gcp auth login' to grant them.",
+        )
     return saved.access_token, quota_project, saved.expires_at_ms, saved.granted_scopes

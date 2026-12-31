@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.packaging.installer.deployer import AtomicPackageDeployer
-    from core.packaging.installer.engine import MigrationRollbackHandle, OfflinePackageEngine
+    from core.packaging.installer.engine import OfflinePackageEngine
+    from core.packaging.installer.tx_guard import MigrationRollbackHandle
     from core.packaging.installer.mirror import MirrorStore
     from core.packaging.installer.models import (
         DeploymentReport,
@@ -32,7 +33,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "DependencySolver": "core.packaging.installer.solver",
         "DeploymentReport": "core.packaging.installer.models",
         "IndexReleaseRecord": "core.packaging.installer.models",
-        "MigrationRollbackHandle": "core.packaging.installer.engine",
+        "MigrationRollbackHandle": "core.packaging.installer.tx_guard",
         "MirrorStore": "core.packaging.installer.mirror",
         "OfflinePackageEngine": "core.packaging.installer.engine",
         "PackageRequest": "core.packaging.installer.models",

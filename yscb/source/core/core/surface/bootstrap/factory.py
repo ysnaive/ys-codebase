@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import threading
 import uuid
 import weakref
@@ -16,6 +15,7 @@ from types import MappingProxyType
 from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 import core.execution.daemon as _daemon
+from core.execution.lifecycle import ContainerState
 from core.execution.rpc import DaemonConnectionConfig, probe_daemon_endpoint
 from core.execution.runtime import (
     CORE_MODULE_ID,
@@ -43,7 +43,6 @@ from core.foundation import (
     ErrorCode,
     FlightLogRouter,
     HostPath,
-    IS_WINDOWS,
     JsonObject,
     JsonValue,
     LocaleCatalog,
@@ -55,7 +54,6 @@ from core.foundation import (
     SemanticUri,
     TaskId,
     YscbError,
-    is_test_sandbox_active,
     read_flight_log_env,
     read_public_env_value,
     require_pure_bool,
@@ -105,7 +103,6 @@ from core.surface.bootstrap.provider_adapter import (
     safe_aggregate_core,
     resolve_launcher_script_path,
     ModuleProviderAdapter,
-    create_boot_module_provider,
     compute_peer_workspace_fingerprint,
     compute_config_and_contributes_fingerprint,
     load_daemon_connection_config,
@@ -245,7 +242,7 @@ def _run_deferred_daemon_host(
                 ready_callback=_handle_ready,
             )
         )
-        acquired_lock = ready_fired or daemon.snapshot_status().state != _daemon.DaemonRunState.BOOTING
+        acquired_lock = ready_fired or daemon.snapshot_status().state != ContainerState.BOOTING
         post_rc = rc if (ready_fired or not acquired_lock or rc != 0) else 1
         return DeferredDaemonOutcome(acquired_lock=acquired_lock, daemon_rc=rc, post_close_rc=post_rc)
     finally:
@@ -402,6 +399,9 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             self._flight_log_router.close()
             self._kernel_profiler.finish_init()
             raise
+        dispatcher_built: Optional[RuntimeDispatcher] = None
+        owner_bound = False
+        kernel_bound = False
         try:
             with self._kernel_profiler.scope_relative("Kernel/SpaceAndServices"):
                 self._rebuild_space_and_services_locked(core_agg)
@@ -421,7 +421,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                     for ym in all_in_mem
                     for bt in ym.tasks()
                 }
-                self._module_provider = create_boot_module_provider(
+                self._module_provider = ModuleProviderAdapter(
                     yscb_root=yscb_root,
                     env_pool=self._env_pool,
                     core_route_specs=tuple(bt.route_spec for bt in core_mod.tasks()),
@@ -483,14 +483,41 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
                         on_post_call_sync=self.flush_pending_daemon_sync,
                     ),
                 )
+                dispatcher_built = self._dispatcher
                 bind_locale_getter_owner(self._dispatcher, self._locale_getter_fn)
+                owner_bound = True
                 self._persist_core_disk_index_if_present(expected_task_ids=core_task_ids)
                 if not self._is_managed_child:
                     bind_system_kernel(yscb_root, self)
+                    kernel_bound = True
         except BaseException:
-            unbind_locale_getter_dialect(self._locale_getter_fn)
-            self._space_db.close()
-            self._flight_log_router.close()
+            if kernel_bound:
+                try:
+                    unbind_system_kernel(yscb_root, self)
+                except BaseException:
+                    pass
+            if owner_bound and dispatcher_built is not None:
+                try:
+                    unbind_locale_getter_owner(dispatcher_built)
+                except BaseException:
+                    pass
+            try:
+                unbind_locale_getter_dialect(self._locale_getter_fn)
+            except BaseException:
+                pass
+            if dispatcher_built is not None:
+                try:
+                    _ = dispatcher_built.shutdown()
+                except BaseException:
+                    pass
+            try:
+                self._space_db.close()
+            except BaseException:
+                pass
+            try:
+                self._flight_log_router.close()
+            except BaseException:
+                pass
             raise
         finally:
             self._kernel_profiler.finish_init()
@@ -1060,7 +1087,7 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
         with self._reload_lock:
             refs = list(self._built_daemons)
         return any(
-            (d := ref()) is not None and d.snapshot_status().state not in (_daemon.DaemonRunState.BOOTING, _daemon.DaemonRunState.STOPPED)
+            (d := ref()) is not None and d.snapshot_status().state not in (ContainerState.BOOTING, ContainerState.STOPPED)
             for ref in refs
         )
 
@@ -1092,7 +1119,6 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
     def config_and_contributes_fingerprint(self) -> str:
         """入->算組態指紋->回str"""
         return compute_config_and_contributes_fingerprint(
-            self._host_dir,
             self._yscb_root,
             self._config_store.fingerprint(),
         )
@@ -1389,30 +1415,11 @@ class WorkspaceKernel(SystemKernelPort, CliKernelSession):
             return {"mode": mode_label, "exit_code": rc}
         eff_spawner = self._spawner
         if ttl_override_sec is not None:
-            script_hp = self._resolved_script_path
-            host_flag = f"--host-dir={self._host_dir}"
-            ttl_flag = f"--ttl={ttl_override_sec}"
-
-            def _build_ttl_argv(_ws: HostPath) -> Sequence[str]:
-                if script_hp is None:
-                    return (sys.executable, "-X", "utf8", "-c", "pass")
-                return (
-                    sys.executable,
-                    "-X",
-                    "utf8",
-                    str(script_hp),
-                    host_flag,
-                    "daemon",
-                    "start",
-                    "--supervisor",
-                    ttl_flag,
-                )
-
-            eff_spawner = _daemon.SingleFlightDaemonSpawner(
+            eff_spawner = build_daemon_spawner_for_workspace(
+                self._host_dir,
                 self._cache_dir,
-                _build_ttl_argv,
-                lease_cooldown_sec=(5.0 if IS_WINDOWS else 1.5),
-                sandbox_restricted=(is_test_sandbox_active() or script_hp is None),
+                self._resolved_script_path,
+                ttl_override_sec=ttl_override_sec,
             )
         elif eff_spawner is None:
             eff_spawner = build_daemon_spawner_for_workspace(self._host_dir, self._cache_dir, self._resolved_script_path)

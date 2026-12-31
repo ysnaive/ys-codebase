@@ -24,9 +24,9 @@ from core.foundation import (
     YscbError,
 )
 from core.metadata.config import ConfigStore
-from core.metadata.contributes.aggregator import (
+from core.metadata.contributes.aggregator import AggregatedContributes
+from core.metadata.contributes.core_policy import (
     CTB_RESERVED_BUILTIN_URI_SCHEMES,
-    AggregatedContributes,
     CtbSpaceClosureNode,
     ctb_audit_readonly_closure_nodes,
     ctb_check_contributed_target_uri,

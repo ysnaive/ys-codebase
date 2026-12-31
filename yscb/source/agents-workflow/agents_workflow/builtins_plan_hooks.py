@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 from typing import Final, Optional
 
@@ -16,6 +17,8 @@ from yscb.agents_workflow.sdk import (
     PlanResumeRequest,
     PlanResumeResult,
     VerifyMarkdownInput,
+    mask_fenced_code_lines,
+    strip_fenced_code_blocks,
 )
 
 from .ast_adapter import (
@@ -50,40 +53,7 @@ _CHECKED_BOX_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\[[xX]\]\s+", 
 _EMPTY_FIELD_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[-*]\s+\*\*([^*]+)\*\*[：:]\s*$")
 _TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^:?-{2,}:?$")
 _DI_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bDI-\d{2,}\b")
-_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
 _HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
-
-
-def _update_fence_state(
-    raw_ln: str,
-    active_fence: Optional[tuple[str, int]],
-) -> tuple[Optional[tuple[str, int]], bool]:
-    """Track CommonMark code fences by (char, min_len) with CRLF tolerance."""
-    stripped = raw_ln.strip()
-    if active_fence is None:
-        m = _FENCE_OPEN_RE.match(raw_ln)
-        if m is None:
-            return (None, False)
-        marker, info = m.group(1), m.group(2)
-        if marker[0] == "`" and "`" in info:
-            return (None, False)
-        return ((marker[0], len(marker)), True)
-    f_char, f_len = active_fence
-    if stripped and len(stripped) >= f_len and all(ch == f_char for ch in stripped):
-        return (None, True)
-    return (active_fence, False)
-
-
-def _strip_fenced_blocks(text: str) -> str:
-    """Strip CommonMark fenced code blocks line-by-line preserving non-fenced text."""
-    out: list[str] = []
-    fence: Optional[tuple[str, int]] = None
-    for raw_ln in text.splitlines(keepends=True):
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
-        out.append(raw_ln)
-    return "".join(out)
 _NO_DEFERRED_ONLY_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:[-*]\s+)?(?:\*\*[^*]+\*\*[：:]\s*)?(?:無延後議題|無待審計項目|無|no deferred issues?|no pending items?|none|n/a)[。.\s]*$",
     re.IGNORECASE,
@@ -101,13 +71,13 @@ def _scan_placeholders_and_comments(
     doc_regions = regions_map[key].regions
     doc_bytes = text.encode("utf-8")
     code_spans = _collect_excluded_code_spans(doc_regions)
-    line_starts = _line_byte_starts(doc_bytes)
+    line_starts = _line_byte_starts(text)
     issues: list[PlanGateIssue] = []
 
     for c_start, c_end in extract_html_comment_byte_spans(doc_bytes, doc_regions):
         if _overlaps_any(c_start, c_end, code_spans):
             continue
-        line_no = doc_bytes[:c_start].count(b"\n") + 1
+        line_no = max(1, bisect_right(line_starts, c_start))
         issues.append(
             PlanGateIssue(
                 file=filename,
@@ -305,11 +275,7 @@ _H2_ANY_RE: Final[re.Pattern[str]] = re.compile(r"^##\s+\S")
 def _scan_max_rev_in_text(text: str) -> int:
     """Scan revision_log.md outside fenced code blocks for the highest ### [REV-NN] index."""
     max_n = 0
-    fence: Optional[tuple[str, int]] = None
-    for raw_ln in text.splitlines():
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
+    for raw_ln in strip_fenced_code_blocks(text).splitlines():
         m = _REV_H3_SCAN_RE.match(raw_ln.strip())
         if m is not None:
             max_n = max(max_n, int(m.group(1)))
@@ -319,14 +285,13 @@ def _scan_max_rev_in_text(text: str) -> int:
 def _insert_rev_section_in_sec1(existing: str, section_block: str) -> str:
     """Insert a new ### [REV-NN] block at the end of §1 (before any subsequent ## H2 section)."""
     lines = existing.splitlines(keepends=True)
-    fence: Optional[tuple[str, int]] = None
+    masked_lines = mask_fenced_code_lines(existing).splitlines(keepends=True)
     in_sec1 = False
     insert_idx: Optional[int] = None
-    for idx, raw_ln in enumerate(lines):
-        fence, is_fence_ln = _update_fence_state(raw_ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
+    for idx, raw_ln in enumerate(masked_lines):
         stripped = raw_ln.strip()
+        if not stripped:
+            continue
         if not in_sec1:
             if _H2_SEC1_RE.match(stripped) is not None:
                 in_sec1 = True
@@ -432,11 +397,8 @@ def _check_revision_section_fields(sec_body: str, tag: str, start_line: int) -> 
         )
         return issues
 
-    fence: Optional[tuple[str, int]] = None
-    for rel_idx, ln in enumerate(sec_lines[1:], start=1):
-        fence, is_fence_ln = _update_fence_state(ln, fence)
-        if is_fence_ln or fence is not None:
-            continue
+    masked_lines = mask_fenced_code_lines(sec_body).splitlines()
+    for rel_idx, ln in enumerate(masked_lines[1:], start=1):
         m_empty = _EMPTY_FIELD_LINE_RE.match(ln)
         if m_empty is None:
             continue
@@ -494,13 +456,10 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
     else:
         tag = "### ["
     all_lines = text.splitlines(keepends=True)
+    masked_lines = mask_fenced_code_lines(text).splitlines(keepends=True)
     sec_start_idx: Optional[int] = None
     sec_end_idx = len(all_lines)
-    fence_scan: Optional[tuple[str, int]] = None
-    for idx, raw_ln in enumerate(all_lines):
-        fence_scan, is_fence_ln = _update_fence_state(raw_ln, fence_scan)
-        if is_fence_ln or fence_scan is not None:
-            continue
+    for idx, raw_ln in enumerate(masked_lines):
         if sec_start_idx is None:
             if raw_ln.startswith(tag):
                 sec_start_idx = idx
@@ -526,7 +485,7 @@ def run_check_revision(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResult
     field_issues = _check_revision_section_fields(sec_body, tag, start_line)
     if field_issues:
         return PlanGateResult(status="FAIL", files=("revision_log.md",), issues=(*field_issues, *warnings))
-    if _UNCHECKED_RE.search(_strip_fenced_blocks(sec_body)) is not None:
+    if _UNCHECKED_RE.search(strip_fenced_code_blocks(sec_body)) is not None:
         return PlanGateResult(status="IN_PROGRESS", summary="快速迭代推進中", files=("revision_log.md",), issues=warnings)
     first_line = sec_body.splitlines()[0]
     title_part = first_line.replace(tag, "").strip()
@@ -1084,7 +1043,7 @@ def _extract_h2_body_fallback(text: str, section_num: str) -> Optional[str]:
 
 def _meaningful_body_lines(section_text: str) -> tuple[str, ...]:
     """Return non-empty content lines excluding fenced code blocks, HTML comments, blockquotes, and rules."""
-    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(section_text))
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", strip_fenced_code_blocks(section_text))
     lines: list[str] = []
     for raw_ln in cleaned.splitlines():
         s = raw_ln.strip()
@@ -1139,7 +1098,7 @@ def _inspect_deferred_issues_file(ctx: TaskContext, plan_dir: SemanticUri) -> tu
     if not ctx.vfs.exists(di_uri):
         return (False, (), False)
     raw = ctx.vfs.read_text(di_uri)
-    cleaned = _HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(raw))
+    cleaned = _HTML_COMMENT_STRIP_RE.sub("", strip_fenced_code_blocks(raw))
     lines = [ln.strip() for ln in cleaned.splitlines()]
     di_ids: list[str] = []
     has_content = False
@@ -1291,7 +1250,7 @@ def run_check_batch_plan(ctx: TaskContext, req: PlanGateRequest) -> PlanGateResu
             files=(fname,),
             issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has {unchecked_cnt} unchecked approval item(s).", "Confirm blueprint and check off '- [x]' in §4.", severity="INFO"), *warnings),
         )
-    if _CHECKED_BOX_RE.search(_strip_fenced_blocks(sec4)) is None:
+    if _CHECKED_BOX_RE.search(strip_fenced_code_blocks(sec4)) is None:
         return PlanGateResult(
             status="FAIL",
             files=(fname,),
@@ -1364,7 +1323,7 @@ def run_check_batch_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateRe
                     *warnings,
                 ),
             )
-        sec2_ids = set(_DI_ID_RE.findall(_HTML_COMMENT_STRIP_RE.sub("", _strip_fenced_blocks(sec2))))
+        sec2_ids = set(_DI_ID_RE.findall(_HTML_COMMENT_STRIP_RE.sub("", strip_fenced_code_blocks(sec2))))
         missing_di = [did for did in di_ids if did not in sec2_ids]
         if missing_di:
             return PlanGateResult(
@@ -1389,7 +1348,7 @@ def run_check_batch_review(ctx: TaskContext, req: PlanGateRequest) -> PlanGateRe
             files=(fname,),
             issues=(PlanGateIssue(fname, "CHECKLIST", f"'{fname}' still has {unchecked_cnt} unchecked approval item(s).", "Confirm batch summary and check off '- [x]' in §4.", severity="INFO"), *warnings),
         )
-    if _CHECKED_BOX_RE.search(_strip_fenced_blocks(sec4)) is None:
+    if _CHECKED_BOX_RE.search(strip_fenced_code_blocks(sec4)) is None:
         return PlanGateResult(
             status="FAIL",
             files=(fname,),

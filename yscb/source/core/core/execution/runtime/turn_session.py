@@ -31,12 +31,13 @@ from core.execution.runtime.contracts import (
 )
 from core.execution.runtime.daemon_wire import CallPropagationContext
 from core.execution.runtime.coordinator import PriorityHandle
-from core.execution.runtime.module_slot import LocalModuleSlotRegistry, ProtectedModuleLoader
+from core.execution.runtime.module_loader import ProtectedModuleLoader
+from core.execution.runtime.module_slot import LocalModuleSlotRegistry
 from core.execution.runtime.context_vars import InvocationCorrelationContext
 from core.execution.runtime.services import BoundLocaleDialect
 from core.execution.runtime.wire import ModuleSdkCatalogEntry
 from core.execution.runtime.worker_pool import OneShotVenvHost
-from core.foundation.errors import ErrorCode, ErrorDetail, YscbError
+from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken
 from core.foundation.primitives import HostPath, JsonObject, ModuleId, TaskId
 
@@ -331,7 +332,7 @@ class TurnSessionRegistry:
             release_fn()
 
     def _drain_session_resources(self, session: ActiveTurnSession) -> tuple[ErrorDetail, ...]:
-        """入會話->解綁鎖外卸載->回診斷"""
+        """入會話->解綁鎖外分層隔離卸載->回診斷"""
         with self._lock:
             step5_rel = session.step5_drain_release
             session.step5_drain_release = None
@@ -340,14 +341,43 @@ class TurnSessionRegistry:
             session.cold_slots = None
             cold_venv = session.cold_venv_host
             session.cold_venv_host = None
+        diags: list[ErrorDetail] = []
+        deferred_base: Optional[BaseException] = None
         if step5_rel is not None:
-            step5_rel()
-        cold_diags = cold_reg.unload_all_modules() if cold_reg is not None else ()
-        venv_diags = cold_venv.close_all(grace_sec=0.4, lifo_stack=session.scope.scoped_stack) if cold_venv is not None else ()
+            try:
+                step5_rel()
+            except (Exception, SystemExit, GeneratorExit) as exc:
+                diags.append(
+                    ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Session step5 drain release failed: {safe_exception_summary(exc)}")
+                )
+            except BaseException as base_exc:
+                deferred_base = base_exc
+        if cold_reg is not None:
+            try:
+                diags.extend(cold_reg.unload_all_modules())
+            except (Exception, SystemExit, GeneratorExit) as exc:
+                diags.append(
+                    ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Cold slot teardown failed: {safe_exception_summary(exc)}")
+                )
+            except BaseException as base_exc:
+                if deferred_base is None:
+                    deferred_base = base_exc
+        if cold_venv is not None:
+            try:
+                diags.extend(cold_venv.close_all(grace_sec=0.4, lifo_stack=session.scope.scoped_stack))
+            except (Exception, SystemExit, GeneratorExit) as exc:
+                diags.append(
+                    ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Cold Tier 1 host teardown failed: {safe_exception_summary(exc)}")
+                )
+            except BaseException as base_exc:
+                if deferred_base is None:
+                    deferred_base = base_exc
         with self._lock:
-            extra = (*session.extra_teardown_diags, *cold_diags, *venv_diags)
+            extra = (*session.extra_teardown_diags, *diags)
             session.extra_teardown_diags.clear()
-            return extra
+        if deferred_base is not None:
+            raise deferred_base
+        return extra
 
     def close_managed_session(self, session: ActiveTurnSession) -> tuple[ErrorDetail, ...]:
         """入會話->減refs歸零排空->回診斷"""
@@ -510,32 +540,51 @@ class TurnSessionRegistry:
         if not cold_regs and not cold_venvs:
             return ()
         diags: list[ErrorDetail] = []
+        deferred_base: Optional[BaseException] = None
         for venv_host, scoped_stack in cold_venvs:
-            diags.extend(
-                venv_host.sync_on_reload(
-                    unload_mods,
-                    fresh_descriptors,
-                    scoped_stack,
-                    grace_sec=max(0.2, grace_sec),
-                    evict_all=evict_all,
+            try:
+                diags.extend(
+                    venv_host.sync_on_reload(
+                        unload_mods,
+                        fresh_descriptors,
+                        scoped_stack,
+                        grace_sec=max(0.2, grace_sec),
+                        evict_all=evict_all,
+                    )
                 )
-            )
+            except (Exception, SystemExit, GeneratorExit) as exc:
+                diags.append(
+                    ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Cold Tier 1 reload sync failed: {safe_exception_summary(exc)}")
+                )
+            except BaseException as base_exc:
+                if deferred_base is None:
+                    deferred_base = base_exc
         if cold_regs:
             tier0_descs = self._build_cold_tier0_descriptors(fresh_descriptors)
             for reg in cold_regs:
-                if evict_all or unload_mods:
-                    eff_unload = (
-                        frozenset(d.module_id for d in tier0_descs if d.module_id not in self._in_memory_modules)
-                        | unload_mods
-                    ) if evict_all else unload_mods
-                    if eff_unload:
-                        diags.extend(reg.unload_modules(eff_unload, drain_in_flight=False, grace_sec=grace_sec))
-                reg.register_descriptors(tier0_descs)
-                diags.extend(reg.drain_pending_teardown_diagnostics())
+                try:
+                    if evict_all or unload_mods:
+                        eff_unload = (
+                            frozenset(d.module_id for d in tier0_descs if d.module_id not in self._in_memory_modules)
+                            | unload_mods
+                        ) if evict_all else unload_mods
+                        if eff_unload:
+                            diags.extend(reg.unload_modules(eff_unload, drain_in_flight=False, grace_sec=grace_sec))
+                    reg.register_descriptors(tier0_descs)
+                    diags.extend(reg.drain_pending_teardown_diagnostics())
+                except (Exception, SystemExit, GeneratorExit) as exc:
+                    diags.append(
+                        ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Cold Tier 0 reload sync failed: {safe_exception_summary(exc)}")
+                    )
+                except BaseException as base_exc:
+                    if deferred_base is None:
+                        deferred_base = base_exc
+        if deferred_base is not None:
+            raise deferred_base
         return tuple(diags)
 
     def evict_cold_tier1_for_quiesce(self, *, grace_sec: float = 0.4) -> tuple[ErrorDetail, ...]:
-        """入秒->鎖外全關冷宿主->回診斷"""
+        """入秒->鎖外隔離全關冷宿主->回診斷"""
         with self._lock:
             cold_venvs = [
                 (sess.cold_venv_host, sess.scope.scoped_stack)
@@ -543,8 +592,19 @@ class TurnSessionRegistry:
                 if not sess.closing and sess.cold_venv_host is not None
             ]
         diags: list[ErrorDetail] = []
+        deferred_base: Optional[BaseException] = None
         for venv_host, scoped_stack in cold_venvs:
-            diags.extend(venv_host.close_all(grace_sec=grace_sec, lifo_stack=scoped_stack))
+            try:
+                diags.extend(venv_host.close_all(grace_sec=grace_sec, lifo_stack=scoped_stack))
+            except (Exception, SystemExit, GeneratorExit) as exc:
+                diags.append(
+                    ErrorDetail(ErrorCode.TEARDOWN_ERROR, f"Cold Tier 1 quiesce close failed: {safe_exception_summary(exc)}")
+                )
+            except BaseException as base_exc:
+                if deferred_base is None:
+                    deferred_base = base_exc
+        if deferred_base is not None:
+            raise deferred_base
         return tuple(diags)
 
     def cold_venv_for_turn(self, turn: TurnScope) -> OneShotVenvHost:

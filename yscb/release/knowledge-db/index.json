@@ -2,7 +2,8 @@
   "module_id": "knowledge-db",
   "description": "YS-Codebase 2.0 header-driven Markdown documentation governance and bidirectional domain lexicon engine",
   "versions": [
-    "2.0.0.0"
+    "2.0.0.0",
+    "2.0.1.0"
   ],
   "releases": {
     "2.0.0.0": {
@@ -17,6 +18,19 @@
       "summary": "YS-Codebase 2.0.0.0 initial release",
       "yanked": false,
       "released_at": "2026-12-28T15:30:45Z"
+    },
+    "2.0.1.0": {
+      "version": "2.0.1.0",
+      "sha256": "0a4afd044506782ff7e40a89601d69da0a9542a945079e2b41a1800fb6d0f8d7",
+      "status": "active",
+      "dependencies": {
+        "ast": ">=2.0.0.0",
+        "core": ">=2.0.1.0"
+      },
+      "urgency": "recommended",
+      "summary": "Fix D4 stale-member FP/FN and watermark/sync P0 bugs, adopt core batch space RPCs and resolve_uris, remove dead v4 SQL path and unused LexiconEntry.contributors/MeansOutput.query",
+      "yanked": false,
+      "released_at": "2026-12-31T07:11:31Z"
     }
   }
 }

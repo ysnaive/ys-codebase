@@ -169,17 +169,18 @@ def rebind_readonly_matcher_impl(
     is_reserved_path_fn: Callable[..., bool],
 ) -> None:
     """入空間表與唯讀策略->回綁全域與擁有者唯讀匹配器（按不可變快照物件身分快取 readonly 規格並先做前綴/規則匹配再驗保留區）->回None"""
-    last_specs_ref: list[Optional[tuple[SpaceSpec, ...]]] = [None]
-    cached_ro_specs: list[tuple[SpaceSpec, ...]] = [()]
+    ro_cache_ref: list[tuple[Optional[tuple[SpaceSpec, ...]], tuple[SpaceSpec, ...]]] = [(None, ())]
 
     def _get_ro_specs() -> tuple[SpaceSpec, ...]:
         specs = space_registry.list_spaces()
-        if specs is not last_specs_ref[0]:
-            last_specs_ref[0] = specs
-            cached_ro_specs[0] = tuple(
+        cached_specs, cached_ro = ro_cache_ref[0]
+        if specs is not cached_specs:
+            new_ro = tuple(
                 sp for sp in specs if sp.space_id.owner != "" and sp.space_id.name == "readonly"
             )
-        return cached_ro_specs[0]
+            ro_cache_ref[0] = (specs, new_ro)
+            return new_ro
+        return cached_ro
 
     def _matches_readonly_space(hp: HostPath) -> bool:
         for spec in _get_ro_specs():
@@ -404,7 +405,7 @@ def sync_gitignore_and_readonly_impl(
         if spec.space_id.name == "readonly":
             is_core_ro = spec.space_id.owner == "core"
             try:
-                entries = list(sp_reg.iter_raw_files(spec.space_id))
+                entries = list(sp_reg.iter_files(spec.space_id, include_hashes=False))
             except YscbError:
                 continue
             for entry in entries:
@@ -759,7 +760,11 @@ def teardown_kernel_resources(
         if first_exc is None:
             first_exc = exc
     finally:
-        unbind_hooks_fn()
+        try:
+            unbind_hooks_fn()
+        except BaseException as exc:
+            if first_exc is None:
+                first_exc = exc
 
     for close_late in reversed(late_children):
         try:

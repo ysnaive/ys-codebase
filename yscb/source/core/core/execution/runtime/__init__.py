@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         DEFAULT_CACHE_DIRNAME,
         LOCKS_SUBDIR,
         MODULES_DIRNAME,
+        RESERVED_GLOBAL_CLI_FLAGS,
         WORKER_AUTH_ENV_KEY,
         CallerSurface,
         CliBindingSpec,
@@ -93,13 +94,16 @@ if TYPE_CHECKING:
     )
     from core.execution.runtime.dispatcher import DispatcherHostOptions, RuntimeDispatcher
     from core.execution.runtime.gates import LifecycleReloadGate, QuiesceResumeResult
-    from core.execution.runtime.module_slot import (
+    from core.execution.runtime.module_loader import (
         LoadedModuleArtifact,
-        LocalModuleSlotRegistry,
-        LocalStepExecutionSpec,
         ProtectedModuleLoader,
+    )
+    from core.execution.runtime.module_slot import LocalModuleSlotRegistry
+    from core.execution.runtime.step_context import (
+        LocalStepExecutionSpec,
         StepContextCallbacks,
     )
+    from core.execution.runtime.step_host import run_parallel_with_inherited_tls
     from core.execution.runtime.context_vars import (
         InvocationCorrelationContext,
         active_cross_workspace_call_scope,
@@ -173,9 +177,9 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "InvokeRequest": "core.execution.runtime.daemon_wire",
         "LOCKS_SUBDIR": "core.execution.runtime.cli_contracts",
         "LifecycleReloadGate": "core.execution.runtime.gates",
-        "LoadedModuleArtifact": "core.execution.runtime.module_slot",
+        "LoadedModuleArtifact": "core.execution.runtime.module_loader",
         "LocalModuleSlotRegistry": "core.execution.runtime.module_slot",
-        "LocalStepExecutionSpec": "core.execution.runtime.module_slot",
+        "LocalStepExecutionSpec": "core.execution.runtime.step_context",
         "MODULES_DIRNAME": "core.execution.runtime.cli_contracts",
         "MODULE_INSTALLED_EVENT": "core.execution.runtime.contracts",
         "MODULE_INSTALLED_EVENT_ID": "core.execution.runtime.contracts",
@@ -189,8 +193,9 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "PeriodicScheduleSpec": "core.execution.runtime.cli_contracts",
         "PriorityHandle": "core.execution.runtime.coordinator",
         "ProcessResult": "core.execution.runtime.contracts",
-        "ProtectedModuleLoader": "core.execution.runtime.module_slot",
+        "ProtectedModuleLoader": "core.execution.runtime.module_loader",
         "QuiesceResumeResult": "core.execution.runtime.gates",
+        "RESERVED_GLOBAL_CLI_FLAGS": "core.execution.runtime.cli_contracts",
         "ResourceAcquireSpec": "core.execution.runtime.coordinator",
         "ResourceCoordinator": "core.execution.runtime.coordinator",
         "RuntimeDispatcher": "core.execution.runtime.dispatcher",
@@ -203,7 +208,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "SharedCancelGroup": "core.execution.runtime.coordinator",
         "SpaceClient": "core.execution.runtime.contracts",
         "SpaceUpdatedEventPayload": "core.execution.runtime.contracts",
-        "StepContextCallbacks": "core.execution.runtime.module_slot",
+        "StepContextCallbacks": "core.execution.runtime.step_context",
         "SubscriptionRouteSpec": "core.execution.runtime.cli_contracts",
         "Task": "core.execution.runtime.contracts",
         "TaskContext": "core.execution.runtime.contracts",
@@ -246,6 +251,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "resolve_active_module_services": "core.execution.runtime.services",
         "resolve_active_profiler": "core.execution.runtime.context_vars",
         "resolve_vfs_access_policy": "core.execution.runtime.services",
+        "run_parallel_with_inherited_tls": "core.execution.runtime.step_host",
         "sanitize_caller_env": "core.execution.runtime.cli_contracts",
         "unbind_locale_getter_dialect": "core.execution.runtime.services",
         "unbind_locale_getter_owner": "core.execution.runtime.services",
@@ -318,6 +324,7 @@ __all__ = (
     "ProcessResult",
     "ProtectedModuleLoader",
     "QuiesceResumeResult",
+    "RESERVED_GLOBAL_CLI_FLAGS",
     "ResourceAcquireSpec",
     "ResourceCoordinator",
     "RuntimeDispatcher",
@@ -373,6 +380,7 @@ __all__ = (
     "resolve_active_module_services",
     "resolve_active_profiler",
     "resolve_vfs_access_policy",
+    "run_parallel_with_inherited_tls",
     "sanitize_caller_env",
     "unbind_locale_getter_dialect",
     "unbind_locale_getter_owner",

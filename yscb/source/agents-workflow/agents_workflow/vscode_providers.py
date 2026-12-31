@@ -12,19 +12,19 @@ from core.surface.sdk.advanced import TaskId
 from yscb.agents_workflow.sdk import AwConfig, StepSpec
 
 from .ast_adapter import begin_region_cache_scope
-from .backlog import _parse_roadmap_summary
-from .plan_engine import (
-    _active_frontier_index,
-    _classify_ledger_status,
-    _evaluate_step_gates,
-    _on_resume_step_ids,
-)
 from .plan_ledger import (
     PLAN_LEDGER_FILENAME,
     PlanState,
     normalize_single_frontier,
     parse_plan_ledger,
     read_active_plan_rel,
+)
+from .plan_queries import (
+    active_frontier_index,
+    classify_ledger_status,
+    evaluate_step_gates,
+    on_resume_step_ids,
+    parse_roadmap_summary,
 )
 from .vscode_dtos import (
     ViewHeaderCard,
@@ -263,7 +263,7 @@ def _load_plan_status(
         return None
     ld = parse_plan_ledger(ledger_text, fallback_name=plan_rel)
     norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
-    return _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
+    return classify_ledger_status(norm_steps, step_specs, on_resume_steps)
 
 
 def _plan_dir_actions(
@@ -460,7 +460,7 @@ def _build_backlog_section(
     rm_children: list[ViewNode] = []
     for ent in roadmap_uris:
         try:
-            title, doc_status, created_date = _parse_roadmap_summary(ctx.vfs.read_text(ent))
+            title, doc_status, created_date = parse_roadmap_summary(ctx.vfs.read_text(ent))
         except (OSError, UnicodeDecodeError, YscbError):
             continue
         meta = " | ".join(p for p in (doc_status, created_date) if p)
@@ -507,7 +507,7 @@ def build_plans_view_response(ctx: TaskContext) -> ViewTreeResponse:
         with ctx.profiler.scope_relative("Aw/VscodePlansLoadSpecs"):
             aw_cfg = ctx.load_config(AwConfig)
             step_specs = _load_step_specs(ctx)
-            on_resume_steps = _on_resume_step_ids(step_specs)
+            on_resume_steps = on_resume_step_ids(step_specs)
             active_rel = read_active_plan_rel(ctx)
 
         header_card: Optional[ViewHeaderCard] = None
@@ -716,14 +716,14 @@ def build_plan_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsRes
                 return WorkspaceDiagnosticsResponse(items=())
 
             step_specs = _load_step_specs(ctx)
-            on_resume_steps = _on_resume_step_ids(step_specs)
+            on_resume_steps = on_resume_step_ids(step_specs)
             ld = parse_plan_ledger(ledger_text, fallback_name=active_rel)
             norm_steps = normalize_single_frontier(ld.steps, on_resume_steps=on_resume_steps)
-            p_state, _f_id, _done, _total = _classify_ledger_status(norm_steps, step_specs, on_resume_steps)
+            p_state, _f_id, _done, _total = classify_ledger_status(norm_steps, step_specs, on_resume_steps)
             if p_state in ("IDLE", "CLOSED"):
                 return WorkspaceDiagnosticsResponse(items=())
 
-            f_idx = _active_frontier_index(norm_steps)
+            f_idx = active_frontier_index(norm_steps)
             if f_idx is None:
                 return WorkspaceDiagnosticsResponse(items=())
             frontier = norm_steps[f_idx]
@@ -732,7 +732,7 @@ def build_plan_diagnostics_response(ctx: TaskContext) -> WorkspaceDiagnosticsRes
                 return WorkspaceDiagnosticsResponse(items=())
 
         with ctx.profiler.scope_relative("Aw/VscodeDiagEvalGates"), begin_region_cache_scope():
-            _verdict, _summary, _files, issues, _label = _evaluate_step_gates(
+            _verdict, _summary, _files, issues, _label = evaluate_step_gates(
                 ctx,
                 plan_u,
                 frontier,

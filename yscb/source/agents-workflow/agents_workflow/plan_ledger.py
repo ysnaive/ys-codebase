@@ -10,7 +10,7 @@ import re
 from typing import Final, Literal, Optional
 
 from core.surface.sdk import ErrorCode, SemanticUri, TaskContext, YscbError
-from yscb.agents_workflow.sdk import AwConfig, LedgerStepSnapshot
+from yscb.agents_workflow.sdk import AwConfig, LedgerStepSnapshot, mask_fenced_code_lines
 
 from .workflow_dag import parse_step_instance_id
 
@@ -132,13 +132,9 @@ def parse_plan_ledger(text: str, *, fallback_name: str = "") -> ParsedPlanLedger
     audit: list[AuditLogEntry] = []
 
     section = 0
-    in_fence = False
-    for raw_line in text.splitlines():
+    for raw_line in mask_fenced_code_lines(text).splitlines():
         stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if not stripped:
             continue
         if stripped.startswith("## 1."):
             section = 1

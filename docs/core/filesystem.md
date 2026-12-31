@@ -14,7 +14,7 @@ related_docs:
   - "./foundation.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-30"
 ---
 
 # `core.filesystem`：底層檔案原語、能力 VFS、WAL 儲存與邏輯檔案空間
@@ -117,7 +117,7 @@ flowchart TD
 `core.filesystem.space` 將邏輯空間定義、持久化動態空間、檔案指紋快照與多消費者增量游標收斂於單一 SQLite WAL 庫（`storage.local://core/space/state.db`），徹底消除多檔同步鎖撕裂。
 
 ### 5.1 三源兩趟編譯拓撲與內建空間
-`SpaceRegistry` 透過 DI 接收靜態 `SpaceSpec` 並合併 `state.db` 內持久化動態空間（零匯入 `metadata`）：
+`SpaceRegistry`（`registry.py` 門面，內部正交拆分 `persistence.py` SQLite DDL／持久化、`compiler.py` 四層編譯與雜湊、`walker.py` 目錄剪枝／匹配／診斷與 `readonly_factory.py` 無狀態唯讀匹配器工廠）透過 DI 接收靜態 `SpaceSpec` 並合併 `state.db` 內持久化動態空間（零匯入 `metadata`）：
 1. **三源優先疊加**：模組靜態貢獻 -> 專案組態覆寫 -> `state.db` 動態空間（及測試期 `SpaceRegistry.with_overlay`）。
 2. **Pass 1（同名聯集與無主合成）**：同一 `<owner>/<name>` 的 `entries`/`include`/`exclude`/`presets`/`compose` 取保序去重聯集（`["*"] ∪ [any] = ["*"]`）；為每個 `<name>` 自動合成無主聯集空間 `/<name>`。
 3. **Pass 2（無環展開）**：先委派 `compile_dag` 檢環並依拓撲序展開 `presets`，再展開 `compose`；成環即拋 `YscbError(ErrorCode.SPACE_CYCLE)`。非 `core` 模組之 `readonly` 空間額外執行遞迴審計，防透過 `compose` 或規則內嵌 URI 越權鎖定他方路徑。

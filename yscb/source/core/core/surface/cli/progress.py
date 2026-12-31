@@ -250,10 +250,11 @@ class CliProgressRenderer:
             worker.start()
 
     def on_progress(self, payload: JsonObject) -> None:
-        """入進度包絡字典 -> 更新Latest-Wins快照，TTY模式逾延遲與節流窗時即時覆寫單行 -> 回None。"""
+        """入進度包絡字典 -> 更新Latest-Wins快照，TTY模式逾延遲與節流窗時於鎖外即時覆寫單行 -> 回None。"""
         if not self._enabled:
             return
         snap = _normalize_progress_payload(self._root_task_id, payload)
+        out_text = ""
         with self._lock:
             if self._closed:
                 return
@@ -264,10 +265,12 @@ class CliProgressRenderer:
                 if (now - self._start_mono) >= self._tty_delay_sec and (
                     not self._ever_drawn or (now - self._last_render_mono) >= self._tty_min_interval_sec
                 ):
-                    self._draw_tty_locked(now)
+                    out_text = self._prepare_tty_draw_locked(now)
+        if out_text:
+            _safe_write_progress(self._stream, out_text)
 
     def close(self, *, ok: Optional[bool] = None) -> None:
-        """入選配ok -> 冪等停止並join背景執行緒，TTY模式若曾繪製則定格最終進度行或清行 -> 回None。"""
+        """入選配ok -> 冪等停止並join背景執行緒，TTY模式若曾繪製則於鎖外定格最終進度行或清行 -> 回None。"""
         with self._lock:
             if self._closed:
                 return
@@ -277,6 +280,7 @@ class CliProgressRenderer:
         self._stop_event.set()
         if worker is not None:
             worker.join(timeout=1.0)
+        final_text = ""
         with self._lock:
             if self._is_tty_mode and self._ever_drawn:
                 if self._persist_final_line:
@@ -284,11 +288,13 @@ class CliProgressRenderer:
                     width = _resolve_render_width(self._max_width)
                     line = _format_tty_line(badge, self._root_task_id, self._latest, time.monotonic() - self._start_mono, width)
                     pad = " " * max(0, self._last_tty_len - len(line))
-                    _safe_write_progress(self._stream, f"\r{line}{pad}\n")
+                    final_text = f"\r{line}{pad}\n"
                 else:
-                    _safe_write_progress(self._stream, "\r" + (" " * self._last_tty_len) + "\r")
+                    final_text = "\r" + (" " * self._last_tty_len) + "\r"
                 self._last_tty_len = 0
                 self._ever_drawn = False
+        if final_text:
+            _safe_write_progress(self._stream, final_text)
 
     def __enter__(self) -> CliProgressRenderer:
         """入self -> 啟動進度渲染器 -> 回self。"""
@@ -300,18 +306,18 @@ class CliProgressRenderer:
         _ = (exc_val, exc_tb)
         self.close(ok=(exc_type is None))
 
-    def _draw_tty_locked(self, now: float) -> None:
-        """入單調時間now（持_lock） -> 以\\r單行覆寫進度並以空白清除前次殘餘字元 -> 回None。"""
+    def _prepare_tty_draw_locked(self, now: float) -> str:
+        """入單調時間now（持_lock） -> 組裝\\r單行覆寫字串並更新狀態，交由鎖外執行串流寫入 -> 回str。"""
         spinner = _SPINNER_FRAMES[self._spinner_idx]
         width = _resolve_render_width(self._max_width)
         line = _format_tty_line(spinner, self._root_task_id, self._latest, now - self._start_mono, width)
         pad = " " * max(0, self._last_tty_len - len(line))
-        _safe_write_progress(self._stream, f"\r{line}{pad}")
         self._last_tty_len = len(line)
         self._ever_drawn = True
         self._dirty = False
         self._last_render_mono = now
         self._spinner_idx = (self._spinner_idx + 1) % len(_SPINNER_FRAMES)
+        return f"\r{line}{pad}"
 
     def _timer_loop(self) -> None:
         """入self -> 依TTY或非TTY模式分派對應背景心跳迴圈 -> 回None。"""
@@ -321,10 +327,11 @@ class CliProgressRenderer:
             self._run_non_tty_timer()
 
     def _run_tty_timer(self) -> None:
-        """入self -> 先度過防閃爍延遲，再定期驅動TTY靜默心跳或補畫節流快照 -> 回None。"""
+        """入self -> 先度過防閃爍延遲，再定期驅動TTY靜默心跳或補畫節流快照（鎖外寫入串流） -> 回None。"""
         if self._tty_delay_sec > 0.0 and self._stop_event.wait(timeout=self._tty_delay_sec):
             return
         while not self._stop_event.is_set():
+            out_text = ""
             with self._lock:
                 if self._closed:
                     return
@@ -332,21 +339,23 @@ class CliProgressRenderer:
                 due_heartbeat = (not self._ever_drawn) or ((now - self._last_render_mono) >= self._tty_heartbeat_sec)
                 due_dirty = self._dirty and ((now - self._last_render_mono) >= self._tty_min_interval_sec)
                 if due_heartbeat or due_dirty:
-                    self._draw_tty_locked(now)
+                    out_text = self._prepare_tty_draw_locked(now)
                     now = self._last_render_mono
                 if self._dirty:
                     wait_sec = max(0.005, (self._last_render_mono + self._tty_min_interval_sec) - now)
                 else:
                     wait_sec = max(0.01, (self._last_render_mono + self._tty_heartbeat_sec) - now)
+            if out_text:
+                _safe_write_progress(self._stream, out_text)
             if self._stop_event.wait(timeout=wait_sec):
                 return
 
     def _run_non_tty_timer(self) -> None:
-        """入self -> 依固定低頻間隔寫出單行Latest-Wins或靜默純文字心跳 -> 回None。"""
+        """入self -> 依固定低頻間隔於鎖外寫出單行Latest-Wins或靜默純文字心跳 -> 回None。"""
         while not self._stop_event.wait(timeout=self._non_tty_interval_sec):
             with self._lock:
                 if self._closed:
                     return
                 elapsed = time.monotonic() - self._start_mono
                 line = _format_non_tty_line(self._root_task_id, self._latest, elapsed)
-                _safe_write_progress(self._stream, line)
+            _safe_write_progress(self._stream, line)

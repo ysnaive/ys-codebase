@@ -16,11 +16,11 @@ from core.surface.sdk.advanced import AggregatedContributes, JsonValue, TaskId
 from yscb.agents_workflow.sdk import StepSpec, WireSpec, WorkflowSpec
 
 from ._cli_dtos import (
-    DevCheckFinding as DevCheckFinding,
-    DevCheckValidatorInput as DevCheckValidatorInput,
-    DevCheckValidatorOutput as DevCheckValidatorOutput,
+    DevCheckFinding,
+    DevCheckValidatorInput,
+    DevCheckValidatorOutput,
 )
-from .compiler import DonorCompileOverlay, compile_workspace_bundle
+from .compiler import DonorCompileOverlay, _get_cached_contributes, compile_workspace_bundle
 from ._prof import prof_scope
 from ._vfs_cache import get_active_module_vfs_cache
 from .workflow_dag import (
@@ -472,7 +472,7 @@ def validate_module_aw_contributes(
                     DevCheckFinding("AW_UNKNOWN_TASK", "CONTRACT", f"Macro '{m_name}' task '{tid}' is not registered.", 0, "contributes/agents-workflow.json", "FAIL")
                 )
 
-    preloaded_agg = ctx.load_contributes()
+    preloaded_agg = _get_cached_contributes(ctx)
     with prof_scope(ctx, "Aw/DevValidateWorkflowDag"):
         _validate_donor_workflow_contributes(ctx, req.module_id, raw_obj, findings, agg=preloaded_agg)
 

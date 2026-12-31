@@ -105,15 +105,35 @@ def _resolve_uri_path(ctx: TaskContext, uri_str: str) -> str:
     return str(phys)
 
 
+def _derive_yscb_abs_from_config(cfg_abs: str) -> str:
+    """Derive the YSCB root directory from config:// physical path without corrupting drive roots."""
+    yscb_norm = norm_host_posix(cfg_abs)
+    drive = yscb_norm[:2] if (len(yscb_norm) >= 2 and yscb_norm[1] == ":" and yscb_norm[0].isalpha()) else ""
+    rest = yscb_norm[len(drive) :]
+    is_abs = rest.startswith("/")
+    parts = [seg for seg in rest.split("/") if seg]
+    if parts and parts[-1] == "config":
+        parts.pop()
+    body = "/".join(parts)
+    if drive:
+        return f"{drive}/{body}" if is_abs else f"{drive}{body}"
+    if is_abs:
+        return f"/{body}"
+    return body or "."
+
+
 def _resolve_workspace_coords(ctx: TaskContext) -> _WorkspaceCoords:
     project_abs = _resolve_uri_path(ctx, "project://")
     host_abs = _resolve_uri_path(ctx, "yscb.host://")
-    cfg_abs = _resolve_uri_path(ctx, "config://")
-    yscb_norm = norm_host_posix(cfg_abs)
-    if yscb_norm.endswith("/config"):
-        yscb_abs = yscb_norm[: -len("/config")] or "/"
+    try:
+        yscb_phys = ctx.vfs.try_get_physical_path(SemanticUri("yscb", ""))
+    except (YscbError, ValueError):
+        yscb_phys = None
+    if yscb_phys is not None:
+        yscb_abs = norm_host_posix(str(yscb_phys))
     else:
-        yscb_abs = yscb_norm
+        cfg_abs = _resolve_uri_path(ctx, "config://")
+        yscb_abs = _derive_yscb_abs_from_config(cfg_abs)
     host_rel = rel_posix_path(project_abs, host_abs) or "."
     yscb_rel = rel_posix_path(project_abs, yscb_abs) or "yscb"
     return _WorkspaceCoords(
@@ -121,6 +141,20 @@ def _resolve_workspace_coords(ctx: TaskContext) -> _WorkspaceCoords:
         host_rel=host_rel,
         yscb_rel=yscb_rel,
     )
+
+
+def _read_settings_text(ctx: TaskContext, *, default: str) -> tuple[bool, str]:
+    """Read and UTF-8 decode .vscode/settings.json; raise CONFIG_INVALID on invalid UTF-8."""
+    if not ctx.vfs.exists(SETTINGS_URI):
+        return (False, default)
+    raw = ctx.vfs.read_bytes(SETTINGS_URI)
+    try:
+        return (True, raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f".vscode/settings.json is not valid UTF-8: {exc}",
+        ) from exc
 
 
 def _merge_bool_map(
@@ -192,9 +226,7 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
     with ctx.profiler.scope_relative("Vscode/CoordsAndSettings"):
         cfg = ctx.load_config(VscodeSupportConfig)
         coords = _resolve_workspace_coords(ctx)
-        existing_text = "{}"
-        if ctx.vfs.exists(SETTINGS_URI):
-            existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
+        _settings_existed, existing_text = _read_settings_text(ctx, default="{}")
         existing = parse_jsonc_object(existing_text)
         prev = _read_prev_managed(existing)
         prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
@@ -205,6 +237,7 @@ def run_status(ctx: TaskContext) -> VscodeProjectionReport:
         bridged_modules, stub_warnings = inspect_pylance_stub_status(
             ctx,
             enabled=cfg.sync_pylance_stubs,
+            project_abs=coords.project_abs,
             yscb_rel=coords.yscb_rel,
             existing_settings=existing,
             prev_managed_stub_path=prev_stub,
@@ -281,8 +314,7 @@ def run_sync(
         eff_cfg = cfg if cfg is not None else ctx.load_config(VscodeSupportConfig)
         cfg = eff_cfg
         coords = _resolve_workspace_coords(ctx)
-        settings_existed = ctx.vfs.exists(SETTINGS_URI)
-        existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8") if settings_existed else "{}\n"
+        settings_existed, existing_text = _read_settings_text(ctx, default="{}\n")
         existing = parse_jsonc_object(existing_text)
         prev = _read_prev_managed(existing)
         prev_stub = prev.get("stubPath") if isinstance(prev.get("stubPath"), str) else None
@@ -400,8 +432,8 @@ def run_revert(ctx: TaskContext) -> VscodeProjectionReport:
     """Reversibly strip all 2.0 managed settings entries and delete schemas, extension, and typings."""
     settings_updated = False
     with ctx.profiler.scope_relative("Vscode/RevertSettings"):
-        if ctx.vfs.exists(SETTINGS_URI):
-            existing_text = ctx.vfs.read_bytes(SETTINGS_URI).decode("utf-8")
+        settings_existed, existing_text = _read_settings_text(ctx, default="")
+        if settings_existed:
             existing = parse_jsonc_object(existing_text)
             prev = _read_prev_managed(existing)
             if prev:

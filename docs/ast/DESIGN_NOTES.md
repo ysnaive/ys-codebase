@@ -6,9 +6,13 @@ source_paths:
   - "yscb/source/ast/sdk.py"
   - "yscb/source/ast/module_entry.py"
   - "yscb/source/ast/ast_engine/engine.py"
+  - "yscb/source/ast/ast_engine/snapshot_ready.py"
+  - "yscb/source/ast/ast_engine/clean_service.py"
   - "yscb/source/ast/ast_engine/sync_engine.py"
   - "yscb/source/ast/ast_engine/query_helpers.py"
   - "yscb/source/ast/ast_engine/store.py"
+  - "yscb/source/ast/ast_engine/store_schema.py"
+  - "yscb/source/ast/ast_engine/store_planner.py"
   - "yscb/source/ast/ast_engine/grammar_registry.py"
   - "yscb/source/ast/ast_engine/models.py"
 related_docs:
@@ -18,7 +22,7 @@ related_docs:
   - "./reference.md"
   - "../_project/OVERVIEW.md"
   - "../core/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-30"
 ---
 
 # `ast 2.0` 設計備忘與防坑邊界 (`DESIGN_NOTES`)
@@ -56,7 +60,7 @@ last_updated: "2026-12-26"
 > 讀路徑前置追平必須呼叫 `AST_CATCH_UP_SYNC_REF`（`SERIALIZE`），嚴禁改回呼叫 `AST_SYNC_REF`（`PREEMPT`）；背景事件任務 `ast.bg_sync_exec` 必須維持 `skip_scan=True` 與 `SERIALIZE`。
 
 - **三態追平與並發查詢防互搶**：
-  - L1 查詢任務本身宣告 `lock=None`，避免持鎖重入（`ILLEGAL_LOCK_REENTRANCY`）。前置 `_ensure_snapshot_ready` 依髒檔數分流：`1..auto_sync_max_dirty_files`（預設 `5`）或 `--sync` 時呼叫 `ast.catch_up_sync`（`SAFE` + `SERIALIZE`）排隊微秒追平；髒檔 `> 5` 且未帶 `--sync` 時直接零等待讀取既有 SQLite WAL 快照並標註 `is_stale=True`。
+  - L1 查詢任務本身宣告 `lock=None`，避免持鎖重入（`ILLEGAL_LOCK_REENTRANCY`）。前置 `ensure_snapshot_ready` 依髒檔數分流：`1..auto_sync_max_dirty_files`（預設 `5`）或 `--sync` 時呼叫 `ast.catch_up_sync`（`SAFE` + `SERIALIZE`）排隊微秒追平；髒檔 `> 5` 且未帶 `--sync` 時直接零等待讀取既有 SQLite WAL 快照並標註 `is_stale=True`。
   - 若讀路徑呼叫 `PREEMPT` 寫鎖，多個並發查詢會彼此搶占取消；採 `SERIALIZE` 後同儕查詢可共享第一次追平成果，而前景顯式 `ast.sync`（`PREEMPT`）若搶占之，查詢端攔截 `TASK_PREEMPTED` 優雅降級回陳舊快照。
 - **雙層背景同步防活鎖與因果迴圈**：
   - `ast.bg_sync`（`DAEMON_ONLY`、`lock=None`、`PARALLEL`）先無鎖過濾非納管空間事件（如未追蹤空間寫檔不碰 `ast:db`），僅納管空間再委派 `ast.bg_sync_exec`（`lock="ast:db"`、`SERIALIZE`、`skip_scan=True`）。

@@ -23,7 +23,7 @@ from .checker import (
     check_single_module,
     validate_check_config,
 )
-from .discovery import discover_source_modules, parse_ignore_patterns
+from .discovery import discover_source_modules, parse_ignore_patterns, thaw_json_value
 from .models import (
     CORE_COMPILE_CONTRACTS_REF,
     BuildModuleInput,
@@ -59,18 +59,9 @@ _GENERATED_CONTRACT_PATHS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _thaw_json(val: JsonValue) -> object:
-    """將 DataclassCodec 解碼後之唯讀 MappingProxyType / tuple 遞迴轉回標準 JSON 可序列化容器。"""
-    if isinstance(val, Mapping):
-        return {str(k): _thaw_json(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
-        return [_thaw_json(item) for item in val]
-    return val
-
-
 def _encode_deterministic_json(obj: Mapping[str, JsonValue]) -> bytes:
     """以排序鍵與穩定 LF 縮排輸出 UTF-8 JSON 位元組。"""
-    return (json.dumps(_thaw_json(obj), indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    return (json.dumps(thaw_json_value(obj), indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def package_module_zip_bytes(
@@ -217,11 +208,11 @@ def _build_single_module(
         build_dir_uri = f"module.build://{mod_id}"
         archive_uri = f"{build_dir_uri}/{compiled.version}.build.zip"
         ctx.vfs.mkdir(build_dir_uri, parents=True)
+        ctx.vfs.write_bytes(archive_uri, zip_bytes)
         if clean:
             for old_uri in list(ctx.vfs.iter_entries(build_dir_uri, recursive=False)):
                 if str(old_uri) != archive_uri:
                     ctx.vfs.delete(old_uri, recursive=True)
-        ctx.vfs.write_bytes(archive_uri, zip_bytes)
 
     return BuiltModuleRecord(
         module_id=compiled.module_id,

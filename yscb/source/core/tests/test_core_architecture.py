@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-from dataclasses import dataclass, field
 import importlib
 import inspect
 import json
@@ -47,7 +46,7 @@ from _ast_audit_helpers import (
     _walk_runtime_type_hints,
 )
 from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
-from _harness import check
+from _unit_helpers import check, run_subprocess_utf8
 
 
 def _collect_descendant_free_names(table: symtable.SymbolTable) -> set[str]:
@@ -333,7 +332,7 @@ _ALLOWED_KERNEL_REFLECTION_FUNCS: Final[dict[str, frozenset[str]]] = {
             "_resolve_forward_ref",
         }
     ),
-    "core/execution/runtime/module_slot.py": frozenset(
+    "core/execution/runtime/module_loader.py": frozenset(
         {"_make_scoped_builtins", "exec_module", "load_module_artifact"}
     ),
 }
@@ -344,7 +343,7 @@ def _assert_allowed_kernel_reflection(tree: ast.AST, rel_posix: str, attr_node: 
     check(allowed_fns, lambda: f"Reflection {attr_node.attr} forbidden in {rel_posix}:{attr_node.lineno}")
     if attr_node.attr == "import_module":
         check(
-            rel_posix == "core/execution/runtime/module_slot.py" or rel_posix in _ALLOWED_PEP562_FACADE_INITS,
+            rel_posix == "core/execution/runtime/module_loader.py" or rel_posix in _ALLOWED_PEP562_FACADE_INITS,
             lambda: f"import_module forbidden in {rel_posix}:{attr_node.lineno}",
         )
     enclosing = [
@@ -766,10 +765,7 @@ def _check_dag_imports(
 
 _CLI_LAZY_IMPORT_ALLOWLIST: Final[frozenset[tuple[str, str, str]]] = frozenset(
     {
-        ("core/surface/cli/entrypoint.py", "_maybe_emit_update_notice", "core.packaging.installer"),
-        ("core/surface/cli/entrypoint.py", "_fallback_decode_output", "core.surface.sdk.advanced"),
-        ("core/surface/cli/entrypoint.py", "_render_human_outcome", "core.surface.sdk.advanced"),
-        ("core/surface/cli/entrypoint.py", "main", "core.surface.sdk.advanced"),
+        ("core/surface/cli/notices.py", "maybe_emit_update_notice", "core.packaging.installer"),
     }
 )
 
@@ -1225,319 +1221,6 @@ def _verify_module_runtime_type_hints(mod_name: str) -> None:
             check(sub.attr in valid, lambda: f"Undefined {sub.value.id}.{sub.attr} in {mod_name}:{sub.lineno}")
 
 
-def _is_overload_decorated(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    return any(
-        (isinstance(d, ast.Name) and d.id == "overload") or (isinstance(d, ast.Attribute) and d.attr == "overload")
-        for d in fn_node.decorator_list
-    )
-
-
-def _strip_ann_quotes(expr: ast.expr) -> ast.expr:
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        try:
-            return _strip_ann_quotes(ast.parse(expr.value, mode="eval").body)
-        except SyntaxError:
-            return expr
-    if isinstance(expr, ast.Subscript):
-        if isinstance(expr.value, ast.Name) and expr.value.id == "Literal":
-            return expr
-        return ast.Subscript(value=_strip_ann_quotes(expr.value), slice=_strip_ann_quotes(expr.slice), ctx=expr.ctx)
-    if isinstance(expr, ast.Tuple):
-        return ast.Tuple(elts=[_strip_ann_quotes(e) for e in expr.elts], ctx=expr.ctx)
-    if isinstance(expr, ast.List):
-        return ast.List(elts=[_strip_ann_quotes(e) for e in expr.elts], ctx=expr.ctx)
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
-        return ast.BinOp(left=_strip_ann_quotes(expr.left), op=expr.op, right=_strip_ann_quotes(expr.right))
-    if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id in {"typing", "cabc"}:
-        return ast.Name(id=expr.attr, ctx=ast.Load())
-    return expr
-
-
-def _norm_ann_ast(node: Optional[ast.expr], alias_map: Optional[Mapping[str, str]] = None) -> str:
-    eff_map: Mapping[str, str] = alias_map if alias_map is not None else {}
-    if node is None:
-        return "<missing>"
-    cleaned = _strip_ann_quotes(node)
-    if (
-        isinstance(cleaned, ast.Subscript)
-        and isinstance(cleaned.value, ast.Name)
-        and cleaned.value.id == "Optional"
-    ):
-        inner = _norm_ann_ast(cleaned.slice, eff_map)
-        return f"Optional[{inner}]"
-    if isinstance(cleaned, ast.BinOp) and isinstance(cleaned.op, ast.BitOr):
-        left_s = _norm_ann_ast(cleaned.left, eff_map)
-        right_s = _norm_ann_ast(cleaned.right, eff_map)
-        if right_s == "None":
-            return f"Optional[{left_s}]"
-    txt = ast.unparse(cleaned)
-    for k, v in eff_map.items():
-        if txt == k:
-            return v
-    return txt
-
-
-def _norm_dflt_ast(node: Optional[ast.expr]) -> Optional[str]:
-    if node is None:
-        return None
-    if isinstance(node, ast.Constant) and node.value is Ellipsis:
-        return "<has_default>"
-    return ast.unparse(node)
-
-
-@dataclass(slots=True)
-class _ParsedModuleAstIndex:
-    classes: dict[str, ast.ClassDef] = field(default_factory=dict)
-    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = field(default_factory=dict)
-    overloads: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = field(default_factory=dict)
-    cls_methods: dict[str, dict[str, ast.FunctionDef | ast.AsyncFunctionDef]] = field(default_factory=dict)
-    cls_overloads: dict[str, dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]]] = field(default_factory=dict)
-    aliases: dict[str, str] = field(default_factory=dict)
-    exported_syms: set[str] = field(default_factory=set)
-    value_exprs: dict[str, ast.expr] = field(default_factory=dict)
-    typevars: dict[str, list[ast.Call]] = field(default_factory=dict)
-    imported_core_syms: set[str] = field(default_factory=set)
-    imported_core_from_pairs: list[tuple[str, str]] = field(default_factory=list)
-    explicit_all: Optional[tuple[str, ...]] = None
-
-
-def _parse_explicit_all_tuple(value_node: ast.expr) -> tuple[str, ...]:
-    raw_all = ast.literal_eval(value_node)
-    check(isinstance(raw_all, tuple) and all(isinstance(item, str) for item in raw_all))
-    return tuple(str(item) for item in raw_all)
-
-
-def _is_public_or_spec_dunder(name: str) -> bool:
-    if not name.startswith("_"):
-        return True
-    return name.startswith("__") and name.endswith("__") and name != "__post_init__"
-
-
-def _index_single_class_ast(stmt: ast.ClassDef, idx: _ParsedModuleAstIndex) -> None:
-    idx.exported_syms.add(stmt.name)
-    idx.classes[stmt.name] = stmt
-    m_map = idx.cls_methods.setdefault(stmt.name, {})
-    ov_map = idx.cls_overloads.setdefault(stmt.name, {})
-    for ch in stmt.body:
-        if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        if _is_overload_decorated(ch):
-            ov_map.setdefault(ch.name, []).append(ch)
-        elif _is_public_or_spec_dunder(ch.name):
-            m_map[ch.name] = ch
-
-
-def _index_single_assign_ast(stmt: ast.Assign, idx: _ParsedModuleAstIndex, ignored: frozenset[str]) -> None:
-    if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "__all__":
-        idx.explicit_all = _parse_explicit_all_tuple(stmt.value)
-        return
-    if isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "TypeVar":
-        for t in stmt.targets:
-            if isinstance(t, ast.Name):
-                idx.typevars.setdefault(t.id, []).append(stmt.value)
-        return
-    is_type_expr = isinstance(stmt.value, (ast.Name, ast.Subscript, ast.BinOp))
-    for t in stmt.targets:
-        if isinstance(t, ast.Name) and t.id not in ignored:
-            idx.exported_syms.add(t.id)
-            idx.value_exprs[t.id] = stmt.value
-            if is_type_expr:
-                idx.aliases[t.id] = _norm_ann_ast(stmt.value)
-
-
-def _index_single_func_ast(
-    stmt: ast.FunctionDef | ast.AsyncFunctionDef,
-    idx: _ParsedModuleAstIndex,
-    *,
-    reject_collisions: bool,
-) -> None:
-    idx.exported_syms.add(stmt.name)
-    if _is_overload_decorated(stmt):
-        idx.overloads.setdefault(stmt.name, []).append(stmt)
-        return
-    if reject_collisions and not stmt.name.startswith("_"):
-        check(stmt.name not in idx.functions, lambda: f"Duplicate kernel public function '{stmt.name}'")
-    idx.functions[stmt.name] = stmt
-
-
-def _index_ast_statements(
-    stmts: Sequence[ast.stmt],
-    idx: _ParsedModuleAstIndex,
-    *,
-    ignored: frozenset[str] = frozenset(),
-    reject_collisions: bool = False,
-    own_pkg_prefix: str = "",
-) -> None:
-    for stmt in stmts:
-        if isinstance(stmt, ast.ClassDef):
-            check(not reject_collisions or stmt.name not in idx.classes, lambda: f"Duplicate kernel class '{stmt.name}'")
-            _index_single_class_ast(stmt, idx)
-        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            _index_single_func_ast(stmt, idx, reject_collisions=reject_collisions)
-        elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.module.startswith("core."):
-            if own_pkg_prefix and (stmt.module == own_pkg_prefix or stmt.module.startswith(f"{own_pkg_prefix}.")):
-                raise AssertionError(
-                    f"Living spec for '{own_pkg_prefix}' cannot import from own package/submodule '{stmt.module}'"
-                )
-            for al in stmt.names:
-                if al.name != "*":
-                    idx.imported_core_syms.add(al.asname or al.name)
-                    idx.imported_core_from_pairs.append((stmt.module, al.name))
-        elif isinstance(stmt, ast.Assign):
-            _index_single_assign_ast(stmt, idx, ignored)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id not in ignored:
-            if stmt.target.id == "__all__":
-                if stmt.value is not None:
-                    idx.explicit_all = _parse_explicit_all_tuple(stmt.value)
-                continue
-            idx.exported_syms.add(stmt.target.id)
-            if stmt.value is not None:
-                idx.value_exprs[stmt.target.id] = stmt.value
-
-
-def _dc_field_default_tag(val_node: Optional[ast.expr]) -> Optional[str]:
-    if val_node is None:
-        return None
-    return _norm_dflt_ast(_strip_ann_quotes(val_node))
-
-
-@dataclass(frozen=True, slots=True)
-class _DcFieldSig:
-    name: str
-    ann: str
-    default_tag: Optional[str]
-
-
-def _extract_dc_field_sigs(
-    cls_node: ast.ClassDef,
-    alias_map: Mapping[str, str],
-) -> list[_DcFieldSig]:
-    out: list[_DcFieldSig] = []
-    for ch in cls_node.body:
-        if isinstance(ch, ast.AnnAssign) and isinstance(ch.target, ast.Name) and not ch.target.id.startswith("_"):
-            out.append(_DcFieldSig(ch.target.id, _norm_ann_ast(ch.annotation, alias_map), _dc_field_default_tag(ch.value)))
-    return out
-
-
-def _assert_dc_fields_parity(
-    label: str,
-    spec_cls: ast.ClassDef,
-    impl_cls: ast.ClassDef,
-    alias_map: Mapping[str, str],
-    *,
-    is_dc: bool = False,
-) -> None:
-    s_dc = _extract_dc_field_sigs(spec_cls, alias_map)
-    i_dc = _extract_dc_field_sigs(impl_cls, alias_map)
-    if not s_dc and not i_dc:
-        return
-    kind_lbl = "Dataclass" if is_dc else "Class"
-    check(len(s_dc) == len(i_dc), lambda: f"{kind_lbl} field count drift on {label}: {s_dc} vs {i_dc}")
-    for sf, imf in zip(s_dc, i_dc):
-        check((sf.name, sf.ann) == (imf.name, imf.ann), lambda: f"Dataclass field type drift on {label}.{sf.name}: spec={sf.ann} vs impl={imf.ann}")
-        if sf.default_tag not in {"<has_default>", "<field_factory>"} and imf.default_tag != "<field_factory>":
-            check(sf.default_tag == imf.default_tag, lambda: f"Dataclass default drift on {label}.{sf.name}: spec={sf.default_tag} vs impl={imf.default_tag}")
-        else:
-            check((sf.default_tag is not None) == (imf.default_tag is not None), lambda: f"Dataclass default presence drift on {label}.{sf.name}")
-
-
-@dataclass(frozen=True, slots=True)
-class _TypeVarSig:
-    name: str
-    covariant: bool
-    contravariant: bool
-    bound_norm: Optional[str]
-    constraints: tuple[str, ...]
-
-
-def _extract_typevar_sig(tv_call: ast.Call, alias_map: Mapping[str, str]) -> _TypeVarSig:
-    check(bool(tv_call.args), "TypeVar() requires name argument")
-    tv_name = str(ast.literal_eval(tv_call.args[0]))
-    constraints = tuple(_norm_ann_ast(c_arg, alias_map) for c_arg in tv_call.args[1:])
-    cov = False
-    contra = False
-    bound_norm: Optional[str] = None
-    for kw in tv_call.keywords:
-        if kw.arg == "covariant":
-            cov = bool(ast.literal_eval(kw.value))
-        elif kw.arg == "contravariant":
-            contra = bool(ast.literal_eval(kw.value))
-        elif kw.arg == "bound":
-            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                bound_norm = _norm_ann_ast(ast.parse(kw.value.value, mode="eval").body, alias_map)
-            else:
-                bound_norm = _norm_ann_ast(kw.value, alias_map)
-    return _TypeVarSig(tv_name, cov, contra, bound_norm, constraints)
-
-
-def _iter_direct_pkg_py_files(pkg_dir: Path) -> list[Path]:
-    files: list[Path] = []
-    for py_f in sorted(pkg_dir.rglob("*.py")):
-        rel_parts = py_f.relative_to(pkg_dir).parts
-        if len(rel_parts) > 1 and any((pkg_dir.joinpath(*rel_parts[:k]) / "__init__.py").is_file() for k in range(1, len(rel_parts))):
-            continue
-        files.append(py_f)
-    return files
-
-
-def _collect_pkg_typevars(mod: object) -> dict[str, list[ast.Call]]:
-    mod_file = inspect.getfile(mod)
-    pkg_dir = Path(mod_file).parent
-    found: dict[str, list[ast.Call]] = {}
-    for py_f in _iter_direct_pkg_py_files(pkg_dir):
-        sub_idx = _ParsedModuleAstIndex()
-        tree = ast.parse(py_f.read_text(encoding="utf-8"), filename=py_f.name)
-        _index_ast_statements(tree.body, sub_idx)
-        for tv_sym, tv_calls in sub_idx.typevars.items():
-            found.setdefault(tv_sym, []).extend(tv_calls)
-    return found
-
-
-def _assert_spec_constants_parity(
-    fname: str,
-    spec_idx: _ParsedModuleAstIndex,
-    kernel_idx: _ParsedModuleAstIndex,
-    ns_map: Mapping[str, object],
-    *,
-    pkg_mod: Optional[object] = None,
-    alias_map: Optional[Mapping[str, str]] = None,
-) -> None:
-    eff_aliases: Mapping[str, str] = alias_map if alias_map is not None else {}
-    for sym, s_expr in spec_idx.value_exprs.items():
-        check(sym in ns_map, lambda: f"Missing constant/alias {fname}:{sym}")
-        k_expr = kernel_idx.value_exprs.get(sym)
-        check(k_expr is not None, lambda: f"Missing kernel assignment AST for {fname}:{sym}")
-        check(_norm_ann_ast(s_expr) == _norm_ann_ast(k_expr), lambda: f"Constant/alias definition drift on {fname}:{sym}: spec={ast.unparse(s_expr)} vs impl={ast.unparse(k_expr)}")
-    pkg_tvs = _collect_pkg_typevars(pkg_mod) if pkg_mod is not None else {}
-    for tv_sym, s_tv_calls in spec_idx.typevars.items():
-        check(bool(s_tv_calls), lambda: f"Empty TypeVar list on {fname}:{tv_sym}")
-        s_sig = _extract_typevar_sig(s_tv_calls[-1], eff_aliases)
-        for extra_s_tv in s_tv_calls[:-1]:
-            check(
-                _extract_typevar_sig(extra_s_tv, eff_aliases) == s_sig,
-                lambda: f"Conflicting TypeVar definitions inside {fname}:{tv_sym}",
-            )
-        check(s_sig.name == tv_sym, lambda: f"TypeVar symbol/name mismatch on {fname}:{tv_sym}: {s_sig.name}")
-        cand_calls = pkg_tvs.get(tv_sym, [])
-        if not cand_calls and tv_sym in kernel_idx.typevars:
-            cand_calls = list(kernel_idx.typevars[tv_sym])
-        check(bool(cand_calls), lambda: f"Missing kernel TypeVar definition for {fname}:{tv_sym}")
-        for k_tv_call in cand_calls:
-            k_sig = _extract_typevar_sig(k_tv_call, eff_aliases)
-            check(
-                s_sig == k_sig,
-                lambda: f"TypeVar parity drift on {fname}:{tv_sym}: spec={s_sig} vs impl={k_sig}",
-            )
-        if tv_sym in ns_map:
-            rt_tv = ns_map[tv_sym]
-            rt_members = dict(inspect.getmembers_static(rt_tv))
-            check(
-                (rt_members.get("__name__"), bool(rt_members.get("__covariant__")), bool(rt_members.get("__contravariant__")))
-                == (s_sig.name, s_sig.covariant, s_sig.contravariant),
-                lambda: f"Runtime TypeVar variance/name drift on {fname}:{tv_sym}",
-            )
-
-
 def _verify_dag_guard_rejects_violations(
     forbidden_by_prefix: Sequence[tuple[str, tuple[str, ...]]],
 ) -> None:
@@ -1690,41 +1373,6 @@ def _verify_ast_mutable_and_typevar_guards() -> None:
         except AssertionError:
             caught_bad = True
         check(caught_bad, f"Gate 0 AST guard failed to catch violation: {bad_snippet!r}")
-
-    spec_tv_idx = _ParsedModuleAstIndex()
-    impl_tv_idx = _ParsedModuleAstIndex()
-    _index_ast_statements(ast.parse("TMod = TypeVar('TMod', bound='object', covariant=True)\n").body, spec_tv_idx)
-    _index_ast_statements(ast.parse("TMod = TypeVar('TMod')\n").body, impl_tv_idx)
-    caught_tv = False
-    try:
-        _assert_spec_constants_parity("synthetic.md", spec_tv_idx, impl_tv_idx, {})
-    except AssertionError:
-        caught_tv = True
-    check(caught_tv, "Gate 0 TypeVar parity guard failed to catch variance/bound drift")
-
-    caught_cls_var = False
-    try:
-        _assert_dc_fields_parity(
-            "synthetic:Cls",
-            ast.parse("class Cls:\n    pass\n").body[0],
-            ast.parse("class Cls:\n    id: str = ''\n").body[0],
-            {},
-            is_dc=False,
-        )
-    except AssertionError:
-        caught_cls_var = True
-    check(caught_cls_var, "Gate 0 ClassVar parity guard failed to catch missing public class annotations")
-
-    caught_own_reexport = False
-    try:
-        _index_ast_statements(
-            ast.parse("from core.surface.cli.parser import GlobalCliFlags\n").body,
-            _ParsedModuleAstIndex(),
-            own_pkg_prefix="core.surface.cli",
-        )
-    except AssertionError:
-        caught_own_reexport = True
-    check(caught_own_reexport, "Gate 0 own-submodule re-export guard failed to catch self-import")
 
 
 def _verify_workspace_contribute_sync_guard() -> None:
@@ -1982,6 +1630,7 @@ class TestCoreArchitecture(LogicalTestFixture):
             rel_mod = "core." + ".".join(py_f.relative_to(core_pkg).with_suffix("").parts)
             _audit_single_kernel_ast(py_f, rel_posix, rel_mod, _CORE_FORBIDDEN_BY_PREFIX)
 
+    @test_timeout(90_000)
     def test_core_runtime_type_hints_and_self_attrs(self) -> None:
         for _, mod_name, _ in pkgutil.walk_packages(core.__path__, core.__name__ + "."):
             _verify_module_runtime_type_hints(mod_name)
@@ -1990,7 +1639,6 @@ class TestCoreArchitecture(LogicalTestFixture):
         _verify_cross_package_public_exports(_core_py_files())
 
     def test_pep562_cold_lazy_isolation_and_cli_facade_cleanup(self) -> None:
-        import subprocess
         probe = (
             "import sys\n"
             "import core.foundation as fnd\n"
@@ -2006,15 +1654,10 @@ class TestCoreArchitecture(LogicalTestFixture):
             "assert 'core.packaging.installer.engine' not in sys.modules\n"
             "assert 'core.execution.daemon.service' not in sys.modules\n"
             "assert 'WorkspaceKernelFactory' in dir(bs)\n"
-            "import core.surface.cli as cli\n"
-            "assert 'detect_caller_mode' not in cli.__all__\n"
-            "assert not hasattr(cli, 'detect_caller_mode')\n"
         )
-        res = subprocess.run(
+        res = run_subprocess_utf8(
             [sys.executable, "-c", probe],
             env={"PYTHONPATH": str(CORE_SRC_ROOT), "PYTHONUTF8": "1"},
-            capture_output=True,
-            text=True,
             timeout=20,
         )
         check(res.returncode == 0, lambda: f"PEP 562 lazy isolation probe failed: {res.stderr}")

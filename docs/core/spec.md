@@ -4,6 +4,9 @@ status: "active"
 source_paths:
   - "yscb.py"
   - "yscb/source/core/core/surface/cli/entrypoint.py"
+  - "yscb/source/core/core/surface/cli/security_policy.py"
+  - "yscb/source/core/core/surface/cli/render.py"
+  - "yscb/source/core/core/surface/cli/notices.py"
   - "yscb/source/core/core/surface/cli/approval.py"
   - "yscb/source/core/core/surface/cli/caller_mode.py"
   - "yscb/source/core/core/surface/sdk/__init__.py"
@@ -11,12 +14,14 @@ source_paths:
   - "yscb/source/core/core/filesystem/vfs/scoped.py"
   - "yscb/source/core/core/packaging/installer/engine.py"
   - "yscb/source/core/core/execution/daemon/service.py"
+  - "yscb/source/core/core/execution/daemon/contracts.py"
+  - "yscb/source/core/core/execution/daemon/scheduler.py"
 related_docs:
   - "./README.md"
   - "./reference.md"
   - "./guide.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-27"
+last_updated: "2026-12-30"
 ---
 
 # `core` 下游使用端規格書 (`spec`)
@@ -123,5 +128,5 @@ last_updated: "2026-12-27"
 | `--json` 模式下 `stdout` 夾雜更新提示、`--profile` 樹或非 JSON 文字 | **軟體缺陷 (Bug)** | §1.3 `--json` 須保證 `stdout` 為單一嚴格 JSON |
 | 請求收單（`CALL_ACCEPTED`）後連線中斷，系統自動重跑造成重複寫入副作用 | **軟體缺陷 (Bug)** | §4.2 收單後斷線必須 Fail-Closed 回 `TRANSPORT_LOST` |
 | 安全組態檔 JSON 損毀或正則無效時，仍放行白名單或維持 `HUMAN_TTY` | **軟體缺陷 (Bug)** | §2.3 違反 Fail-Closed 安全收緊契約 |
-| 套件升級後覆蓋使用者已修改之 `config/<mod>/config.project.json` 既有值 | **軟體缺陷 (Bug)** | §3.2 `DeepInfiller` 僅補缺失鍵不覆蓋既有值 |
+| 套件升級後覆蓋使用者已修改之 `config/<mod>/config.project.json` 既有值 | **軟體缺陷 (Bug)** | §3.2 `infill_json_object` 僅補缺失鍵不覆蓋既有值 |
 | 模組於 `cache://` 或 `storage://` 成功開啟 `ModuleDatabase` SQLite 檔 | **軟體缺陷 (Bug)** | §3.3 僅允許落盤於 `storage.local://@/` |

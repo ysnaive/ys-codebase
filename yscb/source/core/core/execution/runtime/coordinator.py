@@ -498,9 +498,11 @@ def _release_holder_if_active(
             lambda: _release_and_promote_next_locked(bucket, holder),
         )
         return
-    if lock_file is not None:
-        lock_file.release()
-    _release_and_promote_next_locked(bucket, holder)
+    try:
+        if lock_file is not None:
+            lock_file.release()
+    finally:
+        _release_and_promote_next_locked(bucket, holder)
 
 
 def _acquire_os_lock(

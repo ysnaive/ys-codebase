@@ -1416,12 +1416,11 @@ _LAUNCHER_IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
         "CFUNCTYPE",
         "WINFUNCTYPE",
         "Struct",
-        "_resolve_msg_dontwait",
         "isfile",
     }
 )
 _LAUNCHER_IMMUTABLE_CLASS_EXTRA_CALLS: Final[frozenset[str]] = frozenset(
-    {"field", "auto", "DaemonConnectionConfig"}
+    {"field", "auto"}
 )
 _LAUNCHER_PRIVATE_CLASSVAR_SYNC_CALLS: Final[frozenset[str]] = frozenset(
     {"Lock", "RLock", "WeakKeyDictionary", "WeakSet"}

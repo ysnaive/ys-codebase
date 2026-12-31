@@ -21,7 +21,6 @@ WM_BASE_FOLDER_ID: Final[str] = "base_folder_id"
 WM_DRIVE_ID: Final[str] = "drive_id"
 WM_CHANGES_PAGE_TOKEN: Final[str] = "changes_page_token"
 WM_LAST_FULL_SYNC_MS: Final[str] = "last_full_sync_ms"
-WM_LAST_ACTIVE_BRANCH: Final[str] = "last_active_branch"
 
 STATE_DB_MIGRATIONS: Final[tuple[SchemaMigration, ...]] = (
     SchemaMigration(
@@ -104,7 +103,6 @@ class WatermarkSnapshot:
     drive_id: str
     changes_page_token: str
     last_full_sync_ms: int
-    last_active_branch: str
     baseline_count: int
     repo_folder_id: str = ""
     base_folder_id: str = ""
@@ -124,7 +122,6 @@ def read_watermarks_snapshot(db: ModuleDatabase) -> WatermarkSnapshot:
         drive_id = snap.get_watermark(WM_DRIVE_ID) or ""
         token = snap.get_watermark(WM_CHANGES_PAGE_TOKEN) or ""
         raw_ts = snap.get_watermark(WM_LAST_FULL_SYNC_MS) or "0"
-        last_branch = snap.get_watermark(WM_LAST_ACTIVE_BRANCH) or "main"
         row = snap.query_one("SELECT COUNT(*) FROM branch_baselines")
         cnt = int(row[0]) if row is not None else 0
     try:
@@ -136,7 +133,6 @@ def read_watermarks_snapshot(db: ModuleDatabase) -> WatermarkSnapshot:
         drive_id=drive_id,
         changes_page_token=token,
         last_full_sync_ms=last_ms,
-        last_active_branch=last_branch,
         baseline_count=cnt,
         repo_folder_id=repo_id,
         base_folder_id=base_id,
@@ -209,7 +205,6 @@ def update_sync_watermarks(
     *,
     changes_page_token: Optional[str] = None,
     last_full_sync_ms: Optional[int] = None,
-    last_active_branch: Optional[str] = None,
     repo_folder_id: Optional[str] = None,
     base_folder_id: Optional[str] = None,
 ) -> None:
@@ -219,8 +214,6 @@ def update_sync_watermarks(
             tx.set_watermark(WM_CHANGES_PAGE_TOKEN, changes_page_token)
         if last_full_sync_ms is not None:
             tx.set_watermark(WM_LAST_FULL_SYNC_MS, str(last_full_sync_ms))
-        if last_active_branch is not None:
-            tx.set_watermark(WM_LAST_ACTIVE_BRANCH, last_active_branch)
         if repo_folder_id is not None:
             tx.set_watermark(WM_REPO_FOLDER_ID, repo_folder_id)
         if base_folder_id is not None:

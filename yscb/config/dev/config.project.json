@@ -4,14 +4,14 @@
       "core": {
         "FORBIDDEN_DAEMON_KILLER": [
           "core/execution/runtime/worker_entry.py",
-          "core/foundation/observability.py",
+          "core/foundation/observability/streams.py",
           "core/foundation/proc.py",
           "core/surface/cli/approval.py",
           "core/surface/cli/caller_mode.py",
           "core/surface/cli/entrypoint.py"
         ],
         "FORBIDDEN_DYNAMIC_REFLECTION": [
-          "core/execution/runtime/module_slot.py",
+          "core/execution/runtime/module_loader.py",
           "core/foundation/codec.py"
         ],
         "FORBIDDEN_HOST_PATHLIB": [
@@ -28,9 +28,9 @@
           "core/**"
         ],
         "FORBIDDEN_RAW_OPEN": [
-          "core/foundation/observability.py",
+          "core/foundation/observability/rotator.py",
           "core/packaging/installer/deployer.py",
-          "core/surface/sdk/client.py"
+          "core/surface/sdk/client_discovery.py"
         ],
         "FORBIDDEN_SUBPROCESS": [
           "core/foundation/proc.py",
@@ -41,12 +41,16 @@
           "core/**"
         ],
         "FORBIDDEN_UNMANAGED_THREAD": [
+          "core/execution/daemon/scheduler.py",
           "core/execution/daemon/service.py",
           "core/execution/rpc/channel.py",
+          "core/execution/rpc/session.py",
+          "core/execution/rpc/wire.py",
           "core/execution/runtime/contracts.py",
           "core/execution/runtime/coordinator.py",
           "core/execution/runtime/dispatcher.py",
           "core/execution/runtime/step_host.py",
+          "core/execution/runtime/worker_handle.py",
           "core/execution/runtime/worker_pool.py",
           "core/filesystem/fs/watcher.py",
           "core/foundation/proc.py",

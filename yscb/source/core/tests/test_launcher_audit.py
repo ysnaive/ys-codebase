@@ -20,7 +20,7 @@ from _ast_audit_helpers import (
     _audit_scoped_globals_classes_and_imports,
     _walk_runtime_type_hints,
 )
-from _harness import check
+from _unit_helpers import check
 from _paths import LAUNCHER_2_0_PATH
 
 _ALLOWED_DELEGATE_MODULES: Final[frozenset[str]] = frozenset(
@@ -175,7 +175,12 @@ class TestLauncherAudit(LogicalTestFixture):
             _assert_py311_fstring_compat(py_path.read_bytes(), py_path.name)
 
     def test_launcher_and_core_default_urls_sync(self) -> None:
-        from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, CLI_DEFAULT_SELF_UPDATE_URL
+        from core.surface.cli import (
+            CLI_DEFAULT_PROVIDER_URL,
+            CLI_DEFAULT_SELF_UPDATE_URL,
+            CORE_BOOTSTRAP_PROTOCOL_VERSION,
+        )
+        from core.surface.cli.parser import _GLOBAL_RESERVED_FLAGS
 
         launcher_path = self._resolve_launcher_path()
         with _load_launcher_module(launcher_path) as (mod, _mod_name):
@@ -184,6 +189,8 @@ class TestLauncherAudit(LogicalTestFixture):
             self.assertEqual(mod.DEFAULT_PROVIDER_URL, CLI_DEFAULT_PROVIDER_URL)
             self.assertEqual(mod.DEFAULT_SELF_UPDATE_URL, CLI_DEFAULT_SELF_UPDATE_URL)
             self.assertNotEqual(mod.DEFAULT_PROVIDER_URL, mod.DEFAULT_SELF_UPDATE_URL)
+            self.assertEqual(mod.BOOTSTRAP_PROTOCOL_VERSION, CORE_BOOTSTRAP_PROTOCOL_VERSION)
+            self.assertEqual(mod._GLOBAL_LAUNCHER_FLAGS | {"--approve", "--host-dir"}, _GLOBAL_RESERVED_FLAGS)
 
     def test_launcher_audit_guards_reject_violations(self) -> None:
         with self.assertRaises(AssertionError):

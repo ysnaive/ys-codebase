@@ -368,7 +368,6 @@ class VerifyMarkdownInput:
 
     file_uri: SemanticUri
     template_uri: SemanticUri
-    is_sub_plan: bool = False
     section_heading_prefix: Optional[str] = None
     check_portability: bool = True
     ignore_extra_sections: bool = False
@@ -500,38 +499,122 @@ AW_ALL_EXTENSION_POINTS: Final[tuple[ExtensionPointSpec[object], ...]] = (
     *AW_WORKFLOW_EXTENSION_POINTS,
 )
 
-_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
+_FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)\r?\n?$")
 _HTML_COMMENT_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"<!--.*?-->", re.DOTALL)
 _STRIKE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"~~.*?~~", re.DOTALL)
 _INLINE_CODE_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"`[^`\n]+`")
 _REQ_ID_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:FR|EC|NFR)-\d{2,}\b")
 
 
-def _strip_fenced_blocks(text: str) -> str:
+def _line_eol(raw_ln: str) -> str:
+    if raw_ln.endswith("\r\n"):
+        return "\r\n"
+    if raw_ln.endswith("\n"):
+        return "\n"
+    if raw_ln.endswith("\r"):
+        return "\r"
+    return ""
+
+
+def _advance_fence_state(
+    raw_ln: str,
+    active_fence: Optional[tuple[str, int]],
+) -> tuple[Optional[tuple[str, int]], bool]:
+    """Advance CommonMark fenced code block state by (char, min_len) with CRLF tolerance."""
+    if active_fence is None:
+        m = _FENCE_OPEN_RE.match(raw_ln)
+        if m is None:
+            return (None, False)
+        marker, info = m.group(1), m.group(2)
+        if marker[0] == "`" and "`" in info:
+            return (None, False)
+        return ((marker[0], len(marker)), True)
+    f_char, f_len = active_fence
+    stripped = raw_ln.strip()
+    if stripped and len(stripped) >= f_len and all(ch == f_char for ch in stripped):
+        return (None, True)
+    return (active_fence, False)
+
+
+def strip_fenced_code_blocks(text: str) -> str:
     """Strip CommonMark fenced code blocks line-by-line (CRLF-safe and nested-fence aware)."""
     out: list[str] = []
     fence: Optional[tuple[str, int]] = None
     for raw_ln in text.splitlines(keepends=True):
-        stripped = raw_ln.strip()
-        if fence is None:
-            m = _FENCE_OPEN_RE.match(raw_ln)
-            if m is not None:
-                marker, info = m.group(1), m.group(2)
-                if not (marker[0] == "`" and "`" in info):
-                    fence = (marker[0], len(marker))
-                    continue
-            out.append(raw_ln)
+        fence, is_fence_ln = _advance_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            continue
+        out.append(raw_ln)
+    return "".join(out)
+
+
+def mask_fenced_code_lines(text: str) -> str:
+    """Replace CommonMark fenced code block lines with blank lines preserving 1:1 line numbering."""
+    out: list[str] = []
+    fence: Optional[tuple[str, int]] = None
+    for raw_ln in text.splitlines(keepends=True):
+        fence, is_fence_ln = _advance_fence_state(raw_ln, fence)
+        if is_fence_ln or fence is not None:
+            out.append(_line_eol(raw_ln))
         else:
-            f_char, f_len = fence
-            if stripped and len(stripped) >= f_len and all(ch == f_char for ch in stripped):
-                fence = None
+            out.append(raw_ln)
     return "".join(out)
 
 
 def extract_active_requirement_ids(text: str) -> frozenset[str]:
-    """Extract active FR-XX / EC-XX / NFR-XX IDs after stripping code fences, comments, strikethrough, and inline code."""
-    cleaned = _strip_fenced_blocks(text)
+    """Extract active requirement IDs after stripping code fences, comments, strikethrough, and inline code."""
+    cleaned = strip_fenced_code_blocks(text)
     cleaned = _HTML_COMMENT_STRIP_RE.sub("", cleaned)
     cleaned = _STRIKE_STRIP_RE.sub("", cleaned)
     cleaned = _INLINE_CODE_STRIP_RE.sub("", cleaned)
     return frozenset(_REQ_ID_RE.findall(cleaned))
+
+
+__all__ = [
+    "AW_ALL_EXTENSION_POINTS",
+    "AW_PACKAGING_EXTENSION_POINTS",
+    "AW_PLAN_ARCHIVED_EVENT",
+    "AW_PLAN_COMPLETED_EVENT",
+    "AW_STEP_PASSED_EVENT",
+    "AW_VERIFY_MARKDOWN_REF",
+    "AW_WORKFLOW_EXTENSION_POINTS",
+    "AssetSpec",
+    "AwConfig",
+    "AwPathsConfig",
+    "AwPlanArchivedPayload",
+    "AwPlanCompletedPayload",
+    "AwStepPassedPayload",
+    "EnclosingRegion",
+    "EntryProjectionSpec",
+    "GateVerdict",
+    "InsertSpec",
+    "LedgerStepSnapshot",
+    "MacroCallItem",
+    "MacroDiagnostic",
+    "MacroEvalRequest",
+    "MacroEvalResult",
+    "MacroLiteral",
+    "MacroParamSpec",
+    "MacroSpanBranch",
+    "MacroSpec",
+    "PlanGateIssue",
+    "PlanGateRequest",
+    "PlanGateResult",
+    "PlanPrepareRequest",
+    "PlanPrepareResult",
+    "PlanResumeRequest",
+    "PlanResumeResult",
+    "SkillSpec",
+    "StepOutputSpec",
+    "StepRefsSpec",
+    "StepSpec",
+    "TargetSpec",
+    "TokenSpec",
+    "VerifyMarkdownInput",
+    "VerifyMarkdownOutput",
+    "WireSpec",
+    "WorkflowSpec",
+    "extract_active_requirement_ids",
+    "mask_fenced_code_lines",
+    "strip_fenced_code_blocks",
+]

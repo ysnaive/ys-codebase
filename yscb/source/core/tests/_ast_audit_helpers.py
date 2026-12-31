@@ -8,7 +8,7 @@ from pathlib import Path
 import typing
 from typing import Final, Optional, Sequence
 
-from _harness import check
+from _unit_helpers import check
 
 _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
     {
@@ -18,7 +18,6 @@ _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
         "tuple",
         "TypeVar",
         "TypeAliasType",
-        "NewType",
         "compile",
         "ModuleId",
         "TaskId",
@@ -34,8 +33,6 @@ _IMMUTABLE_GLOBAL_CALLS: Final[frozenset[str]] = frozenset(
         "bytes",
         "MappingProxyType",
         "CDLL",
-        "CFUNCTYPE",
-        "WINFUNCTYPE",
         "Struct",
         "_resolve_msg_dontwait",
         "isfile",

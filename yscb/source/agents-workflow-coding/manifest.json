@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
   "id": "agents-workflow-coding",
-  "version": "2.0.0.0",
+  "version": "2.0.0.1",
   "description": "Software engineering workflow capability pack (code.full, code.iterate, code.perf-loop, 11 pure-SDK gates, and orthogonal quality skills).",
   "entry": "module_entry.py",
   "dependencies": {
-    "agents-workflow": ">=2.0.0.0",
+    "agents-workflow": ">=2.0.1.0",
     "ast": ">=2.0.0.0",
     "core": ">=2.0.0.0",
     "knowledge-db": ">=2.0.0.0"

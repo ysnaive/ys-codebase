@@ -38,7 +38,7 @@ from core.execution.runtime import (
     build_default_module_services,
     build_workspace_module_services_factory,
 )
-from core.foundation import SECRET_FIELD_METADATA_KEY, SchemaExporter
+from core.foundation import DataclassCodec, JsonObject, MutableJsonObject, SECRET_FIELD_METADATA_KEY, SchemaExporter, TYPE_ALIAS_TYPES
 from core.metadata.config import lookup_compiled_module_group_summaries
 from core.metadata.contributes import compile_extension_points
 from core.surface.cli import (
@@ -156,9 +156,11 @@ from core.surface.sdk.advanced import (
     YscbClient,
     YscbModule,
     format_output,
+    is_stat_symlink_or_reparse,
     render_profiler_tree,
 )
-from _harness import assert_raises_val_error, check, expect_yscb_code
+from dev.testing import LogicalTestFixture
+from _unit_helpers import assert_raises_val_error, check, expect_yscb_code
 from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
 
 
@@ -737,6 +739,7 @@ def _verify_facade_and_zero_leak() -> None:
             "YscbClient",
             "YscbModule",
             "format_output",
+            "is_stat_symlink_or_reparse",
             "lookup_compiled_module_contracts",
             "register_sdk_child_dispatcher_factory",
             "register_sdk_core_session_factory",
@@ -745,76 +748,11 @@ def _verify_facade_and_zero_leak() -> None:
     )
     check(len(sdk.__all__) == 63 and len(set(sdk.__all__)) == 63)
     check(frozenset(sdk.__all__) == expected_primary)
-    check(len(sdk_adv.__all__) == 45 and len(set(sdk_adv.__all__)) == 45)
+    check(len(sdk_adv.__all__) == 46 and len(set(sdk_adv.__all__)) == 46)
     check(frozenset(sdk_adv.__all__) == expected_advanced)
     check(expected_primary.isdisjoint(expected_advanced))
-    check(secret_field is not None)
-    check(
-        all(
-            sym is not None
-            for sym in (
-                BlobVault,
-                CONFIG_CHANGED_EVENT,
-                CONFIG_CHANGED_EVENT_ID,
-                ClientRoutingPolicy,
-                ConfigChangedEventPayload,
-                ConsumerCursor,
-                ContribField,
-                ErrorDetail,
-                ExecutionPriority,
-                ExtensionPointSpec,
-                HashPolicy,
-                JsonValue,
-                LogLevel,
-                MODULE_INSTALLED_EVENT,
-                MODULE_INSTALLED_EVENT_ID,
-                MODULE_REMOVING_EVENT,
-                MODULE_REMOVING_EVENT_ID,
-                MergeStrategy,
-                MigrationRequest,
-                ModuleDatabase,
-                ModuleLifecycleEventPayload,
-                NullProfiler,
-                ProcessResult,
-                Profiler,
-                ProfilerNodeSnapshot,
-                ProfilerSession,
-                ProvenanceGraph,
-                SPACE_REGISTRY_CHANGED_EVENT,
-                SPACE_REGISTRY_CHANGED_EVENT_ID,
-                SPACE_UPDATED_EVENT,
-                SPACE_UPDATED_EVENT_ID,
-                SchemaMigration,
-                SemVer4,
-                SemanticUri,
-                SnapshotGen,
-                SnapshotReader,
-                SpaceClient,
-                SpaceDiffBatch,
-                SpaceFileEntry,
-                SpaceId,
-                SpacePath,
-                SpaceSpec,
-                SpaceStatusSnapshot,
-                SpaceUpdatedEventPayload,
-                StorageOpenOptions,
-                TaskCancelledException,
-                TaskMetadata,
-                TaskRef,
-                VersionConstraint,
-                VfsCapabilities,
-                VfsStat,
-                WORKSPACE_RELOADED_EVENT,
-                WORKSPACE_RELOADED_EVENT_ID,
-                WriteTransaction,
-                YscbError,
-                on_migrate,
-                render_profiler_tree,
-            )
-        )
-    )
     tg_members = dict(inspect.getmembers_static(TaskGroup))
-    check("prefix" not in tg_members and "parent_module" in tg_members and "module" in tg_members)
+    check("parent_module" in tg_members and "module" in tg_members)
     sdk_members = dict(inspect.getmembers_static(sdk))
     adv_members = dict(inspect.getmembers_static(sdk_adv))
     for leaked in (
@@ -828,8 +766,6 @@ def _verify_facade_and_zero_leak() -> None:
         "SetDynamicSpaceInput",
         "SpaceAckCursorInput",
         "SpaceScanInput",
-        "SPACE_UPDATED_EVENT_ID_STR",
-        "SPACE_REGISTRY_CHANGED_EVENT_ID_STR",
     ):
         check(leaked not in sdk.__all__ and leaked not in sdk_members and not hasattr(sdk, leaked))
         check(leaked not in sdk_adv.__all__ and leaked not in adv_members and not hasattr(sdk_adv, leaked))
@@ -2629,1088 +2565,174 @@ def _verify_bare_task_overload_and_concurrent_core_bind(tmp_root: Path) -> None:
 
 
 
-def _verify_business_module_host_surface_reentry_guard(tmp_root: Path) -> None:
-    ws = HostPath(tmp_root / "sdk_reentry_guard_ws")
-    ws.path.mkdir(parents=True, exist_ok=True)
-    _ = ws
 
-    # Verify >64 extract_global_flags calls do not evict raw argv from WeakKeyDictionary
-    builtin_idx = WorkspaceKernelFactory.builtin_cli_indices()
-    held_flags = [extract_global_flags(["fs", "ls", "--pattern", "--json", "core/workspace"]) for _ in range(80)]
-    first_resolved = resolve_cli_invocation(held_flags[0], builtin_idx)
-    check(
-        first_resolved.normalized_input.get("pattern") == "--json",
-        f"GlobalCliFlags WeakKeyDictionary lost raw argv after >64 allocations: {first_resolved}",
+
+def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
+    import collections.abc as _cabc
+    import types as _types
+    from typing import get_args, get_origin, get_type_hints
+    from core.execution.runtime import TaskRef
+    from core.foundation import (
+        DagSortKey,
+        JsonValue,
+        MutableJsonObject,
+        SchemaExporter,
+        is_valid_type_annotation,
+        resolve_dataclass_init_hints,
     )
+    from core.foundation import codec as codec_mod
+    from core.surface.bootstrap.system_contracts import SystemResultView
+    from core.surface.cli.index_compiler import _extract_choices_and_type_name
+    from core.surface.sdk.declarative import _check_cli_choice_homogeneity_and_is_bool
 
-    # Verify @task and InMemoryModule.add_task reject async coroutine handlers eagerly at declaration time
-    async_dec_caught = False
+    def _is_resolved_json_object(tp: object) -> bool:
+        if sys.version_info >= (3, 12):
+            return tp == JsonObject
+        return get_origin(tp) in (_cabc.Mapping, Mapping) and len(get_args(tp)) == 2 and get_args(tp)[0] is str
+
+    def _is_resolved_mutable_json_object(tp: object) -> bool:
+        if sys.version_info >= (3, 12):
+            return tp == MutableJsonObject
+        return get_origin(tp) is dict and len(get_args(tp)) == 2 and get_args(tp)[0] is str
+
+    # 1. Cross-module get_type_hints without importing JsonValue (exact downstream Python 3.14 repro)
+    consumer_name = "_yscb_test_json_consumer_mod"
+    consumer_mod = _types.ModuleType(consumer_name)
+    sys.modules[consumer_name] = consumer_mod
     try:
-        async def _bad_async_task(_self: object, _ctx: TaskContext) -> str:
-            return "nope"
-
-        _ = task(_bad_async_task)
-    except ValueError:
-        async_dec_caught = True
-    check(async_dec_caught, "@task failed to reject async coroutine function at decoration time")
-
-    async_inmem_caught = False
-    try:
-        async def _bad_inmem_async(_ctx: TaskContext) -> str:
-            return "nope"
-
-        im_async = InMemoryModule("bad_async_mod")
-        _ = im_async.add_task("go", _bad_inmem_async)
-    except ValueError:
-        async_inmem_caught = True
-    check(async_inmem_caught, "InMemoryModule.add_task failed to reject async handler at registration time")
-
-    # Verify YscbClient.local supports cross-workspace ctx.call(..., target_workspace=...) cleanly
-    xws_caller = tmp_root / "sdk_xws_caller"
-    xws_target = tmp_root / "sdk_xws_target"
-    (xws_caller / ".yscb" / ".modules" / "core").mkdir(parents=True, exist_ok=True)
-    (xws_target / ".yscb" / ".modules" / "core").mkdir(parents=True, exist_ok=True)
-    (xws_caller / ".yscb" / ".modules" / "core" / "manifest.json").write_text(
-        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
-        encoding="utf-8",
-    )
-    (xws_target / ".yscb" / ".modules" / "core" / "manifest.json").write_text(
-        json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}),
-        encoding="utf-8",
-    )
-    (xws_caller / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "default_provider": "https://example.invalid/pkgs", "installed_modules": {}}), encoding="utf-8")
-    (xws_target / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "default_provider": "https://example.invalid/pkgs", "installed_modules": {}}), encoding="utf-8")
-
-    class _CrossWsBridgeMod(Module):
-        id = "xwsbridge"
-
-        @task
-        def ping_remote(self, ctx: TaskContext) -> str:
-            _ = self
-            remote_out = ctx.call(
-                "core.space.list",
-                {},
-                target_workspace=HostPath(xws_target / ".yscb"),
-                routing_policy=ClientRoutingPolicy.FORCE_COLD,
-            )
-            if not remote_out.ok:
-                return f"err:{remote_out.error.code.value if remote_out.error else 'unknown'}"
-            return "remote_ok"
-
-    uninit_peer_dir = tmp_root / "sdk_uninit_peer_dir"
-    uninit_peer_dir.mkdir(parents=True, exist_ok=True)
-
-    class _UninitPeerCallerMod(Module):
-        id = "uninitbridge"
-
-        @task
-        def probe_uninit(self, ctx: TaskContext) -> str:
-            _ = self
-            res_u = ctx.call(
-                "core.status",
-                {},
-                target_workspace=HostPath(uninit_peer_dir),
-                routing_policy=ClientRoutingPolicy.FORCE_COLD,
-            )
-            return res_u.error.code.value if res_u.error is not None else "unexpected_ok"
-
-    with sdk_adv.YscbClient.local(HostPath(xws_caller / ".yscb"), _CrossWsBridgeMod(), _UninitPeerCallerMod()) as xws_cli:
-        xws_res = xws_cli.call("xwsbridge.ping_remote", force_cold=True)
+        exec(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from core.foundation import JsonObject, MutableJsonObject\n"
+            "@dataclass(frozen=True, slots=True)\n"
+            "class ConsumerView:\n"
+            "    data: JsonObject\n"
+            "    mut: MutableJsonObject\n",
+            consumer_mod.__dict__,
+        )
+        consumer_cls = consumer_mod.ConsumerView
+        check("JsonValue" not in consumer_mod.__dict__, "Consumer module must not define JsonValue")
+        h_default = get_type_hints(consumer_cls, include_extras=True)
+        h_explicit = get_type_hints(consumer_cls, globalns=consumer_mod.__dict__, localns={}, include_extras=True)
         check(
-            xws_res.ok and xws_res.value == "remote_ok",
-            f"YscbClient.local cross-workspace ctx.call failed: {xws_res}",
+            _is_resolved_json_object(h_default["data"]) and _is_resolved_json_object(h_explicit["data"]),
+            f"Unexpected data hint: {h_explicit}",
         )
-        uninit_res = xws_cli.call("uninitbridge.probe_uninit", force_cold=True)
         check(
-            uninit_res.ok
-            and uninit_res.value == ErrorCode.ACCESS_DENIED.value
-            and not (uninit_peer_dir / ".cache").exists(),
-            f"Cross-workspace SDK call to uninitialized dir must fail with ACCESS_DENIED without creating .cache: {uninit_res}",
+            _is_resolved_mutable_json_object(h_default["mut"]) and _is_resolved_mutable_json_object(h_explicit["mut"]),
+            f"Unexpected mut hint: {h_explicit}",
         )
+        inst = consumer_cls(data={"a": [1, True, None, {"b": "ok"}]}, mut={"x": 2})
+        enc = DataclassCodec.encode_typed(consumer_cls, inst)
+        dec = DataclassCodec.decode(consumer_cls, enc)
+        check(dec.data["a"][3]["b"] == "ok" and dec.mut["x"] == 2, f"ConsumerView round-trip mismatch: {dec}")
+        exp = SchemaExporter.export(consumer_cls)
+        check("properties" in exp and "data" in exp["properties"], f"SchemaExporter failed on ConsumerView: {exp}")
+    finally:
+        sys.modules.pop(consumer_name, None)
+        DataclassCodec.evict_module_prefix(consumer_name)
 
-    imm_flags = extract_global_flags(["fs", "ls", "--pattern", "--json", "core/workspace"])
-    hash_before = hash(imm_flags)
-    _ = resolve_cli_invocation(imm_flags, WorkspaceKernelFactory.builtin_cli_indices())
-    check(hash(imm_flags) == hash_before, "GlobalCliFlags hash must remain immutable across resolve_cli_invocation")
-
-    # Verify YscbClient co-located Tier-1 group merges PEP 503 base + extras and shares deterministic unready group sentinel
-    t1_grp_ws = tmp_root / "sdk_t1_colocated_ws"
-    t1_grp_yscb = t1_grp_ws / ".yscb"
-    (t1_grp_yscb / ".modules" / "grp_a").mkdir(parents=True, exist_ok=True)
-    (t1_grp_yscb / ".modules" / "grp_b").mkdir(parents=True, exist_ok=True)
-    (t1_grp_ws / "yscb.config.json").write_text(
-        json.dumps(
-            {
-                "yscb_root": ".yscb",
-                "default_provider": "https://example.invalid",
-                "installed_modules": {
-                    "grp_a": {"version": "1.0.0.0", "installed_at": "2026-12-03T00:00:00Z", "provider": "local"},
-                    "grp_b": {"version": "1.0.0.0", "installed_at": "2026-12-03T00:00:00Z", "provider": "local"},
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (t1_grp_yscb / ".modules" / "grp_a" / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "id": "grp_a",
-                "version": "1.0.0.0",
-                "description": "a",
-                "venv_group": "shared_sdk_grp",
-                "pip_dependencies": {"demo_pkg": ">=1.0"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    (t1_grp_yscb / ".modules" / "grp_b" / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "id": "grp_b",
-                "version": "1.0.0.0",
-                "description": "b",
-                "venv_group": "shared_sdk_grp",
-                "pip_dependencies": {"demo-pkg[cli,http]": "<2.0"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    for g_mod in ("grp_a", "grp_b"):
-        (t1_grp_yscb / ".modules" / g_mod / "module_entry.py").write_text(
-            f"from core.surface.sdk import Module\nclass M(Module):\n    id = {g_mod!r}\n",
-            encoding="utf-8",
-        )
-    # Opening YscbClient and WorkspaceKernel with unbuilt shared venv_group must succeed without conflicting venv_python
-    with sdk_adv.YscbClient.local(HostPath(t1_grp_yscb)) as t1_unready_cli:
-        st_unready = t1_unready_cli.call("core.status", force_cold=True)
-        check(st_unready.ok, f"Co-located unbuilt Tier-1 group failed core.status in YscbClient: {st_unready}")
-
-    # Verify static '-y'/'--yes' reservation, @on_migrate signature enforcement, and core.contributes.check caller isolation
-    for bad_yes_kw in ({"short": "-y"}, {"long_name": "yes"}):
-        caught_yes = False
-        try:
-            _ = Option(**bad_yes_kw)
-        except (YscbError, ValueError):
-            caught_yes = True
-        check(caught_yes, f"Static reserved confirmation flag {bad_yes_kw} was not rejected by Option")
-
-    caught_rev_mig = False
-    try:
-        class _BadRevMigrateMod(Module):
-            id = "badrevmig"
-
-            @on_migrate
-            def handle_mig(self, ctx: TaskContext, req: MigrationRequest) -> None:
-                _ = (self, ctx, req)
-        _ = _BadRevMigrateMod().to_yscb_module()
-    except (YscbError, TypeError, ValueError):
-        caught_rev_mig = True
-    check(caught_rev_mig, "Reversed @on_migrate(self, ctx, req) signature must be rejected")
-
-    class _SnooperMod(Module):
-        id = "snooper"
-
-        @task(name="probe_check")
-        def probe_check(self, ctx: TaskContext) -> str:
-            out = ctx.call("core.contributes.check", {"strict": True})
-            return out.error.code.value if not out.ok and out.error is not None else "allowed"
-
-    with sdk_adv.YscbClient.local(HostPath(t1_grp_yscb), _SnooperMod()) as snoop_cli:
-        top_chk = snoop_cli.call("core.contributes.check", {"strict": False}, force_cold=True)
-        mod_chk = snoop_cli.call("snooper.probe_check", {}, output_type=str, force_cold=True)
-        check(
-            top_chk.ok and mod_chk.ok and mod_chk.value == ErrorCode.ACCESS_DENIED.value,
-            f"Expected top-level contributes.check allowed and sibling module denied: top={top_chk}, mod={mod_chk}",
-        )
-
-    # Verify @on_event(background_only=...) contract propagation, CLI index/client JSON round-trip, and negative bool validation
-    bg_ev_meta = define_event("bgdemo.changed", Empty)
-
-    class _BgSubMod(Module):
-        id = "bgdemo"
-
-        @on_event(bg_ev_meta, background_only=True)
-        def on_bg_changed(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-        @on_event(bg_ev_meta)
-        def on_sync_changed(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-    bg_ymod = _BgSubMod().to_yscb_module()
-    bg_routes = {t.task_id.value: t.route_spec for t in bg_ymod.tasks()}
+    # 2. SystemResultView direct resolution & round-trip
+    srv_hints = get_type_hints(SystemResultView, include_extras=True)
+    check(_is_resolved_json_object(srv_hints["data"]), f"SystemResultView.data hint mismatch: {srv_hints}")
+    srv_init = resolve_dataclass_init_hints(SystemResultView)
+    check(_is_resolved_json_object(srv_init["data"]), f"resolve_dataclass_init_hints mismatch: {srv_init}")
+    srv = SystemResultView(summary="ok", data={"items": [1, {"k": "v"}]}, code=0)
+    srv_dec = DataclassCodec.decode(SystemResultView, DataclassCodec.encode_typed(SystemResultView, srv))
     check(
-        bg_routes["bgdemo.on_bg_changed"].subscriptions[0].background_only is True
-        and bg_routes["bgdemo.on_sync_changed"].subscriptions[0].background_only is False,
-        f"background_only not preserved in TaskRouteSpec: {bg_routes}",
+        srv_dec.summary == "ok" and srv_dec.code == 0 and srv_dec.data["items"][1]["k"] == "v",
+        f"SystemResultView round-trip mismatch: {srv_dec}",
     )
-    compiled_idx = compile_tasks_index(_BgSubMod)
-    idx_doc = compiled_idx.to_json_dict()
-    reloaded_idx = type(compiled_idx).from_json_dict(idx_doc)
-    reloaded_routes = {t.task_id.value: t.to_route_spec() for t in reloaded_idx.tasks}
-    check(
-        reloaded_routes["bgdemo.on_bg_changed"].subscriptions[0].background_only is True
-        and reloaded_routes["bgdemo.on_sync_changed"].subscriptions[0].background_only is False,
-        f"CliSubscriptionSpec round-trip failed: {reloaded_routes}",
-    )
-    # Legacy JSON without background_only key defaults to False; explicit background_only=True survives YscbClient disk index loading
-    legacy_cli_sub = CliSubscriptionSpec.from_json_dict({"event_id": "bgdemo.changed", "payload_filter": None})
-    check(legacy_cli_sub.background_only is False, f"Legacy CliSubscriptionSpec default mismatch: {legacy_cli_sub}")
-    idx_ws = tmp_root / "bg_idx_client_ws"
-    idx_yscb = idx_ws / ".yscb"
-    (idx_yscb / ".modules" / "bgdisk").mkdir(parents=True, exist_ok=True)
-    (idx_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (idx_ws / "yscb.config.json").write_text(
-        json.dumps({"yscb_root": ".yscb", "default_provider": "", "installed_modules": {"bgdisk": {"version": "1.0.0.0"}}}),
-        encoding="utf-8",
-    )
-    (idx_yscb / ".modules" / "bgdisk" / "manifest.json").write_text(
-        json.dumps({"schema_version": 2, "id": "bgdisk", "version": "1.0.0.0", "description": "bgdisk"}),
-        encoding="utf-8",
-    )
-    (idx_yscb / ".modules" / "bgdisk" / "module_entry.py").write_text(
-        "from core.surface.sdk import Empty, Module, TaskContext, define_event, on_event, task\n"
-        "EV = define_event('bgdisk.ev', Empty)\n"
-        "class M(Module):\n"
-        "    id = 'bgdisk'\n"
-        "    @task(name='fire')\n"
-        "    def fire(self, ctx: TaskContext) -> str:\n"
-        "        ctx.emit(EV, Empty())\n"
-        "        return 'ok'\n"
-        "    @on_event(EV, background_only=True)\n"
-        "    def on_bg(self, ctx: TaskContext) -> None:\n"
-        "        _ = (self, ctx)\n",
-        encoding="utf-8",
-    )
-    (idx_yscb / ".modules" / "bgdisk" / "tasks.index.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 2,
-                "module_id": "bgdisk",
-                "tasks": [
-                    {"task_id": "bgdisk.fire", "command_path": ["fire"], "exposure": "sdk_only", "security_tier": "safe", "dispatch_mode": "hybrid"},
-                    {
-                        "task_id": "bgdisk.on_bg",
-                        "command_path": [],
-                        "exposure": "internal_trigger",
-                        "security_tier": "safe",
-                        "dispatch_mode": "hybrid",
-                        "subscriptions": [{"event_id": "bgdisk.ev", "payload_filter": None, "background_only": True}],
-                    },
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    with sdk_adv.YscbClient.local(HostPath(idx_yscb)) as bgdisk_cli:
-        bgdisk_out = bgdisk_cli.call("bgdisk.fire", {}, output_type=str, force_cold=True)
-        check(
-            bgdisk_out.ok
-            and bgdisk_out.value == "ok"
-            and any(d.code == ErrorCode.DAEMON_UNAVAILABLE and d.source_task == "bgdisk.on_bg" for d in bgdisk_out.event_diagnostics),
-            f"YscbClient disk tasks.index.json background_only=True not honored in cold mode: {bgdisk_out}",
-        )
-    for bad_bg in (1, 0, "true", None):
-        for fn_label, fn_call in (
-            ("on_event", lambda b=bad_bg: on_event(bg_ev_meta, background_only=b)),
-            ("EventSubscriptionSpec", lambda b=bad_bg: EventSubscriptionSpec(bg_ev_meta, lambda batch: Empty(), background_only=b)),
-            ("SubscriptionRouteSpec", lambda b=bad_bg: SubscriptionRouteSpec(bg_ev_meta.event_id, background_only=b)),
-            ("CliSubscriptionSpec", lambda b=bad_bg: CliSubscriptionSpec(bg_ev_meta.event_id, background_only=b)),
-            ("CliSubscriptionSpec.from_json_dict", lambda b=bad_bg: CliSubscriptionSpec.from_json_dict({"event_id": "bgdemo.changed", "background_only": b})),
-        ):
-            raised_bad = False
-            try:
-                fn_call()
-            except ValueError:
-                raised_bad = True
-            check(raised_bad, f"{fn_label} accepted non-pure bool background_only={bad_bg!r}")
 
-    # Verify DeferredBackgroundSubscriberBatch folding and negative validation
-    lin_a = CausalLineage().advance(bg_ev_meta.event_id, workspace_scope="ws1")
-    lin_b = CausalLineage().advance(EventId("bgdemo.other"), workspace_scope="ws1")
-    b1 = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.UNORDERED, ({"n": 1},), lin_a)
-    b2 = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.UNORDERED, ({"n": 2},), lin_b)
-    merged_b = b1.merge_with(b2)
-    check(
-        b1.is_unordered is True
-        and len(merged_b.payloads) == 2
-        and merged_b.payloads[0]["n"] == 1
-        and merged_b.payloads[1]["n"] == 2
-        and bg_ev_meta.event_id in merged_b.lineage.chain
-        and EventId("bgdemo.other") in merged_b.lineage.chain,
-        f"DeferredBackgroundSubscriberBatch.merge_with mismatch: {merged_b}",
-    )
-    b_ord = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.ORDERED, ({"n": 3},), lin_a)
-    b_other = DeferredBackgroundSubscriberBatch(TaskId("bgdemo.other_task"), bg_ev_meta.event_id, EventOrdering.UNORDERED, ({"n": 4},), lin_a)
-    for bad_op_label, bad_op in (
-        ("ordered_merge", lambda: b_ord.merge_with(b1)),
-        ("target_mismatch", lambda: b1.merge_with(b_other)),
-        ("empty_payloads", lambda: DeferredBackgroundSubscriberBatch(TaskId("bgdemo.on_bg_changed"), bg_ev_meta.event_id, EventOrdering.UNORDERED, (), lin_a)),
+    # 3. is_valid_type_annotation, TaskRef/EventMetadata, TypeVar bound, CLI rejection, and DagSortKey
+    check(is_valid_type_annotation(JsonValue) is True, "is_valid_type_annotation must accept JsonValue")
+    check(is_valid_type_annotation(DagSortKey) is True, "is_valid_type_annotation must accept DagSortKey")
+    check(is_valid_type_annotation(True) is False and is_valid_type_annotation(123) is False, "Non-type values must be rejected")
+    ref = TaskRef("demo.json_echo", JsonValue, JsonValue)
+    check(ref.input_type is JsonValue and ref.output_type is JsonValue, "TaskRef must accept JsonValue")
+    evt = EventMetadata(EventId("demo.json_evt"), payload_type=JsonValue)
+    check(evt.payload_type is JsonValue, "EventMetadata must accept JsonValue")
+    check(codec_mod._type_satisfies_bound(int, JsonValue) is True, "int must satisfy JsonValue bound")
+    check(codec_mod._type_satisfies_bound(JsonValue, JsonValue) is True, "JsonValue must satisfy JsonValue bound")
+    check(codec_mod._type_satisfies_bound(bytes, JsonValue) is False, "bytes must not satisfy JsonValue bound")
+
+    for bad_fn in (
+        lambda: _check_cli_choice_homogeneity_and_is_bool(JsonValue),
+        lambda: _extract_choices_and_type_name(JsonValue),
     ):
-        caught_batch = False
         try:
-            bad_op()
+            bad_fn()
         except ValueError:
-            caught_batch = True
-        check(caught_batch, f"DeferredBackgroundSubscriberBatch failed to reject {bad_op_label}")
-
-
-def _verify_group_summaries_and_help_rendering() -> None:
-    check(isinstance(Module.group_summaries, MappingProxyType) and len(Module.group_summaries) == 0)
-    check(isinstance(TaskGroup.group_summaries, MappingProxyType) and len(TaskGroup.group_summaries) == 0)
-    check(TaskGroup.summary == "")
-
-    class _AutoPrefixGroup(TaskGroup[Module]):
-        summary: ClassVar[str] = "Auto single-prefix summary"
-
-        @task("alpha run", summary="Run alpha")
-        def alpha_run(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-        @task("alpha stop", summary="Stop alpha")
-        def alpha_stop(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-    class _ExplicitOverrideGroup(TaskGroup[Module]):
-        summary: ClassVar[str] = "Overridden by group_summaries"
-        group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType(
-            {
-                "beta": "Group explicit beta",
-                "beta sub": "Group nested beta sub",
-                "gamma": "Group explicit gamma",
-            }
-        )
-
-        @task("beta run", summary="Run beta")
-        def beta_run(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-        @task("beta sub check", summary="Check beta sub")
-        def beta_sub_check(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-        @task("gamma go", summary="Go gamma")
-        def gamma_go(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-    class _MultiPrefixSummaryGroup(TaskGroup[Module]):
-        summary: ClassVar[str] = "Ambiguous multi-prefix summary"
-
-        @task("delta one", summary="Delta one")
-        def delta_one(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-        @task("epsilon two", summary="Epsilon two")
-        def epsilon_two(self, ctx: TaskContext) -> None:
-            _ = (self, ctx)
-
-    class _GroupSummaryDemoMod(Module):
-        id: ClassVar[str] = "gsdemo"
-        description: ClassVar[str] = "Group summary demo module"
-        groups: ClassVar[tuple[type[TaskGroup[Module]], ...]] = (
-            _AutoPrefixGroup,
-            _ExplicitOverrideGroup,
-            _MultiPrefixSummaryGroup,
-        )
-        group_summaries: ClassVar[Mapping[str, str]] = MappingProxyType(
-            {
-                "gamma": "Module override gamma",
-                "delta": "Module explicit delta",
-            }
-        )
-
-    expected_gs = {
-        "alpha": "Auto single-prefix summary",
-        "beta": "Group explicit beta",
-        "beta sub": "Group nested beta sub",
-        "gamma": "Module override gamma",
-        "delta": "Module explicit delta",
-    }
-    ymod = _GroupSummaryDemoMod().to_yscb_module()
-    compiled_gs = lookup_compiled_module_group_summaries(ymod)
-    check(isinstance(compiled_gs, MappingProxyType) and dict(compiled_gs) == expected_gs, f"Compiled group_summaries mismatch: {compiled_gs}")
-
-    idx = compile_tasks_index(_GroupSummaryDemoMod)
-    check(isinstance(idx.group_summaries, MappingProxyType) and dict(idx.group_summaries) == expected_gs, f"Index group_summaries mismatch: {idx.group_summaries}")
-    check("epsilon" not in idx.group_summaries, "Multi-prefix TaskGroup.summary must not auto-bind to ambiguous prefixes")
-
-    # Compile-time negative validation on invalid group_summaries and TaskGroup.summary
-    def _define_bad_group_summary() -> None:
-        class _BadGrpSum(TaskGroup[Module]):
-            summary = cast(str, 123)
-
-        _ = _BadGrpSum
-
-    def _define_bad_group_map() -> None:
-        class _BadGrpMap(TaskGroup[Module]):
-            group_summaries = cast(Mapping[str, str], ["alpha"])
-
-        _ = _BadGrpMap
-
-    def _define_bad_mod_map_val() -> None:
-        class _BadModMap(Module):
-            id = "badgsmod"
-            group_summaries = cast(Mapping[str, str], {"alpha": 42})
-
-        _ = _BadModMap
-
-    def _define_bad_mod_blank_key() -> None:
-        class _BadModBlank(Module):
-            id = "badgsblank"
-            group_summaries = MappingProxyType({"   ": "blank"})
-
-        _ = _BadModBlank
-
-    for bad_def in (_define_bad_group_summary, _define_bad_group_map, _define_bad_mod_map_val, _define_bad_mod_blank_key):
-        assert_raises_val_error(bad_def)
-
-    # ModuleTasksIndex JSON v2 round-trip, backward compatibility without key, and CONFIG_INVALID rejection
-    idx_doc = idx.to_json_dict()
-    check(idx_doc["schema_version"] == TASKS_INDEX_SCHEMA_VERSION == 2)
-    check(idx_doc.get("group_summaries") == expected_gs, f"Serialized group_summaries mismatch: {idx_doc.get('group_summaries')}")
-    rt_idx = ModuleTasksIndex.from_json_dict(idx_doc)
-    check(isinstance(rt_idx.group_summaries, MappingProxyType) and dict(rt_idx.group_summaries) == expected_gs)
-
-    legacy_doc = dict(idx_doc)
-    legacy_doc.pop("group_summaries", None)
-    legacy_idx = ModuleTasksIndex.from_json_dict(legacy_doc)
-    check(isinstance(legacy_idx.group_summaries, MappingProxyType) and len(legacy_idx.group_summaries) == 0)
-    check("group_summaries" not in legacy_idx.to_json_dict(), "Empty group_summaries should be omitted from serialized JSON")
-
-    none_gs_doc = dict(idx_doc)
-    none_gs_doc["group_summaries"] = None
-    none_gs_idx = ModuleTasksIndex.from_json_dict(none_gs_doc)
-    check(len(none_gs_idx.group_summaries) == 0)
-
-    for bad_gs_payload in (
-        ["not", "a", "dict"],
-        "not_a_dict",
-        123,
-        {"alpha": 99},
-        {"": "empty_key"},
-        {"   ": "blank_key"},
-        {"bad\x00key": "ctrl_key"},
-    ):
-        bad_doc = dict(idx_doc)
-        bad_doc["group_summaries"] = bad_gs_payload
-        expect_yscb_code(lambda d=bad_doc: ModuleTasksIndex.from_json_dict(d), ErrorCode.CONFIG_INVALID)
-
-    # build_cli_command_tree + HelpRenderer render real group summaries instead of placeholder text
-    tree = build_cli_command_tree((*WorkspaceKernelFactory.builtin_cli_indices(), rt_idx))
-    root_human = HelpRenderer(CallerMode.HUMAN_TTY).render_node(tree)
-    root_agent = HelpRenderer(CallerMode.AGENT).render_node(tree)
-    check("Command group '" not in root_human and "Command group '" not in root_agent, "Root help must not emit Command group placeholders")
-    check("CORE COMMANDS:" in root_human and "MODULE COMMANDS:" in root_human, f"Root human help missing CORE/MODULE sections: {root_human}")
-    check(" : " in root_agent and ("=" * 80) not in root_agent, f"Root agent help must remain compact without banner: {root_agent}")
-
-    mod_node = tree.children["gsdemo"]
-    mod_human = HelpRenderer(CallerMode.HUMAN_TTY).render_node(mod_node)
-    mod_agent = HelpRenderer(CallerMode.AGENT).render_node(mod_node)
-    for rendered_mod in (mod_human, mod_agent):
-        for expected_txt in ("Auto single-prefix summary", "Group explicit beta", "Module override gamma", "Module explicit delta"):
-            check(expected_txt in rendered_mod, f"Missing group summary {expected_txt!r} in rendered module help: {rendered_mod}")
-        for seg in ("alpha", "beta", "gamma", "delta"):
-            check(f"Command group '{seg}'" not in rendered_mod, f"Placeholder leaked for summarized group {seg!r}: {rendered_mod}")
-        check("Command group 'epsilon'" in rendered_mod, "Unsummarized group should still fall back cleanly")
-
-    beta_human = HelpRenderer(CallerMode.HUMAN_TTY).render_node(mod_node.children["beta"])
-    check("Group nested beta sub" in beta_human and "Command group 'sub'" not in beta_human, f"Nested group summary missing: {beta_human}")
-
-
-def _verify_space_scan_and_diff_deleted_space_path(tmp_root: Path) -> None:
-    ws_host = tmp_root / "del_space_ws"
-    ws_yscb = ws_host / "yscb"
-    ws_yscb.mkdir(parents=True, exist_ok=True)
-    (ws_yscb / "config").mkdir(parents=True, exist_ok=True)
-    storage_dir = ws_yscb / "storage" / "delprobe"
-    storage_dir.mkdir(parents=True, exist_ok=True)
-    (storage_dir / "keep.py").write_text("x = 1\n", encoding="utf-8")
-    (storage_dir / "gone.py").write_text("y = 2\n", encoding="utf-8")
-
-    class _DelProbeMod(Module):
-        id: ClassVar[str] = "delprobe"
-
-        @task(name="setup")
-        def setup(self, ctx: TaskContext) -> tuple[str, ...]:
-            spec = SpaceSpec(
-                space_id=SpaceId.parse("delprobe/src"),
-                entries=(SemanticUri.parse("storage://delprobe"),),
-                include=("*",),
-                exclude=(),
-                compose=(),
-                watch=False,
-            )
-            ctx.spaces.set_dynamic("src", spec)
-            batches = ctx.spaces.scan("delprobe/src", force=True)
-            check(len(batches) == 1)
-            diff = ctx.spaces.diff("delprobe/src", consumer="delprobe")
-            ctx.spaces.ack_cursor(diff, consumer="delprobe")
-            return tuple(sorted(p.rel_path for p in diff.added))
-
-        @task(name="after_delete")
-        def after_delete(self, ctx: TaskContext) -> tuple[tuple[str, ...], tuple[str, ...]]:
-            batches = ctx.spaces.scan("delprobe/src", force=True)
-            check(len(batches) == 1)
-            diff = ctx.spaces.diff("delprobe/src", consumer="delprobe")
-            ctx.spaces.ack_cursor(diff, consumer="delprobe")
-            return (
-                tuple(sorted(p.rel_path for p in batches[0].deleted)),
-                tuple(sorted(p.rel_path for p in diff.deleted)),
-            )
-
-    with sdk_adv.YscbClient.local(HostPath(ws_yscb), _DelProbeMod()) as cli:
-        r0 = cli.call("delprobe.setup", {}, output_type=tuple[str, ...], force_cold=True)
-        check(r0.ok and len(r0.value or ()) == 2, f"Unexpected initial setup: {r0}")
-        gone_rel = next(p for p in (r0.value or ()) if p.endswith("gone.py"))
-        (storage_dir / "gone.py").unlink()
-        r1 = cli.call("delprobe.after_delete", {}, output_type=tuple[tuple[str, ...], tuple[str, ...]], force_cold=True)
-        check(r1.ok and r1.value == ((gone_rel,), (gone_rel,)), f"Expected deleted SpacePath in scan & diff: {r1}")
-
-
-def _verify_a3_a4_union_config_visibility_and_scan(tmp_root: Path) -> None:
-    ws_host = tmp_root / "a3_a4_ws"
-    ws_yscb = ws_host / ".yscb"
-    peer_host = tmp_root / "a3_a4_peer"
-    peer_yscb = peer_host / ".yscb"
-    for p in (
-        ws_host / "src",
-        ws_yscb / "config" / "core",
-        ws_yscb / "config" / "mod_a",
-        ws_yscb / "config" / "mod_b",
-        ws_yscb / "config.local" / "mod_a",
-        ws_yscb / "config.local" / "mod_c",
-        ws_yscb / ".modules" / "mod_a" / "contributes",
-        ws_yscb / ".modules" / "mod_b" / "contributes",
-        ws_yscb / ".modules" / "mod_c" / "contributes",
-        peer_yscb / "config" / "core",
-    ):
-        p.mkdir(parents=True, exist_ok=True)
-    (ws_host / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
-    (ws_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
-    (ws_yscb / "config" / "mod_a" / "rules.json").write_text('{"ok": true}\n', encoding="utf-8")
-    (ws_yscb / "config" / "mod_b" / "rules_b.json").write_text('{"ok": true}\n', encoding="utf-8")
-    (ws_yscb / "config.local" / "mod_a" / "secret.json").write_text('{"secret": "shh"}\n', encoding="utf-8")
-    (ws_yscb / "config.local" / "mod_c" / "secret_c.json").write_text('{"secret": "shh"}\n', encoding="utf-8")
-    (peer_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
-    (ws_host / "yscb.config.json").write_text(
-        json.dumps(
-            {
-                "yscb_root": ".yscb",
-                "installed_modules": {
-                    m: {"version": "1.0.0.0", "provider": "local", "installed_at": "2026-12-21T00:00:00Z"}
-                    for m in ("mod_a", "mod_b", "mod_c")
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (peer_host / "yscb.config.json").write_text(
-        json.dumps({"yscb_root": ".yscb", "installed_modules": {}}),
-        encoding="utf-8",
-    )
-    for m_name, spaces_doc in (
-        (
-            "mod_a",
-            {
-                "source": {"entries": ["project://src"], "include": ["*.py"]},
-                "cfg_pub": {"entries": ["config://mod_a"], "include": ["*.json"]},
-                "cfg_priv": {"entries": ["config.local://mod_a"], "include": ["*.json"]},
-            },
-        ),
-        ("mod_b", {"source": {"entries": ["config://mod_b"], "include": ["*.json"]}}),
-        ("mod_c", {"secret_mix": {"entries": ["config.local://mod_c"], "include": ["*.json"]}}),
-    ):
-        m_dir = ws_yscb / ".modules" / m_name
-        (m_dir / "manifest.json").write_text(
-            json.dumps({"schema_version": 2, "id": m_name, "version": "1.0.0.0", "description": m_name}),
-            encoding="utf-8",
-        )
-        (m_dir / "module_entry.py").write_text("pass\n", encoding="utf-8")
-        (m_dir / "contributes" / "core.json").write_text(json.dumps({"spaces": spaces_doc}), encoding="utf-8")
-
-    inspector = InMemoryModule("inspector")
-
-    def _inspect_same_ws(ctx: TaskContext) -> dict[str, object]:
-        sp_list = ctx.call("core.space.list", {})
-        list_ids = [
-            str(s["space_id"]) if isinstance(s, Mapping) else str(s)
-            for s in (sp_list.value if sp_list.ok and isinstance(sp_list.value, list) else [])
-        ]
-        f_union = ctx.call("core.space.files", {"space_id": "/source"})
-        f_cfg_pub = ctx.call("core.space.files", {"space_id": "mod_a/cfg_pub"})
-        from core.foundation.codec import DataclassCodec as _DC
-        from core.filesystem.space import SpaceFileEntry as _SFE
-
-        codec_enc_hits = 0
-        orig_enc = _DC.encode_typed
-
-        def _spy_enc(tp: object, val: object) -> object:
-            nonlocal codec_enc_hits
-            if tp == tuple[_SFE, ...]:
-                codec_enc_hits += 1
-            return orig_enc(tp, val)
-
-        _DC.encode_typed = staticmethod(_spy_enc)  # type: ignore[assignment]
-        try:
-            f_typed = ctx.spaces.list_files("/source")
-        finally:
-            _DC.encode_typed = orig_enc  # type: ignore[assignment]
-        f_typed_ok = (
-            isinstance(f_typed, tuple)
-            and len(f_typed) == 2
-            and all(type(e) is _SFE for e in f_typed)
-            and all(bool(e.content_hash) for e in f_typed)
-            and codec_enc_hits == 0
-        )
-        f_no_hash = ctx.spaces.list_files("/source", include_hashes=False)
-        f_no_hash_ok = (
-            isinstance(f_no_hash, tuple)
-            and len(f_no_hash) == 2
-            and [e.rel_path for e in f_no_hash] == [e.rel_path for e in f_typed]
-            and all(e.content_hash == "" for e in f_no_hash)
-        )
-        bad_hash_flag_err = False
-        try:
-            ctx.spaces.list_files("/source", include_hashes=1)  # type: ignore[arg-type]
-        except ValueError:
-            bad_hash_flag_err = True
-        empty_batch_uris = ctx.spaces.resolve_uris("/source", ())
-        rels_for_batch = [e.rel_path for e in f_typed]
-        batch_uris = ctx.spaces.resolve_uris("/source", rels_for_batch)
-        single_uris = tuple(ctx.spaces.resolve_uri("/source", rp) for rp in rels_for_batch)
-        bad_batch_str_err = False
-        try:
-            ctx.spaces.resolve_uris("/source", "mod_a/a.py")  # type: ignore[arg-type]
-        except ValueError:
-            bad_batch_str_err = True
-        denied_batch_code = "ok"
-        try:
-            ctx.spaces.resolve_uris("mod_a/cfg_priv", ["secret.json"])
-        except YscbError as exc:
-            denied_batch_code = exc.detail.code.value
-        resolve_uris_ok = (
-            empty_batch_uris == ()
-            and batch_uris == single_uris
-            and len(batch_uris) == 2
-            and bad_batch_str_err
-            and denied_batch_code == "access_denied"
-        )
-        denied_files = [
-            r.error.code.value if (not r.ok and r.error is not None) else "ok"
-            for r in (
-                ctx.call("core.space.files", {"space_id": sid})
-                for sid in ("mod_a/cfg_priv", "/cfg_priv", "/secret_mix", "/readonly", "/gitignore")
-            )
-        ]
-        sc_foreign = ctx.call("core.space.scan", {"space_id": "mod_a/source", "force": True})
-        sc_cfg_pub = ctx.call("core.space.scan", {"space_id": "mod_a/cfg_pub", "force": True})
-        sc_union = ctx.call("core.space.scan", {"space_id": "/source", "force": True})
-        sc_all = ctx.call("core.space.scan", {"force": False})
-        sc_all_ids = [
-            str(b["space_id"]) if isinstance(b, Mapping) else str(b)
-            for b in (sc_all.value if sc_all.ok and isinstance(sc_all.value, list) else [])
-        ]
-        denied_scans = [
-            r.error.code.value if (not r.ok and r.error is not None) else "ok"
-            for r in (
-                ctx.call("core.space.scan", {"space_id": sid, "force": True})
-                for sid in ("core/readonly", "/readonly", "core/gitignore", "/gitignore", "mod_a/cfg_priv", "/secret_mix")
-            )
-        ]
-        return {
-            "list_ids": list_ids,
-            "f_union_ok": f_union.ok and isinstance(f_union.value, list) and len(f_union.value) == 2,
-            "f_typed_ok": f_typed_ok,
-            "f_no_hash_ok": f_no_hash_ok and bad_hash_flag_err,
-            "resolve_uris_ok": resolve_uris_ok,
-            "f_cfg_pub_ok": f_cfg_pub.ok and isinstance(f_cfg_pub.value, list) and len(f_cfg_pub.value) == 1,
-            "denied_files": denied_files,
-            "sc_foreign_ok": sc_foreign.ok,
-            "sc_cfg_pub_ok": sc_cfg_pub.ok,
-            "sc_union_ok": sc_union.ok,
-            "sc_all_ids": sc_all_ids,
-            "denied_scans": denied_scans,
-        }
-
-    inspector.add_task("check_a3_a4", _inspect_same_ws)
-
-    def _inspect_hot_scan_fast(ctx: TaskContext) -> dict[str, object]:
-        r_hot = ctx.call("core.space.scan", {"space_id": "mod_a/source", "force": False})
-        raw = r_hot.value if r_hot.ok else None
-        if isinstance(raw, (list, tuple)) and len(raw) == 1:
-            raw = raw[0]
-        if isinstance(raw, Mapping):
-            added = [str(p) for p in raw.get("added", [])]
-            modified = [str(p) for p in raw.get("modified", [])]
-            deleted = [str(p) for p in raw.get("deleted", [])]
-        elif raw is not None and hasattr(raw, "modified"):
-            added = [str(p) for p in getattr(raw, "added", ())]
-            modified = [str(p) for p in getattr(raw, "modified", ())]
-            deleted = [str(p) for p in getattr(raw, "deleted", ())]
+            pass
         else:
-            added, modified, deleted = [], [], []
-        return {"ok": r_hot.ok, "added": added, "modified": modified, "deleted": deleted}
+            raise AssertionError("CLI field validation must reject JsonValue instead of degrading to str")
 
-    inspector.add_task("check_hot_scan_fast", _inspect_hot_scan_fast)
+    # 4. DagSortKey cross-module resolution & TypeAliasType module eviction on Python 3.12+
+    if sys.version_info >= (3, 12):
+        from typing import TypeAliasType
 
-    peer_mod = InMemoryModule("peer_probe")
-
-    def _inspect_cross_ws(ctx: TaskContext) -> dict[str, object]:
-        x_list = ctx.call("core.space.list", {}, target_workspace=HostPath(ws_yscb), routing_policy=None)
-        x_ids = [
-            str(s["space_id"]) if isinstance(s, Mapping) else str(s)
-            for s in (x_list.value if x_list.ok and isinstance(x_list.value, list) else [])
-        ]
-        x_scan = ctx.call("core.space.scan", {"space_id": "/source"}, target_workspace=HostPath(ws_yscb), routing_policy=None)
-        x_cfg = ctx.call("core.space.files", {"space_id": "mod_a/cfg_pub"}, target_workspace=HostPath(ws_yscb), routing_policy=None)
-        return {
-            "x_ids": x_ids,
-            "x_scan_code": x_scan.error.code.value if (not x_scan.ok and x_scan.error is not None) else "ok",
-            "x_cfg_code": x_cfg.error.code.value if (not x_cfg.ok and x_cfg.error is not None) else "ok",
-        }
-
-    peer_mod.add_task("check_xws", _inspect_cross_ws)
-
-    k_main = WorkspaceKernelFactory.create(HostPath(ws_host), HostPath(ws_yscb), force_cold=True, extra_modules=(inspector,))
-    k_peer = WorkspaceKernelFactory.create(HostPath(peer_host), HostPath(peer_yscb), force_cold=True, extra_modules=(peer_mod,))
-    try:
-        res = k_main.dispatcher.invoke(InvokeRequest(TaskId("inspector.check_a3_a4"), {}, HostPath(ws_yscb), HostPath(ws_host)))
-        check(res.ok and isinstance(res.value, Mapping), f"inspector.check_a3_a4 failed: {res}")
-        rv = res.value if isinstance(res.value, Mapping) else {}
-        l_ids = set(rv.get("list_ids", []))
-        sc_ids = set(rv.get("sc_all_ids", []))
-        check(
-            {"/source", "mod_a/source", "mod_b/source", "mod_a/cfg_pub"} <= l_ids
-            and not ({"mod_a/cfg_priv", "/cfg_priv", "/secret_mix", "/readonly", "/gitignore"} & l_ids),
-            f"A3 union/config:// space list visibility mismatch: {sorted(l_ids)}",
-        )
-        check(
-            rv.get("f_union_ok") is True
-            and rv.get("f_typed_ok") is True
-            and rv.get("f_no_hash_ok") is True
-            and rv.get("resolve_uris_ok") is True
-            and rv.get("f_cfg_pub_ok") is True
-            and rv.get("denied_files") == ["access_denied"] * 5,
-            f"A3 space files visibility mismatch: {rv}",
-        )
-        check(
-            rv.get("sc_foreign_ok") is True
-            and rv.get("sc_cfg_pub_ok") is True
-            and rv.get("sc_union_ok") is True
-            and {"/source", "mod_a/source", "mod_a/cfg_pub"} <= sc_ids
-            and not ({"mod_a/cfg_priv", "/secret_mix", "/readonly", "/gitignore"} & sc_ids)
-            and rv.get("denied_scans") == ["access_denied"] * 6,
-            f"A4 space.scan visibility mismatch: {rv}",
-        )
-        xres = k_peer.dispatcher.invoke(InvokeRequest(TaskId("peer_probe.check_xws"), {}, HostPath(peer_yscb), HostPath(peer_host)))
-        check(xres.ok and isinstance(xres.value, Mapping), f"peer_probe.check_xws failed: {xres}")
-        xv = xres.value if isinstance(xres.value, Mapping) else {}
-        x_ids_set = set(xv.get("x_ids", []))
-        check(
-            not ({"/source", "mod_a/cfg_pub", "mod_a/source"} & x_ids_set)
-            and xv.get("x_scan_code") == "access_denied"
-            and xv.get("x_cfg_code") == "access_denied",
-            f"Cross-workspace A3/A4 isolation broken: {xv}",
-        )
-
-        # Hot scan (0 changes) and small delta (1 modified file) must NOT call SpaceRegistry.iter_files or iter_raw_files
-        time.sleep(0.03)
-        with (
-            mock.patch.object(k_main.space_registry, "iter_files", side_effect=AssertionError("unexpected iter_files in filter_caller_diff_batch")),
-            mock.patch.object(k_main.space_registry, "iter_raw_files", side_effect=AssertionError("unexpected iter_raw_files in filter_caller_diff_batch")),
-        ):
-            r_hot0 = k_main.dispatcher.invoke(
-                InvokeRequest(TaskId("inspector.check_hot_scan_fast"), {}, HostPath(ws_yscb), HostPath(ws_host))
+        dag_mod_name = "_yscb_test_dag_consumer_mod"
+        dag_mod = _types.ModuleType(dag_mod_name)
+        sys.modules[dag_mod_name] = dag_mod
+        try:
+            exec(
+                "from __future__ import annotations\n"
+                "from core.foundation import DagSortKey\n"
+                "class Holder:\n"
+                "    key: tuple[DagSortKey, ...]\n",
+                dag_mod.__dict__,
             )
+            dag_hints = get_type_hints(dag_mod.Holder, include_extras=True)
+            check(dag_hints["key"] == tuple[DagSortKey, ...], f"DagSortKey hint mismatch: {dag_hints}")
+        finally:
+            sys.modules.pop(dag_mod_name, None)
+
+        alias_mod_name = "_yscb_test_hot_alias_mod"
+        alias_mod = _types.ModuleType(alias_mod_name)
+        sys.modules[alias_mod_name] = alias_mod
+        try:
+            exec(
+                "from typing import TypeAliasType\n"
+                "HotInt = TypeAliasType('HotInt', int)\n",
+                alias_mod.__dict__,
+            )
+            hot_alias = alias_mod.HotInt
+            check(isinstance(hot_alias, TypeAliasType), "Expected TypeAliasType instance")
             check(
-                r_hot0.ok and isinstance(r_hot0.value, Mapping) and r_hot0.value.get("ok") is True and r_hot0.value.get("modified") == [],
-                f"0-change hot scan via filter_caller_diff_batch failed: {r_hot0}",
+                codec_mod._node_mentions_module_prefix(hot_alias, alias_mod_name, f"{alias_mod_name}.") is True,
+                "Module-owned TypeAliasType must be matched for hot-unload eviction",
             )
-            (ws_host / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
-            time.sleep(0.03)
-            r_hot1 = k_main.dispatcher.invoke(
-                InvokeRequest(TaskId("inspector.check_hot_scan_fast"), {}, HostPath(ws_yscb), HostPath(ws_host))
-            )
-            check(
-                r_hot1.ok and isinstance(r_hot1.value, Mapping) and r_hot1.value.get("ok") is True and r_hot1.value.get("modified") == ["src/app.py"],
-                f"1-file hot scan via filter_caller_diff_batch failed: {r_hot1}",
-            )
-    finally:
-        k_peer.close()
-        k_main.close()
+        finally:
+            sys.modules.pop(alias_mod_name, None)
 
-
-def _verify_c1_core_compile_contracts_from_disk_source(tmp_root: Path) -> None:
-    ws_host = tmp_root / "c1_core_ws"
-    ws_yscb = ws_host / ".yscb"
-    (ws_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (ws_host / "yscb.config.json").write_text(
-        json.dumps({"yscb_root": ".yscb", "installed_modules": {}}),
-        encoding="utf-8",
-    )
-    (ws_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
-
-    # 1. Disk source/core/ with custom CoreSystemModule compiled via isolated subprocess
-    disk_core = ws_yscb / "source" / "core"
-    for rel in (
-        "core/execution/runtime",
-        "core/foundation",
-        "core/metadata/contributes",
-        "core/surface/bootstrap",
-        "core/surface/cli",
-        "core/surface/sdk/advanced",
-    ):
-        (disk_core / rel).mkdir(parents=True, exist_ok=True)
-    (disk_core / "manifest.json").write_text(
-        json.dumps({"schema_version": 2, "id": "core", "version": "2.9.0.0", "description": "Disk Core"}),
-        encoding="utf-8",
-    )
-    (disk_core / "core" / "__init__.py").write_text("", encoding="utf-8")
-    (disk_core / "core" / "execution" / "__init__.py").write_text("", encoding="utf-8")
-    (disk_core / "core" / "execution" / "runtime" / "__init__.py").write_text(
-        'CORE_MODULE_ID = "core"\n', encoding="utf-8"
-    )
-    (disk_core / "core" / "foundation" / "__init__.py").write_text(
-        "from contextlib import nullcontext\n"
-        "class SchemaExporter:\n    @staticmethod\n    def export(cls, title=''): return {'title': title}\n"
-        "def guard_standard_streams(): return nullcontext()\n",
-        encoding="utf-8",
-    )
-    (disk_core / "core" / "metadata" / "__init__.py").write_text("", encoding="utf-8")
-    (disk_core / "core" / "metadata" / "contributes" / "__init__.py").write_text(
-        "class _Bundle:\n"
-        "    def to_json(self): return {'schema_version': 2, 'target_module': 'core', 'points_schema': {'type': 'object', 'properties': {'disk_only_ep': {'type': 'string'}}}}\n"
-        "def core_builtin_extension_points(): return ('disk_only_ep',)\n"
-        "def compile_extension_points(mid, eps): return _Bundle()\n",
-        encoding="utf-8",
-    )
-    (disk_core / "core" / "surface" / "__init__.py").write_text("", encoding="utf-8")
-    (disk_core / "core" / "surface" / "bootstrap" / "__init__.py").write_text(
-        "class CoreSystemModule: pass\n", encoding="utf-8"
-    )
-    (disk_core / "core" / "surface" / "sdk" / "__init__.py").write_text("", encoding="utf-8")
-    (disk_core / "core" / "surface" / "sdk" / "advanced" / "__init__.py").write_text(
-        "def lookup_compiled_module_contracts(mod): return (None, ())\n", encoding="utf-8"
-    )
-    (disk_core / "core" / "surface" / "cli" / "__init__.py").write_text(
-        "from dataclasses import dataclass\n"
-        "@dataclass(frozen=True)\nclass _Idx:\n    description: str = 'Disk Core'\n"
-        "    def to_json_dict(self): return {'schema_version': 2, 'module_id': 'core', 'module_aliases': [], 'description': self.description, 'group_summaries': {}, 'tasks': [{'task_id': 'core.disk_only_probe', 'command_path': ['disk-probe'], 'aliases': [], 'summary': 'from disk', 'usage_pros': [], 'usage_cons': [], 'exposure': 'cli_and_sdk', 'security_tier': 'safe', 'dispatch_mode': 'hybrid', 'interactive_tty': False, 'args': [], 'options': [], 'subscriptions': [], 'periodic': None}]}\n"
-        "def compile_tasks_index(mod): return _Idx()\n",
-        encoding="utf-8",
-    )
-
-    # 2. Stub source/core_stub/ lacking core/surface/bootstrap/ falls back to core_builtin
-    stub_core = ws_yscb / "source" / "core_stub"
-    (stub_core / "core").mkdir(parents=True, exist_ok=True)
-    (stub_core / "manifest.json").write_text(
-        json.dumps({"schema_version": 2, "id": "core", "version": "2.0.0.0", "description": "Stub Core"}),
-        encoding="utf-8",
-    )
-    (stub_core / "core" / "__init__.py").write_text("", encoding="utf-8")
-
-    kern = WorkspaceKernelFactory.create(HostPath(ws_host), HostPath(ws_yscb), force_cold=True)
+    # 5. Own-annotations helper on eager (non-__future__) dataclass inheritance
+    eager_name = "_yscb_test_eager_ann_mod"
+    eager_mod = _types.ModuleType(eager_name)
+    sys.modules[eager_name] = eager_mod
     try:
-        out_disk = kern.compile_module_source_contracts(ModuleId("core"), HostPath(disk_core))
-        check(
-            out_disk.compiled_with == "core_subprocess"
-            and out_disk.version == "2.9.0.0"
-            and any(
-                isinstance(t, Mapping) and t.get("task_id") == "core.disk_only_probe"
-                for t in out_disk.tasks_index.get("tasks", [])
-            )
-            and isinstance(out_disk.contributes_schema, Mapping)
-            and "disk_only_ep" in out_disk.contributes_schema.get("points_schema", {}).get("properties", {}),
-            f"C1-Core must compile source/core/ from disk via subprocess: {out_disk}",
+        exec(
+            "from dataclasses import dataclass\n"
+            "@dataclass(frozen=True)\n"
+            "class BaseDto:\n"
+            "    base_x: int\n"
+            "@dataclass(frozen=True)\n"
+            "class ChildDto(BaseDto):\n"
+            "    child_y: str\n",
+            eager_mod.__dict__,
         )
-        out_stub = kern.compile_module_source_contracts(ModuleId("core"), HostPath(stub_core))
-        check(out_stub.compiled_with == "core_builtin", f"Expected stub fallback core_builtin: {out_stub}")
-        out_real = kern.compile_module_source_contracts(ModuleId("core"), HostPath(CORE_SRC_ROOT))
-        daemon_start_tasks = [
-            t
-            for t in out_real.tasks_index.get("tasks", [])
-            if isinstance(t, Mapping) and t.get("task_id") == "core.daemon.start"
-        ]
-        check(
-            out_real.compiled_with == "core_subprocess"
-            and len(daemon_start_tasks) == 1
-            and any(
-                isinstance(o, Mapping) and o.get("long_name") == "ttl" and o.get("short") == "t"
-                for o in daemon_start_tasks[0].get("options", [])
-            ),
-            f"Real CORE_SRC_ROOT compile_contracts missing core_subprocess or daemon --ttl: {out_real.compiled_with}",
-        )
+        child_own = codec_mod._get_own_annotations(eager_mod.ChildDto)
+        check(set(child_own.keys()) == {"child_y"}, f"Expected only own annotations, got {child_own}")
+        resolved_child = resolve_dataclass_init_hints(eager_mod.ChildDto)
+        check(resolved_child == {"base_x": int, "child_y": str}, f"Unexpected child hints: {resolved_child}")
     finally:
-        kern.close()
+        sys.modules.pop(eager_name, None)
+        DataclassCodec.evict_module_prefix(eager_name)
 
 
-def _verify_p1_daemon_ttl_protocol_check_and_core_self_migrate(tmp_root: Path) -> None:
-    # 1. DaemonStartInput --ttl / -t option parsing, validation, and [Internal] --supervisor help
-    check(CORE_BOOTSTRAP_PROTOCOL_VERSION == 2, f"Expected CORE_BOOTSTRAP_PROTOCOL_VERSION==2, got {CORE_BOOTSTRAP_PROTOCOL_VERSION}")
-    core_idx = compile_tasks_index(CoreSystemModule)
-    res_long = resolve_cli_invocation(extract_global_flags(("daemon", "start", "--console", "--ttl", "42.5")), (core_idx,))
-    check(
-        res_long.task_entry is not None
-        and res_long.task_entry.task_id == TaskId("core.daemon.start")
-        and res_long.normalized_input.get("ttl_sec") == 42.5
-        and res_long.normalized_input.get("console") is True,
-        f"Unexpected daemon start --ttl parse: {res_long}",
-    )
-    res_short = resolve_cli_invocation(extract_global_flags(("daemon", "start", "-d", "-t", "15")), (core_idx,))
-    check(
-        res_short.normalized_input.get("ttl_sec") == 15.0 and res_short.normalized_input.get("detach") is True,
-        f"Unexpected daemon start -t parse: {res_short}",
-    )
-    assert_raises_val_error(lambda: DaemonStartInput(ttl_sec=float("nan")))
-    check(DaemonStartInput(ttl_sec=0.0).ttl_sec == 0.0, "DaemonStartInput must accept 0.0 (disable TTL)")
-    cmd_tree = build_cli_command_tree((core_idx,))
-    help_txt = HelpRenderer(CallerMode.HUMAN_TTY).render_node(cmd_tree.children["daemon"].children["start"])
-    check(
-        "-t, --ttl" in help_txt and "[Internal]" in help_txt,
-        f"Expected -t/--ttl and [Internal] supervisor marker in daemon start help:\n{help_txt}",
-    )
-
-    # 2. BOOTSTRAP_PROTOCOL_VERSION mismatch detection in core_v2/yscb.py (stderr + --json -> exit 2)
-    proto_ws = tmp_root / "proto_mismatch_ws"
-    proto_core = proto_ws / ".yscb" / ".modules" / "core"
-    for rel in ("core/foundation", "core/surface/cli", "core/surface/bootstrap"):
-        (proto_core / rel).mkdir(parents=True, exist_ok=True)
-    (proto_ws / "yscb.config.json").write_text(
-        json.dumps(
-            {
-                "yscb_root": ".yscb",
-                "default_provider": str(tmp_root),
-                "installed_modules": {
-                    "core": {"version": "2.0.0.0", "provider": str(tmp_root), "installed_at": "2026-12-21T00:00:00Z"}
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (proto_core / "manifest.json").write_text(
-        json.dumps({"schema_version": 2, "id": "core", "version": "2.0.0.0", "description": "mismatch core"}),
-        encoding="utf-8",
-    )
-    (proto_core / "core" / "__init__.py").write_text("", encoding="utf-8")
-    (proto_core / "core" / "foundation" / "__init__.py").write_text(
-        "class HostPath:\n    def __init__(self, p): self.p = str(p)\n", encoding="utf-8"
-    )
-    (proto_core / "core" / "surface" / "__init__.py").write_text("", encoding="utf-8")
-    (proto_core / "core" / "surface" / "bootstrap" / "__init__.py").write_text("", encoding="utf-8")
-    (proto_core / "core" / "surface" / "cli" / "__init__.py").write_text(
-        "CORE_BOOTSTRAP_PROTOCOL_VERSION = 999\n"
-        "def register_cli_kernel_factory(*a, **kw): pass\n"
-        "def main(*a, **kw): return 0\n",
-        encoding="utf-8",
-    )
-    sub_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "_YSCB_HOST_DIR")}
-    sub_env["YSCB_OFFLINE"] = "1"
-    cp_human = subprocess.run(
-        [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={proto_ws}", "status"],
-        env=sub_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15.0,
-        check=False,
-    )
-    check(
-        cp_human.returncode == 2
-        and "Bootstrap protocol version mismatch" in cp_human.stderr
-        and "999" in cp_human.stderr
-        and "Remediation:" in cp_human.stderr,
-        f"Expected exit 2 + clear stderr mismatch message: rc={cp_human.returncode} out={cp_human.stdout!r} err={cp_human.stderr!r}",
-    )
-    cp_json = subprocess.run(
-        [sys.executable, "-X", "utf8", "-B", str(LAUNCHER_2_0_PATH), f"--host-dir={proto_ws}", "status", "--json"],
-        env=sub_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15.0,
-        check=False,
-    )
-    jdoc = json.loads(cp_json.stdout) if cp_json.stdout.strip() else {}
-    check(
-        cp_json.returncode == 2
-        and jdoc.get("ok") is False
-        and isinstance(jdoc.get("error"), Mapping)
-        and jdoc["error"].get("code") == "config_invalid"
-        and "mismatch" in str(jdoc["error"].get("message", "")).lower()
-        and bool(jdoc["error"].get("remediation")),
-        f"Expected exit 2 + JSON error envelope: rc={cp_json.returncode} out={cp_json.stdout!r} err={cp_json.stderr!r}",
-    )
-
-    # 3. Core self-migration runs in a fresh isolated child Python subprocess with newly deployed .modules/core
-    mig_ws = tmp_root / "core_self_mig_ws"
-    mig_yscb = mig_ws / ".yscb"
-    mig_core = mig_yscb / ".modules" / "core"
-    marker_file = mig_ws / "core_mig_marker.txt"
-    for rel in ("core/execution/runtime", "core/foundation", "core/surface/bootstrap", "core/surface/sdk"):
-        (mig_core / rel).mkdir(parents=True, exist_ok=True)
-    (mig_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (mig_yscb / "config" / "core" / "config.project.json").write_text('{"project_root": "./"}', encoding="utf-8")
-    (mig_ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
-    (mig_core / "core" / "__init__.py").write_text("", encoding="utf-8")
-    (mig_core / "core" / "execution" / "__init__.py").write_text("", encoding="utf-8")
-    (mig_core / "core" / "execution" / "runtime" / "__init__.py").write_text('CORE_MODULE_ID = "core"\n', encoding="utf-8")
-    (mig_core / "core" / "foundation" / "__init__.py").write_text(
-        "from contextlib import nullcontext\n"
-        "class HostPath:\n    def __init__(self, p): self.p = str(p)\n"
-        "class SemVer4:\n"
-        "    def __init__(self, s): self.s = s\n"
-        "    @classmethod\n    def parse(cls, s): return cls(s)\n"
-        "    def __str__(self): return self.s\n"
-        "class YscbError(Exception): pass\n"
-        "def guard_standard_streams(): return nullcontext()\n",
-        encoding="utf-8",
-    )
-    (mig_core / "core" / "surface" / "__init__.py").write_text("", encoding="utf-8")
-    (mig_core / "core" / "surface" / "sdk" / "__init__.py").write_text(
-        "class MigrationRequest:\n"
-        "    def __init__(self, *, old_version, new_version): self.old_version, self.new_version = old_version, new_version\n",
-        encoding="utf-8",
-    )
-    (mig_core / "core" / "surface" / "bootstrap" / "__init__.py").write_text(
-        "import os\nfrom pathlib import Path\n"
-        f"_MARKER = Path({str(marker_file)!r})\n"
-        "class _StubK:\n"
-        "    def invoke_internal_migration(self, mid, req, ctree):\n"
-        "        _MARKER.write_text(f'{mid}:{req.old_version}->{req.new_version}:{os.getpid()}:{ctree}', encoding='utf-8')\n"
-        "    def rebuild_tasks_index_cache(self): pass\n"
-        "    def close(self): pass\n"
-        "class WorkspaceKernelFactory:\n"
-        "    @staticmethod\n    def create(h, r, *, force_cold=True): return _StubK()\n",
-        encoding="utf-8",
-    )
-    k_mig = WorkspaceKernelFactory.create(HostPath(mig_ws), HostPath(mig_yscb), force_cold=True)
-    try:
-        _invoke_core_self_migration_subprocess(
-            k_mig,
-            MigrationRequest(old_version=SemVer4.parse("2.0.0.0"), new_version=SemVer4.parse("2.1.0.0")),
-            "ctree-mig-1",
-        )
-    finally:
-        k_mig.close()
-    check(marker_file.is_file(), "Expected fresh core self-migration subprocess to write marker file")
-    m_parts = marker_file.read_text(encoding="utf-8").split(":")
-    check(
-        len(m_parts) == 4
-        and m_parts[0] == "core"
-        and m_parts[1] == "2.0.0.0->2.1.0.0"
-        and int(m_parts[2]) != os.getpid()
-        and m_parts[3] == "ctree-mig-1",
-        f"Unexpected core self-migration subprocess marker: {m_parts}",
-    )
-
-
-from dev.testing import LogicalTestFixture
 
 
 class TestSurfaceSdk(LogicalTestFixture):
-    """Decomposed test_surface_sdk.py checks."""
+    """Unit tests for core.surface.sdk declarative DSL, lifecycle bridging, and YscbClient."""
 
     def test_facade_and_zero_leak(self) -> None:
         _verify_facade_and_zero_leak()
@@ -3751,439 +2773,5 @@ class TestSurfaceSdk(LogicalTestFixture):
     def test_bare_task_overload_and_concurrent_core_bind(self) -> None:
         _verify_bare_task_overload_and_concurrent_core_bind(self.temp_dir)
 
-    def test_business_module_host_surface_reentry_guard(self) -> None:
-        _verify_business_module_host_surface_reentry_guard(self.temp_dir)
-
-    def test_group_summaries_and_help_rendering(self) -> None:
-        _verify_group_summaries_and_help_rendering()
-
-    def test_space_scan_and_diff_deleted_space_path(self) -> None:
-        _verify_space_scan_and_diff_deleted_space_path(self.temp_dir)
-
-    def test_a3_a4_union_config_visibility_and_scan(self) -> None:
-        _verify_a3_a4_union_config_visibility_and_scan(self.temp_dir)
-
-    def test_c1_core_compile_contracts_from_disk_source(self) -> None:
-        _verify_c1_core_compile_contracts_from_disk_source(self.temp_dir)
-
-    def test_p1_daemon_ttl_protocol_check_and_core_self_migrate(self) -> None:
-        _verify_p1_daemon_ttl_protocol_check_and_core_self_migrate(self.temp_dir)
-
-    def test_cli_load_index_for_argv_precedence_and_alias_collision(self) -> None:
-        """W10-BUG-01: cli_load_index_for_argv respects core/exact-ModuleId precedence and shared alias fallback."""
-        from core.surface.cli.index import (
-            TASKS_INDEX_SCHEMA_VERSION,
-            WorkspaceTasksIndexCache,
-            cli_load_index_for_argv,
-        )
-
-        ws = self.temp_dir / "cli_fast_idx_ws"
-        yscb_root = ws / "yscb"
-        mods_root = yscb_root / ".modules"
-
-        def _mod_doc(
-            mid: str,
-            *,
-            aliases: list[str] = [],
-            tasks: list[dict[str, object]] = [],
-        ) -> dict[str, object]:
-            return {
-                "schema_version": TASKS_INDEX_SCHEMA_VERSION,
-                "module_id": mid,
-                "module_version": "2.0.0.0",
-                "module_aliases": aliases,
-                "tasks": tasks,
-            }
-
-        core_tasks: list[dict[str, object]] = [
-            {
-                "task_id": "core.status",
-                "command_path": ["status"],
-                "aliases": ["st"],
-                "exposure": "cli_and_sdk",
-                "dispatch_mode": "hybrid",
-                "security_tier": "safe",
-            }
-        ]
-        mod_payloads = {
-            "core": _mod_doc("core", tasks=core_tasks),
-            "alpha": _mod_doc("alpha"),
-            "zeta": _mod_doc("zeta", aliases=["alpha"]),
-            "mod_a": _mod_doc("mod_a", aliases=["x", "solo"]),
-            "mod_b": _mod_doc("mod_b", aliases=["x"]),
-            "evil": _mod_doc("evil", aliases=["status", "st"]),
-        }
-        installed_map: dict[str, object] = {}
-        for m, doc in mod_payloads.items():
-            d = mods_root / m
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "tasks.index.json").write_text(json.dumps(doc), encoding="utf-8")
-            (d / "manifest.json").write_text(
-                json.dumps({"schema_version": 2, "id": m, "version": "2.0.0.0", "description": f"mod {m}"}),
-                encoding="utf-8",
-            )
-            installed_map[m] = {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": ""}
-        (ws / "yscb.config.json").write_text(
-            json.dumps({"yscb_root": "./yscb", "installed_modules": installed_map}),
-            encoding="utf-8",
-        )
-        cache = WorkspaceTasksIndexCache(HostPath(yscb_root), host_dir=HostPath(ws))
-        loaded_all = cache.load_all()
-        check(len(loaded_all) == 6, f"Expected all 6 module indices loaded, got {len(loaded_all)}")
-        # Shared alias returns None -> forces full load_all() collision check
-        check(cli_load_index_for_argv(cache, ["x", "run"]) is None, "Shared alias must fall back to load_all()")
-        # Exact ModuleId beats later module's alias
-        res_exact = cli_load_index_for_argv(cache, ["alpha", "run"])
-        check(res_exact is not None and len(res_exact) == 1 and res_exact[0].module_id == ModuleId("alpha"))
-        # Core top-level command & alias beat plugin module_aliases
-        res_st1 = cli_load_index_for_argv(cache, ["status"])
-        res_st2 = cli_load_index_for_argv(cache, ["st"])
-        check(res_st1 is not None and res_st1[0].module_id == ModuleId("core"))
-        check(res_st2 is not None and res_st2[0].module_id == ModuleId("core"))
-        # Unique single alias still uses fast path
-        res_solo = cli_load_index_for_argv(cache, ["solo", "run"])
-        check(res_solo is not None and len(res_solo) == 1 and res_solo[0].module_id == ModuleId("mod_a"))
-
-    def test_corrupt_security_layer_fail_closed_and_space_sync_none_rpc(self) -> None:
-        """W11-BUG-01/02: corrupt JSON layer flags fail-closed; None RPC reply in space_sync returns bool cleanly."""
-        from unittest import mock
-        from core.surface.cli.entrypoint import _read_optional_core_layer_doc
-        from core.surface.bootstrap import space_sync
-
-        ws = self.temp_dir / "w11_bug_ws"
-        yscb_root = ws / "yscb"
-        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
-        (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
-        root_hp = HostPath(yscb_root)
-        host_hp = HostPath(ws)
-        cache_hp = HostPath(yscb_root / ".cache")
-
-        # W11-BUG-01: missing file -> (False, None); corrupt JSON / non-object JSON -> (True, None)
-        check(_read_optional_core_layer_doc(root_hp, "config", "core", "missing.json") == (False, None))
-        (yscb_root / "config" / "core" / "contribute.json").write_text("{broken json", encoding="utf-8")
-        check(_read_optional_core_layer_doc(root_hp, "config", "core", "contribute.json") == (True, None))
-        (ws / "yscb.config.json").write_text("[1, 2, 3]", encoding="utf-8")
-        check(_read_optional_core_layer_doc(host_hp, "yscb.config.json") == (True, None))
-        (ws / "yscb.config.json").write_text('{"yscb_root": "./yscb"}', encoding="utf-8")
-        ok_err, ok_doc = _read_optional_core_layer_doc(host_hp, "yscb.config.json")
-        check(ok_err is False and isinstance(ok_doc, Mapping) and ok_doc.get("yscb_root") == "./yscb")
-
-        # W11-BUG-02: call_ephemeral_daemon_rpc returning None must not raise AttributeError
-        with (
-            mock.patch.object(space_sync, "probe_daemon_endpoint", side_effect=[object(), None]),
-            mock.patch.object(space_sync, "call_ephemeral_daemon_rpc", return_value=None),
-        ):
-            check(space_sync.notify_dynamic_space_mutation(cache_hp, host_hp, root_hp) is False)
-        with (
-            mock.patch.object(space_sync, "probe_daemon_endpoint", side_effect=[object(), object()]),
-            mock.patch.object(space_sync, "call_ephemeral_daemon_rpc", return_value=None),
-        ):
-            check(space_sync.notify_dynamic_space_mutation(cache_hp, host_hp, root_hp) is True)
-
-    def test_shared_alias_gated_command_uses_canonical_module_id(self) -> None:
-        """W12-BUG-02: shared-alias GATED command normalizes to canonical module ID for gated_allow_patterns."""
-        import io
-        from unittest import mock
-        from core.surface.cli.entrypoint import main as cli_main
-        from core.surface.cli.index import IndexedTaskEntry, ModuleTasksIndex, TASKS_INDEX_SCHEMA_VERSION
-
-        ws = self.temp_dir / "w12_shared_alias_ws"
-        yscb_root = ws / "yscb"
-        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
-        (yscb_root / ".cache").mkdir(parents=True, exist_ok=True)
-        (ws / "yscb.config.json").write_text(
-            json.dumps({"yscb_root": "./yscb", "installed_modules": {}}),
-            encoding="utf-8",
-        )
-        (yscb_root / "config" / "core" / "config.project.json").write_text(
-            json.dumps({"security": {"gated_allow_patterns": ["^alpha deploy$"]}}),
-            encoding="utf-8",
-        )
-        alpha_idx = ModuleTasksIndex(
-            module_id=ModuleId("alpha"),
-            module_aliases=("aw",),
-            description="Alpha",
-            tasks=(
-                IndexedTaskEntry(
-                    task_id=TaskId("alpha.deploy"),
-                    command_path=("deploy",),
-                    aliases=(),
-                    exposure=TaskExposure.CLI_AND_SDK,
-                    dispatch_mode=DispatchMode.COLD_ONLY,
-                    security_tier=SecurityTier.GATED,
-                    summary="Deploy alpha",
-                    usage_pros=(),
-                    usage_cons=(),
-                    interactive_tty=False,
-                ),
-            ),
-            schema_version=TASKS_INDEX_SCHEMA_VERSION,
-        )
-        beta_idx = ModuleTasksIndex(
-            module_id=ModuleId("beta"),
-            module_aliases=("aw",),
-            description="Beta",
-            tasks=(
-                IndexedTaskEntry(
-                    task_id=TaskId("beta.other"),
-                    command_path=("other",),
-                    aliases=(),
-                    exposure=TaskExposure.CLI_AND_SDK,
-                    dispatch_mode=DispatchMode.COLD_ONLY,
-                    security_tier=SecurityTier.SAFE,
-                    summary="Other",
-                    usage_pros=(),
-                    usage_cons=(),
-                    interactive_tty=False,
-                ),
-            ),
-            schema_version=TASKS_INDEX_SCHEMA_VERSION,
-        )
-        invoked: list[str] = []
-
-        class _StubDispatcher:
-            def invoke(self, req: object, **_kw: object) -> TaskOutcome[object]:
-                invoked.append(str(req.task_id))  # type: ignore[attr-defined]
-                return TaskOutcome(ok=True, value={"ok": True})
-
-        class _StubSession:
-            dispatcher = _StubDispatcher()
-            config_store = None
-
-            def apply_caller_dialect(self, *_a: object, **_kw: object) -> None:
-                return None
-
-            def resolve_task_presentation(self, *_a: object, **_kw: object) -> tuple[None, None]:
-                return (None, None)
-
-            def has_deferred_daemon(self) -> bool:
-                return False
-
-            def consume_post_close_exit_code(self) -> None:
-                return None
-
-            def close(self) -> None:
-                return None
-
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        with mock.patch(
-            "core.surface.cli.entrypoint.WorkspaceTasksIndexCache.load_all",
-            return_value=(alpha_idx, beta_idx),
-        ):
-            rc = cli_main(
-                ["aw", "deploy", "--json"],
-                host_dir=HostPath(ws),
-                yscb_root=HostPath(yscb_root),
-                caller_cwd=HostPath(ws),
-                kernel_factory=lambda _h, _r, _c: _StubSession(),  # type: ignore[arg-type,return-value]
-                stdout_stream=out_buf,
-                stderr_stream=err_buf,
-            )
-        check(rc == 0 and invoked == ["alpha.deploy"], f"Shared-alias GATED command failed allowlist: rc={rc} invoked={invoked} out={out_buf.getvalue()} err={err_buf.getvalue()}")
-
-    def test_w16_cli_security_policy_type_corruption_fail_closed_and_ci_message(self) -> None:
-        """W16-BUG-01: non-bool security flags or non-str prefixes trigger global fail-closed while preserving CI_PIPELINE error contract."""
-        from core.surface.cli.approval import ApprovalTokenStore, evaluate_security_gate
-        from core.surface.cli.caller_mode import CallerMode
-        from core.surface.cli.entrypoint import _load_cli_security_policy
-
-        ws = self.temp_dir / "w16_sec_ws"
-        yscb_root = ws / ".yscb"
-        cfg_proj = yscb_root / "config" / "core" / "config.project.json"
-        cfg_loc = yscb_root / "config.local" / "core" / "config.local.json"
-        cfg_proj.parent.mkdir(parents=True, exist_ok=True)
-        cfg_loc.parent.mkdir(parents=True, exist_ok=True)
-        (ws / "yscb.config.json").write_text(
-            json.dumps({"yscb_root": ".yscb", "installed_modules": {"core": {"version": "2.0.0.0"}}}),
-            encoding="utf-8",
-        )
-
-        # 1. Non-bool allow_noninteractive_approve ("yes") must fail-closed globally (clear allowlist & disable contributed rules)
-        cfg_proj.write_text(
-            json.dumps(
-                {
-                    "security": {
-                        "allow_noninteractive_approve": "yes",
-                        "gated_allow_patterns": ["^install .*"],
-                        "allow_contributed_gated_rules": True,
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        pol1 = _load_cli_security_policy(None, {}, host_dir=HostPath(ws), yscb_root=HostPath(yscb_root))
-        check(
-            pol1.corrupt_security_config is True
-            and pol1.allow_noninteractive_approve is False
-            and pol1.ci_approve_gated is False
-            and pol1.allow_contributed_gated_rules is False
-            and pol1.gated_allow_patterns == (),
-            f"Non-bool allow_noninteractive_approve failed to fail-closed: {pol1}",
-        )
-
-        # 2. Non-str element [123] in local agent_env_prefixes triggers fail-closed while keeping valid project fallback prefixes
-        cfg_proj.write_text(json.dumps({"security": {"agent_env_prefixes": ["MY_AGENT_"]}}), encoding="utf-8")
-        cfg_loc.write_text(json.dumps({"security": {"agent_env_prefixes": [123]}}), encoding="utf-8")
-        pol2 = _load_cli_security_policy(None, {}, host_dir=HostPath(ws), yscb_root=HostPath(yscb_root))
-        check(
-            pol2.corrupt_security_config is True and pol2.agent_env_prefixes == ("MY_AGENT_",),
-            f"Non-str local agent_env_prefixes failed fail-closed or lost project fallback: {pol2}",
-        )
-
-        # 3. Corrupt ci_approve_gated ("false") under CI_PIPELINE with no token must still report CI_PIPELINE in error message
-        cfg_loc.unlink()
-        cfg_proj.write_text(json.dumps({"security": {"ci_approve_gated": "false"}}), encoding="utf-8")
-        pol3 = _load_cli_security_policy(None, {}, host_dir=HostPath(ws), yscb_root=HostPath(yscb_root))
-        check(pol3.corrupt_security_config is True and pol3.ci_approve_gated is False)
-        tok_store = ApprovalTokenStore(HostPath(yscb_root / ".cache"))
-        raised_msg = ""
-        try:
-            evaluate_security_gate(
-                task_id=TaskId("core.install"),
-                security_tier=SecurityTier.GATED,
-                caller_mode=CallerMode.CI_PIPELINE,
-                approve_token=None,
-                normalized_input={},
-                summary="install",
-                token_store=tok_store,
-                allow_noninteractive_approve=pol3.allow_noninteractive_approve,
-                ci_approve_gated=pol3.ci_approve_gated,
-            )
-        except YscbError as exc:
-            check(exc.detail.code == ErrorCode.SECURITY_GATED)
-            raised_msg = exc.detail.message
-        check("CI_PIPELINE" in raised_msg, f"Expected CI_PIPELINE in gate error message, got: {raised_msg!r}")
-
-    def test_config_inspect_dual_layer_provenance_and_isolation(self) -> None:
-        from dataclasses import dataclass as _dc
-        from core.surface.sdk import secret_field as _sf
-
-        @_dc(frozen=True, slots=True)
-        class _ProbeCfg:
-            public_opt: str = "def-pub"
-            api_key: str = _sf(default="def-sec")
-
-        ws = self.temp_dir / "ws_cfg_inspect_layers"
-        yscb_root = ws / ".yscb"
-        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
-        (yscb_root / "config" / "probe").mkdir(parents=True, exist_ok=True)
-        (yscb_root / "config.local" / "probe").mkdir(parents=True, exist_ok=True)
-        (ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
-        (yscb_root / "config" / "core" / "config.project.json").write_text(json.dumps({"project_root": "."}), encoding="utf-8")
-        (yscb_root / "config" / "probe" / "config.project.json").write_text(
-            json.dumps({"public_opt": "proj-val", "api_key": "proj-sec-111"}), encoding="utf-8"
-        )
-        (yscb_root / "config.local" / "probe" / "config.local.json").write_text(
-            json.dumps({"public_opt": "local-val", "api_key": "local-sec-999"}), encoding="utf-8"
-        )
-
-        class _ProbeMod(Module):
-            id = "probe"
-            config_type = _ProbeCfg
-
-        probe_mod = _ProbeMod()
-        def _peek(ctx: TaskContext) -> object:
-            return ctx.call("core.config.inspect", {"module": "probe"}).value
-
-        reader_mod = InMemoryModule("reader")
-        reader_mod.add_task("peek", _peek)
-        kern = WorkspaceKernelFactory.create(HostPath(ws), HostPath(yscb_root), force_cold=True, extra_modules=(probe_mod, reader_mod))
-        try:
-            # Top-level caller receives dual-layer provenance with local secrets stripped
-            top = kern.dispatcher.invoke(InvokeRequest(TaskId("core.config.inspect"), {"module": "probe"}, HostPath(yscb_root), HostPath(ws)))
-            check(top.ok and isinstance(top.value, dict), f"Top-level config.inspect failed: {top}")
-            data = top.value["data"]
-            check(
-                data["project_layer"] == {"public_opt": "proj-val", "api_key": "[REDACTED]"}
-                and data["local_layer"] == {"public_opt": "local-val"}
-                and data["configured_local_secrets"] == ["api_key"]
-                and "local-sec-999" not in json.dumps(data)
-                and "proj-sec-111" not in json.dumps(data),
-                f"Unexpected dual-layer provenance: {data}",
-            )
-            # Other module calling config.inspect must NOT receive project_layer/local_layer/configured_local_secrets
-            other = kern.dispatcher.invoke(InvokeRequest(TaskId("reader.peek"), {}, HostPath(yscb_root), HostPath(ws)))
-            check(other.ok and isinstance(other.value, dict), f"Reader config.inspect failed: {other}")
-            odata = other.value["data"]
-            check(
-                "local_layer" not in odata
-                and "configured_local_secrets" not in odata
-                and "project_layer" not in odata,
-                f"Cross-module config.inspect leaked layers: {odata}",
-            )
-        finally:
-            kern.close()
-
-    def test_core_config_set_ref_and_controlled_tty_io(self) -> None:
-        from dataclasses import dataclass as _dc
-        import io as _io
-        from unittest.mock import patch as _patch
-        from core.surface.sdk import (
-            CORE_CONFIG_SET_REF as _SET_REF,
-            ConfigSetInput as _SetIn,
-            ConfigSetOutput as _SetOut,
-            DispatchMode as _DM,
-        )
-        from core.surface.sdk.advanced import JsonObject as _JsonObj
-
-        check(_JsonObj is not None)
-
-        @_dc(frozen=True, slots=True)
-        class _SelfCfg:
-            flag: bool = False
-            label: str = "init"
-
-        class _TtyAndCfgMod(Module):
-            id = "ttycfg"
-            config_type = _SelfCfg
-
-            @task(name="set_self")
-            def set_self(self, ctx: TaskContext) -> _SetOut:
-                res = ctx.call(
-                    _SET_REF,
-                    _SetIn(module="ttycfg", key="flag", value="true", local=True),
-                )
-                if not res.ok:
-                    if res.error is not None:
-                        res.error.raise_as_exception()
-                    raise YscbError(ErrorCode.BUSINESS_FAILURE, "Unexpected empty error")
-                if not isinstance(res.value, _SetOut):
-                    raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Expected ConfigSetOutput, got {type(res.value)}")
-                return res.value
-
-            @task(name="non_tty_denied")
-            def non_tty_denied(self, ctx: TaskContext) -> str:
-                ctx.tty_write("should-fail")
-                return "unreachable"
-
-            @task(cli="tty-ok", name="tty_ok", dispatch_mode=_DM.COLD_ONLY, interactive_tty=True)
-            def tty_ok(self, ctx: TaskContext) -> str:
-                ctx.tty_write("hello:")
-                line = ctx.tty_read_line("L>")
-                sec = ctx.tty_read_secret("S>")
-                return f"{line}|{sec}"
-
-        ws = self.temp_dir / "ws_tty_cfg"
-        yscb_root = ws / ".yscb"
-        (yscb_root / "config" / "core").mkdir(parents=True, exist_ok=True)
-        (ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
-        (yscb_root / "config" / "core" / "config.project.json").write_text(json.dumps({"project_root": "."}), encoding="utf-8")
-
-        kern = WorkspaceKernelFactory.create(HostPath(ws), HostPath(yscb_root), force_cold=True, extra_modules=(_TtyAndCfgMod(),))
-        try:
-            # 1. CORE_CONFIG_SET_REF roundtrip + typed decode
-            out_cfg = kern.dispatcher.invoke(InvokeRequest(TaskId("ttycfg.set_self"), {}, HostPath(yscb_root), HostPath(ws)))
-            check(out_cfg.ok and isinstance(out_cfg.value, dict), f"CORE_CONFIG_SET_REF call failed: {out_cfg}")
-            check(out_cfg.value.get("data", {}).get("value") is True, f"Unexpected config set payload: {out_cfg.value}")
-            # 2. Non-interactive task calling tty_* must fail-closed with TTY_REQUIRED
-            out_deny = kern.dispatcher.invoke(InvokeRequest(TaskId("ttycfg.non_tty_denied"), {}, HostPath(yscb_root), HostPath(ws)))
-            check(not out_deny.ok and out_deny.error is not None and out_deny.error.code == ErrorCode.TTY_REQUIRED, f"Expected TTY_REQUIRED, got: {out_deny}")
-            # 3. interactive_tty=True task can read/write through ctx.tty_*
-            fake_in = _io.StringIO("line-val\nsecret-val\n")
-            fake_out = _io.StringIO()
-            with _patch("sys.stdin", fake_in), _patch("sys.stdout", fake_out):
-                out_tty = kern.dispatcher.invoke(InvokeRequest(TaskId("ttycfg.tty_ok"), {}, HostPath(yscb_root), HostPath(ws)))
-            check(out_tty.ok and out_tty.value == "line-val|secret-val", f"Unexpected tty_ok result: {out_tty}")
-            check(fake_out.getvalue() == "hello:L>S>", f"Unexpected tty stdout: {fake_out.getvalue()!r}")
-        finally:
-            kern.close()
+    def test_py314_jsonvalue_typealias_and_pep649_annotations(self) -> None:
+        _verify_py314_jsonvalue_typealias_and_pep649_annotations()

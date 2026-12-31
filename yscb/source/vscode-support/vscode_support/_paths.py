@@ -135,19 +135,13 @@ def list_files_recursive(vfs: ScopedVfs, root_uri: SemanticUri) -> list[str]:
     bound_root = vfs.bind_uri(root_uri)
     root_prefix = f"{bound_root.rel_path.rstrip('/')}/" if bound_root.rel_path else ""
     out: list[str] = []
-    try:
-        for entry_uri in vfs.iter_entries(bound_root, recursive=True):
-            try:
-                if vfs.stat(entry_uri).is_dir:
-                    continue
-            except (OSError, YscbError):
-                continue
-            rel = entry_uri.rel_path
-            if root_prefix and rel.startswith(root_prefix):
-                rel = rel[len(root_prefix) :]
-            if rel:
-                out.append(rel)
-    except (OSError, YscbError):
-        return []
+    for entry_uri in vfs.iter_entries(bound_root, recursive=True):
+        if vfs.stat(entry_uri).is_dir:
+            continue
+        rel = entry_uri.rel_path
+        if root_prefix and rel.startswith(root_prefix):
+            rel = rel[len(root_prefix) :]
+        if rel:
+            out.append(rel)
     out.sort()
     return out

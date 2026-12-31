@@ -17,7 +17,7 @@ related_docs:
   - "./plan_engine.md"
   - "./coding_pack.md"
   - "./reference.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `agents-workflow` 設計備忘與防坑不變量 (`DESIGN_NOTES`)
@@ -73,7 +73,7 @@ last_updated: "2026-12-28"
 > **`agents-workflow-coding` 嚴禁 `import agents_workflow.*` 或 `knowledge_db.*` 內部套件；`agents-workflow/agents_workflow/dev_validator.py` 亦嚴禁頂層匯入 `yscb.dev.*`。**
 
 - **純 SDK 服務邊界**：`agents-workflow-coding` 僅匯入 `yscb.agents_workflow.sdk` 與 `yscb.knowledge_db.sdk`，經 `ctx.call(AW_VERIFY_MARKDOWN_REF, ...)` 委由基座執行 AST Markdown 檢核，完全滿足 `Dev 2.0` 靜態隔離規則。
-- **選配 `dev` 鏡像 DTO**：`dev_validator.py` 本地定義結構相容之 `DevCheckFinding` / `DevCheckValidatorInput` / `DevCheckValidatorOutput`，搭配 `DonorCompileOverlay` 於記憶體乾編譯待檢模組，確保未裝 `dev` 之工作區零崩潰。
+- **選配 `dev` 鏡像 DTO**：`_cli_dtos.py` 本地定義結構相容之 `DevCheckFinding` / `DevCheckValidatorInput` / `DevCheckValidatorOutput`，由 `dev_validator.py` 搭配 `DonorCompileOverlay` 於記憶體乾編譯待檢模組，確保未裝 `dev` 之工作區零崩潰。
 
 ---
 

@@ -88,7 +88,11 @@ def extract_folder_id(folder_id_or_url: str) -> str:
     return ""
 
 
-def _compile_glob_group(patterns: tuple[str, ...]) -> tuple[
+def _compile_glob_group(
+    patterns: tuple[str, ...],
+    *,
+    case_insensitive: bool = False,
+) -> tuple[
     tuple[str, ...],
     frozenset[str],
     frozenset[str],
@@ -104,6 +108,8 @@ def _compile_glob_group(patterns: tuple[str, ...]) -> tuple[
 
     for raw_pat in patterns:
         pat = normalize_nfc(raw_pat.replace("\\", "/")).strip("/")
+        if case_insensitive:
+            pat = pat.casefold()
         if not pat:
             continue
         has_wild = any(ch in pat for ch in ("*", "?", "["))
@@ -161,7 +167,7 @@ def _matches_compiled(
     return False
 
 
-_COMPILED_HARD_SECURITY: Final = _compile_glob_group(HARD_SECURITY_EXCLUDES)
+_COMPILED_HARD_SECURITY: Final = _compile_glob_group(HARD_SECURITY_EXCLUDES, case_insensitive=True)
 _COMPILED_DEFAULT_BUILD: Final = _compile_glob_group(DEFAULT_BUILD_EXCLUDES)
 _EMPTY_COMPILED_RULES: Final = ((), frozenset(), frozenset(), (), None)
 
@@ -186,7 +192,7 @@ class CompiledEligibilityClassifier:
         norm = rel_path if already_normalized else normalize_rel_path(rel_path)
         if not norm:
             return "hard_security"
-        if _matches_compiled(norm, _COMPILED_HARD_SECURITY):
+        if _matches_compiled(norm.casefold(), _COMPILED_HARD_SECURITY):
             return "hard_security"
         if self._has_include and _matches_compiled(norm, self._comp_inc):
             return "eligible"
@@ -195,16 +201,6 @@ class CompiledEligibilityClassifier:
         if self._has_exclude and _matches_compiled(norm, self._comp_exc):
             return "soft_excluded"
         return "eligible"
-
-
-def classify_eligibility(
-    rel_path: str,
-    cfg: GdriveWorkspaceConfig,
-    *,
-    already_normalized: bool = False,
-) -> Literal["eligible", "hard_security", "soft_excluded"]:
-    """Symmetric eligibility classification applied identically to local L and remote R."""
-    return CompiledEligibilityClassifier(cfg).classify(rel_path, already_normalized=already_normalized)
 
 
 def is_illegal_remote_entry_name(name: str) -> bool:

@@ -8,11 +8,9 @@ from __future__ import annotations
 import collections.abc as cabc
 import dataclasses
 from enum import Enum
-import sys
 import types
 from typing import (
     Annotated,
-    Final,
     Generic,
     Literal,
     Mapping,
@@ -27,19 +25,12 @@ from typing import (
 from core.execution.runtime import BoundTask, TaskMetadata, YscbModule
 from core.foundation import (
     DataclassCodec,
-    EnvHash,
     ErrorCode,
-    EventId,
-    HostPath,
     JsonValue,
-    ModuleId,
-    SemVer4,
-    SemanticUri,
+    SCALAR_VO_TYPES,
     SnapshotGen,
-    SpaceId,
-    SpacePath,
+    TYPE_ALIAS_TYPES,
     TaskId,
-    VersionConstraint,
     YscbError,
     resolve_dataclass_init_hints,
 )
@@ -60,52 +51,48 @@ from core.surface.cli.index import (
 )
 from core.surface.sdk import Arg, Empty, ExitCodeProvider, HumanRenderable, Module, Option
 
-if sys.version_info >= (3, 12):
-    from typing import TypeAliasType
 
-    _CLI_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = (TypeAliasType,)
-else:
-    _CLI_TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
-
-_CLI_SCALAR_VO_TYPES: frozenset[type[object]] = frozenset(
-    {
-        ModuleId,
-        TaskId,
-        EventId,
-        HostPath,
-        SemVer4,
-        VersionConstraint,
-        SemanticUri,
-        SpaceId,
-        SpacePath,
-        SnapshotGen,
-        EnvHash,
-    }
-)
-
-
-def _iter_concrete_type_branches(tp: object) -> tuple[type[object], ...]:
-    """入標註->剝Annotated展Union->回元組"""
-    origin = get_origin(tp)
-    if origin is Annotated:
-        return _iter_concrete_type_branches(get_args(tp)[0])
+def _iter_concrete_type_branches(
+    tp: object,
+    _seen_aliases: Optional[frozenset[int]] = None,
+) -> tuple[type[object], ...]:
+    """入標註->剝Annotated與TypeAliasType展Union->回元組"""
+    cur = tp
+    seen = _seen_aliases or frozenset()
+    while True:
+        origin = get_origin(cur)
+        if origin is Annotated:
+            cur = get_args(cur)[0]
+            continue
+        if cur is JsonValue:
+            return ()
+        if TYPE_ALIAS_TYPES and isinstance(cur, TYPE_ALIAS_TYPES):
+            aid = id(cur)
+            if aid in seen:
+                return ()
+            seen = seen | {aid}
+            cur = cur.__value__
+            continue
+        break
+    origin = get_origin(cur)
     if origin in (Union, types.UnionType):
         out: list[type[object]] = []
-        for branch in get_args(tp):
-            out.extend(_iter_concrete_type_branches(branch))
+        for branch in get_args(cur):
+            out.extend(_iter_concrete_type_branches(branch, seen))
         return tuple(out)
-    if isinstance(tp, type):
-        return (tp,)
+    if isinstance(cur, type):
+        return (cur,)
     if isinstance(origin, type):
         return (origin,)
     return ()
 
 
 def _unwrap_field_type_and_marker(raw_tp: object) -> tuple[object, Optional[Arg | Option], bool]:
-    """入型別->萃Arg/Option->回元組/拋錯"""
+    """入型別->剝Annotated、TypeAliasType與Optional萃Arg/Option->回元組/拋錯"""
     cur = raw_tp
     marker: Optional[Arg | Option] = None
     is_opt = False
+    seen_aliases: set[int] = set()
     while True:
         origin = get_origin(cur)
         if origin is Annotated:
@@ -116,6 +103,13 @@ def _unwrap_field_type_and_marker(raw_tp: object) -> tuple[object, Optional[Arg 
                         raise ValueError(f"Field annotation cannot combine multiple Arg/Option markers: {raw_tp!r}")
                     marker = meta_item
             cur = args[0]
+            continue
+        if cur is not JsonValue and TYPE_ALIAS_TYPES and isinstance(cur, TYPE_ALIAS_TYPES):
+            aid = id(cur)
+            if aid in seen_aliases:
+                raise ValueError(f"Recursive TypeAlias CLI field annotation is unsupported: {raw_tp!r}")
+            seen_aliases.add(aid)
+            cur = cur.__value__
             continue
         if origin in (Union, types.UnionType):
             u_args = get_args(cur)
@@ -153,7 +147,7 @@ def _extract_choices_and_type_name(tp: object) -> tuple[str, Optional[tuple[str,
             tp = get_args(tp)[0]
         if tp is JsonValue:
             raise ValueError(f"Multi-type Union CLI field annotation is unsupported: {tp!r}")
-        if _CLI_TYPE_ALIAS_TYPES and isinstance(tp, _CLI_TYPE_ALIAS_TYPES):
+        if TYPE_ALIAS_TYPES and isinstance(tp, TYPE_ALIAS_TYPES):
             aid = id(tp)
             if aid in seen_aliases:
                 raise ValueError(f"Recursive TypeAlias CLI field annotation is unsupported: {tp!r}")
@@ -184,8 +178,8 @@ def _extract_choices_and_type_name(tp: object) -> tuple[str, Optional[tuple[str,
         if elem_is_seq:
             raise ValueError(f"Nested sequence CLI annotation is unsupported: {tp!r}")
         return (f"list[{elem_name}]", elem_choices, True)
-    if (isinstance(tp, type) and dataclasses.is_dataclass(tp) and tp not in _CLI_SCALAR_VO_TYPES) or (
-        isinstance(origin, type) and dataclasses.is_dataclass(origin) and origin not in _CLI_SCALAR_VO_TYPES
+    if (isinstance(tp, type) and dataclasses.is_dataclass(tp) and tp not in SCALAR_VO_TYPES) or (
+        isinstance(origin, type) and dataclasses.is_dataclass(origin) and origin not in SCALAR_VO_TYPES
     ):
         return ("dict", None, False)
     if tp in (dict, Mapping, cabc.Mapping) or origin in (dict, Mapping, cabc.Mapping):
@@ -237,17 +231,27 @@ def _substitute_typevars(tp: object, subst: Mapping[object, object]) -> object:
 def _compile_input_dto_fields(input_type: object, task_id: TaskId) -> tuple[tuple[CliArgSpec, ...], tuple[CliOptionSpec, ...]]:
     """入任務input_type與TaskId -> 解析泛型基底與dataclass欄位之Arg/Option標記編譯為位置與選項規格元組 -> 回(args, opts)或拋錯。"""
     cur_tp = input_type
-    while get_origin(cur_tp) is Annotated:
-        cur_tp = get_args(cur_tp)[0]
+    seen_aliases: set[int] = set()
+    while True:
+        while get_origin(cur_tp) is Annotated:
+            cur_tp = get_args(cur_tp)[0]
+        if cur_tp is not JsonValue and TYPE_ALIAS_TYPES and isinstance(cur_tp, TYPE_ALIAS_TYPES):
+            aid = id(cur_tp)
+            if aid in seen_aliases:
+                raise ValueError(f"Task '{task_id}': recursive TypeAlias input_type is unsupported: {input_type!r}")
+            seen_aliases.add(aid)
+            cur_tp = cur_tp.__value__
+            continue
+        break
     if cur_tp is Empty:
         return ((), ())
     origin_tp = get_origin(cur_tp)
     subst_map: dict[object, object] = {}
-    if isinstance(cur_tp, type) and dataclasses.is_dataclass(cur_tp) and cur_tp not in _CLI_SCALAR_VO_TYPES:
+    if isinstance(cur_tp, type) and dataclasses.is_dataclass(cur_tp) and cur_tp not in SCALAR_VO_TYPES:
         if Generic in cur_tp.__mro__ and bool(cur_tp.__parameters__):
             raise ValueError(f"Task '{task_id}': generic request DTO {cur_tp!r} must specify concrete type arguments")
         dc_cls = cur_tp
-    elif isinstance(origin_tp, type) and dataclasses.is_dataclass(origin_tp) and origin_tp not in _CLI_SCALAR_VO_TYPES:
+    elif isinstance(origin_tp, type) and dataclasses.is_dataclass(origin_tp) and origin_tp not in SCALAR_VO_TYPES:
         dc_cls = origin_tp
         subst_map = dict(zip(dc_cls.__parameters__, get_args(cur_tp)))
     else:

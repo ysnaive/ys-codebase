@@ -16,6 +16,7 @@ import time
 from typing import (
     BinaryIO,
     Callable,
+    ForwardRef,
     Generic,
     Mapping,
     Optional,
@@ -70,6 +71,7 @@ from core.foundation.primitives import (
     IS_WINDOWS,
     PRIVATE_ENV_PREFIX,
     TOOLCHAIN_ENV_ALLOWLIST,
+    TYPE_ALIAS_TYPES,
     EventId,
     HostPath,
     JsonObject,
@@ -167,16 +169,25 @@ WORKSPACE_RELOADED_EVENT: EventMetadata[Empty] = EventMetadata(
 )
 
 
-def _contains_any_type_contract(tp: object) -> bool:
-    """入tp->遞迴查含Any->回bool"""
-    if repr(tp) == "typing.Any":
+def _contains_any_type_contract(tp: object, _seen: Optional[set[int]] = None) -> bool:
+    """入tp->遞迴查含Any（含Callable參數列與PEP 695型別別名）->回bool"""
+    if repr(tp) == "typing.Any" or (isinstance(tp, ForwardRef) and tp.__forward_arg__ == "Any"):
         return True
+    if isinstance(tp, (list, tuple)):
+        return any(_contains_any_type_contract(a, _seen) for a in tp)
+    if isinstance(tp, TYPE_ALIAS_TYPES):
+        seen = set() if _seen is None else _seen
+        tid = id(tp)
+        if tid in seen:
+            return False
+        seen.add(tid)
+        return _contains_any_type_contract(tp.__value__, seen)
     origin = get_origin(tp)
     if origin is None:
         return False
     if repr(origin) == "typing.Any":
         return True
-    return any(_contains_any_type_contract(a) for a in get_args(tp))
+    return any(_contains_any_type_contract(a, _seen) for a in get_args(tp))
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -428,6 +439,18 @@ def _normalize_space_id_str(space_id: SpaceId | str, label: str = "space_id") ->
     return str(SpaceId.parse(require_pure_str(space_id, label, non_empty=True)))
 
 
+def _normalize_space_id_sequence(space_ids: Sequence[SpaceId | str], *, method_name: str) -> tuple[str, ...]:
+    """入space_ids序列->逐項校驗解析為SpaceId字串元組->回元組或拋錯"""
+    if isinstance(space_ids, (str, bytes, bytearray)) or not isinstance(space_ids, Sequence):
+        raise ValueError(
+            f"SpaceClient.{method_name} space_ids must be a Sequence of SpaceId or str, got {type(space_ids).__name__}"
+        )
+    return tuple(
+        _normalize_space_id_str(item, label=f"space_ids[{idx}]")
+        for idx, item in enumerate(space_ids)
+    )
+
+
 class SpaceClient:
     """唯讀綁_ctx委派空間系統任務門面"""
 
@@ -452,6 +475,18 @@ class SpaceClient:
         out = self._ctx.call("core.space.status", {"space_id": sid}, output_type=_space.SpaceStatusSnapshot)
         return _unwrap_space_outcome(out)
 
+    def status_many(self, space_ids: Sequence[SpaceId | str]) -> tuple[_space.SpaceStatusSnapshot, ...]:
+        """入space_ids->批次查空間狀態->回保序SpaceStatusSnapshot元組"""
+        sids = _normalize_space_id_sequence(space_ids, method_name="status_many")
+        if not sids:
+            return ()
+        out = self._ctx.call(
+            "core.space.status_batch",
+            {"space_ids": sids},
+            output_type=tuple[_space.SpaceStatusSnapshot, ...],
+        )
+        return _unwrap_space_outcome(out)
+
     def list_files(
         self,
         space_id: SpaceId | str,
@@ -472,6 +507,28 @@ class SpaceClient:
         )
         return _unwrap_space_outcome(out)
 
+    def list_files_many(
+        self,
+        space_ids: Sequence[SpaceId | str],
+        *,
+        pattern: Optional[str] = None,
+        include_hashes: bool = True,
+    ) -> tuple[tuple[_space.SpaceFileEntry, ...], ...]:
+        """入space_ids、pattern與include_hashes->批次列多空間檔案->回保序巢狀元組"""
+        sids = _normalize_space_id_sequence(space_ids, method_name="list_files_many")
+        if pattern is not None:
+            require_pure_str(pattern, "pattern", non_empty=True)
+        if type(include_hashes) is not bool:
+            raise ValueError(f"SpaceClient.list_files_many include_hashes must be bool, got {include_hashes!r}")
+        if not sids:
+            return ()
+        out = self._ctx.call(
+            "core.space.files_batch",
+            {"space_ids": sids, "pattern": pattern, "include_hashes": include_hashes},
+            output_type=tuple[tuple[_space.SpaceFileEntry, ...], ...],
+        )
+        return _unwrap_space_outcome(out)
+
     def diff(self, space_id: SpaceId | str, *, consumer: Optional[str] = None) -> _space.SpaceDiffBatch:
         """入sid與consumer->讀增量差異->回批次"""
         sid = _normalize_space_id_str(space_id)
@@ -483,6 +540,21 @@ class SpaceClient:
         )
         return _unwrap_space_outcome(out)
 
+    def diff_many(
+        self, space_ids: Sequence[SpaceId | str], *, consumer: Optional[str] = None
+    ) -> tuple[_space.SpaceDiffBatch, ...]:
+        """入space_ids與consumer->批次讀增量差異->回保序SpaceDiffBatch元組"""
+        sids = _normalize_space_id_sequence(space_ids, method_name="diff_many")
+        eff_consumer = self._ctx.module_id.value if consumer is None else require_pure_str(consumer, "consumer", non_empty=True)
+        if not sids:
+            return ()
+        out = self._ctx.call(
+            "core.space.diff_batch",
+            {"space_ids": sids, "consumer": eff_consumer},
+            output_type=tuple[_space.SpaceDiffBatch, ...],
+        )
+        return _unwrap_space_outcome(out)
+
     def scan(self, space_id: Optional[SpaceId | str] = None, *, force: bool = False) -> tuple[_space.SpaceDiffBatch, ...]:
         """入sid與force->觸發增量掃描->回批次元組"""
         sid = None if space_id is None else _normalize_space_id_str(space_id)
@@ -490,6 +562,21 @@ class SpaceClient:
         out = self._ctx.call(
             "core.space.scan",
             {"space_id": sid, "force": force},
+            output_type=tuple[_space.SpaceDiffBatch, ...],
+        )
+        return _unwrap_space_outcome(out)
+
+    def scan_many(
+        self, space_ids: Sequence[SpaceId | str], *, force: bool = False
+    ) -> tuple[_space.SpaceDiffBatch, ...]:
+        """入space_ids與force->單鎖批次觸發增量掃描->回保序批次元組"""
+        sids = _normalize_space_id_sequence(space_ids, method_name="scan_many")
+        require_pure_bool(force, "force")
+        if not sids:
+            return ()
+        out = self._ctx.call(
+            "core.space.scan_batch",
+            {"space_ids": sids, "force": force},
             output_type=tuple[_space.SpaceDiffBatch, ...],
         )
         return _unwrap_space_outcome(out)
@@ -694,12 +781,12 @@ def _write_stdin_bytes(pipe: Optional[BinaryIO], data: bytes, stop_event: thread
             if written is None or written <= 0:
                 break
             offset += written
-    except (BrokenPipeError, OSError, ValueError):
+    except (BrokenPipeError, OSError, ValueError, RuntimeError):
         pass
     finally:
         try:
             pipe.close()
-        except OSError:
+        except (OSError, RuntimeError):
             pass
 
 
@@ -711,7 +798,7 @@ def _drain_pipe_bounded(pipe: Optional[BinaryIO], max_bytes: int, sink: list[byt
     while True:
         try:
             chunk = pipe.read(8192)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             break
         if not chunk:
             break
@@ -917,16 +1004,30 @@ class TaskContext(ABC):
                         step = min(0.015, step * 1.5)
                 finally:
                     stdin_stop.set()
-                    # Why: 保底終止子行程樹並會合限量排空執行緒後關管，防跨平台管道死鎖。
+                    # Why: 正常退出時會合排空執行緒至完整時限防截斷與BufferedReader重入；逾時或取消先終止行程樹。
                     if rc is None:
                         tree.terminate_tree()
-                    join_cap = (
-                        0.05
-                        if (timed_out or cancelled or rc is None)
-                        else min(0.15, max(0.02, deadline - time.monotonic()))
-                    )
-                    for io_thread in started_threads:
-                        io_thread.join(timeout=join_cap)
+                    if not timed_out and not cancelled and rc is not None:
+                        join_deadline = max(deadline, time.monotonic() + 0.25)
+                        for io_thread in started_threads:
+                            while io_thread.is_alive():
+                                if self.cancel_token.is_cancelled:
+                                    cancelled = True
+                                    break
+                                rem = join_deadline - time.monotonic()
+                                if rem <= 0.0:
+                                    break
+                                io_thread.join(timeout=min(0.05, rem))
+                            if cancelled:
+                                break
+                        if any(t.is_alive() for t in started_threads):
+                            tree.terminate_tree()
+                            for io_thread in started_threads:
+                                if io_thread.is_alive():
+                                    io_thread.join(timeout=0.2)
+                    else:
+                        for io_thread in started_threads:
+                            io_thread.join(timeout=0.2)
                     tree.close_pipes()
         if cancelled:
             self.cancel_token.raise_if_cancelled()
@@ -1162,9 +1263,21 @@ class Task(BoundTask, Generic[TIn, TOut]):
             and typed_output_sink is not None
             and expected_typed_output is not None
             and expected_typed_output == self.metadata.output_type
-            and expected_typed_output == tuple[_space.SpaceFileEntry, ...]
             and isinstance(typed_out, tuple)
-            and all(type(item) is _space.SpaceFileEntry for item in typed_out)
+            and (
+                (
+                    expected_typed_output == tuple[_space.SpaceFileEntry, ...]
+                    and all(type(item) is _space.SpaceFileEntry for item in typed_out)
+                )
+                or (
+                    expected_typed_output == tuple[tuple[_space.SpaceFileEntry, ...], ...]
+                    and all(
+                        isinstance(grp, tuple)
+                        and all(type(item) is _space.SpaceFileEntry for item in grp)
+                        for grp in typed_out
+                    )
+                )
+            )
         ):
             typed_output_sink.clear()
             typed_output_sink.append(typed_out)

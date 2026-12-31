@@ -104,7 +104,12 @@ def load_credentials(vfs: ScopedVfs) -> Optional[StoredCredentials]:
     """Read stored OAuth credentials from config.local://@/credentials.json; return None if absent."""
     if not vfs.exists(CREDENTIALS_URI):
         return None
-    raw_obj = vfs.read_json(CREDENTIALS_URI)
+    try:
+        raw_obj = vfs.read_json(CREDENTIALS_URI)
+    except FileNotFoundError:
+        return None
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise YscbError(ErrorCode.STORAGE_CORRUPT, f"Stored credentials.json contains invalid JSON: {exc}") from exc
     if not isinstance(raw_obj, Mapping):
         raise YscbError(ErrorCode.STORAGE_CORRUPT, "Stored credentials.json must be a JSON object.")
     access_token = raw_obj.get("access_token")
@@ -144,13 +149,11 @@ def save_credentials_merging_refresh_token(
     client_id: str,
 ) -> StoredCredentials:
     """Persist credentials.json preserving existing refresh_token when omitted by Google; reject empty refresh_token."""
-    existing: Optional[StoredCredentials] = None
-    if vfs.exists(CREDENTIALS_URI):
-        try:
-            existing = load_credentials(vfs)
-        except YscbError:
-            existing = None
-    eff_refresh = (new_refresh_token or "").strip() or (existing.refresh_token if existing is not None else "")
+    eff_refresh = (new_refresh_token or "").strip()
+    if not eff_refresh and vfs.exists(CREDENTIALS_URI):
+        existing = load_credentials(vfs)
+        if existing is not None:
+            eff_refresh = existing.refresh_token
     if not eff_refresh:
         raise YscbError(
             ErrorCode.ACCESS_DENIED,

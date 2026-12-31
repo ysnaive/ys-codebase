@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from core.surface.sdk import (
     CONFIG_CHANGED_EVENT,
@@ -129,38 +129,44 @@ class AgentsWorkflowModule(Module):
     }
 
     def __init__(self) -> None:
-        self._region_cache: Optional[RegionCacheState] = None
-        self._module_vfs_cache: Optional[ModuleVfsCache] = None
-        self._compile_cache: Optional[CompileBundleCache] = None
+        self._region_slot: dict[str, RegionCacheState] = {}
+        self._vfs_slot: dict[str, ModuleVfsCache] = {}
+        self._compile_slot: dict[str, CompileBundleCache] = {}
 
     def _get_region_cache(self) -> RegionCacheState:
-        if self._region_cache is None:
+        cached = self._region_slot.get("k")
+        if cached is None:
             from agents_workflow.ast_adapter import RegionCacheState
 
-            self._region_cache = RegionCacheState()
-        return self._region_cache
+            cached = self._region_slot.setdefault("k", RegionCacheState())
+        return cached
 
     def _get_module_vfs_cache(self) -> ModuleVfsCache:
-        if self._module_vfs_cache is None:
+        cached = self._vfs_slot.get("k")
+        if cached is None:
             from agents_workflow._vfs_cache import ModuleVfsCache
 
-            self._module_vfs_cache = ModuleVfsCache()
-        return self._module_vfs_cache
+            cached = self._vfs_slot.setdefault("k", ModuleVfsCache())
+        return cached
 
     def _get_compile_cache(self) -> CompileBundleCache:
-        if self._compile_cache is None:
+        cached = self._compile_slot.get("k")
+        if cached is None:
             from agents_workflow.compiler import CompileBundleCache
 
-            self._compile_cache = CompileBundleCache()
-        return self._compile_cache
+            cached = self._compile_slot.setdefault("k", CompileBundleCache())
+        return cached
 
     def _clear_caches(self) -> None:
-        if self._region_cache is not None:
-            self._region_cache.clear()
-        if self._module_vfs_cache is not None:
-            self._module_vfs_cache.clear()
-        if self._compile_cache is not None:
-            self._compile_cache.clear()
+        region = self._region_slot.get("k")
+        if region is not None:
+            region.clear()
+        vfs = self._vfs_slot.get("k")
+        if vfs is not None:
+            vfs.clear()
+        comp = self._compile_slot.get("k")
+        if comp is not None:
+            comp.clear()
 
     def on_init(self, env: ModuleEnv) -> None:
         """Perform lightweight zero-IPC module initialization."""

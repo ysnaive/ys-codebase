@@ -34,13 +34,15 @@ from core.execution.runtime.contracts import (
     ModuleDescriptor,
     ModuleRuntimeServices,
 )
-from core.execution.runtime.module_slot import (
-    LocalModuleSlotRegistry,
-    LocalStepExecutionSpec,
+from core.execution.runtime.module_loader import (
     ProtectedModuleLoader,
+    build_sdk_catalog_entries,
+)
+from core.execution.runtime.module_slot import LocalModuleSlotRegistry
+from core.execution.runtime.step_context import (
+    LocalStepExecutionSpec,
     StepContextCallbacks,
     build_progress_task_path,
-    build_sdk_catalog_entries,
 )
 from core.execution.runtime.context_vars import (
     InvocationCorrelationContext,

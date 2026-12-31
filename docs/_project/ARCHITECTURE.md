@@ -16,7 +16,7 @@ related_docs:
   - "./OVERVIEW.md"
   - "./CLI_SPECIFICATION.md"
   - "./GUIDE.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # YS-Codebase 2.0 宏觀系統架構與跨領域不變量 (`ARCHITECTURE`)
@@ -93,7 +93,7 @@ flowchart TD
 | **宿主層 (Host)** | `yscb.config.json`（`yscb_root`、`default_provider`、`installed_modules`） | `yscb.config.local.json`（僅允許覆寫 `yscb_root` 與 `default_provider`） |
 | **模組層 (Module)** | `config://<mod>/config.project.json`（團隊預設值與行為開關） | `config.local://<mod>/config.local.json`（個人覆寫與機密欄位，強制 POSIX `0o700`/`0o600`） |
 
-- **Schema 驗證與自動補齊**：模組可選配 `config.schema.json` 與 `configurable/*.tmpl`，由 `DeepInfiller` 補齊缺失鍵並經 `DataclassCodec` 強型別還原；所有公開檢查視圖（`config inspect`）對 `secret_field` 與敏感鍵自動脫敏為 `[REDACTED]`。
+- **Schema 驗證與自動補齊**：模組可選配 `config.schema.json` 與 `configurable/*.tmpl`，由 `infill_json_object` 補齊缺失鍵並經 `DataclassCodec` 強型別還原；所有公開檢查視圖（`config inspect`）對 `secret_field` 與敏感鍵自動脫敏為 `[REDACTED]`。
 - **快照保護**：`SnapshotVault` 於部署異動前自動留存組態與安裝快照，並嚴格排除 `config.local/`、`storage.local/` 與 `.cache/`。
 
 ### 3.2 `Contributes` 2.0 宣告式擴充

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Final, Literal, Optional
 
-from core.surface.sdk import ExitCodeProvider, HumanRenderable, Option, TaskRef
+from core.surface.sdk import ErrorCode, ExitCodeProvider, HumanRenderable, Option, TaskRef, YscbError
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +152,10 @@ class CleanInput:
 
     days: Annotated[int, Option(summary="Remove quarantine batches older than N days")] = 30
     dry_run: Annotated[bool, Option(summary="Preview eligible clean counts without deleting anything")] = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.days, bool) or not isinstance(self.days, int) or self.days < 0:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"CleanInput.days must be a non-negative integer, got {self.days!r}.")
 
 
 @dataclass(frozen=True, slots=True)

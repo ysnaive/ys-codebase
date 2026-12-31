@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
 from core.execution.runtime import (
     CONFIG_CHANGED_EVENT,
@@ -33,6 +33,7 @@ from core.filesystem.fs import (
 )
 from core.filesystem.space import (
     SpaceDiffBatch,
+    SpaceFileEntry,
     SpaceMatchExplain,
 )
 from core.filesystem.vfs import VfsCapabilities
@@ -50,6 +51,7 @@ from core.foundation import (
     SpaceId,
     SpacePath,
     YscbError,
+    reject_nonfinite_json_constant,
     require_pure_str,
 )
 import core.packaging.env as _env
@@ -93,7 +95,6 @@ from core.surface.bootstrap.system_access import (
     verify_control_plane_mutation_access,
     reject_cross_workspace_mutation,
     verify_file_lock_target_access,
-    reject_nonfinite_json_constant,
     mask_cross_ws_core_config,
     sanitize_isolated_path_error,
     verify_config_read_access,
@@ -187,6 +188,54 @@ def run_space_scan_batches(
                     message=f"Scanned space {s_spec.space_id}",
                 )
             )
+    if changed_spaces:
+        ctx.emit(SPACE_UPDATED_EVENT, SpaceUpdatedEventPayload(spaces=tuple(changed_spaces)))
+    return tuple(batches)
+
+
+def run_space_scan_batch_list(
+    kernel: SystemKernelPort,
+    ctx: TaskContext,
+    *,
+    space_ids: Sequence[str],
+    force: bool,
+) -> tuple[SpaceDiffBatch, ...]:
+    """入k,ctx,多空間清單與force->逐項驗權掃描並彙總發事件->回保序SpaceDiffBatch元組"""
+    if not space_ids:
+        return ()
+    caller_mod = resolve_active_caller_module()
+    restricted_caller = caller_mod is not None and caller_mod != CORE_MODULE_ID
+    validated_ids: list[SpaceId] = []
+    for raw_sid in space_ids:
+        parsed_sid = SpaceId.parse(raw_sid)
+        if restricted_caller:
+            if parsed_sid.name in ("gitignore", "readonly"):
+                raise YscbError(
+                    ErrorCode.ACCESS_DENIED,
+                    f"Module '{caller_mod}' is not permitted to scan reserved space '{parsed_sid}'.",
+                )
+            _ = require_visible_space_spec(kernel, parsed_sid)
+        validated_ids.append(parsed_sid)
+    total_spaces = len(validated_ids)
+    ctx.report_progress(
+        ProgressEvent(phase="scan", completed=0, total=total_spaces, message=f"Scanning {total_spaces} spaces...")
+    )
+    changed_spaces: list[str] = []
+    seen_changed: set[str] = set()
+    batches: list[SpaceDiffBatch] = []
+    for idx, parsed_sid in enumerate(validated_ids, 1):
+        ctx.cancel_token.raise_if_cancelled()
+        raw_batch = kernel.space_scanner.scan(parsed_sid, force=force, cancel_token=ctx.cancel_token)
+        batch = filter_caller_diff_batch(kernel, raw_batch)
+        batches.append(batch)
+        if batch.has_changes:
+            sp_key = str(batch.space_id)
+            if sp_key not in seen_changed:
+                seen_changed.add(sp_key)
+                changed_spaces.append(sp_key)
+        ctx.report_progress(
+            ProgressEvent(phase="scan", completed=idx, total=total_spaces, message=f"Scanned space {batch.space_id}")
+        )
     if changed_spaces:
         ctx.emit(SPACE_UPDATED_EVENT, SpaceUpdatedEventPayload(spaces=tuple(changed_spaces)))
     return tuple(batches)
@@ -723,7 +772,7 @@ class VfsReadonlyTaskGroup(TaskGroup):
                 ErrorCode.ACCESS_DENIED,
                 f"Module and cross-workspace callers must pass a SemanticUri to 'core.file_lock.{action}'.",
             )
-        if cross_ws and st_caller != CORE_MODULE_ID:
+        if cross_ws:
             raise YscbError(ErrorCode.ACCESS_DENIED, f"Cross-workspace caller is not permitted to {action} files.")
         eff_raw = clean_raw
         if "://" in clean_raw:
@@ -881,11 +930,28 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         security=SecurityTier.SAFE,
     )
     def fs_hash(self, req: FsHashInput, ctx: TaskContext) -> SystemResultView:
-        """入req,ctx->查空間單檔雜湊->回View/拋錯"""
+        """入req,ctx->先精準定位與驗權再僅對目標檔算雜湊->回View/拋錯"""
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         sp_spec = require_visible_space_spec(kernel, req.space_id)
         target_rel = SpacePath.parse(req.rel_path)
-        raw_entries = list(kernel.space_registry.iter_files(sp_spec.space_id))
+        try:
+            resolved_hp = kernel.space_registry.resolve_file_path(sp_spec.space_id, target_rel)
+        except YscbError as exc:
+            if exc.detail.code == ErrorCode.SPACE_NOT_FOUND:
+                raise YscbError(
+                    ErrorCode.SPACE_NOT_FOUND,
+                    f"File '{target_rel}' not found in space '{req.space_id}'.",
+                ) from exc
+            raise
+        probe_visible, _ = filter_caller_space_entries(
+            kernel,
+            sp_spec.space_id,
+            (SpaceFileEntry(rel_path=target_rel, abs_path=resolved_hp, size_bytes=0, mtime_ns=0, content_hash=""),),
+        )
+        if not probe_visible:
+            raise YscbError(ErrorCode.SPACE_NOT_FOUND, f"File '{target_rel}' not found in space '{req.space_id}'.")
+        exact_pat = "".join(f"[{ch}]" if ch in ("*", "?", "[") else ch for ch in str(target_rel))
+        raw_entries = list(kernel.space_registry.iter_files(sp_spec.space_id, pattern=exact_pat))
         visible_entries, cross_ws = filter_caller_space_entries(kernel, sp_spec.space_id, raw_entries)
         for entry in visible_entries:
             if entry.rel_path == target_rel:
@@ -962,7 +1028,7 @@ class SpaceGitignoreTaskGroup(TaskGroup):
         cli=("fs", "clean"),
         name="core.fs.clean",
         summary="Clear stored space snapshots or consumer cursors safely preserving monotonicity",
-        dispatch_mode=DispatchMode.HYBRID,
+        dispatch_mode=DispatchMode.COLD_ONLY,
         security=SecurityTier.CONDITIONAL,
         lock=SPACE_MUTATION_LOCK,
     )

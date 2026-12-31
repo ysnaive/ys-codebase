@@ -364,6 +364,21 @@ def _best_effort_rescue_revisions(
     return merged
 
 
+def _all_mutations_survived(
+    state: RemoteWorkspaceState,
+    mutations: Sequence[StateMutation],
+    assigned: Mapping[tuple[str, str, str], int],
+) -> bool:
+    """Return True iff every local mutation is still present in state with its exact value at >= assigned sequence."""
+    for mut in mutations:
+        tbl = state.pushed if mut.kind == "pushed" else state.tombstones
+        cur_entry = tbl.get(mut.branch, {}).get(mut.rel_path)
+        want_q = assigned[(mut.kind, mut.branch, mut.rel_path)]
+        if cur_entry is None or cur_entry.q < want_q or cur_entry.s != mut.sha256:
+            return False
+    return True
+
+
 def commit_state_mutations_with_verify(
     ctx: TaskContext,
     drive: DriveClient,
@@ -433,17 +448,22 @@ def commit_state_mutations_with_verify(
             )
         if rescued is not remote_state:
             rescued_bytes = rescued.to_json_bytes()
+            local_dropped = bool(mutations) and not _all_mutations_survived(rescued, mutations, assigned)
             if rescued_bytes != payload_bytes:
-                payload_bytes = rescued_bytes
-                expected_sha = hashlib.sha256(payload_bytes).hexdigest()
                 with prof_scope(ctx, "Upload"):
                     written = drive.upload_raw_bytes(
                         ctx,
-                        payload=payload_bytes,
+                        payload=rescued_bytes,
                         parent_id=root_folder_id,
                         name=REMOTE_STATE_FILENAME,
                         existing_file_id=written.file_id,
                     )
+                if not local_dropped:
+                    payload_bytes = rescued_bytes
+                    expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+            if local_dropped:
+                # A concurrent writer collided on next_seq and won the merge tie; retry cleanly with updated next_seq.
+                continue
 
         if settle_sec > 0.0:
             with prof_scope(ctx, "Settle"):

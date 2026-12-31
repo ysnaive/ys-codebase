@@ -8,8 +8,12 @@ source_paths:
   - "yscb/source/knowledge-db/knowledge_db/entry_dtos.py"
   - "yscb/source/knowledge-db/knowledge_db/governance/frontmatter.py"
   - "yscb/source/knowledge-db/knowledge_db/governance/checker.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/ast_adapter.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/hooks.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/gate.py"
   - "yscb/source/knowledge-db/knowledge_db/lexicon/store.py"
   - "yscb/source/knowledge-db/knowledge_db/lexicon/engine.py"
+  - "yscb/source/knowledge-db/knowledge_db/lexicon/mutations.py"
   - "yscb/source/knowledge-db/contributes/knowledge-db.json"
   - "yscb/source/knowledge-db/contributes/agents-workflow.json"
 related_docs:
@@ -17,7 +21,7 @@ related_docs:
   - "./governance.md"
   - "./reference.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-30"
 ---
 
 # `knowledge-db` 下游使用端規格書 (`spec`)
@@ -36,7 +40,7 @@ last_updated: "2026-12-28"
 | 指令 | 預期行為與輸出契約 | 退出碼 / 錯誤契約 |
 | :--- | :--- | :--- |
 | `yscb kdb docs list [path_prefix...] [--scope] [--space] [--status] [--full]` | 增量同步文檔表（不觸發 `ast.sync`）並輸出雙表清冊；指定 `--status` 時僅輸出 `managed_docs`（略過 `unmanaged`）。省略 `path_prefix` 且未附 `--full` 時，任一表超過 30 篇自動按父目錄摺疊彙總，且必於頂部置頂顯示所有 `has_header_error=True` 的託管文檔。 | 正常皆回傳 `0`。 |
-| `yscb kdb docs check [path_prefix...] [--strict]` | 先同步 AST 與文檔表，再對目標託管文檔執行全量 `D1`–`D4` 與啟用中下游 `checkers` 檢核。輸出以 `ERROR` 優先於 `WARN` 排序，受 `max_rendered_issues`（預設 `25`）與 `4,500` 字元雙預算摺疊，但不影響全量計算。僅於**省略 `path_prefix`** 全倉檢核時更新水位：`error_count == 0` 烙印 `last_docs_check_gen` 與 `last_docs_check_sig`，`error_count > 0` 歸零水位。 | `error_count > 0` 回傳 `1`；`error_count == 0` 回傳 `0`（即使存在 `WARN`）。 |
+| `yscb kdb docs check [path_prefix...] [--strict]` | 先同步 AST 與文檔表，再對目標託管文檔執行全量 `D1`–`D4` 與啟用中下游 `checkers` 檢核。輸出以 `ERROR` 優先於 `WARN` 排序，受 `max_rendered_issues`（預設 `25`）與 `4,500` 字元雙預算摺疊，但不影響全量計算。僅於**省略 `path_prefix`** 全倉檢核時更新水位：`error_count == 0` 且 AST 同步成功時烙印 `last_docs_check_gen` 與 `last_docs_check_sig`（AST 同步失敗時絕不寫入簽章並透傳警告），`error_count > 0` 歸零水位。 | `error_count > 0` 回傳 `1`；`error_count == 0` 回傳 `0`（即使存在 `WARN`）。 |
 | `yscb kdb means <term...> [--exact]` | 支援單詞或多詞批次查詢；以正規化鍵名比對主詞鍵、雙向 `synonyms` 與單向 `aliases` 作為精確命中，未附 `--exact` 時對其餘詞條執行子字串關聯回退；去重合併輸出並將未命中術語收入 `unmatched_terms` 並提示改用 `yscb ast grep`。 | **恆回傳 `0`**（包含部分或全部術語未命中，保護 `&&` 管線）；僅輸入 0 個有效術語時拋出 `CODEC_VALIDATION_FAILED`。 |
 | `yscb kdb lexicon list [--source] [-q]` | 依正規化鍵字典序列出合併後詞典，支援以 `--source=contributes\|project\|merged` 及 `-q` 不分大小寫子字串篩選。 | 正常皆回傳 `0`。 |
 | `yscb kdb lexicon add <term> [-d] [--synonyms] [--aliases] [--related]` | 寫入新詞條至 Git 版控 `storage://knowledge-db/lexicon.json` 並立即失效快取；若詞條已存在專案詞典、為空白、或符合 `^(?:DN\|DR)-\d+$` 編號規則，必須拒絕寫入。 | 違規或重複拋出 `BUSINESS_FAILURE`。 |
@@ -50,10 +54,10 @@ last_updated: "2026-12-28"
 | 類別 (`DocCheckCategory`) | 觸發條件 | 預設嚴重度 | `--strict` | `deprecated` / `archived` |
 | :--- | :--- | :--- | :--- | :--- |
 | `D1_HEADER_SCHEMA` | 缺少 `doc_type` 或 `status`；`status` 非 `draft\|active\|deprecated\|archived`；`source_paths`/`related_docs` 非字串陣列；`last_updated` 非 `YYYY-MM-DD`；Frontmatter 孤立清單語法錯誤 | `ERROR` | `ERROR` | **仍執行檢核** |
-| `D2_SOURCE_PATH_MISSING` | `source_paths` 含主機絕對路徑（`/`、`C:\`、`file:///`）或目標檔案／目錄不存在 | `ERROR` | `ERROR` | 豁免 |
-| `D3_BROKEN_LINK_OR_ANCHOR` | `related_docs` 或正文 `[text](target)` / `![alt](target)` 使用主機絕對路徑或 `file:///`、相對路徑越出工作區邊界、目標不存在，或 `.md#anchor` 對應之 GFM 標題 Slug 不存在 | `ERROR` | `ERROR` | 豁免 |
+| `D2_SOURCE_PATH_MISSING` | `source_paths` 含主機絕對路徑（`/`、`\\server\share`、`C:\`、`C:foo`、`file://`）或目標檔案／目錄不存在 | `ERROR` | `ERROR` | 豁免 |
+| `D3_BROKEN_LINK_OR_ANCHOR` | `related_docs` 或正文 `[text](target)` / `![alt](target)` 連結目標使用主機絕對路徑、Windows UNC、`C:foo` 或 `file://`、相對路徑越出工作區邊界、目標不存在，或 `.md#anchor` 對應之 GFM 標題 Slug 不存在 | `ERROR` | `ERROR` | 豁免 |
 | `D4_BROKEN_SYMBOL_ANCHOR` | `source_paths` 或正文相對連結指向非 Markdown 檔案且附非行號錨點（`#Symbol`），但該檔 AST 符號查無相符名稱或 FQN 後綴 | `ERROR` | `ERROR` | 豁免 |
-| `D4_STALE_MEMBER_REF` | 正文行內反引號 `` `Type.Member` `` 之 `Type` 命中本檔 `source_paths` 綁定型別（單檔全型別或目錄下唯一同名型別），且於該型別與 8 層繼承／實作／合併祖先鏈皆查無 `Member` | `WARN` | **升級 `ERROR`** | 豁免 |
+| `D4_STALE_MEMBER_REF` | 正文行內反引號 `` `Type.Member` `` 或 `` `Type::Member` `` 之 `Type` 命中本檔 `source_paths` 綁定型別（單檔全同名型別集合或目錄下按符號 ID 去重之唯一同名型別），且於候選型別與 8 層繼承／實作／合併祖先鏈皆查無 `Member` | `WARN` | **升級 `ERROR`** | 豁免 |
 | `CUSTOM_RULE` | 已啟用下游 `contributes.knowledge-db.checkers` 回報之自訂問題（帶 `rule_id`）；或檢測器設定缺 `task`／執行失敗之 Fail-Closed 錯誤（`rule_id="checker_error:<id>"`） | 依規則定義（故障必為 `ERROR`） | `WARN` 升級 `ERROR` | 依下游規則 |
 
 - **零誤報豁免邊界**：反引號含 `/` 或 `\` 或屬常見檔名副檔名（如 `.py`、`.md`、`.json`）不視為 `Type.Member`；`#L10` / `#L10-L25` 行號錨點不觸發 `D4_BROKEN_SYMBOL_ANCHOR`；目錄下重複同名型別與未綁定外部型別不觸發 `D4_STALE_MEMBER_REF`。
@@ -72,5 +76,5 @@ last_updated: "2026-12-28"
 1. **首次進入停靠（`prior_state == "pending"`）**：不觸發 `ast.sync`，回傳 `NOT_STARTED`（`DOCS_SYNC_CHECKPOINT`），於 `issues` 列出計畫規格檔提及路徑命中之受波及託管文檔候選（至多展開 12 篇）；若 0 篇直接命中，另依路徑與標題關鍵詞推薦至多 6 篇非 `plans/` 未託管文檔候選，要求實讀同步正文與補錄詞典。
 2. **正式檢核（`prior_state == "active"`）**：同步 AST 與文檔表後執行全倉 `D1`–`D4` 與啟用中 `checkers`（`strict=False`）：
    - **`error_count > 0`**：歸零 `last_docs_check_gen`，依 `max_rendered_issues` 摺疊錯誤清單（超額附加 `DOCS_CHECK_FOLDED`），回傳 `FAIL` 阻斷過站。
-   - **`error_count == 0`**：烙印 `last_docs_check_gen` 與 `last_docs_check_sig` 並回傳 `PASS`；**若 `warn_count > 0`（如 `D4_STALE_MEMBER_REF` 或 `coding.missing_spec`），仍回傳 `PASS`，但於 `summary` 透傳前 5 筆 `WARN` 預覽並於 `issues` 附帶 `severity="WARN"` 明細（受 `max_rendered_issues` 上限約束）**。
+   - **`error_count == 0`**：僅當 AST 追平同步成功（`ast_sync_ok=True`）時烙印 `last_docs_check_gen` 與 `last_docs_check_sig`，並回傳 `PASS`；**若 `warn_count > 0`（如 `D4_STALE_MEMBER_REF` 或 `coding.missing_spec`）或 AST 同步降級警告（`AST_SYNC_WARNING`），仍回傳 `PASS`，但於 `summary` 透傳預覽並於 `issues` 附帶 `severity="WARN"` 明細（受 `max_rendered_issues` 上限約束）**。
 3. **已過站重驗快通（`prior_state == "passed"`）**：若 `last_docs_check_gen > 0` 且即時掃描之策略指紋（`spaces`、`docs_root`、`doc_types`、啟用中 `checkers`）與所有非純 `plans` 空間 `(space_gen, merkle_root)` 簽章與 `last_docs_check_sig` 完全一致，直接回傳 `PASS` 免重跑全倉檢核。

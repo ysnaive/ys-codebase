@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Optional
+import re
+from typing import Final, Mapping, Optional
 
 from core.surface.sdk import ErrorCode, TaskContext, YscbError
 
@@ -99,6 +100,23 @@ class AncestryNoiseFilter:
         return result
 
 
+_EXPIRED_TOKEN_HTTP_410_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\bHTTP\s+410\b|\b410\s+Gone\b|\bcode[\"']?\s*[:=]\s*410\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_expired_change_token_error(exc: YscbError) -> bool:
+    """Return True strictly for Drive HTTP 410 / expired change pageToken errors (never transient TRANSPORT_LOST)."""
+    if exc.detail.code != ErrorCode.BUSINESS_FAILURE:
+        return False
+    msg = exc.detail.message
+    if _EXPIRED_TOKEN_HTTP_410_RE.search(msg):
+        return True
+    low = msg.lower()
+    return "pagetoken" in low and ("expired" in low or "invalid" in low)
+
+
 def poll_drive_changes(
     ctx: TaskContext,
     drive: DriveClient,
@@ -123,7 +141,7 @@ def poll_drive_changes(
         try:
             changes, new_token = drive.list_changes(ctx, page_token)
         except YscbError as exc:
-            if "410" in exc.detail.message or exc.detail.code == ErrorCode.TRANSPORT_LOST:
+            if _is_expired_change_token_error(exc):
                 ancestry.invalidate_all()
                 return PollChangesResult(
                     needs_sync=True,

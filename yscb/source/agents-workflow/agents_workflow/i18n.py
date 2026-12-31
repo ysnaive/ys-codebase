@@ -92,7 +92,7 @@ def resolve_effective_locale_chain(
         return expand_bcp47_chain((raw_lang,))
     eff_map = core_eff
     if eff_map is None:
-        from .builtins_macros import inspect_module_config_live
+        from ._config_inspect import inspect_module_config_live
 
         eff_map, _sc = inspect_module_config_live(ctx, "core")
     core_tags = extract_core_locale_tags(eff_map)

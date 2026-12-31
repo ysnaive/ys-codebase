@@ -68,7 +68,6 @@ from core.foundation.primitives import (
     JsonObject,
     JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemanticUri,
     clone_strict_json_object,
     compile_posix_glob_matcher,
@@ -81,7 +80,7 @@ from core.foundation.primitives import (
     require_pure_int,
     require_pure_str,
     require_typed_frozenset,
-    validate_wire_json_object,
+    strict_parse_json_value,
 )
 
 _KERNEL_MODULE_ID: Final[ModuleId] = ModuleId("core")
@@ -165,38 +164,6 @@ def _freeze_extra_writable_schemes(
                 )
         frozen_map[mod_id] = clean_set
     return MappingProxyType(frozen_map)
-
-
-def _reject_duplicate_pairs(pairs: list[tuple[str, JsonValue]]) -> MutableJsonObject:
-    """接收 `json.loads` 之 `(key, val)` 串列 → 純記憶體建字典並攔截重複鍵（無鎖/I/O）→ 回傳 `MutableJsonObject`，重複鍵拋 `ValueError`。"""
-    out: MutableJsonObject = {}
-    for key, val in pairs:
-        if key in out:
-            raise ValueError(f"Duplicate JSON object key rejected: {key!r}")
-        out[key] = val
-    return out
-
-
-def _reject_nonfinite_json_constant(token: str) -> None:
-    """接收 `json.loads` 非有限數 token（`NaN`/`Infinity`）→ 純記憶體攔截（無鎖/I/O）→ 永不回傳，必拋 `ValueError` 強制有限 JSON。"""
-    raise ValueError(f"Non-finite JSON constant rejected: {token}")
-
-
-def _strict_parse_any_json_value(raw_text: str) -> JsonValue:
-    """接收 `raw_text: str` → 驗純字串、禁重複鍵與非有限數解析 JSON 並驗深度上限（無 I/O）→ 回傳 `JsonValue`，違規拋 `ValueError`。"""
-    require_pure_str(raw_text, "raw_text")
-    try:
-        decoded: JsonValue = json.loads(
-            raw_text,
-            object_pairs_hook=_reject_duplicate_pairs,
-            parse_constant=_reject_nonfinite_json_constant,
-        )
-        validate_wire_json_object({"v": decoded}, max_depth=MAX_USER_JSON_DEPTH + 1, label="JSON")
-    except RecursionError as exc:
-        raise ValueError("JSON nesting depth limit exceeded.") from exc
-    except TypeError as exc:
-        raise ValueError(str(exc)) from exc
-    return decoded
 
 
 @dataclass(frozen=True, slots=True)
@@ -1182,7 +1149,7 @@ class ScopedVfs:
                 ErrorCode.PAYLOAD_TOO_LARGE,
                 f"JSON file '{uri}' exceeds {MAX_JSON_FILE_BYTES} bytes limit.",
             )
-        return _strict_parse_any_json_value(raw_bytes.decode("utf-8"))
+        return strict_parse_json_value(raw_bytes.decode("utf-8"), max_depth=MAX_USER_JSON_DEPTH)
 
     def open_read(self, uri: SemanticUri | str) -> BinaryIO:
         """接收檔案 `SemanticUri | str` → 驗讀取隔離後經 `provider.open_read` 開啟唯讀串流 → 回傳呼叫端負責關閉之 `BinaryIO`，異常拋 OS 例外或 `YscbError`。"""

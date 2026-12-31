@@ -272,11 +272,9 @@ def ins_resolve_file_uri_to_host_path(raw_uri: str) -> HostPath:
     raw_url_path = parsed.path
     if IS_WINDOWS:
         _validate_windows_file_uri_path(raw_url_path, raw_uri=raw_uri)
-        raw_url_path = re.sub(r"^/([A-Za-z])%3[Aa]/", r"/\1:/", raw_url_path)
-    try:
-        local_raw = urllib.request.url2pathname(raw_url_path)
-    except (OSError, ValueError) as exc:
-        raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid file:// path {raw_uri!r}: {exc}") from exc
+        local_raw = unquote(raw_url_path)[1:].replace("/", "\\")
+    else:
+        local_raw = unquote(raw_url_path)
     if local_raw.startswith(("\\\\", "//")) or (IS_WINDOWS and local_raw.replace("/", "\\").startswith("\\\\")):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"UNC file:// URI path is unsupported: {raw_uri!r}")
     cand_p = Path(local_raw)
@@ -987,16 +985,6 @@ def _enrich_local_index_missing_deps(
     )
 
 
-def ins_is_provider_offline(provider: ProviderClient) -> bool:
-    """入client->查離線狀態->回bool"""
-    return provider._offline or is_public_env_truthy("YSCB_OFFLINE")
-
-
-def ins_get_default_provider(provider: ProviderClient) -> str:
-    """入client->查預設來源->回str"""
-    return provider._default_provider
-
-
 def ins_collect_build_candidate_roots(
     yscb_root: HostPath,
     provider: ProviderClient,
@@ -1135,6 +1123,16 @@ class ProviderClient:
         self._timeout_sec = safe_timeout
         self._tmp_lock = threading.Lock()
         self._tmp_seq = 0
+
+    @property
+    def is_offline(self) -> bool:
+        """入self -> 檢查離線旗標與 YSCB_OFFLINE 環境變數 -> 回bool。"""
+        return self._offline or is_public_env_truthy("YSCB_OFFLINE")
+
+    @property
+    def default_provider(self) -> str:
+        """入self -> 回傳正規化後之預設來源字串。"""
+        return self._default_provider
 
     def _next_temp_zip_path(self, dest_zip: HostPath) -> str:
         # Why: 以獨立鎖保護暫存檔遞增序號，避免並發拉取時發生暫存檔名碰撞。
@@ -1405,14 +1403,15 @@ class ProviderClient:
                 )
 
             eff_prov = self._effective_provider(provider)
+            norm_sha = expected_sha256.strip() if isinstance(expected_sha256, str) and expected_sha256.strip() else None
             archive_names = _version_archive_filenames(version)
             if ins_is_http_provider(eff_prov):
-                if not version.is_build and not ignore_sha256 and (expected_sha256 is None or not expected_sha256.strip()):
+                if not version.is_build and not ignore_sha256 and norm_sha is None:
                     raise YscbError(
                         ErrorCode.PACKAGE_INTEGRITY_ERROR,
                         f"Missing expected SHA-256 digest for remote archive '{module_id}@{version}'.",
                     )
-                if self._offline or is_public_env_truthy("YSCB_OFFLINE"):
+                if self.is_offline:
                     raise YscbError(
                         ErrorCode.TRANSPORT_LOST,
                         f"Offline mode forbids remote package download for '{module_id}@{version}'.",
@@ -1439,7 +1438,7 @@ class ProviderClient:
                 _write_exclusive_temp_bytes(tmp_raw, raw_zip_bytes)
                 ins_verify_zip_archive(
                     HostPath(tmp_raw),
-                    expected_sha256=expected_sha256,
+                    expected_sha256=norm_sha,
                     ignore_sha256=ignore_sha256,
                 )
                 ins_peek_zip_manifest(
@@ -1456,7 +1455,7 @@ class ProviderClient:
                 for fname in archive_names:
                     cand_zip = try_resolve_contained_subpath(mod_dir, fname)
                     if cand_zip is not None and os.path.lexists(str(cand_zip)):
-                        if not ignore_sha256 and expected_sha256 is None:
+                        if not ignore_sha256 and norm_sha is None:
                             raise YscbError(
                                 ErrorCode.PACKAGE_INTEGRITY_ERROR,
                                 f"Missing SHA-256 digest in index.json for prebuilt archive '{cand_zip}'.",
@@ -1466,7 +1465,7 @@ class ProviderClient:
                             dest_zip,
                             tmp_raw,
                             max_bytes=local_archive_cap,
-                            expected_sha256=expected_sha256,
+                            expected_sha256=norm_sha,
                             ignore_sha256=ignore_sha256,
                             expected_module_id=module_id,
                             expected_version=version,
@@ -1483,11 +1482,32 @@ class ProviderClient:
                     tmp_raw,
                     self.MAX_REMOTE_PACKAGE_BYTES,
                 ):
-                    ins_verify_zip_archive(
-                        HostPath(tmp_raw),
-                        expected_sha256=None if expected_sha256 is None else expected_sha256,
-                        ignore_sha256=True if expected_sha256 is None else ignore_sha256,
-                    )
+                    try:
+                        ins_verify_zip_archive(
+                            HostPath(tmp_raw),
+                            expected_sha256=norm_sha,
+                            ignore_sha256=(norm_sha is None or ignore_sha256),
+                        )
+                    except YscbError as exc:
+                        if (
+                            not ignore_sha256
+                            and norm_sha is not None
+                            and exc.detail.code == ErrorCode.PACKAGE_INTEGRITY_ERROR
+                            and "SHA-256 mismatch" in exc.detail.message
+                        ):
+                            raise YscbError(
+                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                                (
+                                    f"Prebuilt archive '{module_id}@{version}.zip' was not found in local provider '{eff_prov}'; "
+                                    f"raw source fallback from '{src_dir}' lacks compiled contract artifacts and failed SHA-256 verification "
+                                    f"against index.json ({exc.detail.message})."
+                                ),
+                                remediation=(
+                                    f"Run 'python yscb.py dev build {module_id} --release' to build the deterministic release archive, "
+                                    f"install '{module_id}@build', or switch to a remote provider."
+                                ),
+                            ) from exc
+                        raise
                     _replace_temp_onto_dest(tmp_raw, dest_zip)
                     return dest_zip
 

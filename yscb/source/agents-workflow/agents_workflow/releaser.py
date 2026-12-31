@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 import time
-from typing import Final, Optional
+from typing import TYPE_CHECKING, Final, Optional
 
 from core.surface.sdk import (
     ErrorCode,
@@ -18,29 +18,42 @@ from core.surface.sdk import (
     TaskContext,
     YscbError,
 )
-from core.surface.sdk.advanced import JsonValue
+from core.surface.sdk.advanced import JsonValue, VfsStat
 from yscb.agents_workflow.sdk import AwConfig
 
-from ._cli_dtos import ReleaseReport as ReleaseReport
+from ._cli_dtos import ReleaseReport
+from ._config_inspect import compute_config_fingerprint, inspect_module_config_live
 from ._prof import prof_scope
-from .builtins_macros import inspect_module_config_live
-from .compiler import (
-    CompiledFileArtifact,
-    CompiledWorkspaceBundle,
-    _LoadedPackagingState,
-    _load_packaging_state,
-    compile_workspace_bundle,
-    compute_config_fingerprint,
-)
 from .i18n import resolve_effective_locale_chain, template_candidate_uris
+
+if TYPE_CHECKING:
+    from .compiler_state import CompiledFileArtifact, CompiledWorkspaceBundle, _LoadedPackagingState
 
 MANIFEST_URI: Final[SemanticUri] = SemanticUri("storage.local", "agents-workflow/release_manifest.json")
 _MANIFEST_SCHEMA_VERSION: Final[int] = 1
 _RACILY_CLEAN_WINDOW_NS: Final[int] = 2_000_000_000
+_CONFIG_LOCAL_AW_DIR_URI: Final[SemanticUri] = SemanticUri("config.local", "agents-workflow")
+
+
+def _load_packaging_state(ctx: TaskContext) -> _LoadedPackagingState:
+    from .compiler_state import _load_packaging_state as _impl
+
+    return _impl(ctx)
+
+
+def compile_workspace_bundle(ctx: TaskContext) -> CompiledWorkspaceBundle:
+    from .compiler import compile_workspace_bundle as _impl
+
+    return _impl(ctx)
 
 
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _dir_entries_digest(ctx: TaskContext, dir_u: SemanticUri) -> str:
+    names = sorted(ent.name for ent in ctx.vfs.iter_entries(dir_u, recursive=False))
+    return _sha256_hex("\0".join(names).encode("utf-8"))
 
 
 def _marker_begin(marker: str) -> str:
@@ -120,14 +133,38 @@ def _load_manifest(ctx: TaskContext) -> dict[str, dict[str, JsonValue]]:
     return out
 
 
-def _collect_vfs_files_safe(ctx: TaskContext, root: SemanticUri, *, recursive: bool, out: set[str]) -> None:
+def _collect_vfs_files_safe(
+    ctx: TaskContext,
+    root: SemanticUri,
+    *,
+    recursive: bool,
+    out: set[str],
+    dir_stats: Optional[dict[str, dict[str, JsonValue]]] = None,
+    file_stats: Optional[dict[str, VfsStat]] = None,
+) -> None:
     try:
-        if not ctx.vfs.exists(root):
-            return
+        root_st = ctx.vfs.stat(root)
+    except (ValueError, YscbError):
+        return
+    if not root_st.exists or not root_st.is_dir:
+        if dir_stats is not None:
+            dir_stats.setdefault(str(root), {"exists": False})
+        return
+    if dir_stats is not None:
+        dir_stats[str(root)] = {"exists": True, "mtime_ns": root_st.mtime_ns}
+    try:
         for ent in ctx.vfs.iter_entries(root, recursive=recursive):
             st = ctx.vfs.stat(ent)
-            if st.exists and not st.is_dir:
-                out.add(str(ent))
+            if not st.exists:
+                continue
+            if st.is_dir:
+                if recursive and dir_stats is not None:
+                    dir_stats[str(ent)] = {"exists": True, "mtime_ns": st.mtime_ns}
+            else:
+                ent_str = str(ent)
+                out.add(ent_str)
+                if file_stats is not None:
+                    file_stats[ent_str] = st
     except (ValueError, YscbError):
         return
 
@@ -139,6 +176,8 @@ def _collect_source_uris(
     extra_uris: Sequence[str] = (),
     *,
     locale_chain: Optional[Sequence[str]] = None,
+    dir_stats: Optional[dict[str, dict[str, JsonValue]]] = None,
+    file_stats: Optional[dict[str, VfsStat]] = None,
 ) -> tuple[str, ...]:
     eff_chain = tuple(locale_chain) if locale_chain is not None else resolve_effective_locale_chain(ctx, aw_cfg)
     uris: set[str] = set()
@@ -146,9 +185,28 @@ def _collect_source_uris(
         if sspec.source is None:
             continue
         uris.add(str(sspec.source.join("SKILL.md")))
-        _collect_vfs_files_safe(ctx, sspec.source.join("references"), recursive=False, out=uris)
-        _collect_vfs_files_safe(ctx, sspec.source.join("scripts"), recursive=True, out=uris)
-        _collect_vfs_files_safe(ctx, sspec.source.join("assets"), recursive=True, out=uris)
+        try:
+            src_st = ctx.vfs.stat(sspec.source)
+        except (ValueError, YscbError):
+            src_st = None
+        if src_st is not None and src_st.exists and src_st.is_dir:
+            if dir_stats is not None:
+                dir_stats[str(sspec.source)] = {"exists": True, "mtime_ns": src_st.mtime_ns}
+            try:
+                for child in ctx.vfs.iter_entries(sspec.source, recursive=False):
+                    cname = child.name
+                    if cname == "references":
+                        _collect_vfs_files_safe(
+                            ctx, child, recursive=False, out=uris, dir_stats=dir_stats, file_stats=file_stats
+                        )
+                    elif cname in ("scripts", "assets"):
+                        _collect_vfs_files_safe(
+                            ctx, child, recursive=True, out=uris, dir_stats=dir_stats, file_stats=file_stats
+                        )
+            except (ValueError, YscbError):
+                pass
+        elif dir_stats is not None:
+            dir_stats.setdefault(str(sspec.source), {"exists": False})
         for u in (*sspec.references.values(), *sspec.scripts.values(), *sspec.assets.values()):
             uris.add(str(u))
     for aspec in state.standards.values():
@@ -171,25 +229,108 @@ def _collect_source_uris(
         for ep in tspec.entries:
             if not ep.source.startswith("aw.standard://"):
                 uris.add(ep.source)
-    _collect_vfs_files_safe(ctx, SemanticUri.parse("config://"), recursive=True, out=uris)
+    _collect_vfs_files_safe(
+        ctx, SemanticUri.parse("config://"), recursive=True, out=uris, dir_stats=dir_stats, file_stats=file_stats
+    )
+    if dir_stats is not None:
+        try:
+            loc_st = ctx.vfs.stat(_CONFIG_LOCAL_AW_DIR_URI)
+            if loc_st.exists and loc_st.is_dir:
+                dir_stats[str(_CONFIG_LOCAL_AW_DIR_URI)] = {"exists": True, "mtime_ns": loc_st.mtime_ns}
+            else:
+                dir_stats[str(_CONFIG_LOCAL_AW_DIR_URI)] = {"exists": False}
+        except (ValueError, YscbError):
+            pass
     try:
         mod_root = SemanticUri.parse("module://")
-        if ctx.vfs.exists(mod_root):
+        mod_st = ctx.vfs.stat(mod_root)
+        if mod_st.exists and mod_st.is_dir:
+            if dir_stats is not None:
+                dir_stats[str(mod_root)] = {"exists": True, "mtime_ns": mod_st.mtime_ns}
             for ent in ctx.vfs.iter_entries(mod_root, recursive=False):
                 st = ctx.vfs.stat(ent)
                 if not st.exists or not st.is_dir:
                     continue
+                if dir_stats is not None:
+                    dir_stats[str(ent)] = {"exists": True, "mtime_ns": st.mtime_ns}
                 for fname in ("manifest.json", "tasks.index.json"):
                     cand = ent.join(fname)
-                    if ctx.vfs.exists(cand):
-                        uris.add(str(cand))
-                _collect_vfs_files_safe(ctx, ent.join("contributes"), recursive=False, out=uris)
+                    cst = ctx.vfs.stat(cand)
+                    if cst.exists and not cst.is_dir:
+                        cand_s = str(cand)
+                        uris.add(cand_s)
+                        if file_stats is not None:
+                            file_stats[cand_s] = cst
+                _collect_vfs_files_safe(
+                    ctx, ent.join("contributes"), recursive=False, out=uris, dir_stats=dir_stats, file_stats=file_stats
+                )
+        elif dir_stats is not None:
+            dir_stats[str(mod_root)] = {"exists": False}
     except (ValueError, YscbError):
         pass
     for extra in extra_uris:
         if extra:
             uris.add(str(extra))
     return tuple(sorted(uris))
+
+
+def _collect_phys_roots(ctx: TaskContext) -> dict[str, str]:
+    phys_roots: dict[str, str] = {}
+    for scheme_u in ("project://", "storage.local://", "yscb.host://"):
+        try:
+            hp = ctx.vfs.try_get_physical_path(SemanticUri.parse(scheme_u))
+            phys_roots[scheme_u] = str(hp) if hp is not None else ""
+        except (ValueError, YscbError):
+            phys_roots[scheme_u] = ""
+    return phys_roots
+
+
+def _aw_cfg_fingerprint_dict(aw_cfg: AwConfig) -> dict[str, JsonValue]:
+    return {
+        "release_targets": list(aw_cfg.release_targets),
+        "language": aw_cfg.language,
+        "skill_prefix": aw_cfg.skill_prefix,
+        "skill_postfix": aw_cfg.skill_postfix,
+        "enable_entry_projection": aw_cfg.enable_entry_projection,
+        "cli_prefix": aw_cfg.cli_prefix,
+        "paths": {
+            "plans": str(aw_cfg.paths.plans),
+            "archived": str(aw_cfg.paths.archived),
+            "roadmap": str(aw_cfg.paths.roadmap),
+        },
+    }
+
+
+def _resolve_locale_chain_cached(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    inspected_cfgs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
+) -> tuple[str, ...]:
+    raw_lang = (aw_cfg.language or "").strip()
+    if raw_lang and raw_lang.lower() != "auto":
+        return resolve_effective_locale_chain(ctx, aw_cfg)
+    core_pair = inspected_cfgs.get("core")
+    if core_pair is None:
+        core_pair = inspect_module_config_live(ctx, "core")
+        inspected_cfgs["core"] = core_pair
+    return resolve_effective_locale_chain(ctx, aw_cfg, core_eff=core_pair[0])
+
+
+def _compute_fast_meta_fingerprint(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    locale_chain: Sequence[str],
+    active_targets: Sequence[str],
+) -> str:
+    payload = {
+        "schema_version": _MANIFEST_SCHEMA_VERSION,
+        "phys_roots": _collect_phys_roots(ctx),
+        "effective_locale_chain": list(locale_chain),
+        "aw_cfg": _aw_cfg_fingerprint_dict(aw_cfg),
+        "active_targets": list(active_targets),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return _sha256_hex(raw.encode("utf-8"))
 
 
 def _compute_meta_fingerprint(
@@ -201,31 +342,11 @@ def _compute_meta_fingerprint(
     locale_chain: Optional[Sequence[str]] = None,
 ) -> str:
     eff_chain = tuple(locale_chain) if locale_chain is not None else resolve_effective_locale_chain(ctx, aw_cfg)
-    phys_roots: dict[str, str] = {}
-    for scheme_u in ("project://", "storage.local://", "yscb.host://"):
-        try:
-            hp = ctx.vfs.try_get_physical_path(SemanticUri.parse(scheme_u))
-            phys_roots[scheme_u] = str(hp) if hp is not None else ""
-        except (ValueError, YscbError):
-            phys_roots[scheme_u] = ""
-
     payload = {
         "schema_version": _MANIFEST_SCHEMA_VERSION,
-        "phys_roots": phys_roots,
+        "phys_roots": _collect_phys_roots(ctx),
         "effective_locale_chain": list(eff_chain),
-        "aw_cfg": {
-            "release_targets": list(aw_cfg.release_targets),
-            "language": aw_cfg.language,
-            "skill_prefix": aw_cfg.skill_prefix,
-            "skill_postfix": aw_cfg.skill_postfix,
-            "enable_entry_projection": aw_cfg.enable_entry_projection,
-            "cli_prefix": aw_cfg.cli_prefix,
-            "paths": {
-                "plans": str(aw_cfg.paths.plans),
-                "archived": str(aw_cfg.paths.archived),
-                "roadmap": str(aw_cfg.paths.roadmap),
-            },
-        },
+        "aw_cfg": _aw_cfg_fingerprint_dict(aw_cfg),
         "skills": {
             k: {
                 "source": str(v.source) if v.source is not None else None,
@@ -357,12 +478,16 @@ def _prune_empty_parent_dirs(ctx: TaskContext, removed_uri: SemanticUri) -> None
 def _build_source_file_records(
     ctx: TaskContext,
     source_uris: Sequence[str],
+    *,
+    file_stats: Optional[Mapping[str, VfsStat]] = None,
 ) -> dict[str, dict[str, JsonValue]]:
     records: dict[str, dict[str, JsonValue]] = {}
     for uri_str in source_uris:
         try:
             u = SemanticUri.parse(uri_str)
-            st = ctx.vfs.stat(u)
+            st = file_stats.get(uri_str) if file_stats is not None else None
+            if st is None:
+                st = ctx.vfs.stat(u)
         except (ValueError, YscbError):
             records[uri_str] = {"exists": False}
             continue
@@ -376,6 +501,98 @@ def _build_source_file_records(
         else:
             records[uri_str] = {"exists": False}
     return records
+
+
+def _verify_short_circuit_files_and_configs(
+    ctx: TaskContext,
+    prev_doc: Mapping[str, JsonValue],
+    source_uris: Sequence[str],
+    prev_sources: Mapping[str, JsonValue],
+    prev_files: Mapping[str, JsonValue],
+    prev_cfg_fps: Mapping[str, JsonValue],
+    prev_written_ns: int,
+    prev_targets: Sequence[JsonValue],
+    *,
+    inspected_cfgs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]],
+    file_stats: Optional[Mapping[str, VfsStat]] = None,
+) -> Optional[ReleaseReport]:
+    with prof_scope(ctx, "Aw/ShortCircuitConfigFingerprints"):
+        for mod_id_raw, expected_fp in prev_cfg_fps.items():
+            if type(mod_id_raw) is not str or type(expected_fp) is not str:
+                return None
+            cached_pair = inspected_cfgs.get(mod_id_raw)
+            if cached_pair is None:
+                cached_pair = inspect_module_config_live(ctx, mod_id_raw)
+                inspected_cfgs[mod_id_raw] = cached_pair
+            if compute_config_fingerprint(cached_pair[0], cached_pair[1]) != expected_fp:
+                return None
+
+    with prof_scope(ctx, "Aw/ShortCircuitStatSources"):
+        for uri_str in source_uris:
+            prev_src = prev_sources.get(uri_str)
+            if not isinstance(prev_src, Mapping):
+                return None
+            st = file_stats.get(uri_str) if file_stats is not None else None
+            u: Optional[SemanticUri] = None
+            if st is None:
+                try:
+                    u = SemanticUri.parse(uri_str)
+                    st = ctx.vfs.stat(u)
+                except (ValueError, YscbError):
+                    if prev_src.get("exists") is not False:
+                        return None
+                    continue
+            exists_file = st.exists and not st.is_dir
+            if prev_src.get("exists") is not exists_file:
+                return None
+            if not exists_file:
+                continue
+            if st.size_bytes != prev_src.get("size") or st.mtime_ns != prev_src.get("mtime_ns"):
+                return None
+            if prev_written_ns == 0 or abs(prev_written_ns - st.mtime_ns) < _RACILY_CLEAN_WINDOW_NS:
+                if u is None:
+                    u = SemanticUri.parse(uri_str)
+                if _sha256_hex(ctx.vfs.read_bytes(u)) != prev_src.get("sha256"):
+                    return None
+
+    unchanged_uris: list[str] = []
+    with prof_scope(ctx, "Aw/ShortCircuitStatOutputs"):
+        for uri_str, prev_entry in sorted(prev_files.items()):
+            if not isinstance(prev_entry, Mapping):
+                return None
+            try:
+                out_u = SemanticUri.parse(str(uri_str))
+                st = ctx.vfs.stat(out_u)
+            except (ValueError, YscbError):
+                return None
+            if not st.exists or st.is_dir:
+                return None
+            if st.size_bytes != prev_entry.get("size") or st.mtime_ns != prev_entry.get("mtime_ns"):
+                return None
+            is_entry_inject = prev_entry.get("kind") == "entry_inject"
+            if is_entry_inject or prev_written_ns == 0 or abs(prev_written_ns - st.mtime_ns) < _RACILY_CLEAN_WINDOW_NS:
+                expected_disk_sha = prev_entry.get("disk_sha256")
+                if type(expected_disk_sha) is not str or _sha256_hex(ctx.vfs.read_bytes(out_u)) != expected_disk_sha:
+                    return None
+            unchanged_uris.append(str(uri_str))
+
+    prev_warnings_raw = prev_doc.get("warnings")
+    prev_warnings = (
+        tuple(str(w) for w in prev_warnings_raw if type(w) is str)
+        if isinstance(prev_warnings_raw, list)
+        else ()
+    )
+    return ReleaseReport(
+        ok=True,
+        dry_run=False,
+        active_targets=tuple(str(t) for t in prev_targets if type(t) is str),
+        written=(),
+        unchanged=tuple(unchanged_uris),
+        removed=(),
+        soft_unmerged=(),
+        warnings=prev_warnings,
+        errors=(),
+    )
 
 
 def _try_short_circuit_release(
@@ -399,8 +616,11 @@ def _try_short_circuit_release(
         or not isinstance(prev_files, Mapping)
         or not isinstance(prev_sources, Mapping)
         or not isinstance(prev_targets, list)
+        or not all(type(t) is str for t in prev_targets)
         or not isinstance(prev_cfg_fps, Mapping)
     ):
+        return None
+    if tuple(str(t) for t in prev_targets) != tuple(dict.fromkeys(aw_cfg.release_targets)):
         return None
 
     prev_included_raw = prev_doc.get("included_uris")
@@ -412,77 +632,113 @@ def _try_short_circuit_release(
     prev_written_raw = prev_doc.get("written_at_ns")
     prev_written_ns = prev_written_raw if type(prev_written_raw) is int else 0
 
-    eff_chain = resolve_effective_locale_chain(ctx, aw_cfg)
-    cur_source_uris = _collect_source_uris(ctx, aw_cfg, state, prev_included, locale_chain=eff_chain)
-    cur_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, cur_source_uris, locale_chain=eff_chain)
+    inspected_cfgs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = {}
+    eff_chain = _resolve_locale_chain_cached(ctx, aw_cfg, inspected_cfgs)
+    collected_file_stats: dict[str, VfsStat] = {}
+    with prof_scope(ctx, "Aw/ShortCircuitCollectSources"):
+        cur_source_uris = _collect_source_uris(
+            ctx, aw_cfg, state, prev_included, locale_chain=eff_chain, file_stats=collected_file_stats
+        )
+    with prof_scope(ctx, "Aw/ShortCircuitMetaFingerprint"):
+        cur_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, cur_source_uris, locale_chain=eff_chain)
     if cur_fp != prev_fp or len(prev_sources) != len(cur_source_uris):
         return None
 
-    for mod_id_raw, expected_fp in prev_cfg_fps.items():
-        if type(mod_id_raw) is not str or type(expected_fp) is not str:
-            return None
-        live_eff, live_sc = inspect_module_config_live(ctx, mod_id_raw)
-        if compute_config_fingerprint(live_eff, live_sc) != expected_fp:
-            return None
-
-    for uri_str in cur_source_uris:
-        prev_src = prev_sources.get(uri_str)
-        if not isinstance(prev_src, Mapping):
-            return None
-        try:
-            u = SemanticUri.parse(uri_str)
-            st = ctx.vfs.stat(u)
-        except (ValueError, YscbError):
-            if prev_src.get("exists") is not False:
-                return None
-            continue
-        exists_file = st.exists and not st.is_dir
-        if prev_src.get("exists") is not exists_file:
-            return None
-        if not exists_file:
-            continue
-        if st.size_bytes != prev_src.get("size") or st.mtime_ns != prev_src.get("mtime_ns"):
-            return None
-        if prev_written_ns == 0 or abs(prev_written_ns - st.mtime_ns) < _RACILY_CLEAN_WINDOW_NS:
-            if _sha256_hex(ctx.vfs.read_bytes(u)) != prev_src.get("sha256"):
-                return None
-
-    unchanged_uris: list[str] = []
-    for uri_str, prev_entry in sorted(prev_files.items()):
-        if not isinstance(prev_entry, Mapping):
-            return None
-        try:
-            out_u = SemanticUri.parse(str(uri_str))
-            st = ctx.vfs.stat(out_u)
-        except (ValueError, YscbError):
-            return None
-        if not st.exists or st.is_dir:
-            return None
-        if st.size_bytes != prev_entry.get("size") or st.mtime_ns != prev_entry.get("mtime_ns"):
-            return None
-        is_entry_inject = prev_entry.get("kind") == "entry_inject"
-        if is_entry_inject or prev_written_ns == 0 or abs(prev_written_ns - st.mtime_ns) < _RACILY_CLEAN_WINDOW_NS:
-            expected_disk_sha = prev_entry.get("disk_sha256")
-            if type(expected_disk_sha) is not str or _sha256_hex(ctx.vfs.read_bytes(out_u)) != expected_disk_sha:
-                return None
-        unchanged_uris.append(str(uri_str))
-
-    prev_warnings_raw = prev_doc.get("warnings")
-    prev_warnings = (
-        tuple(str(w) for w in prev_warnings_raw if type(w) is str)
-        if isinstance(prev_warnings_raw, list)
-        else ()
+    return _verify_short_circuit_files_and_configs(
+        ctx,
+        prev_doc,
+        cur_source_uris,
+        prev_sources,
+        prev_files,
+        prev_cfg_fps,
+        prev_written_ns,
+        prev_targets,
+        inspected_cfgs=inspected_cfgs,
+        file_stats=collected_file_stats,
     )
-    return ReleaseReport(
-        ok=True,
-        dry_run=False,
-        active_targets=tuple(str(t) for t in prev_targets if type(t) is str),
-        written=(),
-        unchanged=tuple(unchanged_uris),
-        removed=(),
-        soft_unmerged=(),
-        warnings=prev_warnings,
-        errors=(),
+
+
+def _try_fast_short_circuit_release(
+    ctx: TaskContext,
+    aw_cfg: AwConfig,
+    prev_doc: Mapping[str, JsonValue],
+) -> Optional[ReleaseReport]:
+    """Verify release freshness directly against persisted manifest stats without loading contributes."""
+    if prev_doc.get("schema_version") != _MANIFEST_SCHEMA_VERSION:
+        return None
+    if prev_doc.get("non_cacheable") is True:
+        return None
+    prev_fp = prev_doc.get("source_fingerprint")
+    prev_fast_fp = prev_doc.get("fast_meta_fingerprint")
+    prev_watched_dirs = prev_doc.get("watched_dirs")
+    prev_files = prev_doc.get("files")
+    prev_sources = prev_doc.get("source_files")
+    prev_targets = prev_doc.get("active_targets")
+    prev_cfg_fps = prev_doc.get("config_fingerprints")
+    prev_written_raw = prev_doc.get("written_at_ns")
+    if (
+        type(prev_fp) is not str
+        or not prev_fp
+        or type(prev_fast_fp) is not str
+        or not prev_fast_fp
+        or not isinstance(prev_watched_dirs, Mapping)
+        or not prev_watched_dirs
+        or not isinstance(prev_files, Mapping)
+        or not isinstance(prev_sources, Mapping)
+        or not isinstance(prev_targets, list)
+        or not all(type(t) is str for t in prev_targets)
+        or not isinstance(prev_cfg_fps, Mapping)
+        or type(prev_written_raw) is not int
+        or prev_written_raw <= 0
+    ):
+        return None
+    prev_written_ns = prev_written_raw
+
+    active_targets = tuple(str(t) for t in prev_targets)
+    if active_targets != tuple(dict.fromkeys(aw_cfg.release_targets)):
+        return None
+    inspected_cfgs: dict[str, tuple[Mapping[str, JsonValue], Optional[Mapping[str, JsonValue]]]] = {}
+    eff_chain = _resolve_locale_chain_cached(ctx, aw_cfg, inspected_cfgs)
+    if _compute_fast_meta_fingerprint(ctx, aw_cfg, eff_chain, active_targets) != prev_fast_fp:
+        return None
+
+    with prof_scope(ctx, "Aw/ShortCircuitStatDirs"):
+        for dir_uri_str, prev_dir in prev_watched_dirs.items():
+            if not isinstance(prev_dir, Mapping):
+                return None
+            dir_u = SemanticUri.parse(str(dir_uri_str))
+            try:
+                st = ctx.vfs.stat(dir_u)
+            except (ValueError, YscbError):
+                if prev_dir.get("exists") is not False:
+                    return None
+                continue
+            exists_dir = st.exists and st.is_dir
+            if prev_dir.get("exists") is not exists_dir:
+                return None
+            if exists_dir:
+                if st.mtime_ns <= 0 or st.mtime_ns != prev_dir.get("mtime_ns"):
+                    return None
+                if abs(prev_written_ns - st.mtime_ns) < _RACILY_CLEAN_WINDOW_NS:
+                    expected_entries_sha = prev_dir.get("entries_sha")
+                    if type(expected_entries_sha) is not str:
+                        return None
+                    try:
+                        if _dir_entries_digest(ctx, dir_u) != expected_entries_sha:
+                            return None
+                    except (ValueError, YscbError):
+                        return None
+
+    return _verify_short_circuit_files_and_configs(
+        ctx,
+        prev_doc,
+        tuple(prev_sources.keys()),
+        prev_sources,
+        prev_files,
+        prev_cfg_fps,
+        prev_written_ns,
+        prev_targets,
+        inspected_cfgs=inspected_cfgs,
     )
 
 
@@ -513,10 +769,42 @@ def _record_last_release_status(ctx: TaskContext, report: ReleaseReport) -> None
         pass
 
 
+def _read_last_release_error(ctx: TaskContext) -> Optional[tuple[str, ...]]:
+    if not ctx.vfs.exists(LAST_RELEASE_STATUS_URI):
+        return None
+    try:
+        last_doc = json.loads(ctx.vfs.read_text(LAST_RELEASE_STATUS_URI))
+        if isinstance(last_doc, Mapping) and last_doc.get("ok") is False:
+            errs = last_doc.get("errors")
+            return (
+                tuple(str(e) for e in errs if type(e) is str and e)
+                if isinstance(errs, list)
+                else ("Last auto-release failed.",)
+            )
+    except (OSError, ValueError, YscbError):
+        pass
+    return None
+
+
 def check_release_freshness(ctx: TaskContext) -> ReleaseFreshnessReport:
     """Pure read-only freshness probe (zero disk writes, zero lock contention)."""
-    aw_cfg = ctx.load_config(AwConfig)
-    state = _load_packaging_state(ctx)
+    with prof_scope(ctx, "Aw/HealthLoadManifest"):
+        aw_cfg = ctx.load_config(AwConfig)
+        last_err_msgs = _read_last_release_error(ctx)
+        prev_doc = _load_manifest_doc(ctx)
+    if prev_doc:
+        with prof_scope(ctx, "Aw/HealthFastShortCircuit"):
+            fast_cached = _try_fast_short_circuit_release(ctx, aw_cfg, prev_doc)
+        if fast_cached is not None:
+            if last_err_msgs is not None:
+                return ReleaseFreshnessReport(
+                    status="error_last_release",
+                    reasons=last_err_msgs,
+                    active_targets=aw_cfg.release_targets,
+                )
+            return ReleaseFreshnessReport(status="fresh", reasons=(), active_targets=fast_cached.active_targets)
+    with prof_scope(ctx, "Aw/HealthLoadState"):
+        state = _load_packaging_state(ctx)
     orphans = tuple(tid for tid in aw_cfg.release_targets if tid not in state.targets)
     if orphans:
         return ReleaseFreshnessReport(
@@ -524,27 +812,20 @@ def check_release_freshness(ctx: TaskContext) -> ReleaseFreshnessReport:
             reasons=(f"Orphan release target(s): {', '.join(orphans)}. Run 'python yscb.py aw target remove <id>'.",),
             active_targets=aw_cfg.release_targets,
         )
-    if ctx.vfs.exists(LAST_RELEASE_STATUS_URI):
-        try:
-            last_doc = json.loads(ctx.vfs.read_text(LAST_RELEASE_STATUS_URI))
-            if isinstance(last_doc, Mapping) and last_doc.get("ok") is False:
-                errs = last_doc.get("errors")
-                err_msgs = tuple(str(e) for e in errs if type(e) is str and e) if isinstance(errs, list) else ("Last auto-release failed.",)
-                return ReleaseFreshnessReport(
-                    status="error_last_release",
-                    reasons=err_msgs,
-                    active_targets=aw_cfg.release_targets,
-                )
-        except (OSError, ValueError, YscbError):
-            pass
-    prev_doc = _load_manifest_doc(ctx)
+    if last_err_msgs is not None:
+        return ReleaseFreshnessReport(
+            status="error_last_release",
+            reasons=last_err_msgs,
+            active_targets=aw_cfg.release_targets,
+        )
     if not prev_doc:
         return ReleaseFreshnessReport(
             status="missing",
             reasons=("Workflow release manifest is missing; run 'python yscb.py aw release'.",),
             active_targets=aw_cfg.release_targets,
         )
-    cached = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
+    with prof_scope(ctx, "Aw/HealthShortCircuit"):
+        cached = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
     if cached is None:
         return ReleaseFreshnessReport(
             status="stale",
@@ -564,6 +845,11 @@ def materialize_workspace_bundle(
     aw_cfg = ctx.load_config(AwConfig)
     with prof_scope(ctx, "Aw/ReleaseShortCircuit"):
         prev_doc = _load_manifest_doc(ctx)
+        if not force and not dry_run and prev_doc:
+            fast_report = _try_fast_short_circuit_release(ctx, aw_cfg, prev_doc)
+            if fast_report is not None:
+                _record_last_release_status(ctx, fast_report)
+                return fast_report
         state = _load_packaging_state(ctx)
         if not force and not dry_run and prev_doc:
             cached_report = _try_short_circuit_release(ctx, aw_cfg, state, prev_doc)
@@ -609,6 +895,7 @@ def materialize_workspace_bundle(
         retired_ro_uris = tuple(
             u for u, e in retired_entries if str(e.get("kind", "")) != "entry_inject"
         )
+        temp_ro_applied = False
         if not dry_run and retired_ro_uris:
             # Ensure owner readonly tunnel covers retired readonly artifacts even if spaces.json was stale or mid-recovery.
             _sync_dynamic_spaces(
@@ -617,30 +904,35 @@ def materialize_workspace_bundle(
                 aw_cfg,
                 extra_ro_uris=retired_ro_uris,
             )
+            temp_ro_applied = True
 
-        for uri_str, prev_entry in retired_entries:
-            prev_kind = str(prev_entry.get("kind", ""))
-            prev_marker = str(prev_entry.get("marker", "YSCB_AGENTS"))
-            target_u = SemanticUri.parse(uri_str)
-            if prev_kind == "entry_inject":
-                if ctx.vfs.exists(target_u):
-                    cur_txt = ctx.vfs.read_text(target_u)
-                    remaining = _soft_unmerge_managed_block(cur_txt, prev_marker)
-                    if not dry_run:
-                        if remaining is None:
+        try:
+            for uri_str, prev_entry in retired_entries:
+                prev_kind = str(prev_entry.get("kind", ""))
+                prev_marker = str(prev_entry.get("marker", "YSCB_AGENTS"))
+                target_u = SemanticUri.parse(uri_str)
+                if prev_kind == "entry_inject":
+                    if ctx.vfs.exists(target_u):
+                        cur_txt = ctx.vfs.read_text(target_u)
+                        remaining = _soft_unmerge_managed_block(cur_txt, prev_marker)
+                        if not dry_run:
+                            if remaining is None:
+                                ctx.vfs.delete_through_readonly(target_u, recursive=False)
+                            else:
+                                ctx.vfs.write_text(target_u, remaining)
+                        soft_unmerged.append(uri_str)
+                else:
+                    if ctx.vfs.exists(target_u):
+                        if not dry_run:
                             ctx.vfs.delete_through_readonly(target_u, recursive=False)
-                        else:
-                            ctx.vfs.write_text(target_u, remaining)
-                    soft_unmerged.append(uri_str)
-            else:
-                if ctx.vfs.exists(target_u):
-                    if not dry_run:
-                        ctx.vfs.delete_through_readonly(target_u, recursive=False)
-                        _prune_empty_parent_dirs(ctx, target_u)
-                    removed.append(uri_str)
+                            _prune_empty_parent_dirs(ctx, target_u)
+                        removed.append(uri_str)
 
-        if not dry_run:
-            _sync_dynamic_spaces(ctx, bundle, aw_cfg)
+            if not dry_run and not temp_ro_applied:
+                _sync_dynamic_spaces(ctx, bundle, aw_cfg)
+        finally:
+            if temp_ro_applied:
+                _sync_dynamic_spaces(ctx, bundle, aw_cfg)
 
     prev_written_raw = prev_doc.get("written_at_ns")
     prev_written_ns = prev_written_raw if type(prev_written_raw) is int else 0
@@ -728,13 +1020,36 @@ def materialize_workspace_bundle(
     if not dry_run:
         with prof_scope(ctx, "Aw/ReleaseSaveManifest"):
             eff_chain = resolve_effective_locale_chain(ctx, aw_cfg)
-            source_uris = _collect_source_uris(ctx, aw_cfg, state, bundle.included_uris, locale_chain=eff_chain)
+            watched_dirs: dict[str, dict[str, JsonValue]] = {}
+            collected_file_stats: dict[str, VfsStat] = {}
+            source_uris = _collect_source_uris(
+                ctx,
+                aw_cfg,
+                state,
+                bundle.included_uris,
+                locale_chain=eff_chain,
+                dir_stats=watched_dirs,
+                file_stats=collected_file_stats,
+            )
             source_fp = _compute_meta_fingerprint(ctx, aw_cfg, state, source_uris, locale_chain=eff_chain)
-            source_records = _build_source_file_records(ctx, source_uris)
+            fast_meta_fp = _compute_fast_meta_fingerprint(ctx, aw_cfg, eff_chain, bundle.active_targets)
+            source_records = _build_source_file_records(ctx, source_uris, file_stats=collected_file_stats)
+            written_at_ns = time.time_ns()
+            for dir_uri_str, dir_rec in watched_dirs.items():
+                if dir_rec.get("exists") is not True:
+                    continue
+                dir_mtime = dir_rec.get("mtime_ns")
+                if type(dir_mtime) is not int or abs(written_at_ns - dir_mtime) < _RACILY_CLEAN_WINDOW_NS:
+                    try:
+                        dir_rec["entries_sha"] = _dir_entries_digest(ctx, SemanticUri.parse(dir_uri_str))
+                    except (ValueError, YscbError):
+                        pass
         payload: dict[str, JsonValue] = {
             "schema_version": _MANIFEST_SCHEMA_VERSION,
-            "written_at_ns": time.time_ns(),
+            "written_at_ns": written_at_ns,
             "source_fingerprint": source_fp,
+            "fast_meta_fingerprint": fast_meta_fp,
+            "watched_dirs": dict(sorted(watched_dirs.items())),
             "config_fingerprints": dict(bundle.config_fingerprints),
             "non_cacheable": bundle.non_cacheable,
             "included_uris": list(bundle.included_uris),

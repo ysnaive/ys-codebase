@@ -25,11 +25,8 @@ from yscb.agents_workflow.sdk import (
     AwPlanArchivedPayload,
     AwPlanCompletedPayload,
     AwStepPassedPayload,
-    GateVerdict,
     LedgerStepSnapshot,
     PlanGateIssue,
-    PlanGateRequest,
-    PlanGateResult,
     PlanPrepareRequest,
     PlanPrepareResult,
     PlanResumeRequest,
@@ -40,37 +37,25 @@ from yscb.agents_workflow.sdk import (
 )
 
 from ._cli_dtos import (
-    PlanArchiveInput as PlanArchiveInput,
-    PlanArchiveOutput as PlanArchiveOutput,
-    PlanCheckOutput as PlanCheckOutput,
-    PlanCurrentOutput as PlanCurrentOutput,
-    PlanMutateStepsInput as PlanMutateStepsInput,
-    PlanMutationOutput as PlanMutationOutput,
-    PlanNewInput as PlanNewInput,
-    PlanOverrideInput as PlanOverrideInput,
-    PlanResumeOutput as PlanResumeOutput,
-    PlanSearchInput as PlanSearchInput,
-    PlanSearchOutput as PlanSearchOutput,
-    PlanSelectorInput as PlanSelectorInput,
-    PlanSetActiveInput as PlanSetActiveInput,
-    PlanStatusOutput as PlanStatusOutput,
-    WorkflowInspectOutput as WorkflowInspectOutput,
-    WorkflowShowInput as WorkflowShowInput,
+    PlanArchiveInput,
+    PlanArchiveOutput,
+    PlanCheckOutput,
+    PlanCurrentOutput,
+    PlanMutateStepsInput,
+    PlanMutationOutput,
+    PlanNewInput,
+    PlanOverrideInput,
+    PlanResumeOutput,
+    PlanSearchInput,
+    PlanSearchOutput,
+    PlanSelectorInput,
+    PlanSetActiveInput,
+    PlanStatusOutput,
+    WorkflowInspectOutput,
+    WorkflowShowInput,
 )
 
 from .builtins_plan_hooks import (
-    run_check_batch_plan,
-    run_check_batch_review,
-    run_check_close,
-    run_check_discuss,
-    run_check_handoff,
-    run_check_outputs,
-    run_check_research_analyze,
-    run_check_research_conclude,
-    run_check_research_frame,
-    run_check_revision,
-    run_check_sub_plan,
-    run_check_todo,
     run_prepare_batch_plan,
     run_prepare_close,
     run_prepare_discuss,
@@ -90,7 +75,6 @@ from .plan_ledger import (
     PLAN_LEDGER_FILENAME,
     AuditLogEntry,
     ParsedPlanLedger,
-    PlanState,
     classify_plan_state,
     is_consumed_on_resume_step,
     list_active_plan_dirs,
@@ -103,14 +87,15 @@ from .plan_ledger import (
     utc_now_slug_prefix,
     write_active_plan_rel,
 )
+from .plan_queries import (
+    active_frontier_index as _active_frontier_index,
+    classify_ledger_status as _classify_ledger_status,
+    evaluate_step_gates as _evaluate_step_gates,
+    on_resume_step_ids as _on_resume_step_ids,
+)
+from .vscode_providers import refresh_vscode_plans_snapshot
 from .workflow_dag import FlattenedStepRef, flatten_workflow_node, format_step_instance_id, split_step_ref
 
-_VERDICT_SEVERITY: Final[dict[GateVerdict, int]] = {
-    "PASS": 0,
-    "IN_PROGRESS": 1,
-    "NOT_STARTED": 2,
-    "FAIL": 3,
-}
 _SUB_DIR_RE: Final[re.Pattern[str]] = re.compile(r"^sub_(\d{2})_")
 _SLUG_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^a-zA-Z0-9_-]+")
 _DR_ID_RE: Final[re.Pattern[str]] = re.compile(r"\bDR-\d+\b")
@@ -125,10 +110,6 @@ def _resolve_model_label(ctx: TaskContext, explicit: Optional[str]) -> str:
     if env_model:
         return env_model
     return "Unknown"
-
-
-def _on_resume_step_ids(steps: Mapping[str, StepSpec]) -> frozenset[str]:
-    return frozenset(sid for sid, sp in steps.items() if sp.on_resume is not None)
 
 
 def _load_workflow_registries(
@@ -169,43 +150,6 @@ def _invoke_prepare(ctx: TaskContext, task_id: TaskId, req: PlanPrepareRequest) 
     return out.value
 
 
-def _invoke_gate(ctx: TaskContext, task_id: TaskId, req: PlanGateRequest) -> PlanGateResult:
-    tid = task_id.value
-    if tid == "agents-workflow.check_outputs":
-        return run_check_outputs(ctx, req)
-    if tid == "agents-workflow.check_discuss":
-        return run_check_discuss(ctx, req)
-    if tid == "agents-workflow.check_revision":
-        return run_check_revision(ctx, req)
-    if tid == "agents-workflow.check_handoff":
-        return run_check_handoff(ctx, req)
-    if tid == "agents-workflow.check_todo":
-        return run_check_todo(ctx, req)
-    if tid == "agents-workflow.check_sub_plan":
-        return run_check_sub_plan(ctx, req)
-    if tid == "agents-workflow.check_close":
-        return run_check_close(ctx, req)
-    if tid == "agents-workflow.check_research_frame":
-        return run_check_research_frame(ctx, req)
-    if tid == "agents-workflow.check_research_analyze":
-        return run_check_research_analyze(ctx, req)
-    if tid == "agents-workflow.check_research_conclude":
-        return run_check_research_conclude(ctx, req)
-    if tid == "agents-workflow.check_batch_plan":
-        return run_check_batch_plan(ctx, req)
-    if tid == "agents-workflow.check_batch_review":
-        return run_check_batch_review(ctx, req)
-    ref = TaskRef(task_id=task_id, input_type=PlanGateRequest, output_type=PlanGateResult)
-    out = ctx.call(ref, req)
-    if not out.ok or out.value is None:
-        msg = out.error.message if out.error is not None else f"Gate hook '{tid}' failed."
-        return PlanGateResult(
-            status="FAIL",
-            issues=(PlanGateIssue(PLAN_LEDGER_FILENAME, "GATE_ERROR", msg, f"Inspect gate task '{tid}'."),),
-        )
-    return out.value
-
-
 def _invoke_on_resume(ctx: TaskContext, task_id: TaskId, req: PlanResumeRequest) -> PlanResumeResult:
     tid = task_id.value
     if tid == "agents-workflow.resume_handoff":
@@ -216,65 +160,6 @@ def _invoke_on_resume(ctx: TaskContext, task_id: TaskId, req: PlanResumeRequest)
         msg = out.error.message if out.error is not None else f"on_resume hook '{tid}' failed."
         raise YscbError(ErrorCode.BUSINESS_FAILURE, msg)
     return out.value
-
-
-def _evaluate_step_gates(
-    ctx: TaskContext,
-    plan_dir: SemanticUri,
-    step: LedgerStepSnapshot,
-    spec: StepSpec,
-    ledger_steps: tuple[LedgerStepSnapshot, ...],
-    *,
-    prior_state: Optional[Literal["pending", "active", "passed"]] = None,
-    auto: bool = False,
-) -> tuple[GateVerdict, Optional[str], tuple[str, ...], tuple[PlanGateIssue, ...], Optional[str]]:
-    if not spec.gates:
-        return ("PASS", step.summary or spec.title or None, step.files, (), None)
-    eff_prior: Literal["pending", "active", "passed"] = (
-        prior_state
-        if prior_state is not None
-        else (step.state if step.state in ("pending", "active", "passed") else "active")
-    )
-    eff_outputs = spec.auto_outputs if (auto and spec.auto_outputs) else spec.outputs
-    req = PlanGateRequest(
-        plan_dir=plan_dir,
-        instance_id=step.instance_id,
-        step_id=step.step_id,
-        param=step.param,
-        outputs=eff_outputs,
-        ledger_steps=ledger_steps,
-        instance_key=step.instance_key,
-        prior_state=eff_prior,
-        auto=auto,
-    )
-    worst: GateVerdict = "PASS"
-    summary: Optional[str] = step.summary or None
-    files: list[str] = list(step.files)
-    issues: list[PlanGateIssue] = []
-    in_progress_labels: list[str] = []
-    has_unlabeled_in_progress = False
-    for gate_tid in spec.gates:
-        res = _invoke_gate(ctx, gate_tid, req)
-        if _VERDICT_SEVERITY[res.status] > _VERDICT_SEVERITY[worst]:
-            worst = res.status
-        if res.status == "IN_PROGRESS":
-            lbl = res.status_label.strip() if isinstance(res.status_label, str) and res.status_label.strip() else None
-            if lbl is None:
-                has_unlabeled_in_progress = True
-            else:
-                in_progress_labels.append(lbl)
-        if res.summary:
-            summary = res.summary
-        for fn in res.files:
-            if fn not in files:
-                files.append(fn)
-        issues.extend(res.issues)
-    eff_label = (
-        in_progress_labels[0]
-        if (worst == "IN_PROGRESS" and not has_unlabeled_in_progress and in_progress_labels)
-        else None
-    )
-    return (worst, summary, tuple(files), tuple(issues), eff_label)
 
 
 def _prepare_steps_for_plan(
@@ -370,13 +255,6 @@ def _prepare_steps_for_plan(
     return created
 
 
-def _active_frontier_index(steps: Sequence[LedgerStepSnapshot]) -> Optional[int]:
-    for idx, st in enumerate(steps):
-        if st.state == "active":
-            return idx
-    return None
-
-
 def _prepend_audit(ledger: ParsedPlanLedger, action: str, model: str, summary: str) -> ParsedPlanLedger:
     entry = AuditLogEntry(timestamp=utc_now_label(), action=action, model=model, summary=summary)
     return ParsedPlanLedger(
@@ -435,24 +313,6 @@ def _ensure_frontier_scaffolded(
         st.instance_id, st.step_id, st.param, st.instance_key, st.state, st.summary, (sub_rel_plan,)
     )
     return tuple(updated)
-
-
-def _classify_ledger_status(
-    steps: Sequence[LedgerStepSnapshot],
-    step_specs: Mapping[str, StepSpec],
-    on_resume_steps: frozenset[str],
-) -> tuple[PlanState, str, int, int]:
-    norm = normalize_single_frontier(steps, on_resume_steps=on_resume_steps)
-    total = len(norm)
-    done = sum(1 for s in norm if s.state in ("passed", "skipped"))
-    f_idx = _active_frontier_index(norm)
-    paused = False
-    f_id = ""
-    if f_idx is not None:
-        f_id = norm[f_idx].instance_id
-        f_spec = step_specs.get(norm[f_idx].step_id)
-        paused = f_spec is not None and f_spec.on_resume is not None
-    return (classify_plan_state(norm, paused=paused), f_id, done, total)
 
 
 def _format_plan_status_bracket(
@@ -557,8 +417,6 @@ def run_plan_current(ctx: TaskContext) -> PlanCurrentOutput:
 
 def _sync_vscode_plans_snapshot(ctx: TaskContext) -> None:
     """Refresh cache://agents-workflow/vscode_plans_view.json after plan state mutations."""
-    from .vscode_providers import refresh_vscode_plans_snapshot
-
     refresh_vscode_plans_snapshot(ctx)
 
 
@@ -655,7 +513,7 @@ def _sync_parent_for_new_sub_plan(
     return (dir_name, p_updated)
 
 
-def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
+def run_plan_new(ctx: TaskContext, req: PlanNewInput, *, _sync_snapshot: bool = True) -> PlanMutationOutput:
     """Create a new top-level plan or sub_XX child plan (max 2 levels) and initialize plan.md."""
     aw_cfg = ctx.load_config(AwConfig)
     step_specs, workflows, wires = _load_workflow_registries(ctx)
@@ -723,7 +581,8 @@ def run_plan_new(ctx: TaskContext, req: PlanNewInput) -> PlanMutationOutput:
             prev_uri = aw_cfg.paths.plans.join(prev_active)
             if ctx.vfs.exists(prev_uri.join(PLAN_LEDGER_FILENAME)):
                 focus_note = f" (active_plan switched from '{prev_active}'; pass --no-active to keep previous focus)"
-    _sync_vscode_plans_snapshot(ctx)
+    if _sync_snapshot:
+        _sync_vscode_plans_snapshot(ctx)
     f_idx = _active_frontier_index(norm_steps)
     out_hints, guide_hints, skill_hints = _resolve_active_frontier_guidance(
         ctx, aw_cfg, norm_steps, f_idx, step_specs, auto=req.auto
@@ -1371,15 +1230,19 @@ def _archive_copy_through_readonly(
     ctx: TaskContext,
     src_dir: SemanticUri,
     dst_dir: SemanticUri,
+    *,
+    skip_names: frozenset[str] = frozenset(),
 ) -> None:
     """Copy a completed plan subtree into readonly-protected `aw.archived://` atomically."""
     for ent in sorted(ctx.vfs.iter_entries(src_dir, recursive=False), key=lambda u: u.name):
+        if ent.name in skip_names:
+            continue
         st = ctx.vfs.stat(ent)
         if not st.exists:
             continue
         dst_ent = dst_dir.join(ent.name)
         if st.is_dir:
-            _archive_copy_through_readonly(ctx, ent, dst_ent)
+            _archive_copy_through_readonly(ctx, ent, dst_ent, skip_names=skip_names)
         else:
             ctx.vfs.write_bytes_through_readonly(dst_ent, ctx.vfs.read_bytes(ent))
 
@@ -1490,11 +1353,6 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
     if ctx.vfs.exists(dst_u):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, f"Archive destination '{dst_u}' already exists.")
 
-    for d_u in (top_u, *sub_dirs):
-        h_u = d_u.join("handoff.md")
-        if ctx.vfs.exists(h_u):
-            ctx.vfs.delete(h_u, recursive=False)
-
     model_lbl = _resolve_model_label(ctx, req.model)
     top_ld = _read_plan_ledger(ctx, top_u, top_rel)
     archived_ld = _prepend_audit(top_ld, "ARCHIVE", model_lbl, f"結案封存至 {dst_u}")
@@ -1503,15 +1361,23 @@ def _run_plan_archive_scoped(ctx: TaskContext, req: PlanArchiveInput) -> PlanArc
     copy_done = False
     try:
         with prof_scope(ctx, "Aw/PlanArchiveCopyAndDelete"):
-            _archive_copy_through_readonly(ctx, top_u, dst_u)
+            _archive_copy_through_readonly(ctx, top_u, dst_u, skip_names=frozenset({"handoff.md"}))
+            if not ctx.vfs.exists(dst_u.join(PLAN_LEDGER_FILENAME)):
+                raise YscbError(
+                    ErrorCode.BUSINESS_FAILURE,
+                    f"Archive verification failed: missing '{dst_u.join(PLAN_LEDGER_FILENAME)}' after copy.",
+                )
             copy_done = True
             ctx.vfs.delete(top_u, recursive=True)
-    except Exception:
+    except BaseException:
         restored_source = True
         if copy_done and ctx.vfs.exists(dst_u):
             restored_source = _restore_missing_from_archive(ctx, dst_u, top_u)
         if restored_source and ctx.vfs.exists(dst_u):
-            ctx.vfs.delete_through_readonly(dst_u, recursive=True)
+            try:
+                ctx.vfs.delete_through_readonly(dst_u, recursive=True)
+            except Exception:
+                pass
         if ctx.vfs.exists(top_u):
             try:
                 _write_plan_ledger(ctx, top_u, top_ld)

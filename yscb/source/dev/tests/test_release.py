@@ -12,7 +12,7 @@ import zipfile
 
 from core.foundation import ModuleId, SemVer4
 from core.packaging.installer.models import ins_parse_remote_index
-from core.surface.sdk import ErrorCode
+from core.surface.sdk import ErrorCode, ProgressEvent
 
 import dev.models as dev_models
 from dev.releaser import _apply_retention_window, _bump_semver4, _fold_changes
@@ -238,9 +238,6 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
         bld = self.run_cli(["dev", "build", "ro_attacker"])
         self.assertEqual(bld.returncode, 0, bld.stderr)
         inst = self.run_cli(["install", "ro_attacker@build", "--force"])
-        if inst.returncode == 4 and "--approve=" in inst.stderr:
-            tok = inst.stderr.split("--approve=", 1)[1].split()[0].strip()
-            inst = self.run_cli(["install", "ro_attacker@build", "--force", f"--approve={tok}"])
         self.assertEqual(inst.returncode, 0, inst.stderr)
         probe = self.run_cli(["ro_attacker", "probe"])
         self.assertEqual(probe.returncode, 0, probe.stderr)
@@ -409,9 +406,6 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
         bld = self.run_cli(["dev", "build", "rel_listener"])
         self.assertEqual(bld.returncode, 0, bld.stderr)
         inst = self.run_cli(["install", "rel_listener@build", "--force"])
-        if inst.returncode == 4 and "--approve=" in inst.stderr:
-            tok = inst.stderr.split("--approve=", 1)[1].split()[0].strip()
-            inst = self.run_cli(["install", "rel_listener@build", "--force", f"--approve={tok}"])
         self.assertEqual(inst.returncode, 0, inst.stderr)
 
         with self.client() as cli:
@@ -987,7 +981,7 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             self.assertEqual(mf_doc.get("entry"), "module_entry.py")
 
     @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
-    def test_cli_bump_dry_run_allowlist_and_gated_and_removed_release_cmd(self) -> None:
+    def test_cli_bump_dry_run_allowlist_and_gated(self) -> None:
         with self.client() as cli:
             assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="cli_bump_mod")))
             assert_outcome_ok(
@@ -997,10 +991,6 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
                     dev_sdk.ChangeAddInput(name="cli_bump_mod", patch=True, summary="CLI bump gate check"),
                 ),
             )
-
-        # Removed `dev release` subcommand must fail cleanly
-        removed = self.run_cli(["dev", "release", "cli_bump_mod"])
-        self.assertNotEqual(removed.returncode, 0)
 
         # `dev bump ... --dry-run` is pre-approved via dev.bump_dry_run allowlist without --approve
         dry_ok = self.run_cli(["dev", "bump", "cli_bump_mod", "--dry-run"])
@@ -1042,3 +1032,180 @@ class TestDevReleaseWorkspace(WorkspaceTestFixture):
             )
             self.assertTrue(rel_out.all_ok)
             self.assertEqual(sorted(r.module_id for r in rel_out.results), ["opt_a", "opt_b"])
+
+    @test_timeout(120_000)
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_dev_release_check_and_release_emit_stage_progress(self) -> None:
+        self.create_mock_source_module("prog_rel_mod")
+        with self.client() as cli:
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="prog_rel_mod", patch=True, summary="Add progress test release"),
+                ),
+            )
+            rc_events: list[ProgressEvent] = []
+            rc_out = assert_outcome_ok(
+                self,
+                cli.call(dev_sdk.DEV_RELEASE_CHECK_REF, dev_sdk.ReleaseCheckInput(name="prog_rel_mod"), on_progress=rc_events.append),
+            )
+            self.assertTrue(rc_out.all_ok)
+            rc_phases = [ev.phase for ev in rc_events]
+            self.assertIn("validate", rc_phases)
+            self.assertIn("finalize", rc_phases)
+            self.assertLess(rc_phases.index("validate"), rc_phases.index("finalize"))
+            self.assertEqual((rc_events[-1].completed, rc_events[-1].total), (1, 1))
+
+            rel_events: list[ProgressEvent] = []
+            rel_out = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_BUMP_REF,
+                    dev_sdk.ReleaseModuleInput(name="prog_rel_mod"),
+                    approval_scope=_GATED_APPROVAL,
+                    on_progress=rel_events.append,
+                ),
+            )
+            self.assertTrue(rel_out.all_ok)
+            rel_phases = [ev.phase for ev in rel_events]
+            for expected in ("validate", "build", "write_index", "finalize"):
+                self.assertIn(expected, rel_phases)
+            self.assertLess(rel_phases.index("validate"), rel_phases.index("build"))
+            self.assertLess(rel_phases.index("build"), rel_phases.index("write_index"))
+            self.assertLess(rel_phases.index("write_index"), rel_phases.index("finalize"))
+            self.assertTrue(all(0 <= ev.completed <= ev.total for ev in rel_events))
+            self.assertEqual((rel_events[-1].completed, rel_events[-1].total), (1, 1))
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_bump_dry_run_sync_launcher_succeeds_without_writing(self) -> None:
+        release_launcher = self.sandbox.yscb_root / "release" / "yscb.py"
+        release_sha = self.sandbox.yscb_root / "release" / "yscb.py.sha256"
+        self.assertFalse(release_launcher.exists())
+
+        with self.client() as cli:
+            dry_sync = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_BUMP_REF,
+                    dev_sdk.ReleaseModuleInput(dry_run=True, sync_launcher=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(dry_sync.all_ok)
+            self.assertEqual(dry_sync.exit_code(), 0)
+            self.assertFalse(dry_sync.launcher_synced)
+            self.assertTrue(dry_sync.launcher_dry_run)
+            self.assertEqual(dry_sync.launcher_uri, "module.release://yscb.py")
+            self.assertIn("[DRY-RUN] Would sync launcher -> module.release://yscb.py", dry_sync.render_text())
+            self.assertFalse(release_launcher.exists())
+            self.assertFalse(release_sha.exists())
+
+        # CLI allowlist also authorizes `dev bump --dry-run --sync-launcher` with rc=0 and zero writes
+        cli_res = self.run_cli(["dev", "bump", "--dry-run", "--sync-launcher"])
+        self.assertEqual(cli_res.returncode, 0, f"CLI dry-run sync failed: {cli_res.stderr}\n{cli_res.stdout}")
+        self.assertIn("[DRY-RUN] Would sync launcher -> module.release://yscb.py", cli_res.stdout)
+        self.assertFalse(release_launcher.exists())
+
+    @requires(TestRequirement.WORKSPACE | TestRequirement.ISOLATED_SANDBOX)
+    def test_change_add_and_index_patch_reject_invalid_arguments(self) -> None:
+        with self.client() as cli:
+            assert_outcome_ok(self, cli.call(dev_sdk.DEV_CREATE_REF, dev_sdk.CreateModuleInput(name="neg_rel_mod")))
+
+            # dev change add negative cases: missing/conflicting bump flags, bad urgency, blank/control-char summary, missing mod
+            assert_outcome_error(
+                self,
+                cli.call(dev_sdk.DEV_CHANGE_ADD_REF, dev_sdk.ChangeAddInput(name="neg_rel_mod", summary="No bump")),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="neg_rel_mod", patch=True, minor=True, summary="Two bumps"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="neg_rel_mod", patch=True, urgency="urgent", summary="Bad urgency"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="neg_rel_mod", patch=True, summary="   "),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="neg_rel_mod", patch=True, summary="bad\x00summary"),
+                ),
+                ErrorCode.CODEC_VALIDATION_FAILED,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="missing_mod_xyz", patch=True, summary="Missing"),
+                ),
+                ErrorCode.BUSINESS_FAILURE,
+            )
+
+            # Release once so index.json exists for index-patch negative boundary tests
+            assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_CHANGE_ADD_REF,
+                    dev_sdk.ChangeAddInput(name="neg_rel_mod", patch=True, summary="Initial release"),
+                ),
+            )
+            bumped = assert_outcome_ok(
+                self,
+                cli.call(
+                    dev_sdk.DEV_BUMP_REF,
+                    dev_sdk.ReleaseModuleInput(name="neg_rel_mod"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+            )
+            self.assertTrue(bumped.all_ok)
+            rel_ver = bumped.results[0].new_version
+
+            # dev index-patch negative cases: invalid semver, missing version, bad status/urgency/summary/dep
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_INDEX_PATCH_REF,
+                    dev_sdk.IndexPatchInput(name="neg_rel_mod", ver="not-a-semver"),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+                ErrorCode.CONFIG_INVALID,
+            )
+            assert_outcome_error(
+                self,
+                cli.call(
+                    dev_sdk.DEV_INDEX_PATCH_REF,
+                    dev_sdk.IndexPatchInput(name="neg_rel_mod", ver="9.9.9.9", yanked=True),
+                    approval_scope=_GATED_APPROVAL,
+                ),
+                ErrorCode.BUSINESS_FAILURE,
+            )
+            for bad_patch in (
+                dev_sdk.IndexPatchInput(name="neg_rel_mod", ver=rel_ver, status="deleted"),
+                dev_sdk.IndexPatchInput(name="neg_rel_mod", ver=rel_ver, urgency="urgent"),
+                dev_sdk.IndexPatchInput(name="neg_rel_mod", ver=rel_ver, summary="bad\x07ctrl"),
+                dev_sdk.IndexPatchInput(name="neg_rel_mod", ver=rel_ver, dep=("missing_equals",)),
+                dev_sdk.IndexPatchInput(name="neg_rel_mod", ver=rel_ver, dep=("core=not_a_constraint",)),
+            ):
+                assert_outcome_error(
+                    self,
+                    cli.call(dev_sdk.DEV_INDEX_PATCH_REF, bad_patch, approval_scope=_GATED_APPROVAL),
+                    ErrorCode.CODEC_VALIDATION_FAILED,
+                )

@@ -7,6 +7,7 @@ task_checkbox, and headings) without registering a duplicate dialect.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,6 +25,8 @@ from yscb.ast.sdk import (
     Span,
     SyntaxRegion,
 )
+
+from ._vfs_cache import bounded_fifo_put
 
 MAX_AST_REGION_BATCH: Final[int] = 128
 _REGION_CACHE_MAX_ENTRIES: Final[int] = 512
@@ -57,20 +60,34 @@ def _compute_ast_engine_fp(ctx: TaskContext) -> str:
         h.update(b"\0")
     return h.hexdigest()[:16]
 
+_RegionKey = tuple[str, tuple[str, ...]]
 _RegionCacheEntry = tuple[str, tuple[SyntaxRegion, ...]]
-_RegionCacheMap = dict[tuple[str, tuple[str, ...]], _RegionCacheEntry]
+_RegionCacheMap = dict[_RegionKey, _RegionCacheEntry]
+
+
+@dataclass(frozen=True, slots=True)
+class _RegionSnapshot:
+    engine_fp: Optional[str]
+    entries: _RegionCacheMap
+    order: deque[_RegionKey]
 
 
 @dataclass(slots=True)
 class RegionCacheState:
-    """Instance-owned Markdown region cache with engine-fingerprint hydration tracking."""
+    """Instance-owned Markdown region cache with atomic snapshot swaps and bounded FIFO eviction."""
 
-    entries: _RegionCacheMap = field(default_factory=dict)
-    hydrated_engine_fp: Optional[str] = None
+    _snapshot: _RegionSnapshot = field(default_factory=lambda: _RegionSnapshot(None, {}, deque()))
+
+    @property
+    def entries(self) -> _RegionCacheMap:
+        return self._snapshot.entries
+
+    @property
+    def hydrated_engine_fp(self) -> Optional[str]:
+        return self._snapshot.engine_fp
 
     def clear(self) -> None:
-        self.entries.clear()
-        self.hydrated_engine_fp = None
+        self._snapshot = _RegionSnapshot(None, {}, deque())
 
 
 _REGION_CACHE_VAR: Final[ContextVar[Optional[RegionCacheState]]] = ContextVar(
@@ -95,7 +112,12 @@ def _decode_region_disk_key(raw_key: str) -> Optional[tuple[str, tuple[str, ...]
     return (digest, kinds_key)
 
 
-def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap, engine_fp: str) -> None:
+def _load_disk_region_cache(
+    ctx: TaskContext,
+    target: _RegionCacheMap,
+    order: deque[_RegionKey],
+    engine_fp: str,
+) -> None:
     try:
         vfs = ctx.vfs
     except AttributeError:
@@ -152,16 +174,14 @@ def _load_disk_region_cache(ctx: TaskContext, target: _RegionCacheMap, engine_fp
                 )
             )
         if ok:
-            if len(target) >= _REGION_CACHE_MAX_ENTRIES:
-                target.pop(next(iter(target)))
-            target[ckey] = (c_hash, tuple(regs))
+            bounded_fifo_put(target, order, ckey, (c_hash, tuple(regs)), _REGION_CACHE_MAX_ENTRIES)
 
 
 def _save_disk_region_cache(ctx: TaskContext, source: _RegionCacheMap, engine_fp: str) -> None:
-    keys = list(source.keys())[-_REGION_CACHE_MAX_ENTRIES:]
+    snap_copy = source.copy()
+    items = list(snap_copy.items())[-_REGION_CACHE_MAX_ENTRIES:]
     entries: dict[str, object] = {}
-    for ckey in keys:
-        c_hash, regs = source[ckey]
+    for ckey, (c_hash, regs) in items:
         entries[_encode_region_disk_key(ckey[0], ckey[1])] = [
             c_hash,
             [
@@ -215,7 +235,7 @@ def begin_region_cache_scope(
     if isinstance(backing, RegionCacheState):
         state = backing
     elif backing is not None:
-        state = RegionCacheState(entries=backing)
+        state = RegionCacheState(_snapshot=_RegionSnapshot(None, backing, deque(backing.keys())))
     else:
         state = RegionCacheState()
     token = _REGION_CACHE_VAR.set(state)
@@ -249,7 +269,8 @@ def query_markdown_regions_chunked(
     if scoped_state is None:
         engine_fp = _compute_ast_engine_fp(ctx)
         cache: _RegionCacheMap = {}
-        _load_disk_region_cache(ctx, cache, engine_fp)
+        order: deque[_RegionKey] = deque()
+        _load_disk_region_cache(ctx, cache, order, engine_fp)
     else:
         cached_fp = _SCOPE_ENGINE_FP_VAR.get()
         if cached_fp is None:
@@ -257,12 +278,18 @@ def query_markdown_regions_chunked(
             _SCOPE_ENGINE_FP_VAR.set(engine_fp)
         else:
             engine_fp = cached_fp
-        if scoped_state.hydrated_engine_fp != engine_fp:
-            if scoped_state.hydrated_engine_fp is not None:
-                scoped_state.entries.clear()
-            _load_disk_region_cache(ctx, scoped_state.entries, engine_fp)
-            scoped_state.hydrated_engine_fp = engine_fp
-        cache = scoped_state.entries
+        snap = scoped_state._snapshot
+        if snap.engine_fp != engine_fp:
+            fresh_entries: _RegionCacheMap = {}
+            fresh_order: deque[_RegionKey] = deque()
+            if snap.engine_fp is None and snap.entries:
+                for k_ex, v_ex in snap.entries.copy().items():
+                    bounded_fifo_put(fresh_entries, fresh_order, k_ex, v_ex, _REGION_CACHE_MAX_ENTRIES)
+            _load_disk_region_cache(ctx, fresh_entries, fresh_order, engine_fp)
+            snap = _RegionSnapshot(engine_fp, fresh_entries, fresh_order)
+            scoped_state._snapshot = snap
+        cache = snap.entries
+        order = snap.order
 
     kinds_key = tuple(kinds)
     pending_by_key: dict[tuple[str, tuple[str, ...]], list[MarkdownRegionItem]] = {}
@@ -308,9 +335,7 @@ def query_markdown_regions_chunked(
                     out[res.target] = res
                     continue
                 ckey, group = mapped
-                if len(cache) >= _REGION_CACHE_MAX_ENTRIES and ckey not in cache:
-                    cache.pop(next(iter(cache)))
-                cache[ckey] = (res.content_hash, res.regions)
+                bounded_fifo_put(cache, order, ckey, (res.content_hash, res.regions), _REGION_CACHE_MAX_ENTRIES)
                 for member in group:
                     out[member.path] = FileRegionsResult(
                         target=member.path,

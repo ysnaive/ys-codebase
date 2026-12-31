@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
@@ -24,19 +25,26 @@ class _ThreadParserStore(threading.local):
 
     def __init__(self) -> None:
         self.parsers: dict[str, object] = {}
+        self.lang_parsers: dict[int, tuple[object, object]] = {}
+        self.lang_order: deque[int] = deque()
 
 
 _THREAD_PARSERS = _ThreadParserStore()
-_GLOBAL_QUERY_CACHE: dict[tuple[str, str], object] = {}
+_MAX_THREAD_PARSERS: int = 64
+_GLOBAL_QUERY_CACHE: dict[tuple[str, str], tuple[object, object]] = {}
+_GLOBAL_QUERY_ORDER: deque[tuple[str, str]] = deque()
+_MAX_GLOBAL_QUERY_CACHE: int = 256
 _COMBINED_CACHE_MISSING: object = object()
 _TS_CACHE: list[ModuleType] = []
 
 
-def _get_ts() -> ModuleType:
+def get_ts() -> ModuleType:
+    """Lazily import and return the tree_sitter runtime module (thread-safe via import lock)."""
     if not _TS_CACHE:
         import tree_sitter as ts
 
-        _TS_CACHE.append(ts)
+        if not _TS_CACHE:
+            _TS_CACHE.append(ts)
     return _TS_CACHE[0]
 
 
@@ -132,11 +140,6 @@ class GrammarRegistry:
                 if not ext.startswith("."):
                     ext = f".{ext}"
                 self._by_ext.setdefault(ext, []).append(reg)
-
-    @classmethod
-    def from_contributes(cls, spec: AstContributesSpec) -> GrammarRegistry:
-        """Construct registry directly from an AstContributesSpec."""
-        return cls(spec)
 
     @classmethod
     def from_aggregated(
@@ -272,7 +275,7 @@ class GrammarRegistry:
 
     def get_compiled_query(self, grammar_ref: str, query_src: str) -> object:
         """Compile and atomically cache a tree_sitter.Query keyed by (grammar_ref, query_text_hash)."""
-        ts = _get_ts()
+        ts = get_ts()
         ref = grammar_ref.strip()
         key = (ref, _hash_query_source(query_src))
         cached = self._ts_query_cache.get(key)
@@ -300,7 +303,7 @@ class GrammarRegistry:
             return None
         if isinstance(cached, tuple):
             return cached
-        ts = _get_ts()
+        ts = get_ts()
         base_q = self.get_compiled_query(ref, query_src)
         if not isinstance(base_q, ts.Query) or not isinstance(ts_lang, ts.Language):
             return self._combined_query_cache.setdefault(key, None)
@@ -315,13 +318,9 @@ class GrammarRegistry:
         bundle = (comb_q, base_pat_cnt, base_pat_cnt + n_ign, base_pat_cnt + n_ign + n_str)
         return self._combined_query_cache.setdefault(key, bundle)
 
-    def query_cache_size(self) -> int:
-        """Return the number of compiled Tree-sitter queries currently cached in this registry."""
-        return len(self._ts_query_cache)
-
     def get_parser(self, grammar_ref: str) -> object:
         """Return a thread-local reusable tree_sitter.Parser bound to grammar_ref."""
-        ts = _get_ts()
+        ts = get_ts()
         ref = grammar_ref.strip()
         cached = self._thread_parsers.parsers.get(ref)
         if isinstance(cached, ts.Parser):
@@ -397,17 +396,29 @@ class GrammarRegistry:
 
 def parse_tree_bytes(ts_language: object, source_bytes: bytes, *, parser: Optional[object] = None) -> object:
     """Parse UTF-8 source bytes with a loaded tree_sitter.Language (reusing thread-local Parser) and return CST Tree."""
-    ts = _get_ts()
+    ts = get_ts()
     if isinstance(parser, ts.Parser):
         return parser.parse(source_bytes)
     if not isinstance(ts_language, ts.Language):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
-    p_key = f"lang:{id(ts_language)}"
-    cached = _THREAD_PARSERS.parsers.get(p_key)
-    if not isinstance(cached, ts.Parser):
-        cached = ts.Parser(ts_language)
-        _THREAD_PARSERS.parsers[p_key] = cached
-    return cached.parse(source_bytes)
+    lang_id = id(ts_language)
+    entry = _THREAD_PARSERS.lang_parsers.get(lang_id)
+    if entry is not None and entry[0] is ts_language and isinstance(entry[1], ts.Parser):
+        cached_parser = entry[1]
+    else:
+        cached_parser = ts.Parser(ts_language)
+        is_new = lang_id not in _THREAD_PARSERS.lang_parsers
+        _THREAD_PARSERS.lang_parsers[lang_id] = (ts_language, cached_parser)
+        if is_new:
+            _THREAD_PARSERS.lang_order.append(lang_id)
+        while len(_THREAD_PARSERS.lang_parsers) > _MAX_THREAD_PARSERS:
+            try:
+                old_id = _THREAD_PARSERS.lang_order.popleft()
+            except IndexError:
+                break
+            if old_id != lang_id:
+                _THREAD_PARSERS.lang_parsers.pop(old_id, None)
+    return cached_parser.parse(source_bytes)
 
 
 def run_query_matches(
@@ -419,7 +430,7 @@ def run_query_matches(
     grammar_ref: str = "",
 ) -> tuple[object, list[tuple[int, dict[str, list[object]]]]]:
     """Execute a cached Tree-sitter query via QueryCursor, returning (Query, matches)."""
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(root_node, ts.Node):
         raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Node instance.")
     if isinstance(compiled_query, ts.Query):
@@ -428,13 +439,23 @@ def run_query_matches(
         if not isinstance(ts_language, ts.Language):
             raise YscbError(ErrorCode.BUSINESS_FAILURE, "Expected a tree_sitter.Language instance.")
         q_key = (grammar_ref.strip() or f"lang:{id(ts_language)}", _hash_query_source(query_src))
-        cached_q = _GLOBAL_QUERY_CACHE.get(q_key)
-        if isinstance(cached_q, ts.Query):
-            query = cached_q
+        cached_entry = _GLOBAL_QUERY_CACHE.get(q_key)
+        if cached_entry is not None and cached_entry[0] is ts_language and isinstance(cached_entry[1], ts.Query):
+            query = cached_entry[1]
         else:
             compiled = ts.Query(ts_language, query_src)
-            stored = _GLOBAL_QUERY_CACHE.setdefault(q_key, compiled)
-            query = stored if isinstance(stored, ts.Query) else compiled
+            is_new = q_key not in _GLOBAL_QUERY_CACHE
+            _GLOBAL_QUERY_CACHE[q_key] = (ts_language, compiled)
+            if is_new:
+                _GLOBAL_QUERY_ORDER.append(q_key)
+            while len(_GLOBAL_QUERY_CACHE) > _MAX_GLOBAL_QUERY_CACHE:
+                try:
+                    evict_key = _GLOBAL_QUERY_ORDER.popleft()
+                except IndexError:
+                    break
+                if evict_key != q_key:
+                    _GLOBAL_QUERY_CACHE.pop(evict_key, None)
+            query = compiled
     cursor = ts.QueryCursor(query)
     raw_matches = cursor.matches(root_node)
     return (query, raw_matches)

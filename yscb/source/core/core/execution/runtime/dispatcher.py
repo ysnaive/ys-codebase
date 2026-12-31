@@ -42,18 +42,19 @@ from core.execution.runtime.coordinator import (
 )
 from core.execution.runtime.gates import (
     ColdInstallerLockManager, ConfigFingerprintTracker, LifecycleReloadGate, QuiesceResumeResult,
-    SharedWorkspaceState, expand_colocated_tier1_siblings, normalize_drain_deadline, rt_abort_gate_for_shutdown,
+    SharedWorkspaceState, expand_colocated_tier1_siblings, normalize_drain_deadline,
     validate_stage1_gates,
+)
+from core.execution.runtime.module_loader import (
+    ProtectedModuleLoader,
+    build_sdk_catalog_entries,
+    expand_reverse_dependent_modules,
 )
 from core.execution.runtime.module_slot import (
     LocalModuleSlotRegistry,
-    ProtectedModuleLoader,
-    StepContextCallbacks,
-    build_sdk_catalog_entries,
-    expand_reverse_dependent_modules,
     introspect_in_memory_module_tasks,
-    rt_active_slot_modules,
 )
+from core.execution.runtime.step_context import StepContextCallbacks
 from core.execution.runtime.route_index import RouteIndexRegistry
 from core.execution.runtime.context_vars import (
     InvocationCorrelationContext,
@@ -77,7 +78,8 @@ from core.execution.runtime.wire import (
     ModuleSdkCatalogEntry, WorkerCallbackEnvelope, WorkerCallbackKind,
     WorkerCallbackReply, WorkerWarmupReply,
 )
-from core.execution.runtime.worker_pool import HotWorkerPool, PoolHostCallbacks, RetiringGroupBusyError, tier1_group_key_for
+from core.execution.runtime.worker_handle import PoolHostCallbacks, RetiringGroupBusyError
+from core.execution.runtime.worker_pool import HotWorkerPool, tier1_group_key_for
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import (
     ErrorCode, ErrorDetail, TaskCancelledException, YscbError, is_fatal_error_code, safe_exception_summary,
@@ -556,7 +558,6 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             return bool(sched(batch))
         if not self._opts.is_daemon_host:
             return False
-        spawn_worker = False
         with self._local_bg_cond:
             if self._local_bg_stopping or self._container.state in (ContainerState.DRAINING, ContainerState.STOPPED):
                 return False
@@ -570,25 +571,16 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             if not merged:
                 self._local_bg_queue.append(batch)
             if not self._local_bg_worker_running:
-                self._local_bg_worker_running = True
-                spawn_worker = True
-            self._local_bg_cond.notify_all()
-        if spawn_worker:
-            th = threading.Thread(
-                target=self._drain_local_deferred_bg_worker,
-                name="yscb-runtime-bg-events",
-                daemon=True,
-            )
-            with self._local_bg_cond:
-                self._local_bg_thread = th
-            try:
+                th = threading.Thread(
+                    target=self._drain_local_deferred_bg_worker,
+                    name="yscb-runtime-bg-events",
+                    daemon=True,
+                )
+                # Why: 於鎖內啟動執行緒再發布 _local_bg_thread，防 shutdown 讀到未啟動執行緒或漏等。
                 th.start()
-            except BaseException:
-                with self._local_bg_cond:
-                    self._local_bg_worker_running = False
-                    self._local_bg_thread = None
-                    self._local_bg_cond.notify_all()
-                raise
+                self._local_bg_worker_running = True
+                self._local_bg_thread = th
+            self._local_bg_cond.notify_all()
         return True
 
     def _drain_local_deferred_bg_worker(self) -> None:
@@ -1208,7 +1200,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             all_mods = (
                 frozenset(d.module_id for d in all_descs)
                 | self._tier1_pool.active_bound_modules()
-                | rt_active_slot_modules(self._tier0_slots)
+                | self._tier0_slots.active_slot_modules()
             ) - frozenset({CORE_MODULE_ID})
             try:
                 if all_mods:
@@ -1287,7 +1279,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._module_provider.reload()
             fresh_descs = self._all_known_descriptors()
             live_mids = {d.module_id for d in fresh_descs} | set(self._in_mem_map.keys()) | {CORE_MODULE_ID}
-            orphan_mods = (self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)) - live_mids
+            orphan_mods = (self._tier1_pool.active_bound_modules() | self._tier0_slots.active_slot_modules()) - live_mids
             if orphan_mods:
                 for orphan_mid in orphan_mods:
                     ProtectedModuleLoader.invalidate_module_sdk(self._workspace_root.comparison_key, orphan_mid)
@@ -1314,7 +1306,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         with self._gates.lifecycle_scope():
             all_descs = self._all_known_descriptors()
             reload_all = (not bool(modules)) or (CORE_MODULE_ID in modules)
-            active_runtime_mods = self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)
+            active_runtime_mods = self._tier1_pool.active_bound_modules() | self._tier0_slots.active_slot_modules()
             base_mods = (
                 expand_reverse_dependent_modules(modules - frozenset({CORE_MODULE_ID}), all_descs)
                 if not reload_all
@@ -1335,7 +1327,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
                 self._module_provider.reload()
                 fresh_descs = self._all_known_descriptors()
                 live_after = {d.module_id for d in fresh_descs} | set(self._in_mem_map.keys()) | {CORE_MODULE_ID}
-                post_orphans = (self._tier1_pool.active_bound_modules() | rt_active_slot_modules(self._tier0_slots)) - live_after
+                post_orphans = (self._tier1_pool.active_bound_modules() | self._tier0_slots.active_slot_modules()) - live_after
                 post_extra = (
                     (expand_reverse_dependent_modules(base_mods, fresh_descs) - base_mods) - frozenset({CORE_MODULE_ID})
                     if not reload_all
@@ -1457,7 +1449,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
         """入原因->強排空取消回合->回None"""
         require_pure_str(reason, "reason")
         self._force_drain.set()
-        rt_abort_gate_for_shutdown(self._gates)
+        self._gates.abort_for_shutdown()
         self._sessions.cancel_all(reason)
 
     def _wait_in_flight_drain(self, grace_ms: int) -> int:
@@ -1608,7 +1600,7 @@ class RuntimeDispatcher(TaskStepExecutor[InvokeRequest]):
             self._local_bg_queue.clear()
             bg_thread = self._local_bg_thread
             self._local_bg_cond.notify_all()
-        rt_abort_gate_for_shutdown(self._gates)
+        self._gates.abort_for_shutdown()
         pre_diags: list[ErrorDetail] = list(self.drain_teardown_diagnostics())
         container_diags: tuple[ErrorDetail, ...] = ()
         pool_diags: tuple[ErrorDetail, ...] = ()

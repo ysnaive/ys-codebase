@@ -1474,6 +1474,22 @@ class ModuleDatabase:
         self._reader_counts_by_tid: dict[int, int] = {}
         self._closed: bool = False
 
+    @staticmethod
+    def open_readonly_connection(
+        physical_path: HostPath,
+        uri_text: str,
+        *,
+        busy_timeout_ms: int = 5000,
+    ) -> sqlite3.Connection:
+        """physical_path,uri_text -> 經 -wal/-shm/-journal symlink 核驗以 ?mode=rw 搭 PRAGMA query_only=ON 唯讀開啟 -> 回傳 Connection。"""
+        return _stg_open_sqlite_conn(
+            physical_path,
+            StorageOpenOptions(busy_timeout_ms=busy_timeout_ms),
+            uri_text,
+            writable=False,
+            verify_files=True,
+        )
+
     @property
     def db_uri(self) -> SemanticUri:
         """ModuleDatabase -> 無鎖無 I/O 讀取經 ScopedVfs 綁定之不可變 self._db_uri -> 回傳 storage.local:// SemanticUri 且不拋錯。"""

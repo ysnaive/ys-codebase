@@ -16,12 +16,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import time
 from typing import Final, Mapping, Optional, Sequence
 import zipfile
 
 from core.surface.sdk import HostPath
-from core.surface.sdk.advanced import JsonValue
+from core.surface.sdk.advanced import JsonValue, is_stat_symlink_or_reparse
 
 WORKER_CONTEXT_ENV_KEY: Final[str] = "YSCB_DEV_TEST_WORKER_CONTEXT_FILE"
 _STRIP_SUBPROCESS_ENV_PREFIXES: Final[tuple[str, ...]] = ("PYTHON", "PIP_", "_YSCB_")
@@ -124,11 +125,7 @@ def _is_symlink_or_reparse_path(path: Path) -> bool:
         st = os.lstat(str(path))
     except OSError:
         return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if sys.platform == "win32":
-        return bool(st.st_file_attributes & 0x400)
-    return False
+    return is_stat_symlink_or_reparse(st)
 
 
 def _unlink_reparse_safe(raw_path: str) -> None:
@@ -312,11 +309,19 @@ def fast_materialize_shadow_venv(
     """建立免子行程輕量影子 Tier 1 venv（POSIX 零拷貝 symlink 直譯器，失敗自動降級複製），不通過則回 False 走完整 EnvBuilder。"""
     is_win = sys.platform == "win32"
     bin_dir = dst_env_dir / ("Scripts" if is_win else "bin")
-    site_dir = (
-        dst_env_dir / "Lib" / "site-packages"
-        if is_win
-        else dst_env_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    )
+    if is_win:
+        site_dir = dst_env_dir / "Lib" / "site-packages"
+    else:
+        purelib = sysconfig.get_path(
+            "purelib",
+            scheme="venv",
+            vars={"base": str(dst_env_dir), "platbase": str(dst_env_dir)},
+        )
+        site_dir = (
+            Path(purelib)
+            if purelib
+            else dst_env_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        )
     bin_dir.mkdir(parents=True, exist_ok=True)
     site_dir.mkdir(parents=True, exist_ok=True)
 
@@ -336,7 +341,11 @@ def fast_materialize_shadow_venv(
                 if ent.is_file() and ent.name.lower().endswith(".dll"):
                     shutil.copy2(ent.path, str(bin_dir / ent.name))
     else:
-        base_exe = Path(sys.executable)
+        try:
+            raw_base_exe = sys._base_executable
+        except AttributeError:
+            raw_base_exe = ""
+        base_exe = Path(raw_base_exe) if raw_base_exe else Path(sys.executable)
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
         cfg_txt = (
             f"home = {base_exe.parent}\n"

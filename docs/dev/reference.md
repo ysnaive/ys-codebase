@@ -16,7 +16,7 @@ related_docs:
   - "./spec.md"
   - "./toolchain.md"
   - "./DESIGN_NOTES.md"
-last_updated: "2026-12-28"
+last_updated: "2026-12-31"
 ---
 
 # `dev 2.0` 精確查表規格 (`reference`)
@@ -27,7 +27,7 @@ last_updated: "2026-12-28"
 
 ## 1. CLI 指令與完整旗標矩陣
 
-14 支任務均採 `DispatchMode.HYBRID`，公開常數定義於 `yscb/source/dev/sdk.py`：
+14 支模組生命週期 CLI 任務均採 `DispatchMode.COLD_ONLY`（於獨立冷進程執行，避免與常駐 Daemon 爭用沙盒／WAL 狀態），公開常數定義於 `yscb/source/dev/sdk.py`：
 
 | CLI 指令 | `TaskId` / `TaskRef` | 安全級別 | 位置引數與選項旗標（含短旗標與預設值） |
 | :--- | :--- | :---: | :--- |

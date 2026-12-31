@@ -47,7 +47,6 @@ from core.packaging.installer.models import (
 from core.packaging.installer.provider import (
     ProviderClient,
     ins_build_safe_http_opener,
-    ins_is_provider_offline,
     ins_resolve_file_uri_to_host_path,
 )
 from core.packaging.installer.solver import ins_version_satisfies_constraint
@@ -399,7 +398,7 @@ class UpdateChecker:
 
     def _detect_host_script_drift(self) -> bool:
         """入self -> 優先以靜態解析__version__方向比對本機與遠端yscb.py，任一方缺版號時回退LF-SHA256比對 -> 回bool。"""
-        if not self._self_update_url or ins_is_provider_offline(self._provider):
+        if not self._self_update_url or self._provider.is_offline:
             return False
         local_script_hp = try_resolve_contained_subpath(self._host_dir, "yscb.py")
         if local_script_hp is None:
@@ -429,7 +428,7 @@ class UpdateChecker:
         require_pure_bool(offline, "offline")
         if (
             offline
-            or ins_is_provider_offline(self._provider)
+            or self._provider.is_offline
             or is_public_env_truthy("YSCB_OFFLINE")
             or is_public_env_truthy("YSCB_NO_UPDATE_CHECK")
             or is_test_sandbox_active()

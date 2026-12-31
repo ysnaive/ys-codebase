@@ -6,10 +6,9 @@ import bisect
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from types import ModuleType
 from typing import Optional
 
-from ..grammar_registry import GrammarRegistry, RegisteredLanguage, parse_tree_bytes, run_query_matches
+from ..grammar_registry import GrammarRegistry, RegisteredLanguage, get_ts, parse_tree_bytes, run_query_matches
 from ..hashing import (
     CstTokenStream,
     build_cst_token_stream,
@@ -79,19 +78,8 @@ class _RawSymbol:
     children: list[_RawSymbol] = field(default_factory=list)
 
 
-_TS_CACHE: list[ModuleType] = []
-
-
-def _get_ts() -> ModuleType:
-    if not _TS_CACHE:
-        import tree_sitter as ts
-
-        _TS_CACHE.append(ts)
-    return _TS_CACHE[0]
-
-
 def _node_span(node: object, source_bytes: bytes) -> Span:
-    ts = _get_ts()
+    ts = get_ts()
     if isinstance(node, ts.Node):
         sp = node.start_point
         ep = node.end_point
@@ -104,14 +92,14 @@ def _node_span(node: object, source_bytes: bytes) -> Span:
 
 
 def _node_text(node: object, source_bytes: bytes) -> str:
-    ts = _get_ts()
+    ts = get_ts()
     if isinstance(node, ts.Node):
         return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
     return ""
 
 
 def _heading_level_from_node(node: object, source_bytes: bytes) -> int:
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(node, ts.Node):
         return 1
     heading_node = node
@@ -154,7 +142,7 @@ def _trim_trailing_ws_span(
 
 
 def _build_signature_line(def_node: object, body_node: object, source_bytes: bytes, fallback_name: str) -> str:
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(def_node, ts.Node):
         return fallback_name
     end_b = body_node.start_byte if isinstance(body_node, ts.Node) and body_node.start_byte > def_node.start_byte else def_node.end_byte
@@ -187,7 +175,7 @@ def _is_standalone_line_start(start_byte: int, source_bytes: bytes) -> bool:
 
 
 def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple[str, Optional[Span]]:
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(def_node, ts.Node):
         return ("", None)
     anchor = def_node
@@ -225,7 +213,7 @@ def _extract_leading_comment_doc(def_node: object, source_bytes: bytes) -> tuple
 
 
 def _extract_module_doc(root_node: object, source_bytes: bytes) -> str:
-    ts = _get_ts()
+    ts = get_ts()
     if not isinstance(root_node, ts.Node):
         return ""
     for ch in root_node.named_children:
@@ -324,7 +312,7 @@ def _freeze_symbol_list(
     base_edges: list[RelationEdge],
     token_stream: Optional[CstTokenStream] = None,
 ) -> tuple[SymbolNode, ...]:
-    ts = _get_ts()
+    ts = get_ts()
     sep = lang.spec.scope_rules.separator or "."
     resolved_entries: list[tuple[_RawSymbol, str, tuple[str, ...], str, str]] = []
     callable_fqn_counts: dict[str, int] = {}
@@ -473,6 +461,322 @@ def _lookup_enclosing_in_index(
     return best
 
 
+def _primary_grammar_ref(lang: RegisteredLanguage, file_path: str) -> str:
+    ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
+    return lang.grammar_ref_for_extension(ext) if ext else lang.spec.grammar
+
+
+def _extract_call_snippet(source_bytes: bytes, start_byte: int, end_byte: int) -> str:
+    nl_pos = source_bytes.find(b"\n", start_byte, end_byte)
+    line_eb = nl_pos if nl_pos >= 0 else end_byte
+    snip_eb = min(line_eb, start_byte + 564)
+    snip_raw = source_bytes[start_byte:snip_eb]
+    if snip_raw.endswith(b"\r"):
+        snip_raw = snip_raw[:-1]
+    return snip_raw.decode("utf-8", errors="replace").strip()[:140]
+
+
+def _record_call_capture(
+    cap_map: dict[str, list[object]],
+    source_bytes: bytes,
+    raw_calls: list[tuple[object, str, Span, Optional[int], str]],
+    seen_calls: set[tuple[int, int, str]],
+    *,
+    base_offset: int = 0,
+    line_starts: Optional[list[int]] = None,
+    eager_arg_count: bool = False,
+) -> bool:
+    """Extract and deduplicate a @call.site + @call.target/@call.name capture into raw_calls."""
+    ts = get_ts()
+    call_list = cap_map.get("call.site")
+    if not call_list or not isinstance(call_list[0], ts.Node):
+        return False
+    call_site = call_list[0]
+    fn_list = cap_map.get("call.target") or cap_map.get("call.name")
+    if not fn_list or not isinstance(fn_list[0], ts.Node):
+        return False
+    fn_nd = fn_list[0]
+    abs_fn_sb = base_offset + fn_nd.start_byte
+    abs_fn_eb = base_offset + fn_nd.end_byte
+    target_expr = source_bytes[abs_fn_sb:abs_fn_eb].decode("utf-8", errors="replace").strip()
+    if not target_expr:
+        return False
+    abs_sb = base_offset + call_site.start_byte
+    abs_eb = base_offset + call_site.end_byte
+    c_key = (abs_sb, abs_eb, target_expr)
+    if c_key in seen_calls:
+        return True
+    seen_calls.add(c_key)
+    if line_starts is not None:
+        c_span = make_span_from_points(
+            source_bytes,
+            abs_sb,
+            abs_eb,
+            _byte_to_point(line_starts, abs_sb),
+            _byte_to_point(line_starts, abs_eb),
+        )
+    else:
+        c_span = _node_span(call_site, source_bytes)
+    snip = _extract_call_snippet(source_bytes, abs_sb, abs_eb)
+    arg_cnt = extract_call_arg_count(call_site) if eager_arg_count else -1
+    raw_calls.append((call_site, target_expr, c_span, arg_cnt, snip))
+    return True
+
+
+def _collect_inline_host_edges(
+    inline_ts_lang: object,
+    inline_parser: object,
+    inline_grammar: str,
+    inline_queries: list[tuple[str, object]],
+    source_bytes: bytes,
+    line_starts: list[int],
+    host_start: int,
+    host_end: int,
+    raw_calls: list[tuple[object, str, Span, Optional[int], str]],
+    seen_calls: set[tuple[int, int, str]],
+    raw_refs: list[tuple[str, Span, str]],
+    seen_refs: set[tuple[int, int, str]],
+) -> None:
+    """Parse one inline host node slice and collect call/reference edges with absolute file spans."""
+    ts = get_ts()
+    slice_bytes = source_bytes[host_start:host_end]
+    if not slice_bytes:
+        return
+    inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes, parser=inline_parser)
+    if not isinstance(inline_tree, ts.Tree):
+        return
+    for q_src, compiled_q in inline_queries:
+        _q, matches = run_query_matches(
+            inline_ts_lang,
+            q_src,
+            inline_tree.root_node,
+            compiled_query=compiled_q,
+            grammar_ref=inline_grammar,
+        )
+        for _pat_idx, cap_map in matches:
+            _record_call_capture(
+                cap_map,
+                source_bytes,
+                raw_calls,
+                seen_calls,
+                base_offset=host_start,
+                line_starts=line_starts,
+                eager_arg_count=True,
+            )
+            ref_list = cap_map.get("reference.target") or cap_map.get("reference.site")
+            if not ref_list or not isinstance(ref_list[0], ts.Node):
+                continue
+            ref_nd = ref_list[0]
+            abs_sb = host_start + ref_nd.start_byte
+            abs_eb = host_start + ref_nd.end_byte
+            t_expr = source_bytes[abs_sb:abs_eb].decode("utf-8", errors="replace").strip()
+            if not t_expr:
+                continue
+            rk = (abs_sb, abs_eb, t_expr)
+            if rk in seen_refs:
+                continue
+            seen_refs.add(rk)
+            sp = make_span_from_points(
+                source_bytes,
+                abs_sb,
+                abs_eb,
+                _byte_to_point(line_starts, abs_sb),
+                _byte_to_point(line_starts, abs_eb),
+            )
+            raw_refs.append((t_expr, sp, t_expr[:140]))
+
+
+def _build_symbol_parts(
+    def_node: object,
+    span: Span,
+    name_nd: object,
+    body_nd: object,
+    header_nd: object,
+    params_nd: object,
+    ret_nd: object,
+    doc_span: Optional[Span],
+    eof_sig_end: Optional[int],
+    source_bytes: bytes,
+) -> dict[str, Span]:
+    """Compute lossless L0 part spans for a captured definition node."""
+    ts = get_ts()
+    parts: dict[str, Span] = {"outer": span}
+    if name_nd is not None:
+        parts["name"] = _node_span(name_nd, source_bytes)
+    if params_nd is not None:
+        parts["parameters"] = _node_span(params_nd, source_bytes)
+    if ret_nd is not None:
+        parts["return_type"] = _node_span(ret_nd, source_bytes)
+    if doc_span is not None:
+        parts["doc"] = doc_span
+    if not isinstance(def_node, ts.Node):
+        return parts
+    if isinstance(body_nd, ts.Node):
+        parts["body"] = _node_span(body_nd, source_bytes)
+        sig_end = max(def_node.start_byte, body_nd.start_byte)
+        parts["signature"] = _trim_trailing_ws_span(source_bytes, def_node.start_byte, sig_end, def_node.start_point)
+    elif isinstance(header_nd, ts.Node):
+        parts["signature"] = _trim_trailing_ws_span(source_bytes, header_nd.start_byte, header_nd.end_byte, header_nd.start_point)
+        if header_nd.end_byte < def_node.end_byte:
+            parts["body"] = make_span_from_points(
+                source_bytes, header_nd.end_byte, def_node.end_byte, header_nd.end_point, def_node.end_point
+            )
+    elif eof_sig_end is not None:
+        parts["signature"] = _trim_trailing_ws_span(source_bytes, def_node.start_byte, eof_sig_end, def_node.start_point)
+    else:
+        parts["signature"] = _trim_trailing_ws_span(source_bytes, def_node.start_byte, def_node.end_byte, def_node.start_point)
+    return parts
+
+
+def _ingest_definition_capture(
+    cap_map: dict[str, list[object]],
+    root_node: object,
+    source_bytes: bytes,
+    eof_types: frozenset[str],
+    self_aliases: tuple[str, ...],
+    include_parts: bool,
+    raw_by_key: dict[tuple[str, int, int], _RawSymbol],
+) -> None:
+    """Ingest a @definition.<kind> capture and any attached base/implements captures."""
+    ts = get_ts()
+    def_kind: Optional[str] = None
+    def_node: Optional[object] = None
+    for cap_name, nlist in cap_map.items():
+        if cap_name.startswith("definition.") and nlist and isinstance(nlist[0], ts.Node):
+            def_kind = cap_name[11:]
+            def_node = nlist[0]
+            break
+    if def_kind is None or not isinstance(def_node, ts.Node):
+        return
+    name_nd = cap_map.get("symbol.name", [None])[0]
+    name_txt = _node_text(name_nd, source_bytes) if name_nd is not None else _node_text(def_node, source_bytes)
+    if not name_txt:
+        return
+    span = _node_span(def_node, source_bytes)
+    if isinstance(root_node, ts.Node) and def_node.type in eof_types and root_node.end_byte > span.end_byte:
+        span = make_span_from_points(
+            source_bytes, def_node.start_byte, root_node.end_byte, def_node.start_point, root_node.end_point
+        )
+    key = (def_kind, def_node.start_byte, def_node.end_byte)
+    if key not in raw_by_key:
+        body_nd = cap_map.get("symbol.body", [None])[0] or def_node.child_by_field_name("body")
+        header_nd = cap_map.get("symbol.header", [None])[0]
+        params_nd = cap_map.get("symbol.parameters", cap_map.get("symbol.signature", [None]))[0]
+        ret_nd = cap_map.get("symbol.return_type", [None])[0]
+        doc_nd = cap_map.get("symbol.doc", cap_map.get("symbol.docstring", [None]))[0]
+        type_nd = cap_map.get("symbol.type_expr", [None])[0]
+        doc_summary = clean_doc_summary(_node_text(doc_nd, source_bytes)) if doc_nd is not None else ""
+        doc_span = _node_span(doc_nd, source_bytes) if doc_nd is not None else None
+        if not doc_summary:
+            doc_summary, doc_span = _extract_leading_comment_doc(def_node, source_bytes)
+        mods, decs = extract_modifiers_and_decorators(def_node, source_bytes)
+        p_types, arg_cnt = extract_param_types_and_arg_count(params_nd, source_bytes, self_aliases)
+        eof_sig_end: Optional[int] = None
+        if def_node.type in eof_types and body_nd is None and header_nd is None and isinstance(name_nd, ts.Node):
+            eof_sig_end = name_nd.end_byte
+            tail = source_bytes[eof_sig_end : min(def_node.end_byte, eof_sig_end + 8)]
+            semi_idx = tail.find(b";")
+            if semi_idx >= 0 and b"\n" not in tail[:semi_idx]:
+                eof_sig_end += semi_idx + 1
+        if eof_sig_end is not None:
+            sig = " ".join(source_bytes[def_node.start_byte : eof_sig_end].decode("utf-8", errors="replace").split())[:240] or name_txt
+        elif isinstance(header_nd, ts.Node):
+            sig = _build_signature_line(header_nd, None, source_bytes, name_txt)
+        else:
+            sig = _build_signature_line(def_node, body_nd, source_bytes, name_txt)
+        ret_txt = _node_text(ret_nd, source_bytes).lstrip(":").strip() if ret_nd is not None else ""
+        parts = (
+            _build_symbol_parts(def_node, span, name_nd, body_nd, header_nd, params_nd, ret_nd, doc_span, eof_sig_end, source_bytes)
+            if include_parts
+            else {}
+        )
+        raw_by_key[key] = _RawSymbol(
+            kind="section" if def_kind == "heading" else def_kind,
+            name=name_txt,
+            node=def_node,
+            span=span,
+            doc_summary=doc_summary,
+            signature=sig,
+            return_type=ret_txt,
+            type_expr=_node_text(type_nd, source_bytes).lstrip(":").strip() if type_nd is not None else ret_txt,
+            param_types=p_types,
+            arg_count=arg_cnt,
+            modifiers=mods,
+            decorators=decs,
+            level=_heading_level_from_node(def_node, source_bytes) if def_kind in _SECTION_KINDS else 1,
+            parts=parts,
+        )
+    entry = raw_by_key[key]
+    for cap_k, edge_k in (
+        ("symbol.base", EdgeKind.INHERITS),
+        ("reference.inherits", EdgeKind.INHERITS),
+        ("symbol.implements", EdgeKind.IMPLEMENTS),
+        ("reference.implements", EdgeKind.IMPLEMENTS),
+    ):
+        for base_nd in cap_map.get(cap_k, ()):
+            if not isinstance(base_nd, ts.Node):
+                continue
+            b_txt = _node_text(base_nd, source_bytes)
+            if not b_txt:
+                continue
+            rel_item = (base_nd.start_byte, b_txt, edge_k)
+            if rel_item not in entry.base_relations:
+                entry.base_relations.append(rel_item)
+            if b_txt not in entry.bases:
+                entry.bases.append(b_txt)
+
+
+def _ingest_import_export_captures(
+    cap_map: dict[str, list[object]],
+    source_bytes: bytes,
+    imports: list[ImportSpec],
+    seen_imports: set[tuple[str, str, int]],
+    exported_names: list[str],
+) -> None:
+    """Ingest @import.stmt and @export.stmt captures into deduplicated imports and exported_names."""
+    for imp_nd in cap_map.get("import.stmt", ()):
+        for spec in extract_imports_from_node(imp_nd, source_bytes):
+            ikey = (spec.local_alias, spec.target_expr, spec.span.start_byte)
+            if ikey not in seen_imports:
+                seen_imports.add(ikey)
+                imports.append(spec)
+    for exp_nd in cap_map.get("export.stmt", ()):
+        for spec in extract_imports_from_node(exp_nd, source_bytes):
+            ikey = (spec.local_alias, spec.target_expr, spec.span.start_byte)
+            if ikey not in seen_imports:
+                seen_imports.add(ikey)
+                imports.append(spec)
+                if spec.local_alias and spec.local_alias not in exported_names:
+                    exported_names.append(spec.local_alias)
+        for local_exp in extract_local_export_names(exp_nd, source_bytes):
+            if local_exp not in exported_names:
+                exported_names.append(local_exp)
+
+
+def _collect_exported_names(
+    root_node: object,
+    root_nodes: tuple[SymbolNode, ...],
+    source_bytes: bytes,
+    exported_names: list[str],
+    has_export_syntax: bool,
+) -> tuple[str, ...]:
+    """Finalize exported symbol names from modifiers, explicit __all__, or public top-level fallback."""
+    out = list(exported_names)
+    for rn in root_nodes:
+        if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
+            if "exported" in rn.detail.modifiers and rn.name not in out:
+                out.append(rn.name)
+    if not has_export_syntax:
+        dunder_all = extract_dunder_all_names(root_node, source_bytes)
+        if dunder_all is not None:
+            return tuple(dunder_all)
+        for rn in root_nodes:
+            if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
+                if rn.detail.visibility == "public" and rn.name not in out:
+                    out.append(rn.name)
+    return tuple(out)
+
+
 class TreeSitterDriver:
     """Zero-language-branch Tree-sitter parser and SyntaxRegion extractor."""
 
@@ -480,21 +784,8 @@ class TreeSitterDriver:
         self._registry = registry
         self._query_loader = query_loader
 
-    def _get_combined_query_bundle(
-        self,
-        grammar_ref: str,
-        ts_lang: object,
-        q_src: str,
-        span_spec: tuple[tuple[str, ...], int, int],
-    ) -> Optional[tuple[object, int, int, int]]:
-        return self._registry.get_combined_query_bundle(grammar_ref, ts_lang, q_src, span_spec)
-
-    def _primary_grammar_ref(self, lang: RegisteredLanguage, file_path: str) -> str:
-        ext = PurePosixPath(file_path.replace("\\", "/")).suffix.lower()
-        return lang.grammar_ref_for_extension(ext) if ext else lang.spec.grammar
-
     def _load_primary_ts_lang(self, lang: RegisteredLanguage, file_path: str) -> tuple[str, object]:
-        ref = self._primary_grammar_ref(lang, file_path)
+        ref = _primary_grammar_ref(lang, file_path)
         return (ref, self._registry.load_ts_language(ref))
 
     def extract_regions(
@@ -506,7 +797,7 @@ class TreeSitterDriver:
         kinds: tuple[str, ...] = (),
     ) -> tuple[SyntaxRegion, ...]:
         """Fast L0 region-only path skipping symbol tree construction and post_parse_tasks."""
-        ts = _get_ts()
+        ts = get_ts()
         grammar_ref, ts_lang = self._load_primary_ts_lang(lang, file_path)
         parser = self._registry.get_parser(grammar_ref)
         tree = parse_tree_bytes(ts_lang, source_bytes, parser=parser)
@@ -534,7 +825,7 @@ class TreeSitterDriver:
         seen_refs: set[tuple[int, int, str]],
     ) -> None:
         """Execute optional InlineGrammarSpec.query_files over inline host nodes with absolute file spans."""
-        ts = _get_ts()
+        ts = get_ts()
         inline_spec = lang.spec.inline
         if inline_spec is None or not inline_spec.grammar or not inline_spec.query_files or not isinstance(root_node, ts.Node):
             return
@@ -553,45 +844,20 @@ class TreeSitterDriver:
         while stack:
             nd = stack.pop()
             if nd.type in _INLINE_HOST_NODE_TYPES:
-                slice_bytes = source_bytes[nd.start_byte : nd.end_byte]
-                if slice_bytes:
-                    inline_tree = parse_tree_bytes(inline_ts_lang, slice_bytes, parser=inline_parser)
-                    if isinstance(inline_tree, ts.Tree):
-                        base_off = nd.start_byte
-                        for q_src, compiled_q in inline_queries:
-                            _q, matches = run_query_matches(
-                                inline_ts_lang,
-                                q_src,
-                                inline_tree.root_node,
-                                compiled_query=compiled_q,
-                                grammar_ref=inline_spec.grammar,
-                            )
-                            for _pat_idx, cap_map in matches:
-                                call_site = cap_map.get("call.site", [None])[0]
-                                if isinstance(call_site, ts.Node):
-                                    fn_nd = cap_map.get("call.target", cap_map.get("call.name", [None]))[0]
-                                    if isinstance(fn_nd, ts.Node):
-                                        t_expr = source_bytes[base_off + fn_nd.start_byte : base_off + fn_nd.end_byte].decode("utf-8", errors="replace").strip()
-                                        if t_expr:
-                                            abs_sb = base_off + call_site.start_byte
-                                            abs_eb = base_off + call_site.end_byte
-                                            ck = (abs_sb, abs_eb, t_expr)
-                                            if ck not in seen_calls:
-                                                seen_calls.add(ck)
-                                                sp = make_span_from_points(source_bytes, abs_sb, abs_eb, _byte_to_point(line_starts, abs_sb), _byte_to_point(line_starts, abs_eb))
-                                                snip = source_bytes[abs_sb:abs_eb].decode("utf-8", errors="replace").strip().splitlines()[0][:140]
-                                                raw_calls.append((call_site, t_expr, sp, extract_call_arg_count(call_site), snip))
-                                ref_nd = cap_map.get("reference.target", cap_map.get("reference.site", [None]))[0]
-                                if isinstance(ref_nd, ts.Node):
-                                    abs_sb = base_off + ref_nd.start_byte
-                                    abs_eb = base_off + ref_nd.end_byte
-                                    t_expr = source_bytes[abs_sb:abs_eb].decode("utf-8", errors="replace").strip()
-                                    if t_expr:
-                                        rk = (abs_sb, abs_eb, t_expr)
-                                        if rk not in seen_refs:
-                                            seen_refs.add(rk)
-                                            sp = make_span_from_points(source_bytes, abs_sb, abs_eb, _byte_to_point(line_starts, abs_sb), _byte_to_point(line_starts, abs_eb))
-                                            raw_refs.append((t_expr, sp, t_expr[:140]))
+                _collect_inline_host_edges(
+                    inline_ts_lang,
+                    inline_parser,
+                    inline_spec.grammar,
+                    inline_queries,
+                    source_bytes,
+                    line_starts,
+                    nd.start_byte,
+                    nd.end_byte,
+                    raw_calls,
+                    seen_calls,
+                    raw_refs,
+                    seen_refs,
+                )
                 continue
             for ch in reversed(nd.named_children):
                 stack.append(ch)
@@ -607,7 +873,7 @@ class TreeSitterDriver:
         region_kinds: tuple[str, ...] = (),
     ) -> FileSymbolGraph:
         """Parse a single file into an immutable FileSymbolGraph using only declarative LanguageSpec rules."""
-        ts = _get_ts()
+        ts = get_ts()
         norm_path = file_path.replace("\\", "/")
         grammar_ref, ts_lang = self._load_primary_ts_lang(lang, norm_path)
         parser = self._registry.get_parser(grammar_ref)
@@ -643,31 +909,26 @@ class TreeSitterDriver:
             base_pat_cnt = -1
             ign_end = -1
             str_end = -1
-            if not span_collected and span_spec is not None:
-                if not span_spec[0]:
+            if not span_collected and span_spec is not None and span_spec[0]:
+                bundle = self._registry.get_combined_query_bundle(grammar_ref, ts_lang, q_src, span_spec)
+                if bundle is not None:
+                    comb_q, base_pat_cnt, ign_end, str_end = bundle
                     span_collected = True
+                    matches = ts.QueryCursor(comb_q).matches(root_node)
+                else:
                     compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
                     _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
-                else:
-                    bundle = self._get_combined_query_bundle(grammar_ref, ts_lang, q_src, span_spec)
-                    if bundle is not None:
-                        comb_q, base_pat_cnt, ign_end, str_end = bundle
-                        span_collected = True
-                        matches = ts.QueryCursor(comb_q).matches(root_node)
-                    else:
-                        compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
-                        _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
             else:
+                if not span_collected and span_spec is not None and not span_spec[0]:
+                    span_collected = True
                 compiled_q = self._registry.get_compiled_query(grammar_ref, q_src)
                 _q, matches = run_query_matches(ts_lang, q_src, root_node, compiled_query=compiled_q, grammar_ref=grammar_ref)
-            ts_node_cls = ts.Node
             for pat_idx, cap_map in matches:
                 if base_pat_cnt >= 0 and pat_idx >= base_pat_cnt:
                     if pat_idx < ign_end:
                         nd = cap_map["__yscb_ign"][0]
-                        sb = nd.start_byte
-                        raw_ign.append((sb, nd.end_byte))
-                        comment_starts.append(sb)
+                        raw_ign.append((nd.start_byte, nd.end_byte))
+                        comment_starts.append(nd.start_byte)
                     elif pat_idx < str_end:
                         nd = cap_map["__yscb_str"][0]
                         raw_str_neg.append((nd.start_byte, -nd.end_byte))
@@ -677,191 +938,11 @@ class TreeSitterDriver:
                             raw_ign.append((nd.start_byte, nd.end_byte))
                     continue
                 if "call.site" in cap_map and len(cap_map) <= 2 and ("call.target" in cap_map or "call.name" in cap_map):
-                    call_site = cap_map["call.site"][0]
-                    fn_list = cap_map.get("call.target") or cap_map.get("call.name")
-                    if fn_list:
-                        fn_nd = fn_list[0]
-                        target_expr = source_bytes[fn_nd.start_byte : fn_nd.end_byte].decode("utf-8", errors="replace").strip()
-                        if target_expr:
-                            cs_sb = call_site.start_byte
-                            cs_eb = call_site.end_byte
-                            c_key = (cs_sb, cs_eb, target_expr)
-                            if c_key not in seen_calls:
-                                seen_calls.add(c_key)
-                                sp = call_site.start_point
-                                ep = call_site.end_point
-                                if sp[0] == ep[0]:
-                                    c_span = Span(cs_sb, cs_eb, sp[0] + 1, sp[1], ep[0] + 1, ep[1])
-                                else:
-                                    c_span = make_span_from_points(source_bytes, cs_sb, cs_eb, sp, ep)
-                                nl_pos = source_bytes.find(b"\n", cs_sb, cs_eb)
-                                line_eb = nl_pos if nl_pos >= 0 else cs_eb
-                                snip_eb = line_eb if line_eb <= cs_sb + 564 else cs_sb + 564
-                                snip_raw = source_bytes[cs_sb:snip_eb]
-                                if snip_raw.endswith(b"\r"):
-                                    snip_raw = snip_raw[:-1]
-                                snip = snip_raw.decode("utf-8", errors="replace")[:140]
-                                raw_calls.append((call_site, target_expr, c_span, -1, snip))
+                    _record_call_capture(cap_map, source_bytes, raw_calls, seen_calls)
                     continue
-                def_kind: Optional[str] = None
-                def_node: Optional[ts.Node] = None
-                for cap_name, nlist in cap_map.items():
-                    if cap_name.startswith("definition.") and nlist and isinstance(nlist[0], ts_node_cls):
-                        def_kind = cap_name[11:]
-                        def_node = nlist[0]
-                        break
-                if def_kind is not None and def_node is not None:
-                    name_nd = cap_map.get("symbol.name", [None])[0]
-                    name_txt = _node_text(name_nd, source_bytes) if name_nd is not None else _node_text(def_node, source_bytes)
-                    if not name_txt:
-                        continue
-                    span = _node_span(def_node, source_bytes)
-                    if def_node.type in eof_types and root_node.end_byte > span.end_byte:
-                        span = make_span_from_points(
-                            source_bytes, def_node.start_byte, root_node.end_byte, def_node.start_point, root_node.end_point
-                        )
-                    key = (def_kind, def_node.start_byte, def_node.end_byte)
-                    if key not in raw_by_key:
-                        body_nd = cap_map.get("symbol.body", [None])[0]
-                        if body_nd is None:
-                            body_nd = def_node.child_by_field_name("body")
-                        header_nd = cap_map.get("symbol.header", [None])[0]
-                        params_nd = cap_map.get("symbol.parameters", cap_map.get("symbol.signature", [None]))[0]
-                        ret_nd = cap_map.get("symbol.return_type", [None])[0]
-                        doc_nd = cap_map.get("symbol.doc", cap_map.get("symbol.docstring", [None]))[0]
-                        type_nd = cap_map.get("symbol.type_expr", [None])[0]
-                        doc_summary = clean_doc_summary(_node_text(doc_nd, source_bytes)) if doc_nd is not None else ""
-                        doc_span = _node_span(doc_nd, source_bytes) if doc_nd is not None else None
-                        if not doc_summary:
-                            doc_summary, doc_span = _extract_leading_comment_doc(def_node, source_bytes)
-                        mods, decs = extract_modifiers_and_decorators(def_node, source_bytes)
-                        p_types, arg_cnt = extract_param_types_and_arg_count(params_nd, source_bytes, self_aliases)
-                        eof_sig_end: Optional[int] = None
-                        if (
-                            def_node.type in eof_types
-                            and body_nd is None
-                            and header_nd is None
-                            and isinstance(name_nd, ts.Node)
-                        ):
-                            eof_sig_end = name_nd.end_byte
-                            tail = source_bytes[eof_sig_end : min(def_node.end_byte, eof_sig_end + 8)]
-                            semi_idx = tail.find(b";")
-                            if semi_idx >= 0 and b"\n" not in tail[:semi_idx]:
-                                eof_sig_end += semi_idx + 1
-                        if eof_sig_end is not None:
-                            sig = " ".join(
-                                source_bytes[def_node.start_byte : eof_sig_end].decode("utf-8", errors="replace").split()
-                            )[:240] or name_txt
-                        else:
-                            sig = (
-                                _build_signature_line(header_nd, None, source_bytes, name_txt)
-                                if isinstance(header_nd, ts.Node)
-                                else _build_signature_line(def_node, body_nd, source_bytes, name_txt)
-                            )
-                        ret_txt = _node_text(ret_nd, source_bytes).lstrip(":").strip() if ret_nd is not None else ""
-                        parts: dict[str, Span] = {}
-                        if include_parts:
-                            parts["outer"] = span
-                            if name_nd is not None:
-                                parts["name"] = _node_span(name_nd, source_bytes)
-                            if params_nd is not None:
-                                parts["parameters"] = _node_span(params_nd, source_bytes)
-                            if ret_nd is not None:
-                                parts["return_type"] = _node_span(ret_nd, source_bytes)
-                            if doc_span is not None:
-                                parts["doc"] = doc_span
-                            if isinstance(body_nd, ts.Node):
-                                parts["body"] = _node_span(body_nd, source_bytes)
-                                sig_end = max(def_node.start_byte, body_nd.start_byte)
-                                parts["signature"] = _trim_trailing_ws_span(
-                                    source_bytes, def_node.start_byte, sig_end, def_node.start_point
-                                )
-                            elif isinstance(header_nd, ts.Node):
-                                parts["signature"] = _trim_trailing_ws_span(
-                                    source_bytes, header_nd.start_byte, header_nd.end_byte, header_nd.start_point
-                                )
-                                if header_nd.end_byte < def_node.end_byte:
-                                    parts["body"] = make_span_from_points(
-                                        source_bytes, header_nd.end_byte, def_node.end_byte, header_nd.end_point, def_node.end_point
-                                    )
-                            elif eof_sig_end is not None:
-                                parts["signature"] = _trim_trailing_ws_span(
-                                    source_bytes, def_node.start_byte, eof_sig_end, def_node.start_point
-                                )
-                            else:
-                                parts["signature"] = _trim_trailing_ws_span(
-                                    source_bytes, def_node.start_byte, def_node.end_byte, def_node.start_point
-                                )
-                        raw_by_key[key] = _RawSymbol(
-                            kind="section" if def_kind == "heading" else def_kind,
-                            name=name_txt,
-                            node=def_node,
-                            span=span,
-                            doc_summary=doc_summary,
-                            signature=sig,
-                            return_type=ret_txt,
-                            type_expr=_node_text(type_nd, source_bytes).lstrip(":").strip() if type_nd is not None else ret_txt,
-                            param_types=p_types,
-                            arg_count=arg_cnt,
-                            modifiers=mods,
-                            decorators=decs,
-                            level=_heading_level_from_node(def_node, source_bytes) if def_kind in _SECTION_KINDS else 1,
-                            parts=parts,
-                        )
-                    entry = raw_by_key[key]
-                    for cap_k, edge_k in (
-                        ("symbol.base", EdgeKind.INHERITS),
-                        ("reference.inherits", EdgeKind.INHERITS),
-                        ("symbol.implements", EdgeKind.IMPLEMENTS),
-                        ("reference.implements", EdgeKind.IMPLEMENTS),
-                    ):
-                        for base_nd in cap_map.get(cap_k, ()):
-                            if isinstance(base_nd, ts.Node):
-                                b_txt = _node_text(base_nd, source_bytes)
-                                if b_txt:
-                                    rel_item = (base_nd.start_byte, b_txt, edge_k)
-                                    if rel_item not in entry.base_relations:
-                                        entry.base_relations.append(rel_item)
-                                    if b_txt not in entry.bases:
-                                        entry.bases.append(b_txt)
-
-                for imp_nd in cap_map.get("import.stmt", ()):
-                    for spec in extract_imports_from_node(imp_nd, source_bytes):
-                        ikey = (spec.local_alias, spec.target_expr, spec.span.start_byte)
-                        if ikey not in seen_imports:
-                            seen_imports.add(ikey)
-                            imports.append(spec)
-                for exp_nd in cap_map.get("export.stmt", ()):
-                    for spec in extract_imports_from_node(exp_nd, source_bytes):
-                        ikey = (spec.local_alias, spec.target_expr, spec.span.start_byte)
-                        if ikey not in seen_imports:
-                            seen_imports.add(ikey)
-                            imports.append(spec)
-                            if spec.local_alias and spec.local_alias not in exported_names:
-                                exported_names.append(spec.local_alias)
-                    for local_exp in extract_local_export_names(exp_nd, source_bytes):
-                        if local_exp not in exported_names:
-                            exported_names.append(local_exp)
-
-                call_site = cap_map.get("call.site", [None])[0]
-                if isinstance(call_site, ts.Node):
-                    fn_nd = cap_map.get("call.target", cap_map.get("call.name", [None]))[0]
-                    target_expr = _node_text(fn_nd, source_bytes) if fn_nd is not None else ""
-                    if target_expr:
-                        c_key = (call_site.start_byte, call_site.end_byte, target_expr)
-                        if c_key not in seen_calls:
-                            seen_calls.add(c_key)
-                            c_span = _node_span(call_site, source_bytes)
-                            cs_sb = call_site.start_byte
-                            cs_eb = call_site.end_byte
-                            nl_pos = source_bytes.find(b"\n", cs_sb, cs_eb)
-                            line_eb = nl_pos if nl_pos >= 0 else cs_eb
-                            snip_eb = line_eb if line_eb <= cs_sb + 564 else cs_sb + 564
-                            snip_raw = source_bytes[cs_sb:snip_eb]
-                            if snip_raw.endswith(b"\r"):
-                                snip_raw = snip_raw[:-1]
-                            snip = snip_raw.decode("utf-8", errors="replace")[:140]
-                            raw_calls.append((call_site, target_expr, c_span, -1, snip))
+                _ingest_definition_capture(cap_map, root_node, source_bytes, eof_types, self_aliases, include_parts, raw_by_key)
+                _ingest_import_export_captures(cap_map, source_bytes, imports, seen_imports, exported_names)
+                _record_call_capture(cap_map, source_bytes, raw_calls, seen_calls)
 
         self._collect_inline_query_edges(lang, root_node, source_bytes, raw_calls, seen_calls, raw_refs, seen_refs)
         nested_raw = _nest_raw_symbols(list(raw_by_key.values()))
@@ -908,19 +989,7 @@ class TreeSitterDriver:
             )
             for t_expr, r_span, snip in raw_refs
         ]
-        for rn in root_nodes:
-            if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
-                if "exported" in rn.detail.modifiers and rn.name not in exported_names:
-                    exported_names.append(rn.name)
-        if not has_export_syntax:
-            dunder_all = extract_dunder_all_names(root_node, source_bytes)
-            if dunder_all is not None:
-                exported_names = list(dunder_all)
-            else:
-                for rn in root_nodes:
-                    if isinstance(rn.detail, (CallableDetail, TypeDetail, ValueDetail)):
-                        if rn.detail.visibility == "public" and rn.name not in exported_names:
-                            exported_names.append(rn.name)
+        final_exported = _collect_exported_names(root_node, root_nodes, source_bytes, exported_names, has_export_syntax)
 
         fname = PurePosixPath(norm_path).name
         is_barrel = fname in lang.spec.barrel_filenames
@@ -939,7 +1008,7 @@ class TreeSitterDriver:
             else ()
         )
         c_hash = compute_content_hash(source_bytes)
-        d_hash = compute_decl_sig_hash(imports, is_barrel, exported_names, root_nodes)
+        d_hash = compute_decl_sig_hash(imports, is_barrel, final_exported, root_nodes)
         s_hash = (
             token_stream.full_hash()
             if token_stream is not None
@@ -954,7 +1023,7 @@ class TreeSitterDriver:
             semantic_hash=s_hash,
             module_doc_summary=_extract_module_doc(root_node, source_bytes),
             is_barrel=is_barrel,
-            exported_names=tuple(exported_names),
+            exported_names=final_exported,
             root_nodes=root_nodes,
             imports=tuple(imports),
             outgoing_edges=(*base_edges, *call_edges, *ref_edges),

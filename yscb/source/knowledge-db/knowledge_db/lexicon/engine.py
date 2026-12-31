@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from ...sdk import LexiconEntry, LexiconSourceKind
+from yscb.knowledge_db.sdk import LexiconEntry, LexiconSourceKind
 from ..config import LexiconContribSpec
 from .store import ProjectLexiconRecord, normalize_term_key
 
@@ -100,8 +100,6 @@ class LexiconIndex:
 def build_lexicon_index(
     contributed: Mapping[str, LexiconContribSpec],
     project_records: Mapping[str, ProjectLexiconRecord],
-    *,
-    contributors_by_term: Mapping[str, tuple[str, ...]] | None = None,
 ) -> LexiconIndex:
     """Merge read-only Contributes base lexicon with Git-tracked project overrides."""
     base_by_norm: dict[str, tuple[str, LexiconContribSpec]] = {}
@@ -131,7 +129,6 @@ def build_lexicon_index(
                     consumed_proj.add(p_nk)
                     break
 
-        contribs = contributors_by_term.get(nk, ()) if contributors_by_term else ()
         if proj is None:
             merged_entries.append(
                 LexiconEntry(
@@ -141,7 +138,6 @@ def build_lexicon_index(
                     aliases=_merge_unique((spec.aliases,), exclude_norm=frozenset({nk})),
                     related=_merge_unique((spec.related,), exclude_norm=frozenset({nk})),
                     source="contributes",
-                    contributors=contribs,
                 )
             )
             continue
@@ -158,7 +154,6 @@ def build_lexicon_index(
                 aliases=_merge_unique((spec.aliases, proj.aliases), exclude_norm=frozenset({primary_norm})),
                 related=_merge_unique((spec.related, proj.related), exclude_norm=frozenset({primary_norm})),
                 source=source_kind,
-                contributors=contribs,
             )
         )
 
@@ -173,7 +168,6 @@ def build_lexicon_index(
                 aliases=_merge_unique((proj.aliases,), exclude_norm=frozenset({p_nk})),
                 related=_merge_unique((proj.related,), exclude_norm=frozenset({p_nk})),
                 source="project",
-                contributors=(),
             )
         )
 

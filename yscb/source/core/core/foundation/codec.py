@@ -63,7 +63,8 @@ from core.foundation.primitives import (
     INT64_MIN,
     IS_WINDOWS,
     MAX_USER_JSON_DEPTH,
-    _TYPE_ALIAS_TYPES,
+    SCALAR_VO_TYPES,
+    TYPE_ALIAS_TYPES,
     EnvHash,
     EventId,
     HostPath,
@@ -148,8 +149,7 @@ _STR_INIT_VO_TYPES: Final[frozenset[type[object]]] = frozenset(
     {ModuleId, TaskId, EventId, HostPath, EnvHash}
 )
 _STR_VO_TYPES: Final[frozenset[type[object]]] = _STR_PARSE_ONLY_VO_TYPES | _STR_INIT_VO_TYPES
-_INT_VO_TYPES: Final[frozenset[type[object]]] = frozenset({SnapshotGen})
-_SCALAR_VO_TYPES: Final[frozenset[type[object]]] = _STR_VO_TYPES | _INT_VO_TYPES
+_SCALAR_VO_TYPES: Final[frozenset[type[object]]] = SCALAR_VO_TYPES
 _SCALAR_MAP_KEY_TYPES: Final[frozenset[type[object]]] = frozenset({bool, int, *_SCALAR_VO_TYPES})
 _SUPPORTED_SCALAR_CLASSES: Final[tuple[type[object], ...]] = (
     bool,
@@ -218,7 +218,7 @@ class _DcFieldPlan:
     aux_type: Optional[type[object]] = None
     union_dcs: Optional[frozenset[type[object]]] = None
     union_tag_field: str = ""
-    union_tag_map: Optional[Mapping[object, type[object]]] = None
+    union_tag_map: Optional[Mapping[tuple[type[object], object], type[object]]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -685,7 +685,7 @@ def _obj_in_module_prefix(obj: object, prefix: str, dot_pkg: str) -> bool:
     """輸入前提：`obj` 為類別、函式、`TypeVar`、`TypeAliasType` 或實例，`prefix` 為模組前綴，`dot_pkg` 為帶尾隨點號前綴。核心轉換：檢查所屬 `__module__` 是否等於 `prefix` 或以 `dot_pkg` 開頭。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
     mod_nm = (
         obj.__module__
-        if isinstance(obj, (type, types.FunctionType, TypeVar, *_TYPE_ALIAS_TYPES))
+        if isinstance(obj, (type, types.FunctionType, TypeVar, *TYPE_ALIAS_TYPES))
         else type(obj).__module__
     )
     return isinstance(mod_nm, str) and (mod_nm == prefix or mod_nm.startswith(dot_pkg))
@@ -696,7 +696,7 @@ def _node_mentions_module_prefix(node: object, prefix: str, dot_pkg: str) -> boo
     if isinstance(node, ForwardRef):
         fmod = node.__forward_module__
         return fmod is None or fmod == prefix or fmod.startswith(dot_pkg)
-    if isinstance(node, (type, Enum, TypeVar, *_TYPE_ALIAS_TYPES)):
+    if isinstance(node, (type, Enum, TypeVar, *TYPE_ALIAS_TYPES)):
         return _obj_in_module_prefix(node, prefix, dot_pkg)
     return type(node).__module__ not in ("builtins", "typing", "types") and _obj_in_module_prefix(node, prefix, dot_pkg)
 
@@ -955,9 +955,9 @@ def _type_satisfies_bound(arg: object, bound: object, _seen: frozenset[tuple[int
     if pair in _seen:
         return False
     next_seen = _seen | {pair}
-    if _TYPE_ALIAS_TYPES and isinstance(bound_u, _TYPE_ALIAS_TYPES):
+    if TYPE_ALIAS_TYPES and isinstance(bound_u, TYPE_ALIAS_TYPES):
         return _type_satisfies_bound(arg_u, bound_u.__value__, next_seen)
-    if _TYPE_ALIAS_TYPES and isinstance(arg_u, _TYPE_ALIAS_TYPES):
+    if TYPE_ALIAS_TYPES and isinstance(arg_u, TYPE_ALIAS_TYPES):
         return _type_satisfies_bound(arg_u.__value__, bound_u, next_seen)
     if isinstance(arg_u, TypeVar):
         if arg_u.__bound__ is not None:
@@ -1414,14 +1414,15 @@ def _detect_union_dc_discriminator(
     for bl in branch_literals[1:]:
         common_keys &= set(bl.keys())
     for cand_field in sorted(common_keys):
-        tag_map: dict[object, type[object]] = {}
+        tag_map: dict[tuple[type[object], object], type[object]] = {}
         ok = True
         for dc, bl in zip(dcs, branch_literals):
             lv = bl[cand_field]
-            if lv in tag_map:
+            tk = (type(lv), lv)
+            if tk in tag_map:
                 ok = False
                 break
-            tag_map[lv] = dc
+            tag_map[tk] = dc
         if ok:
             return (cand_field, types.MappingProxyType(tag_map))
     return ("", None)
@@ -1606,7 +1607,11 @@ def _decode_field_fast(
         return None
     if k in (_FP_UNION_DC, _FP_OPT_UNION_DC) and fp.union_tag_map is not None and isinstance(rv, cabc.Mapping):
         tag_val = rv.get(fp.union_tag_field)
-        target_dc = fp.union_tag_map.get(tag_val) if isinstance(tag_val, (str, int, bool)) else None
+        target_dc = (
+            fp.union_tag_map.get((type(tag_val), tag_val))
+            if type(tag_val) in (str, int, bool)
+            else None
+        )
         if target_dc is not None:
             return _decode_dataclass(target_dc, {}, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)
     return _decode_value(fp.raw_type, rv, path=f"{parent_path}.{fp.name}", depth=next_depth, max_depth=max_depth, localns=None)

@@ -7,14 +7,19 @@ source_paths:
   - "yscb/source/knowledge-db/module_entry.py"
   - "yscb/source/knowledge-db/knowledge_db/store/schema.py"
   - "yscb/source/knowledge-db/knowledge_db/governance/checker.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/ast_adapter.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/probe_cache.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/hooks.py"
+  - "yscb/source/knowledge-db/knowledge_db/governance/gate.py"
   - "yscb/source/knowledge-db/knowledge_db/sync/coordinator.py"
+  - "yscb/source/knowledge-db/knowledge_db/sync/bg_sync.py"
 related_docs:
   - "./README.md"
   - "./spec.md"
   - "./governance.md"
   - "./reference.md"
   - "../ast/README.md"
-last_updated: "2026-12-26"
+last_updated: "2026-12-30"
 ---
 
 # `knowledge-db` 設計備忘與防坑邊界
@@ -44,7 +49,7 @@ last_updated: "2026-12-26"
 大型知識庫一次改動可能暴露數十至數百筆 `D1`–`D4` 與 `CUSTOM_RULE` 診斷，若無上限輸出將撐爆終端與上下文視窗。因此 `DocsCheckOutput.render_text` 實作雙重呈現保護：① `ERROR` 優先於 `WARN` 再依 `(file_path, line)` 排序；② 達 `max_rendered_issues`（預設 `25`）或 `4,500` 字元預算後停止展開，剩餘問題按檔聚合計數；`gate_sync_docs` 於 `FAIL` 時亦以 `max_rendered_issues` 截斷錯誤並追加 `DOCS_CHECK_FOLDED`。
 
 > [!CAUTION]
-> 輸出摺疊**僅作用於呈現層**。`run_docs_check` 與 `_run_enabled_checkers_and_merge` 必須完整掃描所有目標託管文檔並累積完整 `error_count`：`error_count > 0` 時退出碼必為 `1`、`last_docs_check_gen` 必歸零、`gate_sync_docs` 必回傳 `FAIL`。嚴禁為節省輸出而提前跳出檢核迴圈。
+> 輸出摺疊**僅作用於呈現層**。`run_docs_check` 與 `run_enabled_checkers_and_merge` 必須完整掃描所有目標託管文檔並累積完整 `error_count`：`error_count > 0` 時退出碼必為 `1`、`last_docs_check_gen` 必歸零、`gate_sync_docs` 必回傳 `FAIL`。嚴禁為節省輸出而提前跳出檢核迴圈。
 
 ## `DN-04`：`kdb.docs://` 單一歸屬與「非純 `plans` 空間簽章」重驗快通
 
@@ -57,7 +62,7 @@ last_updated: "2026-12-26"
 
 ## `DN-05`：單向事件接棒與 `D4` 靜態檢核不取代正文實讀
 
-1. **禁止直接訂閱底層空間事件**：背景同步 `bg_sync` 僅訂閱 `AST_INDEX_UPDATED_EVENT`（經 `_fold_ast_events` 過濾非 `.md` 與非納管空間事件後，始派發持 `kdb:db` 鎖之 `bg_sync_exec`），防止與 `ast` 背景索引競搶鎖或順序顛倒；此約束受 `TestKdbConstitutionalAudit` 靜態審計強制保護。
+1. **禁止直接訂閱底層空間事件**：背景同步 `bg_sync` 僅訂閱 `AST_INDEX_UPDATED_EVENT`（經 `fold_ast_events` 過濾非 `.md` 與非納管空間事件後，始派發持 `kdb:db` 鎖之 `bg_sync_exec`），防止與 `ast` 背景索引競搶鎖或順序顛倒；此約束受 `TestKdbConstitutionalAudit` 靜態審計強制保護。
 2. **`D4` 零誤報寧缺勿濫**：`D4_STALE_MEMBER_REF` 僅驗證單檔顯式定義型別及目錄內**唯一同名**型別，對重複同名型別、外部型別、檔名副檔名（`_FILENAME_EXTS`）與行號錨點主動略過，並以 `AST_TRAVERSE_EDGES_REF` 走訪 8 層祖先鏈避免誤報繼承成員。
 
 > [!CAUTION]
@@ -66,9 +71,9 @@ last_updated: "2026-12-26"
 ## `DN-06`：開放標籤 `doc_types`、探針快取與 `checkers` 隔離、雙水位指紋分離
 
 1. **開放標籤與領域無關純度**：`knowledge-db` 預設 `doc_types: []`，未註冊 `doc_type` 不觸發 `D1` 報錯，使知識庫治理底座不耦合特定領域（如軟體工程 `coding.*`）；所有領域規則皆以可選 `contributes.knowledge-db.{doc_types,checkers}` 與 `STANDARDS_DOCS_DOMAIN_GUIDES` 插槽注入。
-2. **探針快取與 `checkers` 嚴格分離**：`KnowledgeDbModule._docs_check_cache`（`DocsCheckCacheEntry`）僅快取純 `D1`–`D4` 結果與底層 VFS/AST 探針；`_run_enabled_checkers_and_merge` 恆在快取命中判斷**之後**獨立執行並合併問題，且 `watermark_stamped` 必在合併後決定。原因在於下游 checker 可能讀取額外條件或組態，混入純 `D1`–`D4` 探針快取將造成靜默漏報。
+2. **探針快取與 `checkers` 嚴格分離**：`KnowledgeDbModule._docs_check_cache`（`DocsCheckCacheEntry`）僅快取純 `D1`–`D4` 結果與底層 VFS/AST 探針；`run_enabled_checkers_and_merge` 恆在快取命中判斷**之後**獨立執行並合併問題，且 `watermark_stamped` 必在合併後決定。原因在於下游 checker 可能讀取額外條件或組態，混入純 `D1`–`D4` 探針快取將造成靜默漏報。
 3. **Fail-Closed 與 `lock=None` 防死鎖**：啟用中 checker 故障一律合成 `CUSTOM_RULE` `ERROR`（`checker_error:<id>`）防止靜默失靈；因 `docs_check` 與 `gate_sync_docs` 持 `kdb:db` 鎖派發，任何下游 checker `@task` 必須宣告 `lock=None` 並僅讀取 `DocCheckHookRequest`，嚴禁回呼持 `kdb:db` 鎖任務引發重入死鎖。
-4. **`WM_CONFIG_HASH` 與 `WM_LAST_DOCS_CHECK_SIG` 職責分離**：`WM_CONFIG_HASH`（`compute_config_hash`）刻意**只包含 `effective_spaces`**，因為變更 `doc_types`、`docs_root` 或 `checkers` 並不影響 SQLite 三表的檔案解析內容，不應觸發無謂的全量 Markdown 重解析；相對地，`WM_LAST_DOCS_CHECK_SIG`（`_compute_docs_check_policy_hash`）納入 `spaces`、`docs_root`、`doc_types` 與啟用中 `checkers`，確保任何治理策略異動都能精準使 `kdb.sync-docs` 快通失效並重新檢核。
+4. **`WM_CONFIG_HASH` 與 `WM_LAST_DOCS_CHECK_SIG` 職責分離**：`WM_CONFIG_HASH`（`compute_config_hash`）刻意**只包含 `effective_spaces`**，因為變更 `doc_types`、`docs_root` 或 `checkers` 並不影響 SQLite 三表的檔案解析內容，不應觸發無謂的全量 Markdown 重解析；相對地，`WM_LAST_DOCS_CHECK_SIG`（`compute_docs_check_policy_hash`）納入 `spaces`、`docs_root`、`doc_types` 與啟用中 `checkers`，確保任何治理策略異動都能精準使 `kdb.sync-docs` 快通失效並重新檢核。
 
 > [!CAUTION]
-> 切勿將 `doc_types` 或 `checkers` 塞入 `compute_config_hash`（會造成切換規則時無故重建整座 `index.db`），亦切勿從 `_compute_docs_check_policy_hash` 移除 `docs_root` 或 `checkers`（會導致修改 `paths.docs` 或啟用新 checker 後仍命中舊快通）。
+> 切勿將 `doc_types` 或 `checkers` 塞入 `compute_config_hash`（會造成切換規則時無故重建整座 `index.db`），亦切勿從 `compute_docs_check_policy_hash` 移除 `docs_root` 或 `checkers`（會導致修改 `paths.docs` 或啟用新 checker 後仍命中舊快通）。

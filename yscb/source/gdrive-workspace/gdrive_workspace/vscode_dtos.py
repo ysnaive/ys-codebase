@@ -152,8 +152,6 @@ class _FallbackWorkspaceDiagnosticsResponse:
 
 try:
     from yscb.vscode_support.sdk import (
-        VIEW_PROTOCOL_VERSION,
-        QuickPickItemSpec,
         StatusBarBadgeResponse,
         ViewHeaderCard,
         ViewMetricItem,
@@ -167,8 +165,6 @@ try:
     HAS_VSCODE_SUPPORT_SDK: Final[bool] = True
 except ImportError:
     HAS_VSCODE_SUPPORT_SDK = False
-    VIEW_PROTOCOL_VERSION = 1
-    QuickPickItemSpec = _FallbackQuickPickItemSpec
     StatusBarBadgeResponse = _FallbackStatusBarBadgeResponse
     ViewHeaderCard = _FallbackViewHeaderCard
     ViewMetricItem = _FallbackViewMetricItem
@@ -181,8 +177,6 @@ except ImportError:
 
 __all__ = [
     "HAS_VSCODE_SUPPORT_SDK",
-    "VIEW_PROTOCOL_VERSION",
-    "QuickPickItemSpec",
     "StatusBarBadgeResponse",
     "ViewHeaderCard",
     "ViewMetricItem",

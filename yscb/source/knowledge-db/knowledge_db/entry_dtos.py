@@ -11,13 +11,15 @@ from core.surface.sdk import (
     Option,
 )
 
-from ..sdk import LexiconEntry
+from yscb.knowledge_db.sdk import LexiconEntry
 
 try:
     from yscb.agents_workflow.sdk import (
+        LedgerStepSnapshot as AwLedgerStepSnapshot,
         PlanGateIssue as AwPlanGateIssue,
         PlanGateRequest as AwPlanGateRequest,
         PlanGateResult as AwPlanGateResult,
+        StepOutputSpec as AwStepOutputSpec,
     )
 except ImportError:
     @dataclass(frozen=True, slots=True)
@@ -50,9 +52,9 @@ except ImportError:
         plan_dir: str
         instance_id: str
         step_id: str
-        param: Optional[str] = None
-        outputs: tuple[_FallbackStepOutputSpec, ...] = ()
-        ledger_steps: tuple[_FallbackLedgerStepSnapshot, ...] = ()
+        param: Optional[str]
+        outputs: tuple[_FallbackStepOutputSpec, ...]
+        ledger_steps: tuple[_FallbackLedgerStepSnapshot, ...]
         instance_key: Optional[str] = None
         prior_state: Literal["pending", "active", "passed"] = "active"
         auto: bool = False
@@ -65,9 +67,11 @@ except ImportError:
         issues: tuple[_FallbackPlanGateIssue, ...] = ()
         status_label: Optional[str] = None
 
+    AwLedgerStepSnapshot = _FallbackLedgerStepSnapshot
     AwPlanGateIssue = _FallbackPlanGateIssue
     AwPlanGateRequest = _FallbackPlanGateRequest
     AwPlanGateResult = _FallbackPlanGateResult
+    AwStepOutputSpec = _FallbackStepOutputSpec
 
 
 @dataclass(frozen=True, slots=True)
