@@ -2728,6 +2728,25 @@ def _verify_py314_jsonvalue_typealias_and_pep649_annotations() -> None:
         sys.modules.pop(eager_name, None)
         DataclassCodec.evict_module_prefix(eager_name)
 
+    # Synthetic Python 3.11 1-level ForwardRef('JsonValue') expanded Union parity in export_json_schema
+    from collections.abc import Mapping as AbcMapping, Sequence as AbcSequence
+    from typing import ForwardRef as _FRef, Mapping as TMapping, Sequence as TSequence, Union as TUnion
+
+    _fref_jv = _FRef("JsonValue", module="core.foundation.primitives")
+    _inner_jv = TUnion[None, bool, int, float, str, TSequence[_fref_jv], TMapping[str, _fref_jv]]
+    _expanded_py311_jv = TUnion[None, bool, int, float, str, TSequence[_inner_jv], TMapping[str, _inner_jv]]
+    check(codec_mod._is_json_value_type(_expanded_py311_jv), "Expected 1-level expanded Py3.11 JsonValue Union to match _is_json_value_type")
+    check(codec_mod._is_typing_json_object_type(TMapping[str, _expanded_py311_jv]), "Expected expanded typing.Mapping[str, JsonValue] to match _is_typing_json_object_type")
+    check(not codec_mod._is_typing_json_object_type(AbcMapping[str, _expanded_py311_jv]), "collections.abc.Mapping alias stays distinct from typing.Mapping JsonObject")
+    _ctx_py311 = codec_mod._FndSchemaExportCtx(defs={}, in_progress=set(), key_to_def={}, root_key=object)
+    _abc_map_schema = codec_mod._export_schema_node(AbcMapping[str, _expanded_py311_jv], _ctx_py311)
+    _abc_map_312 = codec_mod._export_schema_node(
+        AbcMapping[str, JsonValue],
+        codec_mod._FndSchemaExportCtx(defs={}, in_progress=set(), key_to_def={}, root_key=object),
+    )
+    check(_abc_map_schema == _abc_map_312 == {"type": "object", "additionalProperties": {}}, f"Py3.11 vs 3.12+ schema drift: {_abc_map_schema} != {_abc_map_312}")
+    _ = AbcSequence
+
 
 
 

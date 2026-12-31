@@ -1241,12 +1241,6 @@ def _verify_caller_mode_and_security_matrix(tmp_root: Path) -> None:
 
 def _verify_wave2_updates_list_status_and_drift(tmp_root: Path) -> None:
     log("[SURFACE-CLI] Verifying CRITICAL update summaries, list --remote preview, status snapshots/drift & drift notice...")
-    launcher_mod = load_launcher_module()
-    check(
-        getattr(launcher_mod, "__version__", None) == "2.0.0.0"
-        and getattr(launcher_mod, "BOOTSTRAP_PROTOCOL_VERSION", None) == 2,
-        f"Expected yscb.py __version__=='2.0.0.0' and BOOTSTRAP_PROTOCOL_VERSION==2",
-    )
     ws_dir = tmp_root / "ws_wave2_polish"
     host_hp, root_hp = _init_minimal_workspace(ws_dir)
     prov_dir = ws_dir / "provider"

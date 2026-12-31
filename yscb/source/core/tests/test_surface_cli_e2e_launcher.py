@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -191,10 +192,15 @@ def _verify_local_provider_launcher_update_sync(host_dir: Path, yscb_root: Path,
         check(cp_same_ver.returncode == 0 and "[Launcher Update]" not in cp_same_ver.stderr, f"Same __version__ comment tweak must not emit [Launcher Update]: {cp_same_ver.stderr!r}")
 
         # (b) Bumped __version__ yscb.py + yscb.py.sha256 in local provider -> drift detected & URL-less self-update atomically syncs
-        bumped_src = orig_bytes.replace(
-            b'__version__: Final[str] = "2.0.0.0"',
-            b'__version__: Final[str] = "2.0.0.1"',
-            1,
+        ver_match = re.search(rb'__version__:\s*Final\[str\]\s*=\s*"([^"]+)"', orig_bytes)
+        check(ver_match is not None, "Expected literal __version__ declaration in yscb.py")
+        assert ver_match is not None
+        cur_sv = SemVer4.parse(ver_match.group(1).decode("ascii"))
+        next_ver_bytes = f"{cur_sv.major}.{cur_sv.minor}.{cur_sv.patch}.{cur_sv.revision + 1}".encode("ascii")
+        bumped_src = (
+            orig_bytes[: ver_match.start(1)]
+            + next_ver_bytes
+            + orig_bytes[ver_match.end(1) :]
         )
         updated_bytes = bumped_src + f"\n{marker_comment}\n".encode("utf-8")
         updated_hex = hashlib.sha256(updated_bytes).hexdigest()

@@ -730,6 +730,57 @@ def _resolve_forward_ref(ref: ForwardRef, *, localns: Optional[Mapping[str, obje
     raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Unresolved ForwardRef {ref.__forward_arg__!r}")
 
 
+_JSON_PRIMITIVE_BRANCHES: Final[frozenset[object]] = frozenset({type(None), bool, int, float, str})
+
+
+def _is_json_value_type(tp: object) -> bool:
+    """輸入前提：`tp` 為已剝離 `Annotated` 之型別節點。核心轉換：相容 Python 3.12+ `TypeAliasType` 與 Python 3.11 `get_type_hints` 單層展開 `ForwardRef('JsonValue')` 聯集，遞迴判定是否等價於 `JsonValue`。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
+    if tp is JsonValue or tp == JsonValue:
+        return True
+    if isinstance(tp, ForwardRef) and tp.__forward_arg__ == "JsonValue":
+        return True
+    origin = get_origin(tp)
+    if origin not in (Union, UnionType):
+        return False
+    args = get_args(tp)
+    if len(args) != 7:
+        return False
+    seen_prims: set[object] = set()
+    has_seq = False
+    has_map = False
+    for branch in args:
+        if branch in _JSON_PRIMITIVE_BRANCHES:
+            seen_prims.add(branch)
+            continue
+        b_orig = get_origin(branch)
+        b_args = get_args(branch)
+        if b_orig in (Sequence, cabc.Sequence) and len(b_args) == 1 and _is_json_value_type(b_args[0]):
+            has_seq = True
+        elif b_orig in (Mapping, cabc.Mapping) and len(b_args) == 2 and b_args[0] is str and _is_json_value_type(b_args[1]):
+            has_map = True
+        else:
+            return False
+    return seen_prims == _JSON_PRIMITIVE_BRANCHES and has_seq and has_map
+
+
+def _is_typing_json_object_type(tp: object) -> bool:
+    """判定型別是否等價於 `JsonObject`（含 Python 3.11 單層展開 `ForwardRef('JsonValue')` 之 `typing.Mapping[str, JsonValue]`）。"""
+    if tp is JsonObject or tp == JsonObject:
+        return True
+    if type(tp) is not type(JsonObject):
+        return False
+    args = get_args(tp)
+    return get_origin(tp) in (Mapping, cabc.Mapping) and len(args) == 2 and args[0] is str and _is_json_value_type(args[1])
+
+
+def _is_mutable_json_object_type(tp: object) -> bool:
+    """判定型別是否等價於 `MutableJsonObject`（含 Python 3.11 單層展開 `ForwardRef('JsonValue')` 之 `dict[str, JsonValue]`）。"""
+    if tp is MutableJsonObject or tp == MutableJsonObject:
+        return True
+    args = get_args(tp)
+    return get_origin(tp) is dict and len(args) == 2 and args[0] is str and _is_json_value_type(args[1])
+
+
 def _unwrap_ref_leaf(tp: object, *, localns: Optional[Mapping[str, object]]) -> object:
     """輸入前提：`tp` 為型別標記，`localns` 為選填命名空間。核心轉換：以迴圈剝離外層 `Annotated` 並解開連續 `ForwardRef` 鏈，同時以 `ref_chain` 攔截自指循環別名。回傳保證與拋錯條件：回傳非 `ForwardRef` 之底層型別；遇循環或未定義引用拋出 `YscbError(ErrorCode.CODEC_VALIDATION_FAILED, ...)`。"""
     cur = _unwrap_annotated(tp)
@@ -1714,15 +1765,15 @@ def _decode_value(
             return _decode_dataclass(tp, {}, raw, path=path, depth=depth, max_depth=max_depth, localns=localns)
     cur = _unwrap_ref_leaf(tp, localns=localns)
     origin = get_origin(cur)
-    if cur is JsonValue or _is_untyped_wildcard(cur) or (origin in (Union, UnionType) and cur == JsonValue):
+    if _is_json_value_type(cur) or _is_untyped_wildcard(cur):
         return _strict_json(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
     if cur is type(None):
         if raw is not None:
             raise YscbError(ErrorCode.CODEC_VALIDATION_FAILED, f"Expected None at {path}")
         return None
-    if cur is JsonObject or cur in (cabc.Mapping, Mapping) or (origin in (cabc.Mapping, Mapping) and cur == JsonObject):
+    if cur in (cabc.Mapping, Mapping) or _is_typing_json_object_type(cur):
         return types.MappingProxyType(_strict_json_object(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth))
-    if cur is MutableJsonObject or cur is dict or (origin is dict and cur == MutableJsonObject):
+    if cur is dict or _is_mutable_json_object_type(cur):
         return _strict_json_object(raw, as_wire=False, path=path, depth=depth, max_depth=max_depth)
     if cur is list:
         return [_strict_json(x, as_wire=False, path=f"{path}[{i}]", depth=depth + 1, max_depth=max_depth) for i, x in enumerate(_ensure_json_seq(raw, path=path))]
@@ -2229,7 +2280,7 @@ def _encode_declared_value(
             return _encode_dataclass_checked(tp, {}, val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
     cur = _unwrap_ref_leaf(tp, localns=None)
     origin = get_origin(cur)
-    if cur is JsonValue or (origin in (Union, UnionType) and cur == JsonValue):
+    if _is_json_value_type(cur):
         return _strict_json(val, as_wire=True, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
     if _is_untyped_wildcard(cur):
         return _encode_untyped_value(val, path=path, depth=depth, max_depth=max_depth, active_ids=active_ids)
@@ -2680,11 +2731,11 @@ def _export_schema_node(tp: object, ctx: _FndSchemaExportCtx) -> MutableJsonObje
         meta_info.merge_strategy = inner_meta.merge_strategy
     cur = inner_meta.base_type
     schema: MutableJsonObject
-    if cur == JsonValue or _is_untyped_wildcard(cur):
+    if _is_json_value_type(cur) or _is_untyped_wildcard(cur):
         schema = {}
     elif cur is type(None):
         schema = {"type": "null"}
-    elif cur in (JsonObject, MutableJsonObject, dict, cabc.Mapping, Mapping):
+    elif cur in (dict, cabc.Mapping, Mapping) or _is_typing_json_object_type(cur) or _is_mutable_json_object_type(cur):
         schema = {"type": "object", "additionalProperties": True}
     elif cur in (list, cabc.Sequence, Sequence, tuple, Tuple):
         schema = {"type": "array"}
