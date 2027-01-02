@@ -13,7 +13,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-31"
+last_updated: "2027-01-02"
 ---
 
 # `core.packaging`：不可變雜湊虛擬環境池與純離線模組包引擎
@@ -31,7 +31,7 @@ flowchart TD
     CFG["core.metadata.config"]
     CTB["core.metadata.contributes"]
     ENV["core.packaging.env<br/>ImmutableVenvPool / EnvHealthProbe / EnvGarbageCollector"]
-    INS["core.packaging.installer<br/>OfflinePackageEngine / DependencySolver / AtomicPackageDeployer"]
+    INS["core.packaging.installer<br/>OfflinePackageEngine / resolve_install_plan / AtomicPackageDeployer"]
 
     ENV --> F
     ENV --> FS
@@ -53,7 +53,7 @@ flowchart TD
 
 ### 2.1 Tier 分流、`venv_group` 共置與目錄雜湊命名
 - **Tier 0 模組**（`manifest.pip_dependencies` 為空）：不建立 `.venv`，直接運行於內核 Python 進程。
-- **Tier 1 模組**（`manifest.pip_dependencies` 非空）：由 `ImmutableVenvPool.resolve_group_specs` 依 `venv_group` 分組解算為 `EnvSpec`：
+- **Tier 1 模組**（`manifest.pip_dependencies` 非空）：由 `env_resolve_manifest_specs`（搭配單群組 `env_compute_spec_from_deps`）依 `venv_group` 分組解算為 `EnvSpec`：
   - 宣告相同 `venv_group` 之模組共享同一 `.venv`（所有成員 `pip_dependencies` 經 PEP 503 正規化並合併同名套件為排序去重逗號合取）。
   - 未宣告 `venv_group`（`None`）之單一 Tier 1 模組映射為保留前綴群組 `mod_<module_id>`（顯式 `venv_group` 不分大小寫禁止以 `mod_` 開頭，避免跨平台命名空間碰撞）。
 - **雜湊與路徑契約**：
@@ -103,7 +103,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | `ProviderClient` | `provider.py` | 擷取遠端 HTTPS、本機目錄、本地 `@build` 或同版源碼即時打包歸檔；非 loopback 強制 HTTPS 且重導禁止降級，跨平台拒絕非 loopback `file://` 主機與 UNC（防 Windows SMB/NTLMv2 外洩）；下載強制上限 `MAX_REMOTE_PACKAGE_BYTES = 20 MiB` 並於完整通過雜湊與壓縮炸彈驗證後原子替換。 |
 | `MirrorStore` | `mirror.py` | 管理 `.mirror/` 套件與索引快取；拒收符號連結、強制核驗 Zip CRC（`testzip`）與 SHA-256（`@build` 或顯式 `ignore_sha256=True` 豁免），原子更新索引並保留本機既有 Zip 紀錄防遠端淘汰失聯。 |
-| `DependencySolver` | `solver.py` | 依賴閉包回溯求解與主版本相容檢核（`resolve_install_plan`）、已安裝依賴三態自癒（`reconcile_installed_dependencies`）與 `core` 優先加字典序決定性拓撲排序；本地 `.build` 開發包允許匹配同三元組精確依賴約束以便熱替換驗證。 |
+| `resolve_install_plan` / `reconcile_installed_dependencies` | `solver.py` | 依賴閉包回溯求解與主版本相容檢核（`resolve_install_plan`）、已安裝依賴三態自癒（`reconcile_installed_dependencies`）與 `core` 優先加字典序決定性拓撲排序；本地 `.build` 開發包允許匹配同三元組精確依賴約束以便熱替換驗證。 |
+| Zip 安全驗證引擎 | `zip_guard.py` | 獨立自 `models.py` 之底層 `O_NOFOLLOW` 檔案描述子開啟、inode 防抽換複驗、路徑大小寫碰撞追蹤（`InsZipPathCollisionTracker`）與 Zip 壓縮炸彈／FIFO／`ZIP_STORED` 串流檢驗引擎。 |
 | `AtomicPackageDeployer` | `deployer.py` | 解壓驗證、部署 `configurable/*.tmpl`、無條件剝除 `configurable/` 與 `.yscbignore`、原子替換 `.modules/<mod>` 與三級清理移除（`remove_module`，保護 `core` 不可移除）。 |
 | `OfflinePackageEngine` | `engine.py`、`tx_guard.py` | 統籌 `install`、`update`、`restore`、`validate_remove_targets`、`remove`、`reload_from_mirror`、`rollback` 與 `migration_rollback_scope`（低階工作區備份守衛、鏡像交易日誌與 `MigrationRollbackHandle` 拆置於 `tx_guard.py`）；鎖序固定為進程內 `_op_lock` -> `FileLock` -> 依雜湊序取得 `.venv` 租約。 |
 | `UpdateChecker` | `update_checker.py` | 定期（預設 `DEFAULT_INTERVAL_SEC = 43200.0` 秒、`DEFAULT_TIMEOUT_SEC = 2.0` 秒）檢查模組更新與宿主 `yscb.py` 漂移；離線或沙盒靜音時零 I/O 回傳空報告，網路異常靜默降級不阻斷主流程。 |

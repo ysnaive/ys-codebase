@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from dataclasses import dataclass, field
 import decimal
 import json
 import math
@@ -41,7 +42,7 @@ _CFG_MAX_REGEX_PATTERN_LEN: Final[int] = 512
 _CFG_CANONICAL_INT_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
 
 
-def _cfg_validate_int_key(raw: str) -> int:
+def cfg_validate_int_key(raw: str) -> int:
     """入 raw: str -> 驗正規十進位格式且於 int64 內 -> 回 int，違規拋 ValueError。"""
     if not raw or raw.strip() != raw or not _CFG_CANONICAL_INT_KEY_RE.fullmatch(raw):
         raise ValueError(f"Non-canonical integer mapping key: {raw!r}")
@@ -52,11 +53,11 @@ def _cfg_validate_int_key(raw: str) -> int:
 
 
 def _cfg_validate_snapshot_gen_str(raw: str) -> SnapshotGen:
-    """入 raw: str -> 經 _cfg_validate_int_key 轉 SnapshotGen -> 負值或格式錯拋 ValueError。"""
-    return SnapshotGen(_cfg_validate_int_key(raw))
+    """入 raw: str -> 經 cfg_validate_int_key 轉 SnapshotGen -> 負值或格式錯拋 ValueError。"""
+    return SnapshotGen(cfg_validate_int_key(raw))
 
 
-_CFG_VO_VALIDATORS: Final[Mapping[str, Callable[[str], object]]] = MappingProxyType(
+SCHEMA_VO_VALIDATORS: Final[Mapping[str, Callable[[str], object]]] = MappingProxyType(
     {
         "ModuleId": ModuleId,
         "TaskId": TaskId,
@@ -69,10 +70,45 @@ _CFG_VO_VALIDATORS: Final[Mapping[str, Callable[[str], object]]] = MappingProxyT
         "EnvHash": EnvHash,
         "HostPath": HostPath,
         "SnapshotGen": _cfg_validate_snapshot_gen_str,
-        "int_key": _cfg_validate_int_key,
+        "int_key": cfg_validate_int_key,
         "SnapshotGen_key": _cfg_validate_snapshot_gen_str,
     }
 )
+
+
+def validate_strict_base64_str(raw_str: str) -> Optional[str]:
+    """入 raw_str -> 驗無空白、嚴格 ASCII b64decode 並重編碼核對標準填充（無 I/O） -> 合法回 None，否則回錯誤字串。"""
+    if any(ch.isspace() for ch in raw_str):
+        return "invalid base64 whitespace."
+    try:
+        raw_b = base64.b64decode(raw_str.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        return f"invalid base64 string: {exc}"
+    if base64.b64encode(raw_b).decode("ascii") != raw_str:
+        return "non-canonical base64 padding."
+    return None
+
+
+def cfg_normalize_json_numbers(item: JsonValue) -> JsonValue:
+    """入 item: JsonValue -> 遞迴將有限整數值 float 轉 int，保留 bool 與 int 區別 -> 回 JsonValue。"""
+    if type(item) is float and math.isfinite(item) and item.is_integer():
+        return int(item)
+    if isinstance(item, (list, tuple)):
+        return [cfg_normalize_json_numbers(sub) for sub in item]
+    if isinstance(item, Mapping):
+        return {str(k): cfg_normalize_json_numbers(v) for k, v in item.items()}
+    return item
+
+
+def canonical_json_key(item: JsonValue) -> str:
+    """入 item: JsonValue -> 正規化 float 後轉排序鍵禁 NaN JSON -> 回 str，含 NaN 拋 ValueError。"""
+    return json.dumps(
+        cfg_normalize_json_numbers(item),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
 
 
 # Why: 區分 Schema 損毀與值失配，防 not/anyOf/oneOf 吞沒循環 $ref 或危險正則錯誤。
@@ -82,6 +118,17 @@ class _CfgSchemaDefinitionError(YscbError):
 
 class _CfgUnproductiveCycleError(YscbError):
     """Schema 遞迴無進展循環例外，防組合器誤吞循環。"""
+
+
+@dataclass(slots=True)
+class _CfgSchemaEvalCtx:
+    """封裝 JSON Schema 遞迴評估之共享定義、預算、備忘錄與防環狀態。"""
+
+    defs: JsonObject
+    visits: int = 0
+    memo: dict[tuple[object, int, str], Optional[str]] = field(default_factory=dict)
+    pinned: list[object] = field(default_factory=list)
+    in_progress: set[tuple[object, int, str]] = field(default_factory=set)
 
 
 def _cfg_matches_single_json_type(val: JsonValue, expected_type: str) -> bool:
@@ -101,28 +148,6 @@ def _cfg_matches_single_json_type(val: JsonValue, expected_type: str) -> bool:
     if expected_type == "object":
         return isinstance(val, Mapping)
     return True
-
-
-def _cfg_normalize_json_numbers(item: JsonValue) -> JsonValue:
-    """入 item: JsonValue -> 遞迴走訪 list/Mapping 將整數值 float 轉 int -> 回 JsonValue。"""
-    if type(item) is float and math.isfinite(item) and item.is_integer():
-        return int(item)
-    if isinstance(item, list):
-        return [_cfg_normalize_json_numbers(sub) for sub in item]
-    if isinstance(item, Mapping):
-        return {str(k): _cfg_normalize_json_numbers(v) for k, v in item.items()}
-    return item
-
-
-def _cfg_json_canonical_item_key(item: JsonValue) -> str:
-    """入 item: JsonValue -> 正規化 float 後轉排序鍵禁 NaN JSON -> 回 str，含 NaN 拋 ValueError。"""
-    return json.dumps(
-        _cfg_normalize_json_numbers(item),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
 
 
 def _cfg_deref_json_schema_with_key(
@@ -172,7 +197,7 @@ def _cfg_deref_json_schema_with_key(
         siblings = {k: v for k, v in cur.items() if k != "$ref"}
         functional_sibs = {k: v for k, v in siblings.items() if k not in ("description", "title")}
         if functional_sibs:
-            sibling_layers.append(_cfg_json_canonical_item_key(functional_sibs))
+            sibling_layers.append(canonical_json_key(functional_sibs))
         if siblings:
             merged_ref: MutableJsonObject = dict(target)
             existing_all = merged_ref.get("allOf")
@@ -262,18 +287,14 @@ def extract_json_schema_defaults(schema: JsonObject, defs: JsonObject) -> Mutabl
     return _cfg_extract_json_schema_defaults_bounded(schema, defs, 0, frozenset(), [0])
 
 
-def _cfg_validate_json_schema_node(
+def _cfg_validate_json_schema_node_ctx(
     val: JsonValue,
     raw_schema: JsonObject | bool,
-    defs: JsonObject,
     ptr: str,
-    depth: int = 0,
-    budget: Optional[list[int]] = None,
-    memo: Optional[dict[tuple[object, int, str], Optional[str]]] = None,
-    pinned_schemas: Optional[list[object]] = None,
-    in_progress: Optional[set[tuple[object, int, str]]] = None,
+    depth: int,
+    ctx: _CfgSchemaEvalCtx,
 ) -> None:
-    """入 val, raw_schema 與預算 -> 解 $ref 攔深>32/節點>4096/循環快取 -> 違規拋 YscbError。"""
+    """入 val、raw_schema 與上下文 -> 解 $ref 攔深>32/節點>4096/循環快取 -> 違規拋 YscbError。"""
     loc = ptr or "/"
     if depth > _CFG_MAX_SCHEMA_DEPTH:
         raise _CfgSchemaDefinitionError(
@@ -284,73 +305,64 @@ def _cfg_validate_json_schema_node(
         if raw_schema is False:
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': schema forbids value (false).")
         return
-    eff_budget = budget if budget is not None else [0]
-    eff_memo: dict[tuple[object, int, str], Optional[str]] = memo if memo is not None else {}
-    eff_pinned = pinned_schemas if pinned_schemas is not None else []
-    eff_in_prog: set[tuple[object, int, str]] = in_progress if in_progress is not None else set()
-    schema, schema_key = _cfg_deref_json_schema_with_key(raw_schema, defs, depth, eff_pinned)
-    eff_pinned.append(schema)
+    schema, schema_key = _cfg_deref_json_schema_with_key(raw_schema, ctx.defs, depth, ctx.pinned)
+    ctx.pinned.append(schema)
     memo_key = (schema_key, id(val), ptr)
-    if memo_key in eff_memo:
-        cached_err = eff_memo[memo_key]
+    if memo_key in ctx.memo:
+        cached_err = ctx.memo[memo_key]
         if cached_err is None:
             return
         raise YscbError(ErrorCode.CONFIG_INVALID, cached_err)
-    if memo_key in eff_in_prog:
+    if memo_key in ctx.in_progress:
         raise _CfgUnproductiveCycleError(
             ErrorCode.CONFIG_INVALID,
             f"Config violation at '{loc}': unproductive recursive schema cycle.",
         )
-    eff_budget[0] += 1
-    if eff_budget[0] > _CFG_MAX_SCHEMA_VISITS:
+    ctx.visits += 1
+    if ctx.visits > _CFG_MAX_SCHEMA_VISITS:
         raise _CfgSchemaDefinitionError(
             ErrorCode.CONFIG_INVALID,
             f"Config violation at '{loc}': schema validation exceeded maximum node budget ({_CFG_MAX_SCHEMA_VISITS}).",
         )
-    eff_in_prog.add(memo_key)
+    ctx.in_progress.add(memo_key)
     try:
-        _cfg_validate_json_schema_node_body(
-            val, schema, defs, ptr, loc, depth, eff_budget, eff_memo, eff_pinned, eff_in_prog
-        )
+        _cfg_validate_json_schema_node_body(val, schema, ptr, loc, depth, ctx)
     except (_CfgSchemaDefinitionError, _CfgUnproductiveCycleError):
         raise
     except YscbError as exc:
-        eff_memo[memo_key] = exc.detail.message
+        ctx.memo[memo_key] = exc.detail.message
         raise
     finally:
-        eff_in_prog.discard(memo_key)
-    eff_memo[memo_key] = None
+        ctx.in_progress.discard(memo_key)
+    ctx.memo[memo_key] = None
 
 
-def _cfg_validate_json_schema_node_body(
+def cfg_validate_json_schema_node(
+    val: JsonValue,
+    raw_schema: JsonObject | bool,
+    defs: JsonObject,
+    ptr: str,
+    depth: int = 0,
+) -> None:
+    """入 val, raw_schema, defs, ptr -> 建立評估上下文執行有界 JSON Schema 驗證 -> 違規拋 YscbError。"""
+    _cfg_validate_json_schema_node_ctx(val, raw_schema, ptr, depth, _CfgSchemaEvalCtx(defs=defs))
+
+
+def _cfg_validate_combinators(
     val: JsonValue,
     schema: JsonObject,
-    defs: JsonObject,
     ptr: str,
     loc: str,
     depth: int,
-    eff_budget: list[int],
-    eff_memo: dict[tuple[object, int, str], Optional[str]],
-    eff_pinned: list[object],
-    eff_in_prog: set[tuple[object, int, str]],
+    ctx: _CfgSchemaEvalCtx,
 ) -> None:
-    """入 schema, val -> 驗組合器、型別、Decimal、正則/base64/VO 與容器 -> 違規拋 YscbError。"""
-    if "const" in schema:
-        expected_c = schema["const"]
-        if type(val) is not type(expected_c) or val != expected_c:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': expected const {expected_c!r}.")
-
-    raw_enum = schema.get("enum")
-    if isinstance(raw_enum, list):
-        if not any(type(val) is type(ev) and val == ev for ev in raw_enum):
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': value {val!r} not in enum {raw_enum!r}.")
-
+    """驗 not / allOf / anyOf / oneOf 組合器約束，保留結構損毀與無進展循環例外不吞沒。"""
     not_sc = schema.get("not")
     if isinstance(not_sc, Mapping) or type(not_sc) is bool:
         matched_not = False
         saw_not_cycle = False
         try:
-            _cfg_validate_json_schema_node(val, not_sc, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
+            _cfg_validate_json_schema_node_ctx(val, not_sc, ptr, depth + 1, ctx)
             matched_not = True
         except _CfgSchemaDefinitionError:
             raise
@@ -366,12 +378,11 @@ def _cfg_validate_json_schema_node_body(
         if matched_not:
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': value matched forbidden 'not' schema.")
 
-    for comb_key in ("allOf",):
-        comb_list = schema.get(comb_key)
-        if isinstance(comb_list, list):
-            for sub_sc in comb_list:
-                if isinstance(sub_sc, Mapping) or type(sub_sc) is bool:
-                    _cfg_validate_json_schema_node(val, sub_sc, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
+    comb_list = schema.get("allOf")
+    if isinstance(comb_list, list):
+        for sub_sc in comb_list:
+            if isinstance(sub_sc, Mapping) or type(sub_sc) is bool:
+                _cfg_validate_json_schema_node_ctx(val, sub_sc, ptr, depth + 1, ctx)
 
     any_of = schema.get("anyOf")
     if isinstance(any_of, list):
@@ -384,16 +395,15 @@ def _cfg_validate_json_schema_node_body(
             if branch is False or not isinstance(branch, Mapping):
                 continue
             try:
-                _cfg_validate_json_schema_node(val, branch, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
+                _cfg_validate_json_schema_node_ctx(val, branch, ptr, depth + 1, ctx)
                 matched_any = True
                 break
             except _CfgSchemaDefinitionError:
                 raise
             except _CfgUnproductiveCycleError:
                 saw_any_cycle = True
-                continue
             except YscbError:
-                continue
+                pass
         if not matched_any:
             err_cls = _CfgUnproductiveCycleError if saw_any_cycle else YscbError
             raise err_cls(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': value {val!r} did not match anyOf schema.")
@@ -409,19 +419,208 @@ def _cfg_validate_json_schema_node_body(
             if branch is False or not isinstance(branch, Mapping):
                 continue
             try:
-                _cfg_validate_json_schema_node(val, branch, defs, ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
+                _cfg_validate_json_schema_node_ctx(val, branch, ptr, depth + 1, ctx)
                 match_cnt += 1
             except _CfgSchemaDefinitionError:
                 raise
             except _CfgUnproductiveCycleError:
                 saw_one_cycle = True
-                continue
             except YscbError:
-                continue
+                pass
         if match_cnt != 1:
             err_cls = _CfgUnproductiveCycleError if saw_one_cycle else YscbError
             raise err_cls(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': value {val!r} matched {match_cnt} oneOf branches (expected 1).")
 
+def _cfg_validate_number_constraints(val: int | float, schema: JsonObject, loc: str) -> None:
+    """驗數值範圍與 Decimal 精度 multipleOf 約束，違規拋 YscbError。"""
+    min_v = schema.get("minimum")
+    max_v = schema.get("maximum")
+    ex_min = schema.get("exclusiveMinimum")
+    ex_max = schema.get("exclusiveMaximum")
+    mult_of = schema.get("multipleOf")
+    if type(min_v) in (int, float) and val < min_v:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} < minimum {min_v}.")
+    if type(max_v) in (int, float) and val > max_v:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} > maximum {max_v}.")
+    if type(ex_min) in (int, float) and val <= ex_min:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} <= exclusiveMinimum {ex_min}.")
+    if type(ex_max) in (int, float) and val >= ex_max:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} >= exclusiveMaximum {ex_max}.")
+    if type(mult_of) in (int, float) and math.isfinite(mult_of) and mult_of > 0:
+        if type(val) is int and type(mult_of) is int:
+            if val % mult_of != 0:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.")
+            return
+        if not math.isfinite(val):
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.")
+        try:
+            with decimal.localcontext() as dctx:
+                dctx.prec = 64
+                d_val = decimal.Decimal(str(val))
+                d_mult = decimal.Decimal(str(mult_of))
+                rem = abs(d_val % d_mult)
+                tol = decimal.Decimal("1e-9") * d_mult
+                is_mult = rem <= tol or abs(rem - d_mult) <= tol
+        except (ArithmeticError, ValueError) as exc:
+            raise YscbError(
+                ErrorCode.CONFIG_INVALID,
+                f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.",
+            ) from exc
+        if not is_mult:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.")
+
+
+def _cfg_validate_string_constraints(val: str, schema: JsonObject, loc: str) -> None:
+    """驗字串長度、有界正則、嚴格 Base64 與 x-yscb-vo 值物件約束。"""
+    min_l = schema.get("minLength")
+    max_l = schema.get("maxLength")
+    if type(min_l) is int and len(val) < min_l:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string shorter than minLength {min_l}.")
+    if type(max_l) is int and len(val) > max_l:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string longer than maxLength {max_l}.")
+    raw_pat = schema.get("pattern")
+    if type(raw_pat) is str:
+        if len(raw_pat) > _CFG_MAX_REGEX_PATTERN_LEN:
+            raise _CfgSchemaDefinitionError(
+                ErrorCode.CONFIG_INVALID,
+                f"Oversized regex pattern (>{_CFG_MAX_REGEX_PATTERN_LEN} chars) at '{loc}'.",
+            )
+        try:
+            compiled_pat = re.compile(raw_pat)
+        except re.error as exc:
+            raise _CfgSchemaDefinitionError(ErrorCode.CONFIG_INVALID, f"Invalid regex pattern at '{loc}': {exc}") from exc
+        if compiled_pat.search(val) is None:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string {val!r} does not match pattern {raw_pat!r}.")
+    if schema.get("contentEncoding") == "base64":
+        b64_err = validate_strict_base64_str(val)
+        if b64_err is not None:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {b64_err}")
+    vo_tag = schema.get("x-yscb-vo")
+    if type(vo_tag) is str and vo_tag in SCHEMA_VO_VALIDATORS:
+        try:
+            SCHEMA_VO_VALIDATORS[vo_tag](val)
+        except (TypeError, ValueError) as exc:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': invalid {vo_tag} {val!r}: {exc}") from exc
+
+
+def _cfg_validate_array_constraints(
+    val: list[JsonValue],
+    schema: JsonObject,
+    ptr: str,
+    loc: str,
+    depth: int,
+    ctx: _CfgSchemaEvalCtx,
+) -> None:
+    """驗陣列長度、uniqueItems、prefixItems 與 items 約束。"""
+    min_i = schema.get("minItems")
+    max_i = schema.get("maxItems")
+    if type(min_i) is int and len(val) < min_i:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': array has fewer than {min_i} items.")
+    if type(max_i) is int and len(val) > max_i:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': array exceeds {max_i} items.")
+    if schema.get("uniqueItems") is True:
+        seen_u: set[str] = set()
+        for item_u in val:
+            uk = canonical_json_key(item_u)
+            if uk in seen_u:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': duplicate array item violates uniqueItems.")
+            seen_u.add(uk)
+    pfx_items = schema.get("prefixItems")
+    if isinstance(pfx_items, list):
+        if schema.get("items") is False and len(val) > len(pfx_items):
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': tuple array exceeds {len(pfx_items)} elements.")
+        for idx, (sub_v, sub_s) in enumerate(zip(val, pfx_items)):
+            if isinstance(sub_s, Mapping) or type(sub_s) is bool:
+                _cfg_validate_json_schema_node_ctx(sub_v, sub_s, f"{ptr}/{idx}", depth + 1, ctx)
+    items_sc = schema.get("items")
+    if items_sc is False and not isinstance(pfx_items, list) and len(val) > 0:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': non-empty array rejected by items: false.")
+    if isinstance(items_sc, Mapping):
+        start_i = len(pfx_items) if isinstance(pfx_items, list) else 0
+        for idx in range(start_i, len(val)):
+            _cfg_validate_json_schema_node_ctx(val[idx], items_sc, f"{ptr}/{idx}", depth + 1, ctx)
+
+def _cfg_validate_object_constraints(
+    val: Mapping[str, JsonValue],
+    schema: JsonObject,
+    ptr: str,
+    loc: str,
+    depth: int,
+    ctx: _CfgSchemaEvalCtx,
+) -> None:
+    """驗物件屬性數、必填鍵、propertyNames、properties、patternProperties 與 additionalProperties。"""
+    min_p = schema.get("minProperties")
+    max_p = schema.get("maxProperties")
+    if type(min_p) is int and len(val) < min_p:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': object has fewer than {min_p} properties.")
+    if type(max_p) is int and len(val) > max_p:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': object exceeds {max_p} properties.")
+    req_keys = schema.get("required")
+    if isinstance(req_keys, list):
+        for rk in req_keys:
+            if type(rk) is str and rk not in val:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': missing required property {rk!r}.")
+    prop_names_sc = schema.get("propertyNames")
+    props = schema.get("properties")
+    props_map = props if isinstance(props, Mapping) else {}
+    pat_props = schema.get("patternProperties")
+    pat_props_list: list[tuple[re.Pattern[str], JsonObject | bool]] = []
+    if isinstance(pat_props, Mapping):
+        for p_rx_raw, p_rx_sc in pat_props.items():
+            if type(p_rx_raw) is str and (isinstance(p_rx_sc, Mapping) or type(p_rx_sc) is bool):
+                if len(p_rx_raw) > _CFG_MAX_REGEX_PATTERN_LEN:
+                    raise _CfgSchemaDefinitionError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"Oversized patternProperties regex (>{_CFG_MAX_REGEX_PATTERN_LEN} chars) at '{loc}'.",
+                    )
+                try:
+                    pat_props_list.append((re.compile(p_rx_raw), p_rx_sc))
+                except re.error as exc:
+                    raise _CfgSchemaDefinitionError(
+                        ErrorCode.CONFIG_INVALID,
+                        f"Invalid patternProperties regex at '{loc}': {exc}",
+                    ) from exc
+    add_props = schema.get("additionalProperties", True)
+    for k, v in val.items():
+        child_ptr = f"{ptr}/{k}"
+        if (isinstance(prop_names_sc, Mapping) or type(prop_names_sc) is bool) and type(k) is str:
+            _cfg_validate_json_schema_node_ctx(k, prop_names_sc, child_ptr, depth + 1, ctx)
+        matched_prop_or_pat = False
+        if k in props_map:
+            matched_prop_or_pat = True
+            p_sc = props_map[k]
+            if isinstance(p_sc, Mapping) or type(p_sc) is bool:
+                _cfg_validate_json_schema_node_ctx(v, p_sc, child_ptr, depth + 1, ctx)
+        if type(k) is str and pat_props_list:
+            for comp_rx, rx_sc in pat_props_list:
+                if comp_rx.search(k) is not None:
+                    matched_prop_or_pat = True
+                    _cfg_validate_json_schema_node_ctx(v, rx_sc, child_ptr, depth + 1, ctx)
+        if not matched_prop_or_pat:
+            if add_props is False:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': unknown configuration property {k!r}.")
+            if isinstance(add_props, Mapping):
+                _cfg_validate_json_schema_node_ctx(v, add_props, child_ptr, depth + 1, ctx)
+
+
+def _cfg_validate_json_schema_node_body(
+    val: JsonValue,
+    schema: JsonObject,
+    ptr: str,
+    loc: str,
+    depth: int,
+    ctx: _CfgSchemaEvalCtx,
+) -> None:
+    """入 schema, val 與上下文 -> 線性分派 const/enum、組合器、型別與各型別細部約束 -> 違規拋 YscbError。"""
+    if "const" in schema:
+        expected_c = schema["const"]
+        if type(val) is not type(expected_c) or val != expected_c:
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': expected const {expected_c!r}.")
+    raw_enum = schema.get("enum")
+    if isinstance(raw_enum, list):
+        if not any(type(val) is type(ev) and val == ev for ev in raw_enum):
+            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': value {val!r} not in enum {raw_enum!r}.")
+    _cfg_validate_combinators(val, schema, ptr, loc, depth, ctx)
     raw_type = schema.get("type")
     if type(raw_type) is str:
         if not _cfg_matches_single_json_type(val, raw_type):
@@ -430,162 +629,14 @@ def _cfg_validate_json_schema_node_body(
         type_names = [t for t in raw_type if type(t) is str]
         if type_names and not any(_cfg_matches_single_json_type(val, t) for t in type_names):
             raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': expected JSON type in {type_names!r}, got {type(val).__name__}.")
-
     if type(val) in (int, float):
-        min_v = schema.get("minimum")
-        max_v = schema.get("maximum")
-        ex_min = schema.get("exclusiveMinimum")
-        ex_max = schema.get("exclusiveMaximum")
-        mult_of = schema.get("multipleOf")
-        if type(min_v) in (int, float) and val < min_v:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} < minimum {min_v}.")
-        if type(max_v) in (int, float) and val > max_v:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} > maximum {max_v}.")
-        if type(ex_min) in (int, float) and val <= ex_min:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} <= exclusiveMinimum {ex_min}.")
-        if type(ex_max) in (int, float) and val >= ex_max:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} >= exclusiveMaximum {ex_max}.")
-        if type(mult_of) in (int, float) and math.isfinite(mult_of) and mult_of > 0:
-            if type(val) is int and type(mult_of) is int:
-                if val % mult_of != 0:
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.")
-            else:
-                if not math.isfinite(val):
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.")
-                try:
-                    with decimal.localcontext() as dctx:
-                        dctx.prec = 64
-                        d_val = decimal.Decimal(str(val))
-                        d_mult = decimal.Decimal(str(mult_of))
-                        rem = abs(d_val % d_mult)
-                        tol = decimal.Decimal("1e-9") * d_mult
-                        is_mult = rem <= tol or abs(rem - d_mult) <= tol
-                except (ArithmeticError, ValueError) as exc:
-                    raise YscbError(
-                        ErrorCode.CONFIG_INVALID,
-                        f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.",
-                    ) from exc
-                if not is_mult:
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': {val} is not a multipleOf {mult_of}.")
-
-    if type(val) is str:
-        min_l = schema.get("minLength")
-        max_l = schema.get("maxLength")
-        if type(min_l) is int and len(val) < min_l:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string shorter than minLength {min_l}.")
-        if type(max_l) is int and len(val) > max_l:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string longer than maxLength {max_l}.")
-        raw_pat = schema.get("pattern")
-        if type(raw_pat) is str:
-            if len(raw_pat) > _CFG_MAX_REGEX_PATTERN_LEN:
-                raise _CfgSchemaDefinitionError(
-                    ErrorCode.CONFIG_INVALID,
-                    f"Oversized regex pattern (>{_CFG_MAX_REGEX_PATTERN_LEN} chars) at '{loc}'.",
-                )
-            try:
-                compiled_pat = re.compile(raw_pat)
-            except re.error as exc:
-                raise _CfgSchemaDefinitionError(ErrorCode.CONFIG_INVALID, f"Invalid regex pattern at '{loc}': {exc}") from exc
-            if compiled_pat.search(val) is None:
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': string {val!r} does not match pattern {raw_pat!r}.")
-        if schema.get("contentEncoding") == "base64":
-            if any(ch.isspace() for ch in val):
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': invalid base64 whitespace.")
-            try:
-                raw_b = base64.b64decode(val.encode("ascii"), validate=True)
-            except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': invalid base64 string: {exc}") from exc
-            if base64.b64encode(raw_b).decode("ascii") != val:
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': non-canonical base64 padding.")
-        vo_tag = schema.get("x-yscb-vo")
-        if type(vo_tag) is str and vo_tag in _CFG_VO_VALIDATORS:
-            try:
-                _CFG_VO_VALIDATORS[vo_tag](val)
-            except (TypeError, ValueError) as exc:
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': invalid {vo_tag} {val!r}: {exc}") from exc
-
-    if isinstance(val, list):
-        min_i = schema.get("minItems")
-        max_i = schema.get("maxItems")
-        if type(min_i) is int and len(val) < min_i:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': array has fewer than {min_i} items.")
-        if type(max_i) is int and len(val) > max_i:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': array exceeds {max_i} items.")
-        if schema.get("uniqueItems") is True:
-            seen_u: set[str] = set()
-            for item_u in val:
-                uk = _cfg_json_canonical_item_key(item_u)
-                if uk in seen_u:
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': duplicate array item violates uniqueItems.")
-                seen_u.add(uk)
-        pfx_items = schema.get("prefixItems")
-        if isinstance(pfx_items, list):
-            if schema.get("items") is False and len(val) > len(pfx_items):
-                raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': tuple array exceeds {len(pfx_items)} elements.")
-            for idx, (sub_v, sub_s) in enumerate(zip(val, pfx_items)):
-                if isinstance(sub_s, Mapping) or type(sub_s) is bool:
-                    _cfg_validate_json_schema_node(sub_v, sub_s, defs, f"{ptr}/{idx}", depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
-        items_sc = schema.get("items")
-        if items_sc is False and not isinstance(pfx_items, list) and len(val) > 0:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': non-empty array rejected by items: false.")
-        if isinstance(items_sc, Mapping):
-            start_i = len(pfx_items) if isinstance(pfx_items, list) else 0
-            for idx in range(start_i, len(val)):
-                _cfg_validate_json_schema_node(val[idx], items_sc, defs, f"{ptr}/{idx}", depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
-
-    if isinstance(val, Mapping):
-        min_p = schema.get("minProperties")
-        max_p = schema.get("maxProperties")
-        if type(min_p) is int and len(val) < min_p:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': object has fewer than {min_p} properties.")
-        if type(max_p) is int and len(val) > max_p:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': object exceeds {max_p} properties.")
-        req_keys = schema.get("required")
-        if isinstance(req_keys, list):
-            for rk in req_keys:
-                if type(rk) is str and rk not in val:
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': missing required property {rk!r}.")
-        prop_names_sc = schema.get("propertyNames")
-        props = schema.get("properties")
-        props_map = props if isinstance(props, Mapping) else {}
-        pat_props = schema.get("patternProperties")
-        pat_props_list: list[tuple[re.Pattern[str], JsonObject | bool]] = []
-        if isinstance(pat_props, Mapping):
-            for p_rx_raw, p_rx_sc in pat_props.items():
-                if type(p_rx_raw) is str and (isinstance(p_rx_sc, Mapping) or type(p_rx_sc) is bool):
-                    if len(p_rx_raw) > _CFG_MAX_REGEX_PATTERN_LEN:
-                        raise _CfgSchemaDefinitionError(
-                            ErrorCode.CONFIG_INVALID,
-                            f"Oversized patternProperties regex (>{_CFG_MAX_REGEX_PATTERN_LEN} chars) at '{loc}'.",
-                        )
-                    try:
-                        pat_props_list.append((re.compile(p_rx_raw), p_rx_sc))
-                    except re.error as exc:
-                        raise _CfgSchemaDefinitionError(
-                            ErrorCode.CONFIG_INVALID,
-                            f"Invalid patternProperties regex at '{loc}': {exc}",
-                        ) from exc
-        add_props = schema.get("additionalProperties", True)
-        for k, v in val.items():
-            child_ptr = f"{ptr}/{k}"
-            if (isinstance(prop_names_sc, Mapping) or type(prop_names_sc) is bool) and type(k) is str:
-                _cfg_validate_json_schema_node(k, prop_names_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
-            matched_prop_or_pat = False
-            if k in props_map:
-                matched_prop_or_pat = True
-                p_sc = props_map[k]
-                if isinstance(p_sc, Mapping) or type(p_sc) is bool:
-                    _cfg_validate_json_schema_node(v, p_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
-            if type(k) is str and pat_props_list:
-                for comp_rx, rx_sc in pat_props_list:
-                    if comp_rx.search(k) is not None:
-                        matched_prop_or_pat = True
-                        _cfg_validate_json_schema_node(v, rx_sc, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
-            if not matched_prop_or_pat:
-                if add_props is False:
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Config violation at '{loc}': unknown configuration property {k!r}.")
-                if isinstance(add_props, Mapping):
-                    _cfg_validate_json_schema_node(v, add_props, defs, child_ptr, depth + 1, eff_budget, eff_memo, eff_pinned, eff_in_prog)
+        _cfg_validate_number_constraints(val, schema, loc)
+    elif type(val) is str:
+        _cfg_validate_string_constraints(val, schema, loc)
+    elif isinstance(val, list):
+        _cfg_validate_array_constraints(val, schema, ptr, loc, depth, ctx)
+    elif isinstance(val, Mapping):
+        _cfg_validate_object_constraints(val, schema, ptr, loc, depth, ctx)
 
 
 def _cfg_expand_active_schema_nodes(

@@ -1,6 +1,6 @@
-"""職責：manifest.json 2.0 模型、PEP 503/440 驗證與表面註冊；不涉讀檔或安裝。
+"""職責：manifest.json 2.0 靜態模型與 PEP 503/440 依賴驗證；不涉磁碟讀寫、安裝或執行期表面註冊。
 信任：parse_manifest_dict 強制 12 鍵白名單與路徑/旗標攔截。
-並發與 I/O：零 I/O；模型凍結，_CompiledModuleSurfaceRegistry 以 Lock 護 WeakKeyDictionary。
+並發與 I/O：零 I/O、零可變全域狀態；所有模型凍結。
 """
 
 from __future__ import annotations
@@ -8,17 +8,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import re
-import threading
 from types import MappingProxyType
-from typing import ClassVar, Final, Mapping, Optional, TypeVar
-from weakref import WeakKeyDictionary
+from typing import Final, Mapping, Optional, TypeVar
 
 _TVal = TypeVar("_TVal")
 
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import (
     ModuleId,
-    TaskId,
     SemVer4,
     VersionConstraint,
     is_valid_relative_segment,
@@ -29,6 +26,7 @@ from core.foundation.primitives import (
     validate_relative_segment,
 )
 
+CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
 CFG_RESERVED_NON_MODULE_IDS: Final[frozenset[str]] = frozenset(
     {"locks", "wheels", "daemon", "logs", "project", "config.local", "storage.local"}
 )
@@ -198,88 +196,6 @@ def normalize_pep503_token(raw_token: str, *, label: str = "pip package name") -
     return collapsed
 
 
-def parse_pip_package_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
-    """入 raw_key -> 拆解並以 PEP 503 正規化套件名與 extras(無I/O) -> 回 (base, extras) 或拋 ValueError。"""
-    require_pure_str(raw_key, "pip package name", non_empty=True)
-    cleaned = raw_key.strip()
-    if "[" not in cleaned and "]" not in cleaned:
-        return (normalize_pep503_token(cleaned, label="pip package name"), frozenset())
-    if not cleaned.endswith("]") or cleaned.count("[") != 1 or cleaned.count("]") != 1:
-        raise ValueError(f"Malformed extras in pip package name: {raw_key!r}")
-    base_part, extras_part = cleaned[:-1].split("[", 1)
-    norm_base = normalize_pep503_token(base_part, label="pip package name")
-    raw_extras = [item.strip() for item in extras_part.split(",")]
-    if not raw_extras or any(not item for item in raw_extras):
-        raise ValueError(f"Empty extra identifier in pip package name: {raw_key!r}")
-    norm_extras = frozenset(normalize_pep503_token(item, label="pip package extra") for item in raw_extras)
-    return (norm_base, norm_extras)
-
-
-def parse_pip_constraint_clauses(raw_constraint: str) -> tuple[str, ...]:
-    """入 raw_constraint -> 禁控制字元並正規化排序 PEP 440 約束子句(無I/O) -> 回 tuple[str, ...] 或拋 ValueError。"""
-    require_pure_str(raw_constraint, "pip version constraint")
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_constraint):
-        raise ValueError(f"Control characters forbidden in pip version constraint: {raw_constraint!r}")
-    trimmed = raw_constraint.strip()
-    if not trimmed or trimmed == "*":
-        return ()
-    parts = [seg.strip() for seg in trimmed.split(",")]
-    if not parts or any(not seg for seg in parts):
-        raise ValueError(f"Malformed comma clause in pip version constraint: {raw_constraint!r}")
-    normalized: set[str] = set()
-    for seg in parts:
-        compact = _CFG_PEP440_CLAUSE_OP_SPACE_RE.sub(r"\1", seg)
-        if compact in ("*", "==*"):
-            continue
-        if _CFG_PEP440_CLAUSE_RE.fullmatch(compact) is None:
-            raise ValueError(f"Invalid PEP 440 version specifier clause {seg!r} in {raw_constraint!r}")
-        normalized.add(compact)
-    return tuple(sorted(normalized))
-
-
-def _cfg_normalize_pep503_token(raw_token: str, *, label: str) -> str:
-    """入 raw_token, label -> 轉小寫摺疊 [-_.]+ 為 - 並驗 PEP 503(無I/O) -> 回 str 或拋 CONFIG_INVALID。"""
-    try:
-        return normalize_pep503_token(raw_token, label=label)
-    except ValueError as exc:
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"Invalid {label} in ModuleManifest.pip_dependencies: {raw_token!r}",
-        ) from exc
-
-
-def _cfg_normalize_pip_package_key(clean_pkg: str, raw_pkg: object) -> str:
-    """入 clean_pkg, raw_pkg -> 正規化名與排序 extras（無I/O） -> 回 PEP 503 鍵或拋錯。"""
-    if "[" not in clean_pkg and "]" not in clean_pkg:
-        return _cfg_normalize_pep503_token(clean_pkg, label="pip package name")
-    if not clean_pkg.endswith("]") or clean_pkg.count("[") != 1 or clean_pkg.count("]") != 1:
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"Malformed extras in ModuleManifest.pip_dependencies key: {raw_pkg!r}",
-        )
-    base_part, extras_part = clean_pkg[:-1].split("[", 1)
-    canon_base = _cfg_normalize_pep503_token(base_part, label="pip package name")
-    raw_extras = [item.strip() for item in extras_part.split(",")]
-    if not raw_extras or any(not item for item in raw_extras):
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"Empty extra identifier in ModuleManifest.pip_dependencies key: {raw_pkg!r}",
-        )
-    norm_extras: list[str] = []
-    seen_extras: set[str] = set()
-    for extra_item in raw_extras:
-        canon_extra = _cfg_normalize_pep503_token(extra_item, label="pip package extra")
-        if canon_extra in seen_extras:
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"Duplicate extra '{canon_extra}' in ModuleManifest.pip_dependencies key: {raw_pkg!r}",
-            )
-        seen_extras.add(canon_extra)
-        norm_extras.append(canon_extra)
-    norm_extras.sort()
-    return f"{canon_base}[{','.join(norm_extras)}]" 
-
-
 _CFG_ARCHIVE_SPEC_SUFFIXES: Final[tuple[str, ...]] = (
     ".whl",
     ".zip",
@@ -291,36 +207,98 @@ _CFG_ARCHIVE_SPEC_SUFFIXES: Final[tuple[str, ...]] = (
 )
 
 
-# Why: 禁 - 旗標與歸檔後綴，防由版本字串注入 pip 參數。
-def _cfg_validate_pip_version_spec(clean_spec: str, clean_pkg: str, raw_spec: object) -> None:
-    """入 clean_spec, clean_pkg -> 禁 - 旗標與歸檔後綴並驗 PEP 440(無I/O) -> 回 None 或拋 CONFIG_INVALID。"""
-    if clean_spec.startswith("-"):
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"Option flag syntax forbidden in ModuleManifest.pip_dependencies[{clean_pkg!r}]: {raw_spec!r}",
-        )
-    if not clean_spec or clean_spec == "*":
-        return
-    parts = [seg.strip() for seg in clean_spec.split(",")]
+def _parse_pip_package_and_extras_core(
+    raw_key: str,
+    *,
+    forbid_duplicate_extras: bool,
+) -> tuple[str, tuple[str, ...]]:
+    """入 raw_key 與嚴格重複旗標 -> 解析並以 PEP 503 正規化套件名與排序 extras（無 I/O） -> 回 (base, extras) 或拋 ValueError。"""
+    require_pure_str(raw_key, "pip package name", non_empty=True)
+    cleaned = raw_key.strip()
+    if "[" not in cleaned and "]" not in cleaned:
+        return (normalize_pep503_token(cleaned, label="pip package name"), ())
+    if not cleaned.endswith("]") or cleaned.count("[") != 1 or cleaned.count("]") != 1:
+        raise ValueError(f"Malformed extras in pip package name: {raw_key!r}")
+    base_part, extras_part = cleaned[:-1].split("[", 1)
+    norm_base = normalize_pep503_token(base_part, label="pip package name")
+    raw_extras = [item.strip() for item in extras_part.split(",")]
+    if not raw_extras or any(not item for item in raw_extras):
+        raise ValueError(f"Empty extra identifier in pip package name: {raw_key!r}")
+    seen: set[str] = set()
+    for item in raw_extras:
+        canon_extra = normalize_pep503_token(item, label="pip package extra")
+        if forbid_duplicate_extras and canon_extra in seen:
+            raise ValueError(f"Duplicate extra '{canon_extra}' in pip package name: {raw_key!r}")
+        seen.add(canon_extra)
+    return (norm_base, tuple(sorted(seen)))
+
+
+def _parse_pip_constraint_clauses_core(
+    raw_constraint: str,
+    *,
+    forbid_flags_and_archives: bool,
+) -> tuple[str, ...]:
+    """入 raw_constraint 與嚴格注入旗標 -> 驗 PEP 440 子句（可選攔截 - 旗標與歸檔後綴） -> 回排序子句或拋 ValueError。"""
+    require_pure_str(raw_constraint, "pip version constraint")
+    if _cfg_has_control_chars(raw_constraint):
+        raise ValueError(f"Control characters forbidden in pip version constraint: {raw_constraint!r}")
+    trimmed = raw_constraint.strip()
+    if forbid_flags_and_archives and trimmed.startswith("-"):
+        raise ValueError(f"Option flag syntax forbidden in pip version constraint: {raw_constraint!r}")
+    if not trimmed or trimmed == "*":
+        return ()
+    parts = [seg.strip() for seg in trimmed.split(",")]
     if not parts or any(not seg for seg in parts):
-        raise YscbError(
-            ErrorCode.CONFIG_INVALID,
-            f"Malformed comma clause in ModuleManifest.pip_dependencies[{clean_pkg!r}]: {raw_spec!r}",
-        )
+        raise ValueError(f"Malformed comma clause in pip version constraint: {raw_constraint!r}")
+    normalized: set[str] = set()
     for seg in parts:
-        if seg.lower().endswith(_CFG_ARCHIVE_SPEC_SUFFIXES):
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"Archive filename syntax forbidden in ModuleManifest.pip_dependencies[{clean_pkg!r}]: {raw_spec!r}",
-            )
+        if forbid_flags_and_archives and seg.lower().endswith(_CFG_ARCHIVE_SPEC_SUFFIXES):
+            raise ValueError(f"Archive filename syntax forbidden in pip version constraint: {raw_constraint!r}")
         compact = _CFG_PEP440_CLAUSE_OP_SPACE_RE.sub(r"\1", seg)
         if compact in ("*", "==*"):
             continue
         if _CFG_PEP440_CLAUSE_RE.fullmatch(compact) is None:
-            raise YscbError(
-                ErrorCode.CONFIG_INVALID,
-                f"Invalid PEP 440 version specifier {seg!r} in ModuleManifest.pip_dependencies[{clean_pkg!r}]: {raw_spec!r}",
-            )
+            raise ValueError(f"Invalid PEP 440 version specifier clause {seg!r} in {raw_constraint!r}")
+        normalized.add(compact)
+    return tuple(sorted(normalized))
+
+
+def parse_pip_package_and_extras(raw_key: str) -> tuple[str, frozenset[str]]:
+    """入 raw_key -> 拆解並以 PEP 503 正規化套件名與 extras（無 I/O） -> 回 (base, extras) 或拋 ValueError。"""
+    base, extras = _parse_pip_package_and_extras_core(raw_key, forbid_duplicate_extras=False)
+    return (base, frozenset(extras))
+
+
+def parse_pip_constraint_clauses(raw_constraint: str) -> tuple[str, ...]:
+    """入 raw_constraint -> 禁控制字元並正規化排序 PEP 440 約束子句（無 I/O） -> 回 tuple[str, ...] 或拋 ValueError。"""
+    return _parse_pip_constraint_clauses_core(raw_constraint, forbid_flags_and_archives=False)
+
+
+def _cfg_normalize_pip_package_key(clean_pkg: str, raw_pkg: object) -> str:
+    """入 clean_pkg, raw_pkg -> 正規化名與禁重複排序 extras（無 I/O） -> 回 PEP 503 鍵或拋 CONFIG_INVALID。"""
+    try:
+        canon_base, norm_extras = _parse_pip_package_and_extras_core(
+            clean_pkg,
+            forbid_duplicate_extras=True,
+        )
+    except ValueError as exc:
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"Invalid ModuleManifest.pip_dependencies key {raw_pkg!r}: {exc}",
+        ) from exc
+    return f"{canon_base}[{','.join(norm_extras)}]" if norm_extras else canon_base
+
+
+# Why: 禁 - 旗標與歸檔後綴，防由版本字串注入 pip 參數。
+def _cfg_validate_pip_version_spec(clean_spec: str, clean_pkg: str, raw_spec: object) -> None:
+    """入 clean_spec, clean_pkg -> 禁 - 旗標與歸檔後綴並驗 PEP 440（無 I/O） -> 回 None 或拋 CONFIG_INVALID。"""
+    try:
+        _parse_pip_constraint_clauses_core(clean_spec, forbid_flags_and_archives=True)
+    except ValueError as exc:
+        raise YscbError(
+            ErrorCode.CONFIG_INVALID,
+            f"Invalid ModuleManifest.pip_dependencies[{clean_pkg!r}] ({raw_spec!r}): {exc}",
+        ) from exc
 
 
 def _cfg_freeze_pip_dependencies(raw: object) -> Mapping[str, str]:
@@ -593,107 +571,6 @@ def _cfg_parse_raw_release_meta(raw_rel: object, *, label: str) -> Optional[Rele
     if type(raw_sum) is not str:
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid release summary in {label}.")
     return ReleaseMeta(release_type=raw_t.strip(), urgency=urgency, summary=raw_sum)
-
-
-_EMPTY_GROUP_SUMMARIES: Final[Mapping[str, str]] = MappingProxyType({})
-
-
-def _cfg_freeze_group_summaries(raw: object) -> Mapping[str, str]:
-    """入 raw -> 驗 Mapping[非空str, str] 並正規化凍結(無I/O) -> 回 MappingProxyType 或拋錯。"""
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"module group_summaries must be a Mapping, got {type(raw).__name__}")
-    clean_gs: dict[str, str] = {}
-    for k, v in raw.items():
-        raw_k = require_pure_str(k, "module group_summaries key", non_empty=True)
-        if _cfg_has_control_chars(raw_k):
-            raise ValueError(f"module group_summaries key must not contain control characters: {raw_k!r}")
-        segs = tuple(raw_k.split())
-        if not segs:
-            raise ValueError("module group_summaries key cannot be blank whitespace")
-        clean_k = " ".join(segs)
-        clean_v = _cfg_validate_pure_str(v, f"module group_summaries[{clean_k!r}]")
-        clean_gs[clean_k] = clean_v
-    return MappingProxyType(clean_gs)
-
-
-# Why: Lock+WeakKeyDictionary 旁路掛載元資料，守住禁跨類別存取 _private 且不阻 GC。
-class _CompiledModuleSurfaceRegistry:
-    """YscbModule 表面元資料旁路表；類別 _LOCK 護 WeakKeyDictionary，隨 GC 釋放。"""
-    _LOCK: ClassVar[threading.Lock] = threading.Lock()
-    _META: ClassVar[
-        WeakKeyDictionary[object, tuple[tuple[str, ...], str, frozenset[TaskId], Mapping[str, str]]]
-    ] = WeakKeyDictionary()
-
-    @classmethod
-    def register(
-        cls,
-        yscb_module: object,
-        aliases: tuple[str, ...],
-        description: str,
-        root_default_tasks: frozenset[TaskId] = frozenset(),
-        group_summaries: Mapping[str, str] = MappingProxyType({}),
-    ) -> None:
-        """入 yscb_module, aliases, desc, roots, group_summaries -> 驗型別持 _LOCK 寫 WeakKeyDictionary(無I/O) -> 非法拋錯。"""
-        clean_aliases = require_typed_tuple(aliases, str, "module aliases")
-        clean_desc = _cfg_validate_pure_str(description, "module description")
-        clean_roots = frozenset(t for t in root_default_tasks if isinstance(t, TaskId))
-        frozen_gs = _cfg_freeze_group_summaries(group_summaries)
-        with cls._LOCK:
-            cls._META[yscb_module] = (clean_aliases, clean_desc, clean_roots, frozen_gs)
-
-    @classmethod
-    def lookup(cls, yscb_module: object) -> tuple[tuple[str, ...], str]:
-        """入 yscb_module -> 持 _LOCK 查 WeakKeyDictionary(無I/O) -> 回 (aliases, desc)，缺省 ((), '')。"""
-        with cls._LOCK:
-            found = cls._META.get(yscb_module)
-        return (found[0], found[1]) if found is not None else ((), "")
-
-    @classmethod
-    def lookup_root_defaults(cls, yscb_module: object) -> frozenset[TaskId]:
-        """入 yscb_module -> 持 _LOCK 查根預設任務(無I/O) -> 回 frozenset[TaskId]，未註冊回空集合。"""
-        with cls._LOCK:
-            found = cls._META.get(yscb_module)
-        return found[2] if found is not None else frozenset()
-
-    @classmethod
-    def lookup_group_summaries(cls, yscb_module: object) -> Mapping[str, str]:
-        """入 yscb_module -> 持 _LOCK 查群組摘要映射(無I/O) -> 回唯讀 Mapping[str, str]。"""
-        with cls._LOCK:
-            found = cls._META.get(yscb_module)
-        return found[3] if found is not None else _EMPTY_GROUP_SUMMARIES
-
-
-def register_compiled_module_surface_meta(
-    yscb_module: object,
-    *,
-    aliases: tuple[str, ...] = (),
-    description: str = "",
-    root_default_tasks: frozenset[TaskId] = frozenset(),
-    group_summaries: Mapping[str, str] = MappingProxyType({}),
-) -> None:
-    """入 yscb_module 與表面參數 -> 委派 register 加鎖弱引用綁定(無I/O) -> 回 None，非法拋錯。"""
-    _CompiledModuleSurfaceRegistry.register(
-        yscb_module,
-        aliases,
-        description,
-        root_default_tasks,
-        group_summaries,
-    )
-
-
-def lookup_compiled_module_surface_meta(yscb_module: object) -> tuple[tuple[str, ...], str]:
-    """入 yscb_module -> 委派 lookup 加鎖讀別名與描述(無I/O) -> 回 (aliases, desc) 或空值。"""
-    return _CompiledModuleSurfaceRegistry.lookup(yscb_module)
-
-
-def lookup_compiled_module_root_default_tasks(yscb_module: object) -> frozenset[TaskId]:
-    """入 yscb_module -> 委派 lookup_root_defaults 加鎖讀 cli=() 任務(無I/O) -> 回 frozenset[TaskId]。"""
-    return _CompiledModuleSurfaceRegistry.lookup_root_defaults(yscb_module)
-
-
-def lookup_compiled_module_group_summaries(yscb_module: object) -> Mapping[str, str]:
-    """入 yscb_module -> 委派 lookup_group_summaries 加鎖讀群組摘要(無I/O) -> 回唯讀 Mapping[str, str]。"""
-    return _CompiledModuleSurfaceRegistry.lookup_group_summaries(yscb_module)
 
 
 def parse_manifest_dict(

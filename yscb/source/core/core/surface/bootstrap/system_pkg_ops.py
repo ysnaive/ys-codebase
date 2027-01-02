@@ -73,7 +73,7 @@ from core.foundation import (
     strict_parse_json_object,
 )
 from core.metadata.config import parse_manifest_dict
-from core.metadata.contributes import discover_installed_manifests_map
+from core.metadata.contributes import discover_installed_manifests_map, extract_validated_health_checks
 import core.packaging.env as _env
 import core.packaging.installer as _installer
 from core.surface.cli import CLI_DEFAULT_PROVIDER_URL, WorkspaceTasksIndexCache
@@ -905,7 +905,7 @@ class PackageTaskGroup(TaskGroup):
         kernel = resolve_bound_kernel(self, ctx.workspace_root)
         host_cfg = kernel.config_store.load_host_config()
         manifests = kernel.discover_installed_manifests()
-        group_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(manifests.values()))
+        group_specs = _env.env_resolve_manifest_specs(tuple(manifests.values()))
         rows: list[JsonValue] = []
         prov_url = host_cfg.default_provider.strip() or CLI_DEFAULT_PROVIDER_URL
         prov_client = _installer.ProviderClient(yscb_root=kernel.yscb_root, default_provider=prov_url, host_dir=kernel.host_dir) if req.remote else None
@@ -1021,7 +1021,7 @@ class PackageTaskGroup(TaskGroup):
         broken_venvs: list[JsonValue] = []
         healthy_venv_mods = 0
         try:
-            active_env_specs = _env.ImmutableVenvPool.resolve_group_specs(
+            active_env_specs = _env.env_resolve_manifest_specs(
                 tuple(kernel.discover_installed_manifests().values())
             )
             for mod_id in sorted(active_env_specs.keys(), key=lambda m: m.value):
@@ -1118,7 +1118,7 @@ class PackageTaskGroup(TaskGroup):
         tier1_module_ids: set[str] = set()
         try:
             installed_manifests = kernel.discover_installed_manifests()
-            active_specs = _env.ImmutableVenvPool.resolve_group_specs(tuple(installed_manifests.values()))
+            active_specs = _env.env_resolve_manifest_specs(tuple(installed_manifests.values()))
             tier1_module_ids = {m.value for m in active_specs.keys()}
             for mod_id in sorted(active_specs.keys(), key=lambda m: m.value):
                 rep = kernel.env_probe.check_quick(active_specs[mod_id])
@@ -1179,8 +1179,8 @@ class PackageTaskGroup(TaskGroup):
 
         # Phase 2: Controlled Module Health Probes (zero domain bias, bounded parallel execution with deterministic ordering)
         module_checks: list[JsonValue] = []
-        raw_hc_buckets = core_agg.raw_merged.get("health_checks")
-        if isinstance(raw_hc_buckets, Mapping):
+        hc_entries = extract_validated_health_checks(core_agg)
+        if hc_entries:
             route_meta: dict[str, tuple[SecurityTier, bool, SelfMutationScope]] = {
                 r.task_id.value: (r.security_tier, r.interactive_tty, r.mutation_scope)
                 for r in kernel.list_route_specs()
@@ -1194,69 +1194,67 @@ class PackageTaskGroup(TaskGroup):
                 tuple[int, str, str, str, TaskRef[HealthCheckInput, HealthCheckResult], HealthCheckInput, bool]
             ] = []
 
-            for donor_id in sorted(raw_hc_buckets.keys()):
-                bucket = raw_hc_buckets[donor_id]
-                if type(donor_id) is not str or not isinstance(bucket, Mapping):
+            for hc_entry in hc_entries:
+                donor_id = hc_entry.donor_module
+                check_key = hc_entry.check_key
+                contrib = hc_entry.contribution
+                if not contrib.enabled:
                     continue
-                for check_key in sorted(bucket.keys()):
-                    entry = bucket[check_key]
-                    if not isinstance(entry, Mapping) or entry.get("enabled", True) is False:
-                        continue
-                    tid_str = str(entry.get("task_id", "")).strip()
-                    lbl = str(entry.get("label") or check_key)
-                    if donor_id in broken_venvs or donor_id in degraded_mods or donor_id in drifted_unhealthy:
-                        slot_entries.append((
-                            "warn",
-                            None,
-                            {
-                                "module": donor_id, "check": check_key, "label": lbl, "status": "warn",
-                                "summary": "Skipped probe (module or environment unhealthy in Phase 1).",
-                                "skipped": True, "items": [],
-                            },
-                        ))
-                        continue
-                    try:
-                        parsed_tid = TaskId(tid_str)
-                    except ValueError:
-                        slot_entries.append((
-                            "error",
-                            None,
-                            {
-                                "module": donor_id, "check": check_key, "label": lbl, "status": "error",
-                                "summary": f"Rejected invalid health_checks task_id: {tid_str!r}", "items": [],
-                            },
-                        ))
-                        continue
-                    meta_tup = route_meta.get(parsed_tid.value)
-                    if (
-                        parsed_tid.module_id.value != donor_id
-                        or meta_tup is None
-                        or meta_tup[0] != SecurityTier.SAFE
-                        or meta_tup[1] is not False
-                        or meta_tup[2] != SelfMutationScope.NONE
-                    ):
-                        slot_entries.append((
-                            "error",
-                            None,
-                            {
-                                "module": donor_id, "check": check_key, "label": lbl, "status": "error",
-                                "summary": f"Rejected unsafe or cross-module health probe '{parsed_tid.value}'.", "items": [],
-                            },
-                        ))
-                        continue
-                    probe_in = HealthCheckInput(remote=bool(req.remote and entry.get("supports_remote") is True))
-                    probe_ref: TaskRef[HealthCheckInput, HealthCheckResult] = TaskRef(parsed_tid, HealthCheckInput, HealthCheckResult)
-                    slot_idx = len(slot_entries)
-                    slot_entries.append(None)
-                    runnable_probes.append((
-                        slot_idx,
-                        donor_id,
-                        check_key,
-                        lbl,
-                        probe_ref,
-                        probe_in,
-                        donor_id in tier1_module_ids,
+                tid_str = (contrib.task_id or "").strip()
+                lbl = contrib.label or check_key
+                if donor_id in broken_venvs or donor_id in degraded_mods or donor_id in drifted_unhealthy:
+                    slot_entries.append((
+                        "warn",
+                        None,
+                        {
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "warn",
+                            "summary": "Skipped probe (module or environment unhealthy in Phase 1).",
+                            "skipped": True, "items": [],
+                        },
                     ))
+                    continue
+                try:
+                    parsed_tid = TaskId(tid_str)
+                except ValueError:
+                    slot_entries.append((
+                        "error",
+                        None,
+                        {
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                            "summary": f"Rejected invalid health_checks task_id: {tid_str!r}", "items": [],
+                        },
+                    ))
+                    continue
+                meta_tup = route_meta.get(parsed_tid.value)
+                if (
+                    parsed_tid.module_id.value != donor_id
+                    or meta_tup is None
+                    or meta_tup[0] != SecurityTier.SAFE
+                    or meta_tup[1] is not False
+                    or meta_tup[2] != SelfMutationScope.NONE
+                ):
+                    slot_entries.append((
+                        "error",
+                        None,
+                        {
+                            "module": donor_id, "check": check_key, "label": lbl, "status": "error",
+                            "summary": f"Rejected unsafe or cross-module health probe '{parsed_tid.value}'.", "items": [],
+                        },
+                    ))
+                    continue
+                probe_in = HealthCheckInput(remote=bool(req.remote and contrib.supports_remote))
+                probe_ref: TaskRef[HealthCheckInput, HealthCheckResult] = TaskRef(parsed_tid, HealthCheckInput, HealthCheckResult)
+                slot_idx = len(slot_entries)
+                slot_entries.append(None)
+                runnable_probes.append((
+                    slot_idx,
+                    donor_id,
+                    check_key,
+                    lbl,
+                    probe_ref,
+                    probe_in,
+                    donor_id in tier1_module_ids,
+                ))
 
             def _invoke_probe(
                 p_ref: TaskRef[HealthCheckInput, HealthCheckResult], p_in: HealthCheckInput

@@ -10,7 +10,6 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import re
 import sys
@@ -23,7 +22,6 @@ from core.filesystem.fs import (
     read_json_dict,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
-    robust_rmtree_nofollow,
 )
 from core.foundation.errors import YscbError
 from core.foundation.json_strict import JsonObject
@@ -300,7 +298,7 @@ def env_resolve_manifest_specs(manifests: Sequence[ModuleManifest]) -> Mapping[M
     extras_by_group: dict[str, dict[str, set[str]]] = {}
     for manifest in manifest_tup:
         if manifest.id in seen_ids:
-            raise ValueError(f"Duplicate ModuleManifest id in resolve_group_specs: {manifest.id}")
+            raise ValueError(f"Duplicate ModuleManifest id in env_resolve_manifest_specs: {manifest.id}")
         seen_ids.add(manifest.id)
         if not manifest.is_tier1:
             continue
@@ -475,9 +473,3 @@ def env_probe_ready_python(yscb_root: HostPath, spec: EnvSpec) -> Optional[HostP
     if env_quick_probe_issues(env_dir, spec):
         return None
     return env_find_python_exe(env_dir)
-
-
-def env_robust_rmtree(target_dir: Path, *, clear_readonly_files: bool) -> None:
-    """入目錄與旗標->委派 `robust_rmtree_nofollow` 禁穿透刪樹->回None或拋錯"""
-    _ = clear_readonly_files
-    robust_rmtree_nofollow(target_dir, max_retries=1, ignore_missing=True)

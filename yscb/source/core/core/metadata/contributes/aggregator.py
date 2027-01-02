@@ -40,10 +40,9 @@ from core.foundation.primitives import (
     require_typed_tuple,
 )
 from core.metadata.config import ModuleManifest
-from core.metadata.contributes import core_policy as _core_policy
 from core.metadata.contributes.compiler import compile_extension_points
-from core.metadata.contributes.core_policy import ctb_validate_core_builtin_extras
-from core.metadata.contributes.merger import ctb_apply_validated_donor_points
+from core.metadata.contributes.core_policy import CtbCorePolicyCtx, ctb_validate_core_builtin_extras
+from core.metadata.contributes.merger import CtbMergeTargetState, ctb_apply_validated_donor_points
 from core.metadata.contributes.provenance import CtbProvenanceTracker, ProvenanceGraph
 from core.metadata.contributes.spec import (
     ContributesSchemaBundle,
@@ -62,11 +61,85 @@ _EMPTY_LIVE_SPECS: Final[Mapping[ModuleId, Sequence[ExtensionPointSpec[object]]]
 _PROJECT_DONOR_LABEL: Final[str] = "project"
 
 
-def __getattr__(name: str) -> object:
-    """相容轉發 `core_policy` 公開檢查原語予歷史測試匯入路徑。"""
-    if name == "ctb_check_contributed_target_uri":
-        return _core_policy.ctb_check_contributed_target_uri
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+def _ctb_stat_module_json_tree(mod_base: str, dm_id_str: str) -> Optional[list[tuple[str, int, int]]]:
+    """入單一模組目錄與模組名 -> 防符號連結深度掃描模組內所有 .json 取 lstat 簽章 -> 遇連結或錯誤回 None。"""
+    if not os.path.lexists(mod_base):
+        return []
+    if is_symlink_or_reparse(mod_base) or not os.path.isdir(mod_base):
+        return None
+    mod_base_prefix_len = len(mod_base) + 1
+    mod_json_items: list[tuple[str, int, int]] = []
+    dir_stack: list[str] = [mod_base]
+    while dir_stack:
+        cur_d = dir_stack.pop()
+        try:
+            with os.scandir(cur_d) as sc_it:
+                sc_ents = list(sc_it)
+        except OSError:
+            return None
+        for ent in sc_ents:
+            ent_name = ent.name
+            if ent_name.startswith("__pycache__"):
+                continue
+            if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)):
+                return None
+            if ent.is_dir(follow_symlinks=False):
+                dir_stack.append(ent.path)
+            elif len(ent_name) >= 5 and ent_name[-5:].lower() == ".json":
+                try:
+                    ent_st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    return None
+                if stat.S_ISLNK(ent_st.st_mode) or not stat.S_ISREG(ent_st.st_mode):
+                    return None
+                rel_j = (
+                    os.path.relpath(ent.path, mod_base).replace("\\", "/")
+                    if IS_WINDOWS
+                    else ent.path[mod_base_prefix_len:]
+                )
+                mod_json_items.append(
+                    (f"mj:{dm_id_str}:{rel_j}", ent_st.st_mtime_ns ^ (ent_st.st_ino << 8), ent_st.st_size)
+                )
+    if len(mod_json_items) > 1:
+        mod_json_items.sort(key=lambda item: item[0])
+    return mod_json_items
+
+
+def _ctb_infer_donor_from_label(
+    clean_label: str,
+    norm_lbl: str,
+    yscb_root: HostPath,
+) -> tuple[Optional[ModuleId], Optional[HostPath]]:
+    """入來源標籤與 yscb_root -> 推導貢獻模組 ID 與磁碟根目錄覆寫 -> 回 (inferred_donor, donor_root_override)。"""
+    tail_lbl = norm_lbl.split(":", 1)[-1].strip("/") if clean_label.startswith("module:") else norm_lbl
+    lbl_parts = [p for p in tail_lbl.split("/") if p]
+    if len(lbl_parts) >= 3 and lbl_parts[-2] == "contributes":
+        cand_d = lbl_parts[-3]
+        is_source_lbl = len(lbl_parts) >= 4 and lbl_parts[-4] == "source"
+    else:
+        is_source_lbl = len(lbl_parts) >= 2 and lbl_parts[0] == "source"
+        if len(lbl_parts) >= 2 and lbl_parts[0] in (".modules", "source"):
+            cand_d = lbl_parts[1]
+        elif lbl_parts:
+            cand_d = lbl_parts[0]
+        else:
+            cand_d = ""
+    try:
+        inferred_donor: Optional[ModuleId] = ModuleId(cand_d)
+    except ValueError:
+        return (None, None)
+    cand_mod_hp = try_resolve_contained_subpath(yscb_root, ".modules", inferred_donor.value)
+    if cand_mod_hp is not None and os.path.isdir(str(cand_mod_hp)):
+        return (inferred_donor, cand_mod_hp)
+    if is_source_lbl or (not clean_label.startswith("module:") and len(lbl_parts) >= 3 and lbl_parts[-2] == "contributes"):
+        cand_src = try_resolve_contained_subpath(yscb_root, "source", inferred_donor.value)
+        if cand_src is None or not os.path.isdir(str(cand_src)):
+            parent_hp = HostPath(yscb_root.path.parent)
+            cand_alt = try_resolve_contained_subpath(parent_hp, "source", inferred_donor.value)
+            if cand_alt is not None and os.path.isdir(str(cand_alt)):
+                cand_src = cand_alt
+        return (inferred_donor, cand_src)
+    return (inferred_donor, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,13 +587,10 @@ class ContributesAggregator:
         bundle: Optional[ContributesSchemaBundle],
         strict: bool,
         record_read_issues: bool,
-        raw_merged: MutableJsonObject,
-        prov: CtbProvenanceTracker,
-        unique_owners: dict[str, dict[str, str]],
-        issues: list[ValidationIssue],
+        state: CtbMergeTargetState,
         authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
     ) -> None:
-        """輸入根路徑、目標模組與拓撲清單 -> 鎖外依序讀取、驗證與合併第一階模組貢獻（含唯讀 I/O） -> 原地更新 raw_merged、prov 與 issues。"""
+        """輸入根路徑、目標模組、拓撲清單與累積狀態 -> 鎖外依序讀取、驗證與合併第一階模組貢獻（含唯讀 I/O） -> 原地更新 state。"""
         for donor_manifest in topo_donors:
             donor_id = donor_manifest.id
             donor_label = f"module:{donor_id.value}/contributes/{target_module.value}.json"
@@ -531,7 +601,7 @@ class ContributesAggregator:
                 continue
             if loaded.error_message is not None or loaded.payload is None:
                 if record_read_issues:
-                    issues.append(
+                    state.issues.append(
                         ValidationIssue(
                             severity=ValidationSeverity.ERROR if strict else ValidationSeverity.WARNING,
                             source_label=donor_label,
@@ -547,31 +617,31 @@ class ContributesAggregator:
                 bundle=bundle,
                 strict=strict,
                 is_project_override=False,
-                existing_merged=raw_merged,
+                existing_merged=state.raw_merged,
             )
             if record_read_issues:
-                issues.extend(val_res.issues)
-            eff_donor_points, _ = ctb_validate_core_builtin_extras(
+                state.issues.extend(val_res.issues)
+            policy_ctx = CtbCorePolicyCtx(
                 yscb_root=yscb_root,
                 target_module=target_module,
                 donor_module=donor_id,
                 source_label=donor_label,
-                sanitized_points=val_res.sanitized_points,
                 strict=strict,
-                issues=issues,
                 authorized_readonly_schemes=authorized_readonly_schemes,
             )
+            eff_donor_points, _ = ctb_validate_core_builtin_extras(
+                policy_ctx,
+                sanitized_points=val_res.sanitized_points,
+                issues=state.issues,
+            )
             ctb_apply_validated_donor_points(
-                raw_merged=raw_merged,
+                state,
                 sanitized_points=eff_donor_points,
                 bundle=bundle,
                 donor=donor_id.value,
                 source_label=donor_label,
                 strict=strict,
                 is_project_override=False,
-                prov=prov,
-                unique_owners=unique_owners,
-                issues=issues,
             )
 
     @staticmethod
@@ -604,47 +674,12 @@ class ContributesAggregator:
                     if has_symlink_raw_path(os.path.join(root_raw, ".modules")):
                         return None
                     mods_dir_checked = True
-                mod_base = os.path.join(root_raw, ".modules", dm.id.value)
-                if os.path.lexists(mod_base):
-                    if is_symlink_or_reparse(mod_base) or not os.path.isdir(mod_base):
-                        return None
-                    mod_base_prefix_len = len(mod_base) + 1
-                    dm_id_str = dm.id.value
-                    mod_json_items: list[tuple[str, int, int]] = []
-                    dir_stack: list[str] = [mod_base]
-                    while dir_stack:
-                        cur_d = dir_stack.pop()
-                        try:
-                            with os.scandir(cur_d) as sc_it:
-                                sc_ents = list(sc_it)
-                        except OSError:
-                            return None
-                        for ent in sc_ents:
-                            ent_name = ent.name
-                            if ent_name.startswith("__pycache__"):
-                                continue
-                            if ent.is_symlink() or (IS_WINDOWS and is_symlink_or_reparse(ent.path)):
-                                return None
-                            if ent.is_dir(follow_symlinks=False):
-                                dir_stack.append(ent.path)
-                            elif len(ent_name) >= 5 and ent_name[-5:].lower() == ".json":
-                                try:
-                                    ent_st = ent.stat(follow_symlinks=False)
-                                except OSError:
-                                    return None
-                                if stat.S_ISLNK(ent_st.st_mode) or not stat.S_ISREG(ent_st.st_mode):
-                                    return None
-                                rel_j = (
-                                    os.path.relpath(ent.path, mod_base).replace("\\", "/")
-                                    if IS_WINDOWS
-                                    else ent.path[mod_base_prefix_len:]
-                                )
-                                mod_json_items.append(
-                                    (f"mj:{dm_id_str}:{rel_j}", ent_st.st_mtime_ns ^ (ent_st.st_ino << 8), ent_st.st_size)
-                                )
-                    if len(mod_json_items) > 1:
-                        mod_json_items.sort(key=lambda item: item[0])
-                    pre_stat_items.extend(mod_json_items)
+                mod_json_items = _ctb_stat_module_json_tree(
+                    os.path.join(root_raw, ".modules", dm.id.value), dm.id.value
+                )
+                if mod_json_items is None:
+                    return None
+                pre_stat_items.extend(mod_json_items)
         sig_items: list[tuple[str, int, int]] = []
         for label, raw_p in probes:
             if has_symlink_raw_path(raw_p):
@@ -720,6 +755,12 @@ class ContributesAggregator:
 
         _ctb_collect_forbidden_local_override_issues(yscb_root, target_module, strict=strict, issues=issues)
 
+        state = CtbMergeTargetState(
+            raw_merged=raw_merged,
+            prov=prov,
+            unique_owners=unique_owners,
+            issues=issues,
+        )
         self._merge_module_donors(
             yscb_root=yscb_root,
             target_module=target_module,
@@ -727,10 +768,7 @@ class ContributesAggregator:
             bundle=bundle,
             strict=strict,
             record_read_issues=True,
-            raw_merged=raw_merged,
-            prov=prov,
-            unique_owners=unique_owners,
-            issues=issues,
+            state=state,
             authorized_readonly_schemes=auth_ro_schemes,
         )
 
@@ -759,29 +797,29 @@ class ContributesAggregator:
                     installed_donor_ids=installed_donor_set,
                 )
                 issues.extend(proj_val.issues)
-                eff_proj_points, eff_proj_bucket_ov = ctb_validate_core_builtin_extras(
+                proj_policy_ctx = CtbCorePolicyCtx(
                     yscb_root=yscb_root,
                     target_module=target_module,
                     donor_module=None,
                     source_label=proj_label,
-                    sanitized_points=proj_val.sanitized_points,
                     strict=strict,
-                    issues=issues,
-                    existing_merged=raw_merged,
-                    donor_bucket_overrides=proj_val.donor_bucket_overrides,
                     is_project_override=True,
+                    existing_merged=raw_merged,
+                )
+                eff_proj_points, eff_proj_bucket_ov = ctb_validate_core_builtin_extras(
+                    proj_policy_ctx,
+                    sanitized_points=proj_val.sanitized_points,
+                    issues=issues,
+                    donor_bucket_overrides=proj_val.donor_bucket_overrides,
                 )
                 ctb_apply_validated_donor_points(
-                    raw_merged=raw_merged,
+                    state,
                     sanitized_points=eff_proj_points,
                     bundle=bundle,
                     donor=_PROJECT_DONOR_LABEL,
                     source_label=proj_label,
                     strict=strict,
                     is_project_override=True,
-                    prov=prov,
-                    unique_owners=unique_owners,
-                    issues=issues,
                     donor_bucket_overrides=eff_proj_bucket_ov,
                 )
 
@@ -875,7 +913,12 @@ class ContributesAggregator:
             val_auth_ro = dict(self._authorized_readonly_schemes)
         proj_base_merged: Optional[JsonObject] = None
         if is_proj:
-            tier1_merged: MutableJsonObject = {}
+            tier1_state = CtbMergeTargetState(
+                raw_merged={},
+                prov=CtbProvenanceTracker(),
+                unique_owners={},
+                issues=[],
+            )
             self._merge_module_donors(
                 yscb_root=yscb_root,
                 target_module=target_module,
@@ -883,13 +926,10 @@ class ContributesAggregator:
                 bundle=bundle,
                 strict=False,
                 record_read_issues=False,
-                raw_merged=tier1_merged,
-                prov=CtbProvenanceTracker(),
-                unique_owners={},
-                issues=[],
+                state=tier1_state,
                 authorized_readonly_schemes=val_auth_ro,
             )
-            proj_base_merged = tier1_merged
+            proj_base_merged = tier1_state.raw_merged
             installed_ids_for_proj = frozenset(m.id.value for m in topo_donors)
         else:
             installed_ids_for_proj = frozenset()
@@ -908,50 +948,22 @@ class ContributesAggregator:
         inferred_donor: Optional[ModuleId] = None
         donor_root_ov: Optional[HostPath] = None
         if not is_proj:
-            tail_lbl = norm_lbl.split(":", 1)[-1].strip("/") if clean_label.startswith("module:") else norm_lbl
-            lbl_parts = [p for p in tail_lbl.split("/") if p]
-            if len(lbl_parts) >= 3 and lbl_parts[-2] == "contributes":
-                cand_d = lbl_parts[-3]
-                is_source_lbl = len(lbl_parts) >= 4 and lbl_parts[-4] == "source"
-            else:
-                is_source_lbl = len(lbl_parts) >= 2 and lbl_parts[0] == "source"
-                if len(lbl_parts) >= 2 and lbl_parts[0] in (".modules", "source"):
-                    cand_d = lbl_parts[1]
-                elif lbl_parts:
-                    cand_d = lbl_parts[0]
-                else:
-                    cand_d = ""
-            try:
-                inferred_donor = ModuleId(cand_d)
-            except ValueError:
-                inferred_donor = None
-            if inferred_donor is not None:
-                cand_mod_hp = try_resolve_contained_subpath(yscb_root, ".modules", inferred_donor.value)
-                if cand_mod_hp is not None and os.path.isdir(str(cand_mod_hp)):
-                    donor_root_ov = cand_mod_hp
-                if donor_root_ov is None and (
-                    is_source_lbl
-                    or (not clean_label.startswith("module:") and len(lbl_parts) >= 3 and lbl_parts[-2] == "contributes")
-                ):
-                    cand_src = try_resolve_contained_subpath(yscb_root, "source", inferred_donor.value)
-                    if cand_src is None or not os.path.isdir(str(cand_src)):
-                        parent_hp = HostPath(yscb_root.path.parent)
-                        cand_alt = try_resolve_contained_subpath(parent_hp, "source", inferred_donor.value)
-                        if cand_alt is not None and os.path.isdir(str(cand_alt)):
-                            cand_src = cand_alt
-                    donor_root_ov = cand_src
-        _ = ctb_validate_core_builtin_extras(
+            inferred_donor, donor_root_ov = _ctb_infer_donor_from_label(clean_label, norm_lbl, yscb_root)
+        val_policy_ctx = CtbCorePolicyCtx(
             yscb_root=yscb_root,
             target_module=target_module,
             donor_module=inferred_donor,
             source_label=clean_label,
-            sanitized_points=res.sanitized_points,
             strict=strict,
-            issues=all_issues,
-            existing_merged=proj_base_merged,
-            donor_bucket_overrides=res.donor_bucket_overrides,
             is_project_override=is_proj,
+            existing_merged=proj_base_merged,
             donor_root_override=donor_root_ov,
             authorized_readonly_schemes=val_auth_ro,
+        )
+        _ = ctb_validate_core_builtin_extras(
+            val_policy_ctx,
+            sanitized_points=res.sanitized_points,
+            issues=all_issues,
+            donor_bucket_overrides=res.donor_bucket_overrides,
         )
         return ValidationReport(target_module=target_module, issues=tuple(all_issues))

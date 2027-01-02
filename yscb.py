@@ -39,6 +39,11 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _DISALLOWED_REPARSE_TAGS = frozenset({_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT})
+_WIN_SYNCHRONIZE: Final[int] = 0x00100000
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION: Final[int] = 0x00001000
+_WIN_ERROR_ACCESS_DENIED: Final[int] = 5
+_WIN_WAIT_TIMEOUT: Final[int] = 0x00000102
+_BOOT_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _BOOT_FALSY_ENV_TOKENS = frozenset({"", "0", "false", "no", "off"})
 _TRUTHY_OFFLINE_VALUES = frozenset({"1", "true", "yes", "on"})
 _BOOT_CI_BOOL_ENV_KEYS: Final[frozenset[str]] = frozenset({
@@ -844,7 +849,7 @@ def _read_json_file(path: Path) -> Optional[dict[str, object]]:
 
 
 def _validate_http_url(url: str) -> None:
-    """入URL->驗http/https協定、合法主機與無控制字元->回None或拋錯"""
+    """入URL->驗http/https協定、合法主機、禁內嵌憑證與無控制字元->回None或拋錯"""
     from urllib.parse import urlparse
 
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
@@ -854,8 +859,20 @@ def _validate_http_url(url: str) -> None:
     host = (parsed.hostname or "").strip().lower()
     if scheme not in ("http", "https") or not host:
         raise _BootstrapSecurityError(f"Unsupported or invalid HTTP(S) URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise _BootstrapSecurityError(f"Embedded credentials are forbidden in URL: {url!r}")
     if scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
         raise _BootstrapSecurityError(f"Plaintext HTTP is only allowed for loopback hosts (use HTTPS): {url!r}")
+
+
+def _close_http_stream_quietly(stream: object) -> None:
+    """入回應流或HTTPError->靜默關閉底層Socket句柄防ResourceWarning->回None"""
+    close_fn = getattr(stream, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except OSError:
+            pass
 
 
 def _build_safe_http_opener() -> object:
@@ -880,9 +897,14 @@ def _build_safe_http_opener() -> object:
             """入請求、重導向碼與目標URL -> 驗證跳轉上限與協定安全性 -> 回新Request或拋安全異常。"""
             self._redirect_count += 1
             if self._redirect_count > _MAX_HTTP_REDIRECTS:
+                _close_http_stream_quietly(fp)
                 raise _BootstrapSecurityError(f"Exceeded max HTTP redirects ({_MAX_HTTP_REDIRECTS}).")
             resolved_url = urljoin(req.full_url, newurl)
-            _validate_http_url(resolved_url)
+            try:
+                _validate_http_url(resolved_url)
+            except BaseException:
+                _close_http_stream_quietly(fp)
+                raise
             return super().redirect_request(req, fp, code, msg, headers, resolved_url)
 
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler())
@@ -942,7 +964,10 @@ def _fetch_bytes_from_source(source: str, host_dir: Path, max_bytes: int) -> byt
                     chunks.append(chunk)
                 return b"".join(chunks)
         except HTTPError as exc:
-            raise _BootstrapTransportError(str(exc), http_status=int(exc.code)) from exc
+            status_code = int(exc.code)
+            err_msg = str(exc)
+            _close_http_stream_quietly(exc)
+            raise _BootstrapTransportError(err_msg, http_status=status_code) from exc
         except (URLError, HTTPException) as exc:
             raise _BootstrapTransportError(f"HTTP transport error fetching '{clean}': {exc}") from exc
     local_p = _resolve_local_source_path(clean, host_dir)
@@ -1565,11 +1590,15 @@ def _is_pid_alive_bootstrap(pid: int) -> bool:
         k32.OpenProcess.argtypes, k32.OpenProcess.restype = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD), wintypes.HANDLE
         k32.WaitForSingleObject.argtypes, k32.WaitForSingleObject.restype = (wintypes.HANDLE, wintypes.DWORD), wintypes.DWORD
         k32.CloseHandle.argtypes, k32.CloseHandle.restype = (wintypes.HANDLE,), wintypes.BOOL
-        handle = k32.OpenProcess(0x00100000 | 0x00001000, False, pid)
+        handle = k32.OpenProcess(
+            _WIN_SYNCHRONIZE | _WIN_PROCESS_QUERY_LIMITED_INFORMATION,
+            False,
+            pid,
+        )
         if not handle:
-            return int(ctypes.get_last_error()) == 5
+            return int(ctypes.get_last_error()) == _WIN_ERROR_ACCESS_DENIED
         try:
-            return int(k32.WaitForSingleObject(handle, 0)) == 0x00000102
+            return int(k32.WaitForSingleObject(handle, 0)) == _WIN_WAIT_TIMEOUT
         finally:
             k32.CloseHandle(handle)
     try:
@@ -1801,8 +1830,21 @@ def _parse_bootstrap_common_flags(
     return _BootstrapCommonFlags(ignore_sha, allow_mutation, cli_offline, tuple(remaining))
 
 
-def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_mode: bool = False) -> int:
-    """入init參數與雙目錄->驗權限持鎖部署或修復core並寫入組態->回退出碼"""
+@dataclass(frozen=True, slots=True)
+class _InitCliOptions:
+    """凍結 init 子命令旗標解析結果。"""
+
+    provider_arg: Optional[str]
+    yscb_root_rel: Optional[str]
+    fix_mode: bool
+    ignore_sha: bool
+    allow_mutation: bool
+    cli_offline: bool
+    exit_code: Optional[int] = None
+
+
+def _parse_init_options(argv: Sequence[str], *, json_mode: bool) -> _InitCliOptions:
+    """入init參數->解析共旗標與--fix/--provider/--yscb-root->回不可變結構"""
     common = _parse_bootstrap_common_flags(
         argv,
         cmd_name="init",
@@ -1811,12 +1853,10 @@ def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_
         json_mode=json_mode,
     )
     if common.exit_code is not None:
-        return common.exit_code
+        return _InitCliOptions(None, None, False, common.ignore_sha, common.allow_mutation, common.cli_offline, exit_code=common.exit_code)
     provider_arg: Optional[str] = None
     yscb_root_rel: Optional[str] = None
     fix_mode = False
-    ignore_sha, allow_mutation, cli_offline = common.ignore_sha, common.allow_mutation, common.cli_offline
-
     rem = common.remaining
     idx = 0
     while idx < len(rem):
@@ -1827,16 +1867,72 @@ def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_
         m_p, p_val, nxt_i = _consume_value_opt(rem, idx, "--provider")
         if m_p:
             if p_val is None:
-                return _boot_err(json_mode, "Option '--provider' requires a non-empty value.", "codec_validation_failed", exit_code=2)
+                rc = _boot_err(json_mode, "Option '--provider' requires a non-empty value.", "codec_validation_failed", exit_code=2)
+                return _InitCliOptions(None, None, fix_mode, common.ignore_sha, common.allow_mutation, common.cli_offline, exit_code=rc)
             provider_arg, idx = p_val, nxt_i
             continue
         m_r, r_val, nxt_i = _consume_value_opt(rem, idx, "--yscb-root")
         if m_r:
             if r_val is None:
-                return _boot_err(json_mode, "Option '--yscb-root' requires a non-empty value.", "codec_validation_failed", exit_code=2)
+                rc = _boot_err(json_mode, "Option '--yscb-root' requires a non-empty value.", "codec_validation_failed", exit_code=2)
+                return _InitCliOptions(None, None, fix_mode, common.ignore_sha, common.allow_mutation, common.cli_offline, exit_code=rc)
             yscb_root_rel, idx = r_val, nxt_i
             continue
-        return _boot_err(json_mode, f"Unknown option for 'yscb init': {tok}", "codec_validation_failed", exit_code=2)
+        rc = _boot_err(json_mode, f"Unknown option for 'yscb init': {tok}", "codec_validation_failed", exit_code=2)
+        return _InitCliOptions(None, None, fix_mode, common.ignore_sha, common.allow_mutation, common.cli_offline, exit_code=rc)
+    return _InitCliOptions(provider_arg, yscb_root_rel, fix_mode, common.ignore_sha, common.allow_mutation, common.cli_offline)
+
+
+def _try_already_initialized_init_result(
+    latest_existing: Mapping[str, object],
+    yscb_root: Path,
+    pinned_core_ver: Optional[str],
+    *,
+    json_mode: bool,
+) -> Optional[int]:
+    """入現有組態與核心版號->驗已初始化核心健康度，健康時輸出已完成結果，否則回None或錯誤碼"""
+    try:
+        if not pinned_core_ver:
+            raise ValueError("missing")
+        _parse_semver4(pinned_core_ver)
+    except ValueError:
+        return _boot_err(
+            json_mode,
+            f"Existing {HOST_CONFIG_FILENAME} is missing a valid pinned SemVer4 version for 'core'. Pass '--fix' to repair.",
+            "config_invalid",
+            remediation="Run 'python yscb.py init --fix'.",
+        )
+    if not _is_installed_core_healthy(yscb_root / ".modules" / "core", pinned_core_ver):
+        return None
+    im_raw = latest_existing.get("installed_modules")
+    pending_mods = sorted(
+        str(k)
+        for k in (im_raw.keys() if isinstance(im_raw, dict) else ())
+        if isinstance(k, str)
+        and k != "core"
+        and not (yscb_root / ".modules" / k / "manifest.json").is_file()
+    )
+    pending_hint = (
+        f" Pending modules ({', '.join(pending_mods[:4])}): run 'python yscb.py restore' to materialize."
+        if pending_mods
+        else ""
+    )
+    return _emit_bootstrap_result(
+        json_mode=json_mode,
+        ok=True,
+        human_msg=f"Workspace already initialized at {yscb_root} (pass --fix to repair).{pending_hint}",
+        value={"yscb_root": str(yscb_root), "already_initialized": True, "pending_modules": pending_mods},
+        exit_code=0,
+    )
+
+
+def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_mode: bool = False) -> int:
+    """入init參數與雙目錄->驗權限持鎖部署或修復core並寫入組態->回退出碼"""
+    opts = _parse_init_options(argv, json_mode=json_mode)
+    if opts.exit_code is not None:
+        return opts.exit_code
+    provider_arg, yscb_root_rel = opts.provider_arg, opts.yscb_root_rel
+    fix_mode, ignore_sha, allow_mutation, cli_offline = opts.fix_mode, opts.ignore_sha, opts.allow_mutation, opts.cli_offline
 
     if fix_mode or ignore_sha:
         gate_rc = _check_bootstrap_mutation_gate(
@@ -1928,33 +2024,11 @@ def _handle_init(argv: Sequence[str], host_dir: Path, caller_cwd: Path, *, json_
                 if not eff_provider:
                     return _boot_err(json_mode, f"Existing {HOST_CONFIG_FILENAME} is missing a valid provider for 'core'. Pass '--fix' or '--provider=<url_or_path>' to repair.", "config_invalid", remediation="Run 'python yscb.py init --fix --provider=<url_or_path>'.")
                 if provider_arg is None and yscb_root_rel is None:
-                    try:
-                        if not pinned_core_ver:
-                            raise ValueError("missing")
-                        _parse_semver4(pinned_core_ver)
-                    except ValueError:
-                        return _boot_err(json_mode, f"Existing {HOST_CONFIG_FILENAME} is missing a valid pinned SemVer4 version for 'core'. Pass '--fix' to repair.", "config_invalid", remediation="Run 'python yscb.py init --fix'.")
-                    if _is_installed_core_healthy(yscb_root / ".modules" / "core", pinned_core_ver):
-                        im_raw = latest_existing.get("installed_modules")
-                        pending_mods = [
-                            str(k)
-                            for k in (im_raw.keys() if isinstance(im_raw, dict) else ())
-                            if isinstance(k, str)
-                            and k != "core"
-                            and not (yscb_root / ".modules" / k / "manifest.json").is_file()
-                        ]
-                        pending_hint = (
-                            f" Pending modules ({', '.join(sorted(pending_mods)[:4])}): run 'python yscb.py restore' to materialize."
-                            if pending_mods
-                            else ""
-                        )
-                        return _emit_bootstrap_result(
-                            json_mode=json_mode,
-                            ok=True,
-                            human_msg=f"Workspace already initialized at {yscb_root} (pass --fix to repair).{pending_hint}",
-                            value={"yscb_root": str(yscb_root), "already_initialized": True, "pending_modules": sorted(pending_mods)},
-                            exit_code=0,
-                        )
+                    already_rc = _try_already_initialized_init_result(
+                        latest_existing, yscb_root, pinned_core_ver, json_mode=json_mode
+                    )
+                    if already_rc is not None:
+                        return already_rc
 
             mirror_root = yscb_root / ".mirror"
             deploy_provider = eff_provider
@@ -2124,7 +2198,10 @@ def _handle_self_update(
         if m_s:
             if s_val is None:
                 return _boot_err(json_mode, "Option '--sha256' requires a non-empty hex value.", "codec_validation_failed", exit_code=2)
-            expected_sha, idx = s_val.lower(), nxt_i
+            cand_sha = s_val.lower()
+            if not _BOOT_HEX64_RE.fullmatch(cand_sha):
+                return _boot_err(json_mode, "Option '--sha256' must be a 64-character lowercase hexadecimal digest.", "codec_validation_failed", exit_code=2)
+            expected_sha, idx = cand_sha, nxt_i
             continue
         return _boot_err(json_mode, f"Unknown option for 'yscb self-update': {tok}", "codec_validation_failed", exit_code=2)
 
@@ -2369,13 +2446,16 @@ def _delegate_to_microkernel(
         from core.foundation import HostPath
 
         script_hp, host_hp, root_hp, cwd_hp = HostPath(script_path), HostPath(host_dir), HostPath(yscb_root), HostPath(caller_cwd)
-        argv_list = list(argv)
-        dd_idx = argv_list.index("--") if "--" in argv_list else len(argv_list)
-        pre_dd = argv_list[:dd_idx]
-        if (not argv_list) or (
-            ("-h" in pre_dd or "--help" in pre_dd)
-            and all(not tok.startswith("-") or tok in ("-h", "--help", "--json", "--cold") for tok in pre_dd)
-        ):
+
+        def _try_render_fast_help(argv_list: list[str]) -> Optional[int]:
+            dd_idx = argv_list.index("--") if "--" in argv_list else len(argv_list)
+            pre_dd = argv_list[:dd_idx]
+            is_fast_help = (not argv_list) or (
+                ("-h" in pre_dd or "--help" in pre_dd)
+                and all(not tok.startswith("-") or tok in ("-h", "--help", "--json", "--cold") for tok in pre_dd)
+            )
+            if not is_fast_help:
+                return None
             try:
                 from core.foundation import YscbError
                 from core.surface.cli import (
@@ -2387,33 +2467,39 @@ def _delegate_to_microkernel(
                     resolve_cli_invocation,
                 )
             except (ImportError, AttributeError):
-                pass
-            else:
-                proto_err = _check_core_bootstrap_protocol(core_dir, json_mode)
-                if proto_err is not None:
-                    return proto_err
-                corrupt_sec, sec_prefixes = _read_boot_security_state(host_dir=host_dir)
-                if not corrupt_sec:
-                    try:
-                        fast_indices = WorkspaceTasksIndexCache(root_hp, builtin_indices=(), host_dir=host_hp).load_all()
-                        if any(m.module_id.value == "core" for m in fast_indices):
-                            fast_flags = extract_global_flags(argv_list)
-                            fast_route = resolve_cli_invocation(fast_flags, fast_indices)
-                            if fast_route.kind == CliRouteKind.HELP:
-                                fast_caller = detect_caller_environment(
-                                    env=os.environ,
-                                    stdin_stream=sys.stdin,
-                                    stdout_stream=sys.stdout,
-                                    extra_agent_env_prefixes=sec_prefixes,
-                                )
-                                fast_help_txt = HelpRenderer(fast_caller.mode).render_node(fast_route.node)
-                                return _emit_bootstrap_help(
-                                    fast_help_txt,
-                                    list(fast_route.node.canonical_path),
-                                    json_mode=fast_flags.json_output,
-                                )
-                    except YscbError:
-                        pass
+                return None
+            proto_rc = _check_core_bootstrap_protocol(core_dir, json_mode)
+            if proto_rc is not None:
+                return proto_rc
+            corrupt_sec, sec_prefixes = _read_boot_security_state(host_dir=host_dir)
+            if corrupt_sec:
+                return None
+            try:
+                fast_indices = WorkspaceTasksIndexCache(root_hp, builtin_indices=(), host_dir=host_hp).load_all()
+                if not any(m.module_id.value == "core" for m in fast_indices):
+                    return None
+                fast_flags = extract_global_flags(argv_list)
+                fast_route = resolve_cli_invocation(fast_flags, fast_indices)
+                if fast_route.kind != CliRouteKind.HELP:
+                    return None
+                fast_caller = detect_caller_environment(
+                    env=os.environ,
+                    stdin_stream=sys.stdin,
+                    stdout_stream=sys.stdout,
+                    extra_agent_env_prefixes=sec_prefixes,
+                )
+                fast_help_txt = HelpRenderer(fast_caller.mode).render_node(fast_route.node)
+                return _emit_bootstrap_help(
+                    fast_help_txt,
+                    list(fast_route.node.canonical_path),
+                    json_mode=fast_flags.json_output,
+                )
+            except YscbError:
+                return None
+
+        fast_rc = _try_render_fast_help(list(argv))
+        if fast_rc is not None:
+            return fast_rc
 
         from core.surface.cli import main as microkernel_cli_main, register_cli_kernel_factory
 
@@ -2437,25 +2523,18 @@ def _delegate_to_microkernel(
     return int(microkernel_cli_main(list(argv), host_dir=host_hp, yscb_root=root_hp, caller_cwd=cwd_hp, boot_start_ns=boot_start_ns))
 
 
-_BOOT_VALUE_PREFIX_FLAGS: Final[frozenset[str]] = frozenset({
+_BOOT_LAUNCHER_VALUE_FLAGS: Final[frozenset[str]] = frozenset({
     "--provider", "--yscb-root", "--url", "--sha256", "--approve", "--host-dir",
-    "--owner", "--pattern", "--consumer", "--space", "--spaces", "--from-gen",
-    "--to-gen", "--since-gen", "--config-hash", "--merkle-root", "--ttl",
-    "--ttl-sec", "--limit", "--offset", "--filter", "--jobs", "--timeout",
-    "--max-failures", "--summary", "--urgency", "--description", "--desc",
-    "--entry", "--venv-group", "--onboarding", "--ver", "--status",
-    "--status-filter", "--dep", "--model", "--plan", "--plan-filter", "--step",
-    "--steps", "--slug", "--message", "--parent", "--scope", "--target",
-    "--source", "--tag", "--index", "--hint", "--days", "--prefer", "--grep",
-    "--files", "--ftype", "--kind", "--kinds", "--visibility", "--depth",
-    "--direction", "--edge-kinds", "--min-lines", "--part", "--languages",
-    "--query", "--definition", "--aliases", "--synonyms", "--related", "--names",
-    "--binding", "--client-secret",
+})
+_BOOT_GLOBAL_BOOL_FLAGS: Final[frozenset[str]] = frozenset({
+    "-h", "--help", "--json", "--cold", "--profile", "--profile-mem",
+    "--offline", "--no-offline", "--fix", "--ignore-sha256",
+    "--allow-bootstrap-mutation", "--version",
 })
 
 
 def _scan_bootstrap_flags(args: Sequence[str]) -> tuple[bool, bool]:
-    """入argv->輕量掃描--前之--json與--offline旗標（跳過已知帶值選項與config set值位）->回(json_mode,offline)"""
+    """入argv->輕量掃描--前之--json與--offline旗標（跳過啟動器帶值選項與config set值位）->回(json_mode,offline)"""
     dd_idx = list(args).index("--") if "--" in args else len(args)
     pre_dd = args[:dd_idx]
     json_mode = False
@@ -2477,7 +2556,7 @@ def _scan_bootstrap_flags(args: Sequence[str]) -> tuple[bool, bool]:
                 pos_after_cfg += 1
             idx += 1
             continue
-        if low in _BOOT_VALUE_PREFIX_FLAGS:
+        if low in _BOOT_LAUNCHER_VALUE_FLAGS:
             idx += 2 if (idx + 1 < len(pre_dd) and not pre_dd[idx + 1].startswith("-")) else 1
             continue
         if tok == "--json":
@@ -2501,12 +2580,16 @@ def _extract_host_dir_flag(args: Sequence[str]) -> tuple[Optional[str], list[str
     while idx < len(pre_dd):
         tok = pre_dd[idx]
         low = tok.lower()
-        if low in _BOOT_VALUE_PREFIX_FLAGS and low != "--host-dir":
+        if low in _BOOT_LAUNCHER_VALUE_FLAGS and low != "--host-dir":
             cleaned.append(tok)
             if idx + 1 < len(pre_dd):
                 nxt = pre_dd[idx + 1]
                 nxt_low = nxt.lower()
-                if nxt_low != "--host-dir" and not (nxt_low.startswith("--host-dir=") and found_host is None and not any(t.lower() == "--host-dir" or t.lower().startswith("--host-dir=") for t in pre_dd[idx + 2 :])):
+                if nxt_low != "--host-dir" and not (
+                    nxt_low.startswith("--host-dir=")
+                    and found_host is None
+                    and not any(t.lower() == "--host-dir" or t.lower().startswith("--host-dir=") for t in pre_dd[idx + 2 :])
+                ):
                     cleaned.append(nxt)
                     idx += 2
                     continue
@@ -2529,6 +2612,15 @@ def _extract_host_dir_flag(args: Sequence[str]) -> tuple[Optional[str], list[str
             found_host = pre_dd[idx + 1].strip()
             idx += 2
             continue
+        if low.startswith("--") and "=" not in low and low not in _BOOT_GLOBAL_BOOL_FLAGS and idx + 1 < len(pre_dd):
+            nxt = pre_dd[idx + 1]
+            nxt_low = nxt.lower()
+            has_later_host = any(t.lower() == "--host-dir" or t.lower().startswith("--host-dir=") for t in pre_dd[idx + 2 :])
+            if nxt_low.startswith("--host-dir=") and (found_host is not None or has_later_host):
+                cleaned.append(tok)
+                cleaned.append(nxt)
+                idx += 2
+                continue
         cleaned.append(tok)
         idx += 1
     return (found_host, [*cleaned, *post_dd])
@@ -2765,7 +2857,7 @@ def _maybe_lazy_verify_and_auto_restore(
     while cmd_idx < len(pre_dd):
         tok = pre_dd[cmd_idx]
         low = tok.lower()
-        if low in _BOOT_VALUE_PREFIX_FLAGS:
+        if low in _BOOT_LAUNCHER_VALUE_FLAGS:
             cmd_idx += 2 if (cmd_idx + 1 < len(pre_dd) and not pre_dd[cmd_idx + 1].startswith("-")) else 1
             continue
         if not tok or tok.startswith("-"):

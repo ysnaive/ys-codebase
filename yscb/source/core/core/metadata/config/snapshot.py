@@ -114,19 +114,23 @@ def _cfg_require_vault_host_path(val: object, label: str) -> HostPath:
     return val
 
 
+_CFG_NT_FS_RETRY_ATTEMPTS: Final[int] = 8
+_CFG_NT_FS_RETRY_BACKOFF_SEC: Final[float] = 0.015
+
+
 def _cfg_replace_dir_with_nt_retry(src_dir: str, dst_dir: str) -> None:
-    """入 src_dir, dst_dir -> os.replace 原子更名，Windows 退避重試 8 次 -> 耗盡拋 OSError。"""
+    """入 src_dir, dst_dir -> os.replace 原子更名，Windows 退避重試 -> 耗盡拋 OSError。"""
     if not IS_WINDOWS:
         os.replace(src_dir, dst_dir)
         return
-    for attempt in range(8):
+    for attempt in range(_CFG_NT_FS_RETRY_ATTEMPTS):
         try:
             os.replace(src_dir, dst_dir)
             return
         except PermissionError:
-            if attempt == 7:
+            if attempt == _CFG_NT_FS_RETRY_ATTEMPTS - 1:
                 raise
-            time.sleep(0.015 * (attempt + 1))
+            time.sleep(_CFG_NT_FS_RETRY_BACKOFF_SEC * (attempt + 1))
 
 
 def _cfg_unlink_host_file_strict(dest: HostPath) -> None:
@@ -150,7 +154,7 @@ def _cfg_unlink_host_file_strict(dest: HostPath) -> None:
     if stat.S_ISDIR(st.st_mode):
         raise YscbError(ErrorCode.CONFIG_INVALID, f"Expected regular host config file, found directory: {dest}")
     _cfg_chmod_writable_best_effort(raw_dest, is_dir=False)
-    max_tries = 8 if IS_WINDOWS else 1
+    max_tries = _CFG_NT_FS_RETRY_ATTEMPTS if IS_WINDOWS else 1
     for attempt in range(max_tries):
         try:
             os.unlink(raw_dest)
@@ -164,7 +168,7 @@ def _cfg_unlink_host_file_strict(dest: HostPath) -> None:
                     f"Failed removing host config '{dest}' during snapshot restore: {safe_exception_summary(exc)}",
                 ) from exc
             _cfg_chmod_writable_best_effort(raw_dest, is_dir=False)
-            time.sleep(0.015 * (attempt + 1))
+            time.sleep(_CFG_NT_FS_RETRY_BACKOFF_SEC * (attempt + 1))
         except OSError as exc:
             raise YscbError(
                 ErrorCode.CONFIG_INVALID,

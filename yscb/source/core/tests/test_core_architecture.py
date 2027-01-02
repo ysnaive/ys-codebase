@@ -1364,6 +1364,12 @@ def _verify_cross_package_public_exports(py_files: Sequence[Path]) -> None:
         rel_mod = "core." + ".".join(py_f.relative_to(core_pkg).with_suffix("").parts)
         own_fac = next((f for f in facades if rel_mod.startswith(f + ".")), "")
         tree = ast.parse(py_f.read_text(encoding="utf-8"), filename=str(py_f))
+        if py_f.name != "__init__.py":
+            for top_stmt in tree.body:
+                if isinstance(top_stmt, ast.FunctionDef) and top_stmt.name == "__getattr__":
+                    raise AssertionError(
+                        f"Module-level __getattr__ compatibility shell is forbidden outside PEP 562 facade __init__.py: {rel_mod}:{top_stmt.lineno}"
+                    )
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 resolved_base = _resolve_import_from_base(node, rel_mod)

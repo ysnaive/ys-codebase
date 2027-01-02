@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib import metadata as _importlib_metadata, util as _importlib_util
 import os
@@ -13,7 +14,7 @@ import sys
 import threading
 import time
 import types
-from typing import Final, Mapping, Optional, Sequence
+from typing import Final, Iterator, Optional, Sequence
 import uuid
 import venv
 
@@ -22,6 +23,7 @@ from core.filesystem.fs import (
     FileLock,
     is_symlink_or_reparse,
     resolve_contained_subpath,
+    robust_rmtree_nofollow,
     silent_unlink,
     try_resolve_contained_subpath,
 )
@@ -32,22 +34,17 @@ from core.foundation.primitives import (
     IS_WINDOWS,
     EnvHash,
     HostPath,
-    ModuleId,
     require_pure_bool,
     safe_realpath,
 )
 from core.foundation.proc import ManagedProcessTree, build_isolated_python_env, is_public_env_truthy
-from core.metadata.config import ModuleManifest
 from core.packaging.env.spec import (
     EnvBuildResult,
     EnvMetadata,
     EnvSpec,
-    env_compute_spec_from_deps,
     env_find_python_exe,
     env_quick_probe_issues,
     env_read_metadata,
-    env_resolve_manifest_specs,
-    env_robust_rmtree,
     env_write_metadata,
 )
 
@@ -141,7 +138,7 @@ def _create_stdlib_staging_venv(staging_dir: HostPath, *, can_symlink: bool) -> 
                 f"Failed to create virtual environment at '{staging_dir}': {safe_exception_summary(first_exc)}",
             ) from first_exc
     try:
-        _rmtree_staging_with_retry(staging_dir.path)
+        robust_rmtree_nofollow(staging_dir.path, max_retries=4, ignore_missing=True)
         fallback_builder = _NoSymlinkEnvBuilder(
             system_site_packages=False,
             clear=False,
@@ -366,20 +363,85 @@ def touch_env_last_used(env_dir: HostPath, *, min_interval_sec: float = 3600.0) 
     return True
 
 
-def _rmtree_staging_with_retry(target_dir: Path) -> None:
-    """入目錄->四次重試禁連結刪樹->回None或拋OSError"""
-    for attempt in range(4):
-        if not os.path.lexists(str(target_dir)):
-            return
+def _env_ensure_venv_root(yscb_root: HostPath) -> HostPath:
+    """入 yscb_root -> 建立並二次防連結解析 .venv 根目錄 -> 回 HostPath 或拋 ENV_BUILD_FAILED。"""
+    venv_root = resolve_contained_subpath(yscb_root, _VENV_DIRNAME)
+    try:
+        os.makedirs(str(venv_root), exist_ok=True)
+    except OSError as exc:
+        raise YscbError(
+            ErrorCode.ENV_BUILD_FAILED,
+            f"Failed to create .venv root directory '{venv_root}': {safe_exception_summary(exc)}",
+        ) from exc
+    return resolve_contained_subpath(yscb_root, _VENV_DIRNAME)
+
+
+def _env_cleanup_or_orphan_staging(
+    pool: ImmutableVenvPool,
+    venv_root: HostPath,
+    leftover_dir: HostPath,
+    dirname: str,
+    *,
+    mark_abandoned_on_fail: bool = False,
+) -> None:
+    """清理殘留暫存目錄；若遇句柄鎖改名為 .staging_gc_orphan_*（選配寫入 .yscb_abandoned）。"""
+    if not os.path.lexists(str(leftover_dir)):
+        return
+    try:
+        robust_rmtree_nofollow(leftover_dir.path, max_retries=4, ignore_missing=True)
+    except OSError:
+        orphan_hp = resolve_contained_subpath(
+            venv_root,
+            f".staging_gc_orphan_{pool.next_staging_seq()}_{uuid.uuid4().hex[:8]}_{dirname}",
+        )
         try:
-            env_robust_rmtree(target_dir, clear_readonly_files=True)
-            return
+            os.replace(str(leftover_dir), str(orphan_hp))
         except OSError:
-            if not os.path.lexists(str(target_dir)):
-                return
-            if attempt == 3:
-                raise
-            time.sleep(0.015 * (attempt + 1))
+            if mark_abandoned_on_fail:
+                try:
+                    marker_hp = resolve_contained_subpath(leftover_dir, ".yscb_abandoned")
+                    atomic_write_bytes(marker_hp, b"1")
+                except (OSError, ValueError, YscbError):
+                    pass
+
+
+@contextmanager
+def _env_acquire_lock_stack(
+    cache_dir: HostPath,
+    spec: EnvSpec,
+    *,
+    include_dir_exclusive: bool,
+    deadline: float,
+    cancel_token: Optional[CancellationToken],
+    op_label: str,
+) -> Iterator[None]:
+    """依嚴格鎖序 env_{hash16} -> (選配 env_dir_{dirname}) -> env_build_{dirname} 取得跨進程鎖並於退出逆序釋放。"""
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        raise YscbError(
+            ErrorCode.TASK_TIMEOUT,
+            f"Timed out before acquiring {op_label} lock for environment '{spec.dirname}'.",
+        )
+    specs: list[tuple[str, bool]] = [(f"env_{spec.env_hash.short(16)}.lock", True)]
+    if include_dir_exclusive:
+        specs.append((f"env_dir_{spec.dirname}.lock", False))
+    specs.append((f"env_build_{spec.dirname}.lock", False))
+    acquired: list[FileLock] = []
+    try:
+        for lname, is_shared in specs:
+            rem_cur = max(0.0, deadline - time.monotonic())
+            lock_obj = FileLock(resolve_contained_subpath(cache_dir, _LOCKS_SUBDIR, lname), allow_transitions=False)
+            lock_obj.acquire(
+                shared=is_shared,
+                blocking=True,
+                timeout_sec=rem_cur,
+                cancel_token=cancel_token,
+            )
+            acquired.append(lock_obj)
+        yield
+    finally:
+        for lk in reversed(acquired):
+            lk.release()
 
 
 def _elapsed_duration_ms(started_ns: int) -> int:
@@ -404,12 +466,22 @@ class ImmutableVenvPool:
         self._staging_seq = 0
 
     @property
+    def yscb_root(self) -> HostPath:
+        """入self->回傳已驗證之 yscb_root 唯讀 HostPath。"""
+        return self._yscb_root
+
+    @property
+    def cache_dir(self) -> HostPath:
+        """入self->回傳已驗證之 cache_dir 唯讀 HostPath。"""
+        return self._cache_dir
+
+    @property
     def venv_root(self) -> HostPath:
         """入self->解析並回傳.venv根目錄HostPath"""
         return resolve_contained_subpath(self._yscb_root, _VENV_DIRNAME)
 
-    def _next_staging_seq(self) -> int:
-        """入self->持鎖遞增序號->回int"""
+    def next_staging_seq(self) -> int:
+        """入self->持鎖遞增暫存目錄序號->回int"""
         with self._seq_lock:
             self._staging_seq += 1
             return self._staging_seq
@@ -451,7 +523,7 @@ class ImmutableVenvPool:
         try:
             if not os.path.lexists(raw_env):
                 return
-            evict_name = f".staging_evict_{spec.dirname}_{os.getpid()}_{self._next_staging_seq()}_{uuid.uuid4().hex[:8]}"
+            evict_name = f".staging_evict_{spec.dirname}_{os.getpid()}_{self.next_staging_seq()}_{uuid.uuid4().hex[:8]}"
             evict_dir = resolve_contained_subpath(venv_root, evict_name)
             try:
                 os.replace(raw_env, str(evict_dir))
@@ -459,24 +531,14 @@ class ImmutableVenvPool:
                 return
             except OSError:
                 try:
-                    _rmtree_staging_with_retry(env_dir.path)
+                    robust_rmtree_nofollow(env_dir.path, max_retries=4, ignore_missing=True)
                 except OSError as exc:
                     raise YscbError(
                         ErrorCode.ENV_BUILD_FAILED,
                         f"Cannot remove incomplete target directory '{env_dir}': {safe_exception_summary(exc)}",
                     ) from exc
                 return
-            try:
-                _rmtree_staging_with_retry(evict_dir.path)
-            except OSError:
-                orphan_ev = resolve_contained_subpath(
-                    venv_root,
-                    f".staging_gc_orphan_{self._next_staging_seq()}_{uuid.uuid4().hex[:8]}_{spec.dirname}",
-                )
-                try:
-                    os.replace(str(evict_dir), str(orphan_ev))
-                except OSError:
-                    pass
+            _env_cleanup_or_orphan_staging(self, venv_root, evict_dir, spec.dirname)
         finally:
             if dir_lock is not None:
                 dir_lock.release()
@@ -513,16 +575,6 @@ class ImmutableVenvPool:
             ErrorCode.ENV_BUILD_FAILED,
             f"Failed to atomically promote staging environment to '{env_dir}': {detail}",
         )
-
-    @staticmethod
-    def compute_env_spec(group: str, pip_dependencies: Mapping[str, str]) -> EnvSpec:
-        """入group與相依->正規化算雜湊->回EnvSpec或拋錯"""
-        return env_compute_spec_from_deps(group, pip_dependencies)
-
-    @staticmethod
-    def resolve_group_specs(manifests: Sequence[ModuleManifest]) -> Mapping[ModuleId, EnvSpec]:
-        """入manifests->共置合併Tier1規格->回唯讀映射或拋錯"""
-        return env_resolve_manifest_specs(manifests)
 
     def get_env_dir(self, spec: EnvSpec) -> HostPath:
         """入spec->驗型別解析路徑->回HostPath或拋錯"""
@@ -619,42 +671,14 @@ class ImmutableVenvPool:
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
 
-        rem_for_lock = deadline - time.monotonic()
-        if rem_for_lock <= 0.0:
-            raise YscbError(
-                ErrorCode.TASK_TIMEOUT,
-                f"Timed out before acquiring build lock for environment '{spec.dirname}'.",
-            )
-        hash_lock_path = resolve_contained_subpath(
+        with _env_acquire_lock_stack(
             self._cache_dir,
-            _LOCKS_SUBDIR,
-            f"env_{spec.env_hash.short(16)}.lock",
-        )
-        dir_lock_path = resolve_contained_subpath(
-            self._cache_dir,
-            _LOCKS_SUBDIR,
-            f"env_build_{spec.dirname}.lock",
-        )
-        hash_guard_lock = FileLock(hash_lock_path, allow_transitions=False)
-        build_lock = FileLock(dir_lock_path, allow_transitions=False)
-        hash_guard_lock.acquire(
-            shared=True,
-            blocking=True,
-            timeout_sec=rem_for_lock,
+            spec,
+            include_dir_exclusive=False,
+            deadline=deadline,
             cancel_token=cancel_token,
-        )
-        rem_after_hash = max(0.0, deadline - time.monotonic())
-        try:
-            build_lock.acquire(
-                shared=False,
-                blocking=True,
-                timeout_sec=rem_after_hash,
-                cancel_token=cancel_token,
-            )
-        except BaseException:
-            hash_guard_lock.release()
-            raise
-        try:
+            op_label="build",
+        ):
             if cancel_token is not None:
                 cancel_token.raise_if_cancelled()
             env_dir = self.get_env_dir(spec)
@@ -670,17 +694,8 @@ class ImmutableVenvPool:
                         duration_ms=_elapsed_duration_ms(started_ns),
                     )
 
-            venv_root = resolve_contained_subpath(self._yscb_root, _VENV_DIRNAME)
-            try:
-                os.makedirs(str(venv_root), exist_ok=True)
-            except OSError as exc:
-                raise YscbError(
-                    ErrorCode.ENV_BUILD_FAILED,
-                    f"Failed to create .venv root directory '{venv_root}': {safe_exception_summary(exc)}",
-                ) from exc
-            venv_root = resolve_contained_subpath(self._yscb_root, _VENV_DIRNAME)
-
-            staging_name = f".staging_{spec.dirname}_{os.getpid()}_{self._next_staging_seq()}"
+            venv_root = _env_ensure_venv_root(self._yscb_root)
+            staging_name = f".staging_{spec.dirname}_{os.getpid()}_{self.next_staging_seq()}"
             staging_dir = resolve_contained_subpath(venv_root, staging_name)
             try:
                 _populate_verified_staging_venv(
@@ -695,22 +710,9 @@ class ImmutableVenvPool:
             except TaskCancelledException:
                 raise
             finally:
-                if os.path.lexists(str(staging_dir)):
-                    try:
-                        _rmtree_staging_with_retry(staging_dir.path)
-                    except OSError:
-                        orphan_hp = resolve_contained_subpath(
-                            venv_root,
-                            f".staging_gc_orphan_{self._next_staging_seq()}_{uuid.uuid4().hex[:8]}_{spec.dirname}",
-                        )
-                        try:
-                            os.replace(str(staging_dir), str(orphan_hp))
-                        except OSError:
-                            try:
-                                marker_hp = resolve_contained_subpath(staging_dir, ".yscb_abandoned")
-                                atomic_write_bytes(marker_hp, b"1")
-                            except (OSError, ValueError, YscbError):
-                                pass
+                _env_cleanup_or_orphan_staging(
+                    self, venv_root, staging_dir, spec.dirname, mark_abandoned_on_fail=True
+                )
 
             final_py = env_find_python_exe(env_dir)
             if final_py is None:
@@ -725,11 +727,6 @@ class ImmutableVenvPool:
                 reused=reused_after_race,
                 duration_ms=_elapsed_duration_ms(started_ns),
             )
-        finally:
-            try:
-                build_lock.release()
-            finally:
-                hash_guard_lock.release()
 
 
 def env_extract_dirname_tail_hash(dirname: str) -> Optional[EnvHash]:
@@ -752,7 +749,7 @@ def env_try_acquire_gc_locks_nonblocking(
     env_hash: Optional[EnvHash],
 ) -> Optional[tuple[FileLock, ...]]:
     """入pool,名與雜湊->非阻塞取三鎖->回元組或None"""
-    cache_dir = pool._cache_dir
+    cache_dir = pool.cache_dir
     lock_names: list[str] = [
         f"env_dir_{dirname}.lock",
         f"env_build_{dirname}.lock",
@@ -795,7 +792,7 @@ def acquire_env_shared_lease(
     safe_timeout = clamp_wait_sec(timeout_sec, allow_inf=False, allow_none=False, label="timeout_sec")
     try:
         lock_path = resolve_contained_subpath(
-            pool._cache_dir,
+            pool.cache_dir,
             _LOCKS_SUBDIR,
             f"env_{env_hash.short(16)}.lock",
         )
@@ -815,7 +812,7 @@ def acquire_env_lease_for_python(pool: ImmutableVenvPool, venv_python: HostPath)
         raise ValueError(f"pool must be ImmutableVenvPool, got {pool!r}")
     if not isinstance(venv_python, HostPath):
         raise ValueError(f"venv_python must be HostPath, got {venv_python!r}")
-    venv_root = try_resolve_contained_subpath(pool._yscb_root, _VENV_DIRNAME)
+    venv_root = try_resolve_contained_subpath(pool.yscb_root, _VENV_DIRNAME)
     if venv_root is None or not os.path.isdir(str(venv_root)) or is_symlink_or_reparse(str(venv_root)):
         return None
     venv_root_key = venv_root.comparison_key
@@ -843,7 +840,7 @@ def acquire_env_lease_for_python(pool: ImmutableVenvPool, venv_python: HostPath)
         return None
     try:
         dir_lock_path = resolve_contained_subpath(
-            pool._cache_dir,
+            pool.cache_dir,
             _LOCKS_SUBDIR,
             f"env_dir_{env_dir.path.name}.lock",
         )
@@ -873,8 +870,6 @@ def env_repair_under_lock(
     cancel_token: Optional[CancellationToken] = None,
 ) -> EnvBuildResult:
     """入pool,spec->持三鎖建暫存再替換或回滾->回EnvBuildResult或拋錯"""
-    yscb_root = pool._yscb_root
-    cache_dir = pool._cache_dir
     eff_offline = offline or is_public_env_truthy("YSCB_OFFLINE")
     safe_timeout = clamp_wait_sec(timeout_sec, allow_inf=False, allow_none=False, label="timeout_sec")
     started_ns = time.monotonic_ns()
@@ -882,74 +877,20 @@ def env_repair_under_lock(
     if cancel_token is not None:
         cancel_token.raise_if_cancelled()
 
-    rem_for_lock = deadline - time.monotonic()
-    if rem_for_lock <= 0.0:
-        raise YscbError(
-            ErrorCode.TASK_TIMEOUT,
-            f"Timed out before acquiring repair lock for environment '{spec.dirname}'.",
-        )
-    hash_lock_path = resolve_contained_subpath(
-        cache_dir,
-        _LOCKS_SUBDIR,
-        f"env_{spec.env_hash.short(16)}.lock",
-    )
-    dir_lease_path = resolve_contained_subpath(
-        cache_dir,
-        _LOCKS_SUBDIR,
-        f"env_dir_{spec.dirname}.lock",
-    )
-    build_lock_path = resolve_contained_subpath(
-        cache_dir,
-        _LOCKS_SUBDIR,
-        f"env_build_{spec.dirname}.lock",
-    )
-    hash_guard_lock = FileLock(hash_lock_path, allow_transitions=False)
-    dir_lease_lock = FileLock(dir_lease_path, allow_transitions=False)
-    build_lock = FileLock(build_lock_path, allow_transitions=False)
-    hash_guard_lock.acquire(
-        shared=True,
-        blocking=True,
-        timeout_sec=rem_for_lock,
+    # Why: 嚴守雜湊->目錄->建置鎖順序防死鎖與競爭
+    with _env_acquire_lock_stack(
+        pool.cache_dir,
+        spec,
+        include_dir_exclusive=True,
+        deadline=deadline,
         cancel_token=cancel_token,
-    )
-    try:
-        rem_after_hash = max(0.0, deadline - time.monotonic())
-        # Why: 嚴守雜湊->目錄->建置鎖順序防死鎖與競爭
-        dir_lease_lock.acquire(
-            shared=False,
-            blocking=True,
-            timeout_sec=rem_after_hash,
-            cancel_token=cancel_token,
-        )
-    except BaseException:
-        hash_guard_lock.release()
-        raise
-    try:
-        rem_after_dir = max(0.0, deadline - time.monotonic())
-        build_lock.acquire(
-            shared=False,
-            blocking=True,
-            timeout_sec=rem_after_dir,
-            cancel_token=cancel_token,
-        )
-    except BaseException:
-        dir_lease_lock.release()
-        hash_guard_lock.release()
-        raise
-    try:
+        op_label="repair",
+    ):
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
-        venv_root = resolve_contained_subpath(yscb_root, _VENV_DIRNAME)
-        try:
-            os.makedirs(str(venv_root), exist_ok=True)
-        except OSError as exc:
-            raise YscbError(
-                ErrorCode.ENV_BUILD_FAILED,
-                f"Failed to create .venv root directory '{venv_root}': {safe_exception_summary(exc)}",
-            ) from exc
-        venv_root = resolve_contained_subpath(yscb_root, _VENV_DIRNAME)
+        venv_root = _env_ensure_venv_root(pool.yscb_root)
         env_dir = pool.get_env_dir(spec)
-        staging_name = f".staging_{spec.dirname}_{os.getpid()}_{pool._next_staging_seq()}"
+        staging_name = f".staging_{spec.dirname}_{os.getpid()}_{pool.next_staging_seq()}"
         staging_dir = resolve_contained_subpath(venv_root, staging_name)
         evict_dir: Optional[HostPath] = None
         try:
@@ -965,7 +906,7 @@ def env_repair_under_lock(
             raw_env = str(env_dir)
             if os.path.lexists(raw_env):
                 was_healthy = len(env_quick_probe_issues(env_dir, spec)) == 0
-                evict_name = f".staging_repair_{spec.dirname}_{os.getpid()}_{pool._next_staging_seq()}"
+                evict_name = f".staging_repair_{spec.dirname}_{os.getpid()}_{pool.next_staging_seq()}"
                 evict_dir = resolve_contained_subpath(venv_root, evict_name)
                 try:
                     os.replace(raw_env, str(evict_dir))
@@ -981,7 +922,7 @@ def env_repair_under_lock(
                     meta_hp = resolve_contained_subpath(env_dir, ".yscb_env_meta.json")
                     silent_unlink(meta_hp)
                     try:
-                        _rmtree_staging_with_retry(env_dir.path)
+                        robust_rmtree_nofollow(env_dir.path, max_retries=4, ignore_missing=True)
                     except OSError as exc:
                         raise YscbError(
                             ErrorCode.ENV_BUILD_FAILED,
@@ -1013,18 +954,8 @@ def env_repair_under_lock(
                 ) from last_exc
         finally:
             for leftover_hp in (staging_dir, evict_dir):
-                if leftover_hp is not None and os.path.lexists(str(leftover_hp)):
-                    try:
-                        _rmtree_staging_with_retry(leftover_hp.path)
-                    except OSError:
-                        orphan_rep = resolve_contained_subpath(
-                            venv_root,
-                            f".staging_gc_orphan_{pool._next_staging_seq()}_{uuid.uuid4().hex[:8]}_{spec.dirname}",
-                        )
-                        try:
-                            os.replace(str(leftover_hp), str(orphan_rep))
-                        except OSError:
-                            pass
+                if leftover_hp is not None:
+                    _env_cleanup_or_orphan_staging(pool, venv_root, leftover_hp, spec.dirname)
 
         final_py = env_find_python_exe(env_dir)
         if final_py is None:
@@ -1039,11 +970,3 @@ def env_repair_under_lock(
             reused=False,
             duration_ms=_elapsed_duration_ms(started_ns),
         )
-    finally:
-        try:
-            build_lock.release()
-        finally:
-            try:
-                dir_lease_lock.release()
-            finally:
-                hash_guard_lock.release()

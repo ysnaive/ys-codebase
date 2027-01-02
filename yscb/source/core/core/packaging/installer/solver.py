@@ -1,6 +1,6 @@
 """職責邊界：負責模組依賴閉包回溯求解、主版本相容阻擋晉升與拓撲排序；不執行歸檔下載或目錄部署。
 信任等級：輸入請求與已安裝映射經純型別與非保留ModuleId校驗；遠端索引與本機manifest視為待驗資料。
-並發與I/O：DependencySolver本身無狀態無鎖，求解期快取封閉於單次呼叫私有_InsSolverContext，僅做唯讀索引查詢。
+並發與I/O：純無狀態函式求解，求解期快取封閉於單次呼叫私有_InsSolverContext，僅做唯讀索引查詢。
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from core.foundation.primitives import (
     require_pure_bool,
     require_typed_tuple,
 )
+from core.metadata.config import CORE_MODULE_ID
 from core.packaging.installer.mirror import MirrorStore
 from core.packaging.installer.models import (
     INS_NON_FALLBACK_ERROR_CODES,
@@ -28,9 +29,10 @@ from core.packaging.installer.models import (
     PackageRequest,
     RemoteModuleIndex,
     ins_assert_not_reserved_module_id,
+    ins_collect_index_versions,
+    ins_core_first_key,
     ins_has_dependencies_override,
     ins_is_build_request,
-    ins_peek_zip_manifest,
     ins_read_manifest_file,
 )
 from core.packaging.installer.provider import (
@@ -39,8 +41,9 @@ from core.packaging.installer.provider import (
     ins_find_matching_dot_build_zip,
     ins_is_http_provider,
 )
+from core.packaging.installer.zip_guard import ins_peek_zip_manifest
 
-_CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
+_CORE_MODULE_ID: Final[ModuleId] = CORE_MODULE_ID
 _MAX_SOLVER_STEPS: Final[int] = 4096
 _RANGE_OP_PREFIXES: Final[tuple[str, ...]] = (">=", "<=", "!=", "~=", "^=", "^", ">", "<")
 
@@ -180,10 +183,6 @@ class _InsSolverContext:
             return False
         eff_prov = self.provider_overrides.get(module_id) or self.provider.default_provider
         return ins_is_http_provider(eff_prov)
-
-    def has_healthy_materialized_version(self, module_id: ModuleId, version: SemVer4) -> bool:
-        """入ModuleId與SemVer4 -> 委派共用磁碟健康檢查（含symlink防禦與core/__init__.py回退） -> 完好回True，否則回False。"""
-        return ins_is_module_healthy_on_disk(self.yscb_root, module_id, version)
 
     def read_effective_dependencies(
         self,
@@ -329,7 +328,7 @@ def _satisfies_all(ver: SemVer4, constraints: Sequence[VersionConstraint]) -> bo
 
 def _module_priority_key(mod_id: ModuleId) -> tuple[int, str]:
     """入ModuleId -> 將core置優先序0、其餘置1配字典序（無I/O） -> 回決定性排序鍵元組。"""
-    return (0 if mod_id == _CORE_MODULE_ID else 1, mod_id.value)
+    return ins_core_first_key(mod_id)
 
 
 def _build_candidate_options(
@@ -343,18 +342,7 @@ def _build_candidate_options(
 ) -> list[_InsCandidateOption]:
     """入上下文、ModuleId與約束序列 -> 篩選滿足約束、非撤回且離線可用之發行版並降冪排序 -> 回候選串列。"""
     idx = ctx.get_index(mod_id)
-    seen_vers: set[SemVer4] = set()
-    raw_pool: list[SemVer4] = []
-    for v in idx.versions:
-        if not v.is_build and v not in seen_vers:
-            seen_vers.add(v)
-            raw_pool.append(v)
-    for rec in idx.releases.values():
-        if not rec.version.is_build and rec.version not in seen_vers:
-            if rec.yanked and not allow_yanked:
-                continue
-            seen_vers.add(rec.version)
-            raw_pool.append(rec.version)
+    raw_pool = ins_collect_index_versions(idx, active_only=False, allow_yanked=allow_yanked)
 
     enforce_min = min_version if (min_version is not None and not min_version.is_build) else None
     offline_remote = ctx.is_offline_remote_module(mod_id)
@@ -371,7 +359,7 @@ def _build_candidate_options(
         if (
             offline_remote
             and not ctx.mirror.has_package(mod_id, cand_v)
-            and not ctx.has_healthy_materialized_version(mod_id, cand_v)
+            and not ins_is_module_healthy_on_disk(ctx.yscb_root, mod_id, cand_v)
         ):
             continue
         if not _satisfies_all(cand_v, constraints):
@@ -610,15 +598,15 @@ def _topological_order_plan(
     return MappingProxyType(out)
 
 
-def ins_reconcile_installed_with_overrides(
+def reconcile_installed_dependencies(
     installed: Mapping[ModuleId, SemVer4],
     provider: ProviderClient,
     mirror: MirrorStore,
-    provider_overrides: Mapping[ModuleId, str],
     *,
     same_major_only: bool = False,
+    provider_overrides: Optional[Mapping[ModuleId, str]] = None,
 ) -> Mapping[ModuleId, SemVer4]:
-    """入已安裝表、provider、mirror與來源覆寫 -> 對不滿足相依處求解同主版或跨版修補計畫 -> 回唯讀目標版本映射或拋錯。"""
+    """入已安裝表、provider、mirror與選配來源覆寫 -> 對不滿足相依處求解同主版或跨版修補計畫 -> 回唯讀目標版本映射或拋錯。"""
     if not isinstance(installed, Mapping):
         raise ValueError(f"installed must be Mapping[ModuleId, SemVer4], got {installed!r}")
     clean_installed: dict[ModuleId, SemVer4] = {}
@@ -630,6 +618,9 @@ def ins_reconcile_installed_with_overrides(
         raise ValueError(f"provider must be ProviderClient, got {provider!r}")
     if not isinstance(mirror, MirrorStore):
         raise ValueError(f"mirror must be MirrorStore, got {mirror!r}")
+    eff_overrides: Mapping[ModuleId, str] = provider_overrides if provider_overrides is not None else {}
+    if not isinstance(eff_overrides, Mapping):
+        raise ValueError(f"provider_overrides must be Mapping, got {provider_overrides!r}")
     require_pure_bool(same_major_only, "same_major_only")
 
     if not clean_installed:
@@ -641,7 +632,7 @@ def ins_reconcile_installed_with_overrides(
         installed=clean_installed,
         provider=provider,
         mirror=mirror,
-        provider_overrides=provider_overrides,
+        provider_overrides=eff_overrides,
         same_major_only=same_major_only,
     )
 
@@ -675,16 +666,16 @@ def ins_reconcile_installed_with_overrides(
     return MappingProxyType(healed)
 
 
-def ins_resolve_install_plan_with_overrides(
+def resolve_install_plan(
     requests: Sequence[PackageRequest],
     installed: Mapping[ModuleId, SemVer4],
     provider: ProviderClient,
     mirror: MirrorStore,
-    provider_overrides: Mapping[ModuleId, str],
     *,
     same_major_only: bool = False,
+    provider_overrides: Optional[Mapping[ModuleId, str]] = None,
 ) -> Mapping[ModuleId, tuple[SemVer4, Optional[IndexReleaseRecord]]]:
-    """入PackageRequest序列、已安裝表與來源覆寫 -> 解析精確/build請求並回溯求解拓撲安裝計畫 -> 回唯讀計畫映射或拋錯。"""
+    """入PackageRequest序列、已安裝表與選配來源覆寫 -> 解析精確/build請求並回溯求解拓撲安裝計畫 -> 回唯讀計畫映射或拋錯。"""
     req_tuple = require_typed_tuple(requests, PackageRequest, "requests")
     if not isinstance(installed, Mapping):
         raise ValueError(f"installed must be Mapping[ModuleId, SemVer4], got {installed!r}")
@@ -698,7 +689,8 @@ def ins_resolve_install_plan_with_overrides(
         raise ValueError(f"provider must be ProviderClient, got {provider!r}")
     if not isinstance(mirror, MirrorStore):
         raise ValueError(f"mirror must be MirrorStore, got {mirror!r}")
-    if not isinstance(provider_overrides, Mapping):
+    eff_overrides: Mapping[ModuleId, str] = provider_overrides if provider_overrides is not None else {}
+    if not isinstance(eff_overrides, Mapping):
         raise ValueError(f"provider_overrides must be Mapping, got {provider_overrides!r}")
     require_pure_bool(same_major_only, "same_major_only")
 
@@ -706,7 +698,7 @@ def ins_resolve_install_plan_with_overrides(
         return MappingProxyType({})
 
     base_overrides: dict[ModuleId, str] = {}
-    for ov_mod, ov_val in provider_overrides.items():
+    for ov_mod, ov_val in eff_overrides.items():
         if isinstance(ov_mod, ModuleId) and isinstance(ov_val, str) and ov_val.strip():
             base_overrides[ov_mod] = ov_val.strip()
 
@@ -784,46 +776,3 @@ def ins_resolve_install_plan_with_overrides(
             f"Failed to resolve compatible dependency intersection: {detail}.",
         )
     return _topological_order_plan(solved)
-
-class DependencySolver:
-    """無狀態模組依賴求解器門面；委派純函式求解安裝與既有環境修補計畫。"""
-
-    def resolve_install_plan(
-        self,
-        requests: Sequence[PackageRequest],
-        installed: Mapping[ModuleId, SemVer4],
-        provider: ProviderClient,
-        mirror: MirrorStore,
-        *,
-        same_major_only: bool = False,
-        provider_overrides: Optional[Mapping[ModuleId, str]] = None,
-    ) -> Mapping[ModuleId, tuple[SemVer4, Optional[IndexReleaseRecord]]]:
-        """入requests、installed、provider與mirror -> 委派求解拓撲安裝計畫 -> 回唯讀計畫映射或拋錯。"""
-        _ = self
-        return ins_resolve_install_plan_with_overrides(
-            requests,
-            installed,
-            provider,
-            mirror,
-            provider_overrides or {},
-            same_major_only=same_major_only,
-        )
-
-    def reconcile_installed_dependencies(
-        self,
-        installed: Mapping[ModuleId, SemVer4],
-        provider: ProviderClient,
-        mirror: MirrorStore,
-        *,
-        same_major_only: bool = False,
-        provider_overrides: Optional[Mapping[ModuleId, str]] = None,
-    ) -> Mapping[ModuleId, SemVer4]:
-        """入installed、provider與mirror -> 委派跨版本修補已安裝模組相依閉包 -> 回唯讀版本映射或拋錯。"""
-        _ = self
-        return ins_reconcile_installed_with_overrides(
-            installed,
-            provider,
-            mirror,
-            provider_overrides or {},
-            same_major_only=same_major_only,
-        )

@@ -21,6 +21,7 @@ from core.filesystem.fs import (
     is_symlink_or_reparse,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
+    robust_rmtree_nofollow,
     silent_unlink,
     try_resolve_contained_subpath,
 )
@@ -38,13 +39,19 @@ from core.foundation.primitives import (
 )
 from core.foundation.proc import is_public_env_truthy
 from core.metadata.config import (
+    CORE_MODULE_ID,
     ConfigStore,
     HostConfig,
     InstalledModuleRecord,
     ModuleManifest,
     SnapshotVault,
 )
-from core.packaging.env import acquire_env_shared_lease, EnvSpec, ImmutableVenvPool
+from core.packaging.env import (
+    EnvSpec,
+    ImmutableVenvPool,
+    acquire_env_shared_lease,
+    env_resolve_manifest_specs,
+)
 from core.packaging.installer.deployer import AtomicPackageDeployer
 from core.packaging.installer.mirror import MirrorStore
 from core.packaging.installer.models import (
@@ -56,19 +63,23 @@ from core.packaging.installer.models import (
     PurgeLevel,
     UpgradeTransition,
     ins_assert_not_reserved_module_id,
+    ins_collect_index_versions,
+    ins_core_first_key,
     ins_has_dependencies_override,
     ins_override_manifest_dependencies,
-    ins_peek_zip_manifest,
     ins_read_manifest_file,
-    ins_robust_rmtree,
     ins_utc_now_iso,
-    ins_verify_zip_archive,
 )
 from core.packaging.installer.provider import ProviderClient, ins_is_http_provider
 from core.packaging.installer.solver import (
-    DependencySolver,
     ins_is_module_healthy_on_disk,
     ins_version_satisfies_constraint,
+    reconcile_installed_dependencies,
+    resolve_install_plan,
+)
+from core.packaging.installer.zip_guard import (
+    ins_peek_zip_manifest,
+    ins_verify_zip_archive,
 )
 from core.packaging.installer.tx_guard import (
     _TX_GUARD_AREAS,
@@ -82,7 +93,7 @@ from core.packaging.installer.tx_guard import (
     ins_restore_tx_workspace_guard,
 )
 
-_CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
+_CORE_MODULE_ID: Final[ModuleId] = CORE_MODULE_ID
 _MAX_RECONCILE_ROUNDS: Final[int] = 32
 _ENGINE_LOCK_TIMEOUT_SEC: Final[float] = 120.0
 
@@ -91,12 +102,17 @@ def _make_installed_provider_resolver(
     host_cfg: HostConfig,
     prov_override: Optional[str],
     cancel_token: Optional[CancellationToken],
+    *,
+    per_module_overrides: Optional[Mapping[ModuleId, str]] = None,
 ) -> Callable[[ModuleId], str]:
-    """入宿主組態、覆寫來源與取消權杖->回傳依已裝紀錄回退預設來源之解析閉包->回Callable"""
+    """入宿主組態、覆寫來源與取消權杖->回傳依單模組/全局覆寫及已裝紀錄回退預設來源之解析閉包->回Callable"""
+    mod_ovs = per_module_overrides or {}
+
     def _resolve(target_mod: ModuleId) -> str:
         _check_cancel(cancel_token)
         return (
-            prov_override
+            mod_ovs.get(target_mod)
+            or prov_override
             or (
                 host_cfg.installed_modules[target_mod].provider
                 if target_mod in host_cfg.installed_modules
@@ -119,11 +135,9 @@ class _InsPlannedPackage:
     manifest: ModuleManifest
 
 
-
-
 def _core_first_key(mod_id: ModuleId) -> tuple[int, str]:
     """入id->core置首->回tuple"""
-    return (0 if mod_id == _CORE_MODULE_ID else 1, mod_id.value)
+    return ins_core_first_key(mod_id)
 
 
 def _check_cancel(cancel_token: Optional[CancellationToken]) -> None:
@@ -174,25 +188,11 @@ def _select_same_triplet_active_fallback(
         idx = cached
 
     req_triple = requested_version.triple()
-    candidates: list[SemVer4] = []
-    for cand_v in idx.versions:
-        if cand_v.is_build or cand_v.triple() != req_triple:
-            continue
-        rec = idx.releases.get(str(cand_v))
-        if rec is not None and (rec.status != "active" or rec.yanked):
-            continue
-        if cand_v not in candidates:
-            candidates.append(cand_v)
-    for rec in idx.releases.values():
-        cand_v = rec.version
-        if (
-            not cand_v.is_build
-            and cand_v.triple() == req_triple
-            and rec.status == "active"
-            and not rec.yanked
-            and cand_v not in candidates
-        ):
-            candidates.append(cand_v)
+    candidates = [
+        cand_v
+        for cand_v in ins_collect_index_versions(idx, active_only=True, allow_yanked=False)
+        if cand_v.triple() == req_triple
+    ]
 
     if not candidates:
         return None
@@ -259,7 +259,6 @@ class OfflinePackageEngine:
         self._snapshot_vault = snapshot_vault
         self._env_pool = env_pool
         self._mirror = MirrorStore(yscb_root=yscb_root)
-        self._solver = DependencySolver()
         self._deployer = AtomicPackageDeployer(
             yscb_root=yscb_root,
             config_store=config_store,
@@ -406,14 +405,10 @@ class OfflinePackageEngine:
             mirror_journal.cleanup()
         if tx_guard is not None and os.path.lexists(str(tx_guard.guard_dir)):
             try:
-                ins_robust_rmtree(str(tx_guard.guard_dir))
+                robust_rmtree_nofollow(tx_guard.guard_dir.path, max_retries=4, ignore_missing=True)
             except OSError:
                 pass
         _remove_empty_temp_root(self._yscb_root)
-
-    def _is_module_healthy_on_disk(self, module_id: ModuleId, expected_version: SemVer4) -> bool:
-        """入id/ver->委派共用磁碟健康檢查（含symlink防禦與core/__init__.py回退）->回bool"""
-        return ins_is_module_healthy_on_disk(self._yscb_root, module_id, expected_version)
 
     def _list_materialized_module_ids(self) -> tuple[ModuleId, ...]:
         """入self->掃模組core置首->回tuple"""
@@ -452,7 +447,7 @@ class OfflinePackageEngine:
                 mf = ins_read_manifest_file(mf_hp, expected_module_id=mod_id)
             except YscbError:
                 continue
-            if mf is not None and self._is_module_healthy_on_disk(mod_id, mf.version):
+            if mf is not None and ins_is_module_healthy_on_disk(self._yscb_root, mod_id, mf.version):
                 versions[mod_id] = mf.version
         return versions
 
@@ -653,7 +648,7 @@ class OfflinePackageEngine:
         known_mods: set[ModuleId] = set(cur_installed.keys()) | {r.module_id for r in reqs}
         for _round in range(_MAX_RECONCILE_ROUNDS):
             solver_prov_ov = {m: prov_lookup(m) for m in known_mods}
-            plan = self._solver.resolve_install_plan(
+            plan = resolve_install_plan(
                 reqs,
                 cur_installed,
                 provider_client,
@@ -727,7 +722,7 @@ class OfflinePackageEngine:
         seen_mods: set[ModuleId] = set(base_versions.keys())
         for _round in range(_MAX_RECONCILE_ROUNDS):
             prov_overrides = {m: prov_lookup(m) for m in seen_mods}
-            healed = self._solver.reconcile_installed_dependencies(
+            healed = reconcile_installed_dependencies(
                 base_versions,
                 provider_client,
                 self._mirror,
@@ -791,7 +786,7 @@ class OfflinePackageEngine:
         cancel_token: Optional[CancellationToken],
     ) -> Mapping[ModuleId, EnvSpec]:
         """入mfs->建venv->回map"""
-        env_specs = ImmutableVenvPool.resolve_group_specs(all_manifests)
+        env_specs = env_resolve_manifest_specs(all_manifests)
         wheel_dir = _resolve_wheel_cache_dir(self._yscb_root)
         unique_specs: list[EnvSpec] = []
         seen_dirs: set[str] = set()
@@ -1057,7 +1052,7 @@ class OfflinePackageEngine:
                 old_ver is not None
                 and old_ver == item.version
                 and not item.version.is_build
-                and self._is_module_healthy_on_disk(mod_id, item.version)
+                and ins_is_module_healthy_on_disk(self._yscb_root, mod_id, item.version)
                 and self._installed_manifest_matches_override(mod_id, item.version, item.release_record)
             )
             if force_materialize or not already_same:
@@ -1135,7 +1130,7 @@ class OfflinePackageEngine:
             installed={},
             removed=(),
             transitions=(),
-            env_specs=ImmutableVenvPool.resolve_group_specs(cur_mfs),
+            env_specs=env_resolve_manifest_specs(cur_mfs),
             snapshot_id=None,
         )
 
@@ -1181,23 +1176,15 @@ class OfflinePackageEngine:
                     if req.provider_override is not None and req.provider_override.strip():
                         prov_overrides[req.module_id] = req.provider_override.strip()
 
-                def _resolve_mod_provider(target_mod: ModuleId) -> str:
-                    _check_cancel(cancel_token)
-                    return (
-                        prov_overrides.get(target_mod)
-                        or (
-                            host_cfg.installed_modules[target_mod].provider
-                            if target_mod in host_cfg.installed_modules
-                            else ""
-                        )
-                        or host_cfg.default_provider
-                    )
+                resolve_mod_provider = _make_installed_provider_resolver(
+                    host_cfg, None, cancel_token, per_module_overrides=prov_overrides
+                )
 
                 staged_items = self._solve_and_stage_constrained_plan(
                     req_tuple,
                     cur_installed,
                     provider_client,
-                    _resolve_mod_provider,
+                    resolve_mod_provider,
                     same_major_only=False,
                     only_changed=False,
                     force_fetch=force,
@@ -1207,7 +1194,7 @@ class OfflinePackageEngine:
 
                 ordered_items = sorted(
                     staged_items,
-                    key=lambda it: (0 if it.module_id == _CORE_MODULE_ID else 1, staged_items.index(it)),
+                    key=lambda it: 0 if it.module_id == _CORE_MODULE_ID else 1,
                 )
                 snap_id, tx_guard = self._begin_workspace_tx_protection("install")
                 return self._execute_planned_deployment(
@@ -1306,7 +1293,7 @@ class OfflinePackageEngine:
 
                 ordered_items = sorted(
                     staged_items,
-                    key=lambda it: (0 if it.module_id == _CORE_MODULE_ID else 1, staged_items.index(it)),
+                    key=lambda it: 0 if it.module_id == _CORE_MODULE_ID else 1,
                 )
                 snap_id, tx_guard = self._begin_workspace_tx_protection("update")
                 return self._execute_planned_deployment(
@@ -1323,6 +1310,76 @@ class OfflinePackageEngine:
                 raise
             finally:
                 self._cleanup_tx_guard(tx_guard, mirror_journal)
+
+    def _restore_empty_host_orphans(self) -> DeploymentReport:
+        """當宿主組態未宣告任何模組時，安全移除磁碟上非 core 孤兒模組。"""
+        orphan_mods = [m for m in self._list_materialized_module_ids() if m != _CORE_MODULE_ID]
+        if not orphan_mods:
+            return DeploymentReport(installed={}, removed=(), transitions=(), env_specs={}, snapshot_id=None)
+        mj_empty = InsMirrorTxJournal(self._yscb_root, self._next_tx_seq())
+        snap_empty, tx_guard_empty = self._begin_workspace_tx_protection("restore")
+        try:
+            for orphan_m in orphan_mods:
+                self._deployer.remove_module(orphan_m, purge_level=PurgeLevel.NONE)
+            self._invalidate_update_check_cache()
+            return DeploymentReport(
+                installed={}, removed=tuple(orphan_mods), transitions=(), env_specs={}, snapshot_id=snap_empty
+            )
+        except BaseException:
+            self._rollback_write_failure_quietly(snap_empty, tx_guard_empty, mj_empty)
+            raise
+        finally:
+            self._cleanup_tx_guard(tx_guard_empty, mj_empty)
+
+    def _stage_restore_target_with_pruned_fallback(
+        self,
+        mod_id: ModuleId,
+        inst_rec: InstalledModuleRecord,
+        provider_client: ProviderClient,
+        eff_prov: str,
+        *,
+        force: bool,
+        ignore_sha256: bool,
+        mirror_journal: InsMirrorTxJournal,
+    ) -> tuple[_InsPlannedPackage, SemVer4]:
+        """拉取還原目標並於上游 pruned 或取包失敗時自動補位同三元組最高 active 修訂版。"""
+        target_ver = inst_rec.version
+        has_local_mirror = self._mirror.has_package(mod_id, target_ver)
+        rel_rec = self._lookup_release_record(mod_id, target_ver, provider_client, eff_prov)
+        if not target_ver.is_build and not has_local_mirror and rel_rec is not None and rel_rec.status == "pruned":
+            fb = _select_same_triplet_active_fallback(target_ver, provider_client, self._mirror, mod_id, eff_prov)
+            if fb is None:
+                raise YscbError(
+                    ErrorCode.DEPENDENCY_CONFLICT,
+                    f"Version '{mod_id}@{target_ver}' has been pruned upstream and no active same-triplet revision exists.",
+                )
+            target_ver, rel_rec = fb
+        try:
+            staged = self._stage_to_mirror(
+                mod_id, target_ver, rel_rec, provider_client, eff_prov,
+                force_fetch=force, ignore_sha256=ignore_sha256, mirror_journal=mirror_journal,
+            )
+            return (staged, target_ver)
+        except YscbError as fetch_err:
+            can_try_pruned_fallback = (
+                not has_local_mirror
+                and not target_ver.is_build
+                and target_ver == inst_rec.version
+                and fetch_err.detail.code not in INS_NON_FALLBACK_ERROR_CODES
+            )
+            if not can_try_pruned_fallback:
+                raise
+            fb_retry = _select_same_triplet_active_fallback(
+                inst_rec.version, provider_client, self._mirror, mod_id, eff_prov
+            )
+            if fb_retry is None or fb_retry[0] == target_ver:
+                raise
+            target_ver, rel_rec = fb_retry
+            staged = self._stage_to_mirror(
+                mod_id, target_ver, rel_rec, provider_client, eff_prov,
+                force_fetch=force, ignore_sha256=ignore_sha256, mirror_journal=mirror_journal,
+            )
+            return (staged, target_ver)
 
     def restore(
         self,
@@ -1346,35 +1403,7 @@ class OfflinePackageEngine:
             host_cfg = self._config_store.load_host_config()
             disk_versions = self._read_materialized_disk_versions()
             if not host_cfg.installed_modules:
-                orphan_mods = [
-                    m for m in self._list_materialized_module_ids() if m != _CORE_MODULE_ID
-                ]
-                if not orphan_mods:
-                    return DeploymentReport(
-                        installed={},
-                        removed=(),
-                        transitions=(),
-                        env_specs={},
-                        snapshot_id=None,
-                    )
-                mj_empty = InsMirrorTxJournal(self._yscb_root, self._next_tx_seq())
-                snap_empty, tx_guard_empty = self._begin_workspace_tx_protection("restore")
-                try:
-                    for orphan_m in orphan_mods:
-                        self._deployer.remove_module(orphan_m, purge_level=PurgeLevel.NONE)
-                    self._invalidate_update_check_cache()
-                    return DeploymentReport(
-                        installed={},
-                        removed=tuple(orphan_mods),
-                        transitions=(),
-                        env_specs={},
-                        snapshot_id=snap_empty,
-                    )
-                except BaseException:
-                    self._rollback_write_failure_quietly(snap_empty, tx_guard_empty, mj_empty)
-                    raise
-                finally:
-                    self._cleanup_tx_guard(tx_guard_empty, mj_empty)
+                return self._restore_empty_host_orphans()
 
             mirror_journal = InsMirrorTxJournal(self._yscb_root, self._next_tx_seq())
             snap_id = ""
@@ -1387,84 +1416,22 @@ class OfflinePackageEngine:
                     default_provider=prov_override or host_cfg.default_provider,
                     offline=eff_offline,
                 )
-
                 resolve_provider = _make_installed_provider_resolver(host_cfg, prov_override, cancel_token)
                 staged_items: list[_InsPlannedPackage] = []
                 restored_versions: dict[ModuleId, SemVer4] = {}
                 ordered_ids = sorted(host_cfg.installed_modules.keys(), key=_core_first_key)
-
                 for mod_id in ordered_ids:
-                    eff_prov = resolve_provider(mod_id)
-                    inst_rec = host_cfg.installed_modules[mod_id]
-                    target_ver = inst_rec.version
-
-                    has_local_mirror = self._mirror.has_package(mod_id, target_ver)
-                    rel_rec = self._lookup_release_record(mod_id, target_ver, provider_client, eff_prov)
-
-                    is_pruned_missing = (
-                        not target_ver.is_build
-                        and not has_local_mirror
-                        and rel_rec is not None
-                        and rel_rec.status == "pruned"
+                    staged, resolved_ver = self._stage_restore_target_with_pruned_fallback(
+                        mod_id,
+                        host_cfg.installed_modules[mod_id],
+                        provider_client,
+                        resolve_provider(mod_id),
+                        force=force,
+                        ignore_sha256=ignore_sha256,
+                        mirror_journal=mirror_journal,
                     )
-                    if is_pruned_missing:
-                        fb = _select_same_triplet_active_fallback(
-                            target_ver,
-                            provider_client,
-                            self._mirror,
-                            mod_id,
-                            eff_prov,
-                        )
-                        if fb is None:
-                            raise YscbError(
-                                ErrorCode.DEPENDENCY_CONFLICT,
-                                f"Version '{mod_id}@{target_ver}' has been pruned upstream and no active same-triplet revision exists.",
-                            )
-                        target_ver, rel_rec = fb
-
-                    try:
-                        staged = self._stage_to_mirror(
-                            mod_id,
-                            target_ver,
-                            rel_rec,
-                            provider_client,
-                            eff_prov,
-                            force_fetch=force,
-                            ignore_sha256=ignore_sha256,
-                            mirror_journal=mirror_journal,
-                        )
-                    except YscbError as fetch_err:
-                        can_try_pruned_fallback = (
-                            not has_local_mirror
-                            and not target_ver.is_build
-                            and target_ver == inst_rec.version
-                            and fetch_err.detail.code not in INS_NON_FALLBACK_ERROR_CODES
-                        )
-                        if not can_try_pruned_fallback:
-                            raise
-                        fb_retry = _select_same_triplet_active_fallback(
-                            inst_rec.version,
-                            provider_client,
-                            self._mirror,
-                            mod_id,
-                            eff_prov,
-                        )
-                        if fb_retry is None or fb_retry[0] == target_ver:
-                            raise
-                        target_ver, rel_rec = fb_retry
-                        staged = self._stage_to_mirror(
-                            mod_id,
-                            target_ver,
-                            rel_rec,
-                            provider_client,
-                            eff_prov,
-                            force_fetch=force,
-                            ignore_sha256=ignore_sha256,
-                            mirror_journal=mirror_journal,
-                        )
-
                     staged_items.append(staged)
-                    restored_versions[mod_id] = target_ver
+                    restored_versions[mod_id] = resolved_ver
 
                 staged_items = self._reconcile_restore_closure(
                     staged_items,
@@ -1475,11 +1442,7 @@ class OfflinePackageEngine:
                     ignore_sha256=ignore_sha256,
                     mirror_journal=mirror_journal,
                 )
-
-                ordered_items = sorted(
-                    staged_items,
-                    key=lambda it: (0 if it.module_id == _CORE_MODULE_ID else 1, staged_items.index(it)),
-                )
+                ordered_items = sorted(staged_items, key=lambda it: 0 if it.module_id == _CORE_MODULE_ID else 1)
                 snap_id, tx_guard = self._begin_workspace_tx_protection("restore")
                 return self._execute_planned_deployment(
                     host_cfg,
@@ -1627,7 +1590,7 @@ class OfflinePackageEngine:
                     installed={},
                     removed=tuple(deduped),
                     transitions=(),
-                    env_specs=ImmutableVenvPool.resolve_group_specs(rem_manifests),
+                    env_specs=env_resolve_manifest_specs(rem_manifests),
                     snapshot_id=snap_id,
                 )
             except BaseException:
@@ -1635,6 +1598,32 @@ class OfflinePackageEngine:
                 raise
             finally:
                 self._cleanup_tx_guard(tx_guard, mirror_journal)
+
+    def _verify_and_plan_mirrored_package(
+        self,
+        mod_id: ModuleId,
+        ver: SemVer4,
+        rel_rec: Optional[IndexReleaseRecord],
+        eff_prov: str,
+    ) -> _InsPlannedPackage:
+        """核驗本機鏡像包（含 .accepted_sha256 側車與依賴覆寫）並組裝 _InsPlannedPackage。"""
+        mirror_zip = self._mirror.get_package_path(mod_id, ver)
+        exp_sha = rel_rec.sha256 if (rel_rec is not None and rel_rec.sha256) else None
+        if exp_sha is not None and not ver.is_build:
+            accepted_hex = _ins_read_accepted_sha256_sidecar(mirror_zip, ver)
+            if accepted_hex is not None:
+                exp_sha = accepted_hex
+        ins_verify_zip_archive(
+            mirror_zip,
+            expected_sha256=exp_sha,
+            ignore_sha256=(exp_sha is None or ver.is_build),
+        )
+        mf = ins_peek_zip_manifest(mirror_zip, expected_module_id=mod_id, expected_version=ver)
+        if ins_has_dependencies_override(rel_rec) and rel_rec is not None:
+            mf = ins_override_manifest_dependencies(mf, rel_rec.dependencies)
+        return _InsPlannedPackage(
+            module_id=mod_id, version=ver, release_record=rel_rec, provider=eff_prov, zip_path=mirror_zip, manifest=mf
+        )
 
     def _materialize_desired_from_mirror_impl(
         self,
@@ -1664,48 +1653,15 @@ class OfflinePackageEngine:
             rel_rec = idx.releases.get(str(ver)) if idx is not None else None
             if rel_rec is None and not ver.is_build and not eff_offline:
                 rel_rec = self._lookup_release_record(mod_id, ver, provider_client, eff_prov)
-            has_local_pkg = self._mirror.has_package(mod_id, ver)
-            if not has_local_pkg:
-                staged = self._stage_to_mirror(
-                    mod_id,
-                    ver,
-                    rel_rec,
-                    provider_client,
-                    eff_prov,
-                    force_fetch=False,
-                    ignore_sha256=False,
-                    mirror_journal=mirror_journal,
+            if not self._mirror.has_package(mod_id, ver):
+                prepared.append(
+                    self._stage_to_mirror(
+                        mod_id, ver, rel_rec, provider_client, eff_prov,
+                        force_fetch=False, ignore_sha256=False, mirror_journal=mirror_journal,
+                    )
                 )
-                prepared.append(staged)
-                continue
-            mirror_zip = self._mirror.get_package_path(mod_id, ver)
-            exp_sha = rel_rec.sha256 if (rel_rec is not None and rel_rec.sha256) else None
-            if exp_sha is not None and not ver.is_build:
-                accepted_hex = _ins_read_accepted_sha256_sidecar(mirror_zip, ver)
-                if accepted_hex is not None:
-                    exp_sha = accepted_hex
-            ins_verify_zip_archive(
-                mirror_zip,
-                expected_sha256=exp_sha,
-                ignore_sha256=(exp_sha is None or ver.is_build),
-            )
-            mf = ins_peek_zip_manifest(
-                mirror_zip,
-                expected_module_id=mod_id,
-                expected_version=ver,
-            )
-            if ins_has_dependencies_override(rel_rec) and rel_rec is not None:
-                mf = ins_override_manifest_dependencies(mf, rel_rec.dependencies)
-            prepared.append(
-                _InsPlannedPackage(
-                    module_id=mod_id,
-                    version=ver,
-                    release_record=rel_rec,
-                    provider=eff_prov,
-                    zip_path=mirror_zip,
-                    manifest=mf,
-                )
-            )
+            else:
+                prepared.append(self._verify_and_plan_mirrored_package(mod_id, ver, rel_rec, eff_prov))
 
         env_specs = self._ensure_tier1_envs(
             [item.manifest for item in prepared],

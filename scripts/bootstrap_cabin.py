@@ -82,16 +82,20 @@ def _to_build_version(manifest_version: str) -> str:
     return manifest_version if manifest_version.endswith(".build") else f"{manifest_version}.build"
 
 
-def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
+def _atomic_write_bytes(path: Path, raw: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     try:
-        tmp_path.write_text(raw, encoding="utf-8")
+        tmp_path.write_bytes(raw)
         os.replace(tmp_path, path)
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, raw)
 
 
 def _ensure_bootstrap_project_configs(paths: CabinPaths) -> None:
@@ -386,12 +390,26 @@ def bootstrap_cabin(
     _stop_online_daemon(paths)
     _ensure_bootstrap_project_configs(paths)
 
+    def _rollback_host_config() -> None:
+        if orig_host_bytes is not None:
+            _atomic_write_bytes(paths.host_config_path, orig_host_bytes)
+        else:
+            paths.host_config_path.unlink(missing_ok=True)
+
     if skip_build:
+        succeeded = False
         merged_all = _merge_bootstrap_installed_records(installed_prev, build_versions, rewrite_config=rewrite_config)
         _write_host_config_payload(paths, default_provider=default_provider, installed_modules=merged_all)
-        for mod_id in _BOOTSTRAP_MODULES:
-            _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
-        return _run_cabin_cli(paths, ("--cold", "status"))
+        try:
+            for mod_id in _BOOTSTRAP_MODULES:
+                _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
+            rc = _run_cabin_cli(paths, ("--cold", "status"))
+            if rc == 0:
+                succeeded = True
+            return rc
+        finally:
+            if not succeeded:
+                _rollback_host_config()
 
     # Phase 1: Isolate yscb.config.json to core + dev so yscb.py auto_restore_on_drift
     # cannot hijack dev build before core & dev have compiled contract artifacts.
@@ -400,6 +418,7 @@ def bootstrap_cabin(
     )
     _write_host_config_payload(paths, default_provider=default_provider, installed_modules=boot_only)
 
+    succeeded = False
     try:
         for mod_id in _BOOTSTRAP_MODULES:
             _seed_module_from_source(paths.source_root / mod_id, paths.modules_root / mod_id)
@@ -461,12 +480,14 @@ def bootstrap_cabin(
             restore_rc = _run_cabin_cli(paths, ("--cold", "restore"))
             if restore_rc != 0:
                 return restore_rc
-    except BaseException:
-        if orig_host_bytes is not None:
-            paths.host_config_path.write_bytes(orig_host_bytes)
-        raise
 
-    return _run_cabin_cli(paths, ("--cold", "status"))
+        final_rc = _run_cabin_cli(paths, ("--cold", "status"))
+        if final_rc == 0:
+            succeeded = True
+        return final_rc
+    finally:
+        if not succeeded:
+            _rollback_host_config()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

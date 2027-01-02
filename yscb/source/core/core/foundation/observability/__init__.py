@@ -15,6 +15,7 @@ from core.foundation.observability.cancel import (
     now_utc_and_epoch_ms,
 )
 from core.foundation.observability.locale import (
+    LOCALE_TOKEN_RE,
     MAX_LOCALE_INTERPOLATION_DEPTH,
     LocaleCatalog,
 )
@@ -32,6 +33,7 @@ from core.foundation.observability.streams import (
 )
 
 __all__ = (
+    "LOCALE_TOKEN_RE",
     "MAX_LOCALE_INTERPOLATION_DEPTH",
     "MAX_TIMEOUT_MS",
     "CancellationToken",

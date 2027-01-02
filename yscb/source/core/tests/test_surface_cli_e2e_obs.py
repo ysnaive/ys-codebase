@@ -71,7 +71,7 @@ from core.metadata.contributes import (
     discover_installed_manifests_map,
     is_control_plane_reserved_path,
 )
-from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool
+from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool, env_resolve_manifest_specs
 from core.packaging.installer import DeploymentReport, PackageRequest, ProviderClient, UpgradeTransition
 from core.surface.bootstrap import (
     ClearDynamicSpaceInput,
@@ -337,7 +337,7 @@ def _setup_t1obs_workspace(obs_base: Path, prov_dir: Path, wheel_house_hp: HostP
     obs_root_hp = HostPath(obs_root)
     obs_pool = ImmutableVenvPool(yscb_root=obs_root_hp, cache_dir=HostPath(obs_root / ".cache"))
     mfs_map = discover_installed_manifests_map(obs_root_hp)
-    grp_specs = ImmutableVenvPool.resolve_group_specs(tuple(mfs_map.values()))
+    grp_specs = env_resolve_manifest_specs(tuple(mfs_map.values()))
     obs_pool.ensure_env(grp_specs[ModuleId("t1obs")], offline=True, wheel_cache_dir=wheel_house_hp)
     idx_k = WorkspaceKernelFactory.create(obs_host_hp, obs_root_hp, force_cold=True)
     try:
@@ -831,7 +831,7 @@ def _verify_ctx_spaces_tier0_and_tier1_e2e(
     sp_root_hp = HostPath(sp_root)
     sp_pool = ImmutableVenvPool(yscb_root=sp_root_hp, cache_dir=HostPath(sp_root / ".cache"))
     sp_mfs = discover_installed_manifests_map(sp_root_hp)
-    sp_grp_specs = ImmutableVenvPool.resolve_group_specs(tuple(sp_mfs.values()))
+    sp_grp_specs = env_resolve_manifest_specs(tuple(sp_mfs.values()))
     sp_pool.ensure_env(sp_grp_specs[ModuleId("sp_t1")], offline=True, wheel_cache_dir=wheel_house_hp)
     idx_k = WorkspaceKernelFactory.create(sp_host_hp, sp_root_hp, force_cold=True)
     try:
@@ -1115,7 +1115,7 @@ def _verify_greenfield_warm_tier1_presentation_e2e(
 
     pool = ImmutableVenvPool(yscb_root=HostPath(yscb_root), cache_dir=HostPath(yscb_root / ".cache"))
     mfs = discover_installed_manifests_map(HostPath(yscb_root))
-    grp_specs = ImmutableVenvPool.resolve_group_specs(tuple(mfs.values()))
+    grp_specs = env_resolve_manifest_specs(tuple(mfs.values()))
     pool.ensure_env(grp_specs[ModuleId("t1pres")], offline=True, wheel_cache_dir=wheel_house_hp)
     idx_k = WorkspaceKernelFactory.create(HostPath(ws_dir), HostPath(yscb_root), force_cold=True)
     try:

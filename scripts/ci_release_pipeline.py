@@ -23,41 +23,147 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Final, Mapping, Optional, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 
-DEFAULT_REMOTE_URL = "https://dl.ysnaive.com/yscb"
-_SEMVER4_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_CLAUSE_RE = re.compile(r"^(>=|<=|!=|==|>|<|\^|~)\s*(.+)$")
-_IMMUTABLE_RELEASE_KEYS = ("version", "sha256", "released_at")
-_PATCHABLE_RELEASE_KEYS = ("status", "dependencies", "urgency", "summary", "yanked")
+DEFAULT_REMOTE_URL: Final[str] = "https://dl.ysnaive.com/yscb"
+_SEMVER4_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:v|V)?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:\.(?P<rev>0|[1-9]\d*))?"
+    r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+_HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_CLAUSE_RE: Final[re.Pattern[str]] = re.compile(r"^(>=|<=|!=|==|~=|\^=|\^|~|>|<|=)\s*(.+)$")
+_WILDCARD_SEG_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0|[1-9]\d*)$")
+_MAX_REMOTE_BYTES: Final[int] = 4 * 1024 * 1024
+_MAX_HTTP_REDIRECTS: Final[int] = 5
+_IMMUTABLE_RELEASE_KEYS: Final[tuple[str, ...]] = ("version", "sha256", "released_at")
+_PATCHABLE_RELEASE_KEYS: Final[tuple[str, ...]] = ("status", "dependencies", "urgency", "summary", "yanked")
 
 
-@dataclass(frozen=True, order=True)
+def _compare_prerelease(left: str, right: str) -> int:
+    if left == right:
+        return 0
+    l_parts, r_parts = left.split("."), right.split(".")
+    for l_seg, r_seg in zip(l_parts, r_parts):
+        if l_seg == r_seg:
+            continue
+        l_num, r_num = l_seg.isdigit(), r_seg.isdigit()
+        if l_num and r_num:
+            return 1 if int(l_seg) > int(r_seg) else -1
+        if l_num != r_num:
+            return -1 if l_num else 1
+        return 1 if l_seg > r_seg else -1
+    return 0 if len(l_parts) == len(r_parts) else (1 if len(l_parts) > len(r_parts) else -1)
+
+
+@dataclass(frozen=True, slots=True)
 class SemVer4:
-    """Four-part numeric semantic version (major.minor.patch.revision)."""
+    """Four-part semantic version aligned with Core 2.0 (supports prereleases)."""
 
     major: int
     minor: int
     patch: int
     revision: int = 0
+    prerelease: str = ""
 
     @classmethod
     def parse(cls, raw: str) -> "SemVer4":
-        m = _SEMVER4_RE.match(raw.strip())
+        m = _SEMVER4_RE.fullmatch(raw.strip())
         if not m:
             raise ValueError(f"Invalid SemVer4: {raw!r}")
+        pre = m.group("pre") or ""
+        if pre and any(seg.isdigit() and len(seg) > 1 and seg.startswith("0") for seg in pre.split(".")):
+            raise ValueError(f"Leading zero forbidden in SemVer4 prerelease: {raw!r}")
         return cls(
-            int(m.group(1)),
-            int(m.group(2)),
-            int(m.group(3)),
-            int(m.group(4)) if m.group(4) is not None else 0,
+            int(m.group("major")),
+            int(m.group("minor")),
+            int(m.group("patch")),
+            int(m.group("rev")) if m.group("rev") is not None else 0,
+            pre,
         )
 
+    def compare_precedence(self, other: "SemVer4") -> int:
+        left_triple = (self.major, self.minor, self.patch)
+        right_triple = (other.major, other.minor, other.patch)
+        if left_triple != right_triple:
+            return 1 if left_triple > right_triple else -1
+        if bool(self.prerelease) != bool(other.prerelease):
+            return -1 if self.prerelease else 1
+        if self.prerelease:
+            pre_cmp = _compare_prerelease(self.prerelease, other.prerelease)
+            if pre_cmp != 0:
+                return pre_cmp
+        if self.revision != other.revision:
+            return 1 if self.revision > other.revision else -1
+        return 0
+
+    def __lt__(self, other: "SemVer4") -> bool:
+        return self.compare_precedence(other) < 0
+
+    def __le__(self, other: "SemVer4") -> bool:
+        return self.compare_precedence(other) <= 0
+
+    def __gt__(self, other: "SemVer4") -> bool:
+        return self.compare_precedence(other) > 0
+
+    def __ge__(self, other: "SemVer4") -> bool:
+        return self.compare_precedence(other) >= 0
+
     def __str__(self) -> str:
+        if self.prerelease:
+            rev_part = f".{self.revision}" if self.revision != 0 else ""
+            return f"{self.major}.{self.minor}.{self.patch}{rev_part}-{self.prerelease}"
         return f"{self.major}.{self.minor}.{self.patch}.{self.revision}"
+
+
+def _eval_single_clause(ver: SemVer4, clause: str) -> bool:
+    if clause == "*":
+        return True
+    m = _CLAUSE_RE.match(clause)
+    if m:
+        op, raw_target = m.group(1), m.group(2).strip()
+        if op == "=":
+            op = "=="
+    else:
+        op, raw_target = "==", clause
+    if raw_target == "*":
+        if op == "==":
+            return True
+        raise ValueError(f"Wildcard '*' cannot combine with operator {op!r}: {clause!r}")
+    if raw_target.endswith(".*"):
+        if op not in ("==", "!="):
+            raise ValueError(f"Wildcard prefix {raw_target!r} only supports == or !=: {clause!r}")
+        segs = raw_target[:-2].lstrip("vV").split(".")
+        if not (1 <= len(segs) <= 3) or any(_WILDCARD_SEG_RE.fullmatch(s) is None for s in segs):
+            raise ValueError(f"Invalid wildcard prefix: {clause!r}")
+        prefix = tuple(int(s) for s in segs)
+        matched = (not ver.prerelease) and (ver.major, ver.minor, ver.patch)[: len(prefix)] == prefix
+        return matched if op == "==" else (not matched)
+    target = SemVer4.parse(raw_target)
+    if op == "==":
+        return ver == target
+    if op == "!=":
+        return ver != target
+    if op == ">=":
+        return ver >= target
+    if op == "<=":
+        return ver <= target
+    if op == ">":
+        return ver > target
+    if op == "<":
+        if (not target.prerelease) and ver.prerelease:
+            return (ver.major, ver.minor, ver.patch, ver.revision) < (target.major, target.minor, target.patch, target.revision)
+        return ver < target
+    if op in ("~=", "^=", "^"):
+        return ver >= target and ver.major == target.major
+    if op == "~":
+        upper = SemVer4(target.major, target.minor + 1, 0, 0)
+        return target <= ver < upper
+    raise ValueError(f"Unsupported version operator: {op!r}")
 
 
 def version_satisfies(ver: SemVer4, constraint_expr: str) -> bool:
@@ -67,45 +173,66 @@ def version_satisfies(ver: SemVer4, constraint_expr: str) -> bool:
         return True
     for raw_clause in expr.split(","):
         clause = raw_clause.strip()
-        if not clause or clause == "*":
+        if not clause:
             continue
-        m = _CLAUSE_RE.match(clause)
-        if not m:
-            target = SemVer4.parse(clause)
-            if ver != target:
-                return False
-            continue
-        op, raw_target = m.group(1), m.group(2).strip()
-        target = SemVer4.parse(raw_target)
-        if op == "==" and not (ver == target):
+        if not _eval_single_clause(ver, clause):
             return False
-        if op == "!=" and not (ver != target):
-            return False
-        if op == ">=" and not (ver >= target):
-            return False
-        if op == "<=" and not (ver <= target):
-            return False
-        if op == ">" and not (ver > target):
-            return False
-        if op == "<" and not (ver < target):
-            return False
-        if op == "^":
-            upper = (
-                SemVer4(target.major + 1, 0, 0, 0)
-                if target.major > 0
-                else SemVer4(0, target.minor + 1, 0, 0)
-            )
-            if not (target <= ver < upper):
-                return False
-        if op == "~":
-            upper = SemVer4(target.major, target.minor + 1, 0, 0)
-            if not (target <= ver < upper):
-                return False
     return True
 
 
-def _fetch_remote_bytes(url: str, *, timeout: float = 20.0) -> Optional[bytes]:
-    """Fetch URL with cache-busting query; return None on 404, raise on transport/5xx errors."""
+def _validate_remote_url(url: str) -> None:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"Control characters forbidden in remote URL: {url!r}")
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not host:
+        raise ValueError(f"Unsupported or invalid remote HTTP(S) URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError(f"Embedded credentials forbidden in remote URL: {url!r}")
+    if scheme == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError(f"Plaintext HTTP is only allowed for loopback hosts: {url!r}")
+
+
+def _close_stream_quietly(stream: object) -> None:
+    close_fn = getattr(stream, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except OSError:
+            pass
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self._redirect_count = 0
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        self._redirect_count += 1
+        if self._redirect_count > _MAX_HTTP_REDIRECTS:
+            _close_stream_quietly(fp)
+            raise RuntimeError(f"Exceeded max HTTP redirects ({_MAX_HTTP_REDIRECTS}).")
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            _validate_remote_url(resolved_url)
+        except BaseException:
+            _close_stream_quietly(fp)
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+
+
+def _fetch_remote_bytes(url: str, *, timeout: float = 20.0, max_bytes: int = _MAX_REMOTE_BYTES) -> Optional[bytes]:
+    """Fetch URL with proxy isolation, redirect cap, and bounded size; return None on 404."""
+    _validate_remote_url(url)
     sep = "&" if "?" in url else "?"
     bust_url = f"{url}{sep}t={int(time.time())}"
     req = urllib.request.Request(
@@ -116,25 +243,44 @@ def _fetch_remote_bytes(url: str, *, timeout: float = 20.0) -> Optional[bytes]:
             "User-Agent": "ys-codebase-ci/2.0",
         },
     )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        with opener.open(req, timeout=timeout) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"Remote payload exceeded {max_bytes} bytes: {url}")
+                chunks.append(chunk)
+            return b"".join(chunks)
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        code = int(exc.code)
+        reason = str(exc.reason)
+        _close_stream_quietly(exc)
+        if code == 404:
             return None
-        raise RuntimeError(f"HTTP {exc.code} fetching {url}: {exc.reason}") from exc
+        raise RuntimeError(f"HTTP {code} fetching {url}: {reason}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error fetching {url}: {exc.reason}") from exc
 
 
-def _fetch_remote_json(url: str) -> Optional[dict[str, Any]]:
-    raw = _fetch_remote_bytes(url)
-    if raw is None:
-        return None
-    obj = json.loads(raw.decode("utf-8"))
-    if not isinstance(obj, dict):
-        raise ValueError(f"Remote JSON at {url} must be an object.")
-    return obj
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def _parse_launcher_version(source_text: str) -> SemVer4:
@@ -397,18 +543,13 @@ def prepare_deps(repo_root: Path, detect_data: Mapping[str, Any], target_mod: st
     # Reset ephemeral CI yscb.config.json before seeding so auto_restore_on_drift
     # does not attempt to restore unrelated modules whose .zip archives are gitignored.
     host_cfg_path = repo_root / "yscb.config.json"
-    host_cfg_path.write_text(
-        json.dumps(
-            {
-                "yscb_root": "./yscb",
-                "default_provider": "./yscb/release",
-                "installed_modules": {},
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
+    _atomic_write_json(
+        host_cfg_path,
+        {
+            "yscb_root": "./yscb",
+            "default_provider": "./yscb/release",
+            "installed_modules": {},
+        },
     )
     _run_cmd([py, "scripts/bootstrap_cabin.py", "--force-reseed"], cwd=repo_root)
 
@@ -490,7 +631,6 @@ def verify_module(
         "publish_module": publish_module,
         "target_version": pending["target_version"] if publish_module else None,
         "ok": False,
-        "failed_step": None,
         "error": None,
         "zip_filename": None,
         "sha256": None,
@@ -541,7 +681,7 @@ def verify_module(
         result["error"] = str(exc)
         print(f"[verify-module] FAILED {target_mod}: {exc}", file=sys.stderr, flush=True)
 
-    (out_dir / "result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_json(out_dir / "result.json", result)
     return bool(result["ok"])
 
 
@@ -699,8 +839,7 @@ def execute_publish(
         launcher_src = repo_root / "yscb.py"
         sha = hashlib.sha256(launcher_src.read_bytes()).hexdigest().lower()
         sha_file = artifacts_dir / "yscb.py.sha256"
-        sha_file.parent.mkdir(parents=True, exist_ok=True)
-        sha_file.write_text(f"{sha}  yscb.py\n", encoding="utf-8")
+        _atomic_write_text(sha_file, f"{sha}  yscb.py\n")
         upload(sha_file, f"{prefix}/yscb.py.sha256", cache_control="public, max-age=60")
         upload(launcher_src, f"{prefix}/yscb.py", cache_control="public, max-age=60")
 
@@ -775,8 +914,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "detect":
         data = detect_releases(repo_root, remote_url=args.remote_url)
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(args.out, data)
         _write_gh_outputs(
             {
                 "has_work": "true" if data["has_work"] else "false",
@@ -815,8 +953,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         plan = plan_publish(repo_root, detect_data, verify_results)
         if args.execute:
             execute_publish(repo_root, plan, artifacts_dir=args.artifacts_dir, bucket_prefix=args.bucket_prefix)
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(args.out, plan)
         summary_md = render_summary(plan, published=args.execute)
         print(summary_md)
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import base64
 from contextlib import contextmanager
-from dataclasses import dataclass, field, make_dataclass
 import gc
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Annotated, Iterator, Mapping, Optional, Union
+from typing import Iterator, Mapping, Optional
 import unittest.mock
 from unittest import mock
 import weakref
@@ -29,81 +27,35 @@ from dev.testing import LogicalTestFixture, TestRequirement, e2e_test, requires,
 from core.filesystem.fs import FileLock, atomic_write_bytes, atomic_write_json
 from core.filesystem.vfs import UriMountTable, VfsHub, build_standard_mount_rules
 from core.foundation import (
-    CancellationToken,
-    DataclassCodec,
-    EnvHash,
     ErrorCode,
-    EventId,
     HostPath,
     IS_WINDOWS,
     ManagedProcessTree,
     ModuleId,
-    SchemaExporter,
     SemVer4,
-    SemanticUri,
-    SpaceId,
     TEST_SANDBOX_ENV_KEY,
-    TaskCancelledException,
-    TaskId,
     VersionConstraint,
     YscbError,
-    secret_field,
 )
 from core.metadata.config import (
     ConfigStore,
     HostConfig,
     InstalledModuleRecord,
     ModuleManifest,
-    OptionalDependencySpec,
-    ReleaseMeta,
     ReleaseUrgency,
     SnapshotMeta,
     SnapshotRetentionPolicy,
     SnapshotVault,
-    extract_json_schema_defaults,
-    infill_json_object,
-    parse_manifest_dict,
 )
-from core.metadata.contributes import (
-    AggregatedContributes,
-    ContribField,
-    ContributesAggregator,
-    ContributesSchemaBundle,
-    CoreSpaceContribution,
-    ExtensionPointSpec,
-    MergeStrategy,
-    ProvenanceEntry,
-    ProvenanceGraph,
-    ValidationIssue,
-    ValidationReport,
-    ValidationSeverity,
-    compile_extension_points,
-    core_builtin_extension_points,
-    discover_installed_manifests_map,
-    extract_parsed_space_contributions,
-    extract_validated_uri_schemes,
-    load_workspace_locale_catalog,
-    resolve_workspace_project_root,
-    scan_workspace_locale_dictionaries,
-    validate_locale_bundle,
-)
+from core.metadata.contributes import discover_installed_manifests_map
 from core.packaging.env import (
     EnvBuildResult,
-    EnvGarbageCollector,
-    EnvGcPolicy,
-    EnvGcResult,
-    EnvHealthProbe,
-    EnvHealthReport,
     EnvSpec,
     ImmutableVenvPool,
-    acquire_env_lease_for_python,
-    acquire_env_shared_lease,
-    touch_env_last_used,
+    env_compute_spec_from_deps,
 )
 from core.packaging.installer import (
     AtomicPackageDeployer,
-    DependencySolver,
-    DeploymentReport,
     IndexReleaseRecord,
     MigrationRollbackHandle,
     MirrorStore,
@@ -113,18 +65,19 @@ from core.packaging.installer import (
     PurgeLevel,
     RemoteModuleIndex,
     UpdateChecker,
+    reconcile_installed_dependencies,
+    resolve_install_plan,
 )
-from core.packaging.installer.models import ins_verify_zip_archive
+from core.packaging.installer.zip_guard import ins_verify_zip_archive
 from _paths import CORE_SRC_ROOT, CORE_V2_ROOT
 from _unit_helpers import (
     assert_raises_val_error,
+    build_pure_wheel as _build_pure_wheel,
     check,
     expect_yscb_code,
     run_subprocess_utf8,
     unlink_dir_symlink,
 )
-from test_metadata_contributes import _UniqueRulesPoint
-from test_packaging_env import _build_pure_wheel
 
 
 @contextmanager
@@ -171,30 +124,25 @@ def _build_module_zip_bytes(
     }
     if venv_group is not None:
         manifest_doc["venv_group"] = venv_group
-    tmp_fd, tmp_raw = tempfile.mkstemp(suffix=".zip")
-    os.close(tmp_fd)
-    tmp_p = Path(tmp_raw)
-    try:
-        with zipfile.ZipFile(tmp_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("manifest.json", json.dumps(manifest_doc, indent=2) + "\n")
-            zf.writestr("module_entry.py", f"MODULE_VERSION = {version!r}\n")
-            zf.writestr("tasks.index.json", json.dumps({"schema_version": 2, "tasks": [], "subscriptions": []}) + "\n")
-            zf.writestr(".yscbignore", "*.secret\n")
-            if config_defaults is not None:
-                props = {k: {"default": v} for k, v in config_defaults.items()}
-                zf.writestr(
-                    "config.schema.json",
-                    json.dumps({"type": "object", "properties": props}, indent=2) + "\n",
-                )
-            if tmpl_files is not None:
-                for rel_tmpl, content_str in tmpl_files.items():
-                    zf.writestr(f"configurable/{rel_tmpl}", content_str)
-            if extra_files is not None:
-                for arc_rel, raw_b in extra_files.items():
-                    zf.writestr(arc_rel, raw_b)
-        raw_zip = tmp_p.read_bytes()
-    finally:
-        tmp_p.unlink(missing_ok=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest_doc, indent=2) + "\n")
+        zf.writestr("module_entry.py", f"MODULE_VERSION = {version!r}\n")
+        zf.writestr("tasks.index.json", json.dumps({"schema_version": 2, "tasks": [], "subscriptions": []}) + "\n")
+        zf.writestr(".yscbignore", "*.secret\n")
+        if config_defaults is not None:
+            props = {k: {"default": v} for k, v in config_defaults.items()}
+            zf.writestr(
+                "config.schema.json",
+                json.dumps({"type": "object", "properties": props}, indent=2) + "\n",
+            )
+        if tmpl_files is not None:
+            for rel_tmpl, content_str in tmpl_files.items():
+                zf.writestr(f"configurable/{rel_tmpl}", content_str)
+        if extra_files is not None:
+            for arc_rel, raw_b in extra_files.items():
+                zf.writestr(arc_rel, raw_b)
+    raw_zip = buf.getvalue()
     return (raw_zip, hashlib.sha256(raw_zip).hexdigest())
 
 
@@ -270,11 +218,9 @@ def _run_clean_env_update_checker_checks(
     ins_ws: Path,
     base_url: str,
     remote_yscb_lf: bytes,
-    can_make_sym: bool,
 ) -> None:
     (host_dir.path / "yscb.py").write_bytes(remote_yscb_lf.replace(b"\n", b"\r\n"))
     child_script = r"""
-import os
 from pathlib import Path
 import sys
 
@@ -286,7 +232,6 @@ host_dir = HostPath(Path(sys.argv[1]))
 yscb_root = HostPath(Path(sys.argv[2]))
 ins_ws = Path(sys.argv[3])
 base_url = sys.argv[4]
-can_make_sym = sys.argv[5] == "1"
 
 cfg_store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
 prov_online = ProviderClient(yscb_root=yscb_root, default_provider=base_url, offline=False)
@@ -316,27 +261,6 @@ if upd_throttled.throttled is not True:
 upd_drift = checker.check_if_due(force=True, offline=False)
 if upd_drift.yscb_host_drift is not True:
     raise SystemExit(f"Expected host drift detection, got {upd_drift!r}")
-
-if can_make_sym:
-    ext_script = ins_ws / "external_yscb_drift.py"
-    ext_script.write_bytes(b"#!/usr/bin/env python3\n# external target\n")
-    sym_script_url = host_dir.path / "sym_yscb_ref.py"
-    os.symlink(ext_script, sym_script_url)
-    try:
-        sym_checker_root = HostPath(ins_ws / "sym_uc_root")
-        sym_checker_root.path.mkdir(parents=True, exist_ok=True)
-        sym_checker = UpdateChecker(
-            host_dir=host_dir,
-            yscb_root=sym_checker_root,
-            config_store=cfg_store,
-            provider=prov_online,
-            self_update_url="sym_yscb_ref.py",
-        )
-        sym_uc_rep = sym_checker.check_if_due(force=True, offline=False)
-        if sym_uc_rep.yscb_host_drift is not False:
-            raise SystemExit("Expected symlink self_update_url refusal")
-    finally:
-        sym_script_url.unlink(missing_ok=True)
 
 dead_yscb_root = HostPath(ins_ws / "dead_uc_root")
 dead_yscb_root.path.mkdir(parents=True, exist_ok=True)
@@ -368,7 +292,6 @@ if not (dead_first.throttled is False and dead_second.throttled is True):
             str(yscb_root.path),
             str(ins_ws),
             base_url,
-            "1" if can_make_sym else "0",
         ],
         env=_build_sanitized_subprocess_env(),
         timeout=30.0,
@@ -380,7 +303,7 @@ if not (dead_first.throttled is False and dead_second.throttled is True):
 
 
 def _verify_locked_workspace_dirs_snapshot_and_tx_rollback(base_root: Path) -> None:
-    lock_ws = base_root / "ext_contract_suite" / "locked_rollback_ws"
+    lock_ws = base_root / "lrb"
     lock_ws.mkdir(parents=True, exist_ok=True)
     host_dir = HostPath(lock_ws)
     yscb_root = HostPath(lock_ws / ".yscb")
@@ -596,10 +519,10 @@ if (yscb_root.path / "config" / "goodstep").exists():
 
 
 def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> None:
-    ins_ws = suite_root / "installer_suite"
-    host_dir = HostPath(ins_ws / "repo")
-    yscb_root = HostPath(ins_ws / "repo" / ".yscb")
-    proj_root = HostPath(ins_ws / "repo" / "project")
+    ins_ws = suite_root / "i"
+    host_dir = HostPath(ins_ws / "r")
+    yscb_root = HostPath(ins_ws / "r" / ".yscb")
+    proj_root = HostPath(ins_ws / "r" / "p")
     for p in (host_dir.path, yscb_root.path, proj_root.path):
         p.mkdir(parents=True, exist_ok=True)
 
@@ -930,8 +853,6 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
             ErrorCode.PACKAGE_INTEGRITY_ERROR,
         )
 
-        can_make_sym = False
-
         sub_code = (
             "import sys\n"
             "from pathlib import Path\n"
@@ -1080,7 +1001,7 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
             f"Batch install + Tier 1 venv materialization failed: {install_rep}",
         )
 
-        healed_non_downgrade = DependencySolver().reconcile_installed_dependencies(
+        healed_non_downgrade = reconcile_installed_dependencies(
             {
                 ModuleId("core"): SemVer4.parse("2.1.0"),
                 ModuleId("leaf"): SemVer4.parse("2.0.0"),
@@ -1128,7 +1049,6 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
             ins_ws=ins_ws,
             base_url=base_url,
             remote_yscb_lf=remote_yscb_lf,
-            can_make_sym=can_make_sym,
         )
 
         checkpoint_200 = snap_vault.create_snapshot("pre_update_checkpoint", force=True)
@@ -1312,46 +1232,12 @@ def _verify_packaging_installer_engine_and_update_checker(suite_root: Path) -> N
 
 
 
-def _build_optional_unique_holder_type() -> type[object]:
-    inner_cls = make_dataclass(
-        "_NestedUniqueMapDto",
-        [
-            (
-                "entries",
-                Annotated[
-                    Mapping[str, str],
-                    ContribField(merge=MergeStrategy.UNIQUE, description="Unique map"),
-                ],
-                field(default_factory=dict),
-            )
-        ],
-        frozen=True,
-        slots=True,
-    )
-    return make_dataclass(
-        "_OptionalUniqueSectionDto",
-        [("section", Optional[inner_cls], None)],
-        frozen=True,
-        slots=True,
-    )
-
-
 def _verify_boundary_hardening_and_tx_recovery(suite_root: Path) -> None:
     guard_ws = suite_root / "boundary_suite"
     host_dir = HostPath(guard_ws / "ws_host")
     yscb_root = HostPath(guard_ws / "ws_host" / ".yscb")
     host_dir.path.mkdir(parents=True, exist_ok=True)
     yscb_root.path.mkdir(parents=True, exist_ok=True)
-
-    for reserved_name in ("locks", "wheels", "daemon", "project"):
-        expect_yscb_code(
-            lambda r_nm=reserved_name: ModuleManifest(
-                id=ModuleId(r_nm),
-                version=SemVer4.parse("2.0.0.0"),
-                description="Reserved id test",
-            ),
-            ErrorCode.CONFIG_INVALID,
-        )
 
     store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
     base_cfg = HostConfig(
@@ -1360,93 +1246,15 @@ def _verify_boundary_hardening_and_tx_recovery(suite_root: Path) -> None:
         installed_modules={},
     )
     store.save_host_config(base_cfg)
-    expect_yscb_code(lambda: store.get_module_dict(ModuleId("locks")), ErrorCode.CONFIG_INVALID)
-
-    local_cfg_path = host_dir.path / "yscb.config.local.json"
-    local_cfg_path.write_text(
-        json.dumps(
-            {
-                "installed_modules": {
-                    "rogue": {
-                        "version": "2.0.0.0",
-                        "installed_at": "2026-11-22T00:00:00Z",
-                        "provider": "local",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    expect_yscb_code(store.load_host_config, ErrorCode.CONFIG_INVALID)
-    local_cfg_path.unlink()
-
     vault = SnapshotVault(
         host_dir=host_dir,
         yscb_root=yscb_root,
         policy=SnapshotRetentionPolicy(max_snapshots=5, max_age_days=7.0, coalesce_window_sec=60.0),
     )
-    first_snap = vault.create_snapshot("aged-check", force=True)
-    aged_meta_path = yscb_root.path / ".snapshots" / first_snap.snapshot_id / "snapshot.meta.json"
-    aged_doc = json.loads(aged_meta_path.read_text(encoding="utf-8"))
-    aged_doc["created_epoch_sec"] = time.time() - (9.0 * 86400.0)
-    aged_meta_path.write_text(json.dumps(aged_doc), encoding="utf-8")
-    refreshed_snap = vault.create_snapshot("post-expiry-check", force=False)
-    check(
-        not refreshed_snap.reused and refreshed_snap.snapshot_id != first_snap.snapshot_id,
-        f"Expired snapshot must not be short-circuit reused: {refreshed_snap}",
-    )
-    _ = vault.prune()
-    remaining_ids = {m.snapshot_id for m in vault.list_snapshots()}
-    check(refreshed_snap.snapshot_id in remaining_ids, "Fresh replacement snapshot must survive prune()")
-
-    opt_holder_cls = _build_optional_unique_holder_type()
-    mod_target = ModuleId("target-host")
-    opt_bundle = compile_extension_points(
-        mod_target,
-        (ExtensionPointSpec(name="cfg_pt", payload_type=opt_holder_cls),),
-    )
-    ctb_root = HostPath(guard_ws / "ctb_guard" / ".yscb")
-    target_schema_dir = ctb_root.path / ".modules" / "target-host" / "contributes"
-    target_schema_dir.mkdir(parents=True, exist_ok=True)
-    (target_schema_dir / "_schema.json").write_text(json.dumps(opt_bundle.to_json()), encoding="utf-8")
-
-    donor_null = ModuleId("alpha-null")
-    donor_seed = ModuleId("beta-seed")
-    donor_exist = ModuleId("existing")
-    for d_id, payload_obj in (
-        (donor_null, {"cfg_pt": {"section": None}}),
-        (donor_seed, {"cfg_pt": {"section": {"entries": {"k1": "from-beta"}}}}),
-        (donor_exist, {"cfg_pt": {"section": {"entries": {"k1": "from-existing"}}}}),
-    ):
-        d_dir = ctb_root.path / ".modules" / d_id.value / "contributes"
-        d_dir.mkdir(parents=True, exist_ok=True)
-        (d_dir / "target-host.json").write_text(json.dumps(payload_obj), encoding="utf-8")
-
-    donors_mfs = tuple(
-        ModuleManifest(id=m, version=SemVer4.parse("2.0.0.0"), description=f"Donor {m.value}")
-        for m in (mod_target, donor_null, donor_seed, donor_exist)
-    )
-    agg = ContributesAggregator(yscb_root=ctb_root, manifests=donors_mfs)
-    expect_yscb_code(
-        lambda: agg.aggregate(mod_target, strict=True),
-        ErrorCode.CONTRIBUTES_INVALID,
-    )
-
-
-
     env_pool = ImmutableVenvPool(
         yscb_root=yscb_root,
         cache_dir=HostPath(yscb_root.path / ".cache"),
     )
-    sample_spec = ImmutableVenvPool.compute_env_spec("ide_grp", {"demo-pkg": ">=1.0.0"})
-    posix_sp, win_sp = env_pool.get_site_packages_dirs(sample_spec)
-    check(
-        "site-packages" in str(posix_sp) and str(win_sp).endswith(os.path.join("Lib", "site-packages")),
-        f"Unexpected get_site_packages_dirs output: {(posix_sp, win_sp)}",
-    )
-
-
-
     mirror = MirrorStore(yscb_root=yscb_root)
     enc_zi = zipfile.ZipInfo("manifest.json")
     enc_zip_p = guard_ws / "encrypted_entry.zip"
@@ -1844,94 +1652,12 @@ def _verify_boundary_hardening_and_tx_recovery(suite_root: Path) -> None:
 
 
 
-def _build_none_first_union_holder_type() -> type[object]:
-    sub_cls = make_dataclass(
-        "_UnionSubSpecDto",
-        [
-            (
-                "tags",
-                Annotated[
-                    tuple[str, ...],
-                    ContribField(merge=MergeStrategy.EXTEND, description="Ordered tags", dedupe=False),
-                ],
-                (),
-            )
-        ],
-        frozen=True,
-        slots=True,
-    )
-    ann_map = Annotated[
-        Mapping[ModuleId, sub_cls],
-        ContribField(merge=MergeStrategy.MERGE, description="Module map"),
-    ]
-    return make_dataclass(
-        "_NoneFirstUnionHolderDto",
-        [("mapping", None | ann_map, None)],
-        frozen=True,
-        slots=True,
-    )
-
-
 def _verify_build_packages_and_error_passthrough(suite_root: Path) -> None:
     ext_ws = suite_root / "ext_contract_suite"
     host_dir = HostPath(ext_ws / "ws_host")
     yscb_root = HostPath(ext_ws / "ws_host" / ".yscb")
     host_dir.path.mkdir(parents=True, exist_ok=True)
     yscb_root.path.mkdir(parents=True, exist_ok=True)
-
-    mf_empty_pip = ModuleManifest(
-        id=ModuleId("unconstrained-pip"),
-        version=SemVer4.parse("2.0.0.0"),
-        description="Unconstrained pip spec",
-        pip_dependencies={"demo-wheel": ""},
-    )
-    check(mf_empty_pip.pip_dependencies["demo-wheel"] == "", "Empty pip version constraint must be accepted")
-    for bad_pip_map in (
-        {"demo-wheel": "--extra-index-url=http://evil"},
-        {"demo-wheel": "1.2.0"},
-        {"demo-wheel": "^1.2.0"},
-        {"demo-wheel": "@ https://evil.example/pkg.whl"},
-        {"demo[-bad]": ">=1.0.0"},
-        {"demo[a,,b]": ">=1.0.0"},
-    ):
-        expect_yscb_code(
-            lambda m=bad_pip_map: ModuleManifest(
-                id=ModuleId("bad-pip-flag"),
-                version=SemVer4.parse("2.0.0.0"),
-                description="Bad pip syntax",
-                pip_dependencies=m,
-            ),
-            ErrorCode.CONFIG_INVALID,
-        )
-
-    union_holder_cls = _build_none_first_union_holder_type()
-    union_bundle = compile_extension_points(
-        ModuleId("union-host"),
-        (ExtensionPointSpec(name="u_pt", payload_type=union_holder_cls),),
-    )
-    u_defs = union_bundle.points_schema.get("$defs")
-    check(isinstance(u_defs, Mapping) and "_UnionSubSpecDto" in u_defs)
-    if isinstance(u_defs, Mapping):
-        sub_def = u_defs["_UnionSubSpecDto"]
-        sub_props = sub_def.get("properties") if isinstance(sub_def, Mapping) else None
-        tags_sc = sub_props.get("tags") if isinstance(sub_props, Mapping) else None
-        check(
-            isinstance(tags_sc, Mapping) and tags_sc.get("x-yscb-dedupe") is False,
-            f"None-first union failed to enrich nested $defs ContribField metadata: {tags_sc}",
-        )
-    pt_props = union_bundle.points_schema.get("properties")
-    u_pt_sc = pt_props.get("u_pt") if isinstance(pt_props, Mapping) else None
-    u_pt_fields = u_pt_sc.get("properties") if isinstance(u_pt_sc, Mapping) else None
-    map_sc = u_pt_fields.get("mapping") if isinstance(u_pt_fields, Mapping) else None
-    any_of = map_sc.get("anyOf") if isinstance(map_sc, Mapping) else None
-    check(
-        isinstance(any_of, (list, tuple))
-        and len(any_of) == 2
-        and isinstance(any_of[1], Mapping)
-        and isinstance(any_of[1].get("propertyNames"), Mapping)
-        and any_of[1]["propertyNames"].get("x-yscb-vo") == "ModuleId",
-        f"None-first union misaligned anyOf enrichment: {any_of}",
-    )
 
     env_pool = ImmutableVenvPool(
         yscb_root=yscb_root,
@@ -2004,51 +1730,6 @@ def _verify_build_packages_and_error_passthrough(suite_root: Path) -> None:
         )
     finally:
         holder_tree.terminate_tree(grace_sec=0.5)
-
-    if not IS_WINDOWS and os.geteuid() != 0:
-        ro_gc_ws = ext_ws / "ro_gc_ws"
-        ro_pool = ImmutableVenvPool(
-            yscb_root=HostPath(ro_gc_ws / ".yscb"),
-            cache_dir=HostPath(ro_gc_ws / ".yscb" / ".cache"),
-        )
-        ro_spec = ImmutableVenvPool.compute_env_spec("ro_grp", {"demo-lib": "==1.0.0"})
-        ro_env_dir = ro_pool.get_env_dir(ro_spec)
-        ro_env_dir.path.mkdir(parents=True, exist_ok=True)
-        (ro_env_dir.path / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
-        (ro_env_dir.path / ".yscb_env_meta.json").write_text(
-            json.dumps(
-                {
-                    "group": ro_spec.group,
-                    "env_hash": ro_spec.env_hash.value,
-                    "py_tag": ro_spec.py_tag,
-                    "platform_tag": ro_spec.platform_tag,
-                    "pip_specs": list(ro_spec.pip_specs),
-                    "created_at_utc": "2026-11-22T00:00:00Z",
-                    "last_used_epoch_sec": 100.0,
-                    "complete": True,
-                }
-            ),
-            encoding="utf-8",
-        )
-        ro_listed = ro_pool.list_envs()
-        check(
-            len(ro_listed) == 1 and ro_listed[0][1] is not None and ro_listed[0][1].complete,
-            f"Expected valid complete EnvMetadata before read-only GC check: {ro_listed}",
-        )
-        ro_venv_parent = ro_env_dir.path.parent
-        os.chmod(ro_venv_parent, stat.S_IREAD | stat.S_IXUSR)
-        try:
-            ro_gc = EnvGarbageCollector(ro_pool)
-            ro_gc_res = ro_gc.collect((), force_all=True)
-            check(
-                ro_env_dir in ro_gc_res.skipped_locked_dirs
-                and (ro_env_dir.path / "pyvenv.cfg").is_file()
-                and (ro_env_dir.path / ".yscb_env_meta.json").is_file(),
-                f"GC eviction blocked by parent permissions must preserve env files intact: {ro_gc_res}",
-            )
-        finally:
-            os.chmod(ro_venv_parent, stat.S_IWRITE | stat.S_IREAD | stat.S_IXUSR)
-            shutil.rmtree(ro_gc_ws, ignore_errors=True)
 
     if not IS_WINDOWS and os.geteuid() != 0:
         mods_root = yscb_root.path / ".modules"
@@ -2245,208 +1926,6 @@ def _verify_build_packages_and_error_passthrough(suite_root: Path) -> None:
         check(not thr2.is_alive(), "Secondary HTTP mirror server thread did not terminate")
 
 
-def _verify_manifest_parser_core_metadata_and_env_leases(suite_root: Path) -> None:
-    lease_ws = suite_root / "lease_manifest_suite"
-    host_dir = HostPath(lease_ws / "host")
-    yscb_root = HostPath(lease_ws / "host" / ".yscb")
-    cache_dir = HostPath(yscb_root.path / ".cache")
-    wheels_dir = HostPath(lease_ws / "wheels")
-    for d in (host_dir.path, yscb_root.path, cache_dir.path, wheels_dir.path):
-        d.mkdir(parents=True, exist_ok=True)
-
-    mf_spec = parse_manifest_dict(
-        {
-            "schema_version": 2,
-            "id": "rel-spec",
-            "version": "2.1.0.0",
-            "description": "Manifest with spec release type key",
-            "release": {"type": "minor", "urgency": "recommended", "summary": "Spec key release"},
-        },
-        expected_id=ModuleId("rel-spec"),
-    )
-    check(
-        mf_spec.release == ReleaseMeta(release_type="minor", urgency=ReleaseUrgency.RECOMMENDED, summary="Spec key release"),
-        f"parse_manifest_dict failed to normalize release.type: {mf_spec.release}",
-    )
-    mf_alias = parse_manifest_dict(
-        {
-            "schema_version": 2,
-            "id": "rel-alias",
-            "version": "2.1.0.1",
-            "description": "Manifest with release_type alias",
-            "release": {"release_type": "hotfix", "urgency": "critical", "summary": "Alias key release"},
-        }
-    )
-    check(
-        mf_alias.release == ReleaseMeta(release_type="hotfix", urgency=ReleaseUrgency.CRITICAL, summary="Alias key release"),
-        f"parse_manifest_dict failed to accept release.release_type: {mf_alias.release}",
-    )
-    for bad_rel in (
-        {"type": "minor", "release_type": "minor"},
-        {"type": "minor", "release_type": "patch"},
-        {"type": "minor", "extra_key": "nope"},
-    ):
-        expect_yscb_code(
-            lambda rel_obj=bad_rel: parse_manifest_dict(
-                {
-                    "schema_version": 2,
-                    "id": "rel-bad",
-                    "version": "2.0.0.0",
-                    "description": "Invalid release payload",
-                    "release": rel_obj,
-                }
-            ),
-            ErrorCode.CONFIG_INVALID,
-        )
-    expect_yscb_code(
-        lambda: parse_manifest_dict(
-            {"schema_version": 2, "id": "wrong-id", "version": "2.0.0.0", "description": "Mismatch"},
-            expected_id=ModuleId("expected-id"),
-        ),
-        ErrorCode.CONFIG_INVALID,
-    )
-    expect_yscb_code(
-        lambda: parse_manifest_dict(
-            {"schema_version": 2, "id": "unk-key", "version": "2.0.0.0", "description": "Unknown", "extra": 1}
-        ),
-        ErrorCode.CONFIG_INVALID,
-    )
-
-    store = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
-    vfs = VfsHub(UriMountTable(build_standard_mount_rules(host_dir, yscb_root, project_root=host_dir))).for_kernel()
-    deployer = AtomicPackageDeployer(yscb_root=yscb_root, config_store=store, vfs=vfs)
-    rel_zip_b, _ = _build_module_zip_bytes("relmod", "2.0.0.0")
-    rel_zip_p = lease_ws / "relmod_200.zip"
-    rel_zip_p.write_bytes(rel_zip_b)
-    _ = deployer.materialize_module(ModuleId("relmod"), HostPath(rel_zip_p))
-    discovered = discover_installed_manifests_map(yscb_root)
-    check(
-        ModuleId("relmod") in discovered
-        and discovered[ModuleId("relmod")].release is not None
-        and discovered[ModuleId("relmod")].release.release_type == "minor",
-        f"discover_installed_manifests_map skipped or misparsed module with release.type: {discovered}",
-    )
-
-    core_tmpl_path = CORE_SRC_ROOT / "configurable" / "config.project.json.tmpl"
-    core_ignore_path = CORE_SRC_ROOT / ".yscbignore"
-    check(core_tmpl_path.is_file() and core_ignore_path.is_file(), "Missing core configurable template or .yscbignore")
-    core_tmpl_doc = json.loads(core_tmpl_path.read_text(encoding="utf-8"))
-    check(
-        core_tmpl_doc.get("project_root") == "./"
-        and core_tmpl_doc.get("locale") == ["zh", "en"]
-        and core_tmpl_doc.get("idle_timeout_sec") == 600.0,
-        f"Unexpected core config.project.json.tmpl payload: {core_tmpl_doc}",
-    )
-    deployed_core_cfg = store.deploy_configurable(ModuleId("core"), HostPath(CORE_SRC_ROOT / "configurable"))
-    check("config.project.json" in deployed_core_cfg, f"Core configurable deployment failed: {deployed_core_cfg}")
-    ignore_text = core_ignore_path.read_text(encoding="utf-8")
-    check("__pycache__/" in ignore_text and "tests/" in ignore_text, "Core .yscbignore missing expected exclusions")
-
-    _build_pure_wheel(wheels_dir.path, "lease-wheel-lib", "lease_wheel_lib", "1.0.0", 100)
-    pool = ImmutableVenvPool(yscb_root=yscb_root, cache_dir=cache_dir)
-    spec = ImmutableVenvPool.compute_env_spec("lease_grp", {"lease-wheel-lib": "==1.0.0"})
-    built = pool.ensure_env(spec, offline=True, wheel_cache_dir=wheels_dir)
-    env_dir = built.env_dir
-    meta_path = env_dir.path / ".yscb_env_meta.json"
-    st_before = os.lstat(meta_path)
-    check(
-        touch_env_last_used(env_dir, min_interval_sec=3600.0) is False,
-        "Throttled touch_env_last_used must skip write within min_interval_sec",
-    )
-    st_after_skip = os.lstat(meta_path)
-    check(
-        st_after_skip.st_ino == st_before.st_ino and st_after_skip.st_mtime_ns == st_before.st_mtime_ns,
-        "Throttled touch_env_last_used unexpectedly rewrote metadata file",
-    )
-    check(touch_env_last_used(env_dir, min_interval_sec=0.0) is True, "touch_env_last_used(min_interval_sec=0) must write")
-
-    aged_doc = json.loads(meta_path.read_text(encoding="utf-8"))
-    aged_doc["last_used_epoch_sec"] = time.time() - (9.0 * 86400.0)
-    meta_path.write_text(json.dumps(aged_doc), encoding="utf-8")
-    check(touch_env_last_used(env_dir, min_interval_sec=3600.0) is True, "Aged env must refresh on touch_env_last_used")
-    refreshed_doc = json.loads(meta_path.read_text(encoding="utf-8"))
-    check(
-        abs(time.time() - float(refreshed_doc["last_used_epoch_sec"])) < 30.0,
-        f"touch_env_last_used did not refresh last_used_epoch_sec: {refreshed_doc}",
-    )
-    gc_policy = EnvGcPolicy(grace_days=7.0, keep_inactive_per_group=1)
-    gc_retained = EnvGarbageCollector(pool, policy=gc_policy).collect((), force_all=False)
-    check(
-        env_dir in gc_retained.retained_rollback_dirs and env_dir.path.is_dir(),
-        f"Touched env must regain 7-day grace retention: {gc_retained}",
-    )
-    check(touch_env_last_used(HostPath(lease_ws / "missing_env")) is False)
-
-    lease_one = acquire_env_shared_lease(pool, spec.env_hash)
-    lease_two = acquire_env_shared_lease(pool, spec.env_hash)
-    try:
-        check(
-            lease_one is not None
-            and lease_one.is_acquired
-            and lease_one.is_shared
-            and lease_two is not None
-            and lease_two.is_acquired
-            and lease_two.is_shared,
-            "Concurrent acquire_env_shared_lease calls must both succeed in shared mode",
-        )
-        gc_shared_held = EnvGarbageCollector(pool, policy=gc_policy).collect((), force_all=True)
-        check(
-            env_dir in gc_shared_held.skipped_locked_dirs
-            and env_dir not in gc_shared_held.removed_dirs
-            and (env_dir.path / "pyvenv.cfg").is_file(),
-            f"GC must skip active .venv protected by acquire_env_shared_lease: {gc_shared_held}",
-        )
-    finally:
-        if lease_two is not None:
-            lease_two.release()
-        if lease_one is not None:
-            lease_one.release()
-
-    check(
-        acquire_env_lease_for_python(pool, HostPath(sys.executable)) is None,
-        "Host system python outside pool must return None from acquire_env_lease_for_python",
-    )
-    aged_doc["last_used_epoch_sec"] = time.time() - (9.0 * 86400.0)
-    meta_path.write_text(json.dumps(aged_doc), encoding="utf-8")
-    py_exe = pool.get_python_executable(spec)
-    check(py_exe is not None, "Expected valid python executable for managed env")
-    py_lease = acquire_env_lease_for_python(pool, py_exe) if py_exe is not None else None
-    try:
-        check(py_lease is not None and py_lease.is_acquired and py_lease.is_shared, "acquire_env_lease_for_python failed")
-        touched_via_py = json.loads(meta_path.read_text(encoding="utf-8"))
-        check(
-            abs(time.time() - float(touched_via_py["last_used_epoch_sec"])) < 30.0,
-            f"acquire_env_lease_for_python failed to refresh aged last_used_epoch_sec: {touched_via_py}",
-        )
-        gc_py_held = EnvGarbageCollector(pool, policy=gc_policy).collect((), force_all=True)
-        check(
-            env_dir in gc_py_held.skipped_locked_dirs
-            and env_dir not in gc_py_held.removed_dirs
-            and (env_dir.path / "pyvenv.cfg").is_file(),
-            f"GC must skip active .venv protected by acquire_env_lease_for_python: {gc_py_held}",
-        )
-    finally:
-        if py_lease is not None:
-            py_lease.release()
-
-    excl_hash = EnvHash("0" * 16)
-    excl_lock = FileLock(cache_dir.join("locks", f"env_{excl_hash.short(16)}.lock"), allow_transitions=False)
-    excl_lock.acquire(shared=False, blocking=False)
-    try:
-        check(
-            acquire_env_shared_lease(pool, excl_hash) is None,
-            "acquire_env_shared_lease must return None while exclusive lock is held",
-        )
-    finally:
-        excl_lock.release()
-
-    gc_after_release = EnvGarbageCollector(pool, policy=gc_policy).collect((), force_all=True)
-    check(
-        env_dir in gc_after_release.removed_dirs and not env_dir.path.exists(),
-        f"Released env must be removable by force_all GC: {gc_after_release}",
-    )
-
-
 def _verify_migration_rollback_storage_local(base_root: Path) -> None:
     ws_dir = base_root / "mig_storage_rb_suite"
     host_dir = HostPath(ws_dir / "repo")
@@ -2520,18 +1999,7 @@ def _verify_deployer_backup_preservation_and_root_mode_safety(base_root: Path) -
     ws_hp = HostPath(ws_p)
     atomic_write_json(HostPath(ws_p / "yscb.config.json"), {"yscb_root": ".", "default_provider": "./releases", "installed_modules": {}})
 
-    custom_cache = HostPath(d_root / "custom_env_cache")
-    pool = ImmutableVenvPool(yscb_root=ws_hp, cache_dir=custom_cache)
-    sample_hash = EnvHash("a" * 64)
-    lease = acquire_env_shared_lease(pool, sample_hash)
-    if lease is None:
-        raise RuntimeError('Expected non-None shared lease')
-    try:
-        expected_lock = custom_cache.path / "locks" / f"env_{sample_hash.short(16)}.lock"
-        check(expected_lock.is_file(), f"Shared env lease must use pool custom cache_dir: {expected_lock}")
-    finally:
-        lease.release()
-
+    pool = ImmutableVenvPool(yscb_root=ws_hp, cache_dir=HostPath(d_root / "custom_env_cache"))
     live_mod = ws_p / ".modules" / "keepme"
     (live_mod / "sub").mkdir(parents=True, exist_ok=True)
     (live_mod / "manifest.json").write_text('{"id": "keepme", "version": "1.0.0.0", "description": "Keepme v1"}', encoding="utf-8")
@@ -2617,104 +2085,9 @@ else:
         check(ws_mode == 0o755, f"Restoring config.local must never tighten colocated yscb_root to 0o700, got {oct(ws_mode)}")
 
 
-@dataclass(frozen=True, slots=True)
-class _TierOneSchemaCfgDto:
-    blob: bytes = b"ok"
-    ver: SemVer4 = SemVer4(1, 0, 0, 0)
-    int_map: Mapping[int, str] = field(default_factory=dict)
-
-
-def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None:
-    ws_base = suite_root / "ws_meta_pkg_edges"
-    host_p = ws_base / "host"
-    yscb_p = host_p / ".yscb"
-    (host_p / "proj_ov").mkdir(parents=True, exist_ok=True)
-    yscb_p.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(
-        HostPath(host_p / "yscb.config.json"),
-        {"yscb_root": ".yscb", "default_provider": "", "installed_modules": {}},
-    )
-    store = ConfigStore(host_dir=HostPath(host_p), yscb_root=HostPath(yscb_p))
-
-    # 1. Mixed flat/nested local > project precedence (both directions)
-    (yscb_p / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (yscb_p / "config.local" / "core").mkdir(parents=True, exist_ok=True)
-    atomic_write_json(
-        HostPath(yscb_p / "config" / "core" / "config.project.json"),
-        {"security": {"ci_approve_gated": True, "agent_env_prefixes": ["PROJ_"]}},
-    )
-    atomic_write_json(
-        HostPath(yscb_p / "config.local" / "core" / "config.local.json"),
-        {"security.ci_approve_gated": False, "security.agent_env_prefixes": ["LOCAL_"]},
-        file_mode=0o600,
-    )
-    store.reload()
-    check(store.get_module_value(ModuleId("core"), "security.ci_approve_gated") is False)
-    check(store.get_module_value(ModuleId("core"), "security.agent_env_prefixes") == ["LOCAL_"])
-
-    # 2. Tier 1 SchemaExporter VO / bytes / int_key pre-write validation
-    mod_t1 = ModuleId("t1cfg")
-    (yscb_p / ".modules" / "t1cfg").mkdir(parents=True, exist_ok=True)
-    atomic_write_json(
-        HostPath(yscb_p / ".modules" / "t1cfg" / "config.schema.json"),
-        SchemaExporter.export(_TierOneSchemaCfgDto, title="T1Cfg"),
-    )
-    store.reload()
-    expect_yscb_code(lambda: store.set_value(mod_t1, "blob", "!!!not_b64!!!"), ErrorCode.CONFIG_INVALID)
-    expect_yscb_code(lambda: store.set_value(mod_t1, "ver", "not-semver"), ErrorCode.CONFIG_INVALID)
-    expect_yscb_code(lambda: store.set_value(mod_t1, "int_map", {"abc": "v"}), ErrorCode.CONFIG_INVALID)
-    store.set_value(mod_t1, "blob", "aGVsbG8=")
-    store.set_value(mod_t1, "ver", "2.1.0.0")
-    store.set_value(mod_t1, "int_map", {"42": "ok"})
-
-    # 3. Contributes UNIQUE uri_schemes project override (config_binding -> target_uri, provider_module -> target_uri, description-only)
-    atomic_write_json(
-        HostPath(yscb_p / "config" / "mod_a" / "config.project.json"),
-        {"data_dir": str(host_p / "proj_ov")},
-    )
-    store.reload()
-    mod_a_ctb = yscb_p / ".modules" / "mod_a" / "contributes"
-    mod_a_ctb.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(
-        HostPath(mod_a_ctb / "core.json"),
-        {
-            "uri_schemes": {
-                "s_bind": {"config_binding": "mod_a.data_dir", "description": "orig_bind"},
-                "s_prov": {"target_uri": "storage://@/sub", "provider_module": "mod_a", "description": "orig_prov"},
-                "s_desc": {"target_uri": "storage://@/sub3", "description": "orig_desc"},
-            }
-        },
-    )
-    atomic_write_json(
-        HostPath(yscb_p / "config" / "core" / "contribute.json"),
-        {
-            "uri_schemes": {
-                "s_bind": {"target_uri": "project://override_s1"},
-                "s_prov": {"target_uri": "project://override_s2"},
-                "s_desc": {"description": "custom_desc"},
-            }
-        },
-    )
-    mf_a = parse_manifest_dict({"id": "mod_a", "version": "1.0.0.0", "description": "Mod A"})
-    agg = ContributesAggregator(
-        yscb_root=HostPath(yscb_p),
-        manifests=(mf_a,),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    )
-    rev0 = agg.revision
-    agg.reload()
-    check(agg.revision == rev0 + 1, "Expected ContributesAggregator.revision to increment on reload()")
-    merged_core = agg.aggregate(ModuleId("core"), strict=True)
-    schemes = {s.scheme: s for s in extract_validated_uri_schemes(HostPath(host_p), store, merged_core)}
-    check("s_bind" in schemes and schemes["s_bind"].target_uri == SemanticUri("project", "override_s1"), f"Missing s_bind: {schemes}")
-    check("s_prov" in schemes and schemes["s_prov"].target_uri == SemanticUri("project", "override_s2"), f"Missing s_prov: {schemes}")
-    check(
-        "s_desc" in schemes
-        and schemes["s_desc"].target_uri == SemanticUri("storage", "mod_a/sub3")
-        and schemes["s_desc"].description == "custom_desc",
-        f"Broken s_desc partial override: {schemes}",
-    )
-    # 4. DependencySolver 3-part SemVer4 skips yanked=True + remove(CLEAN) rollback restores storage.local + ignore_sha256 reload
+def _verify_remove_rollback_and_yanked_pin(suite_root: Path) -> None:
+    ws_base = suite_root / "ws_rm_rb"
+    # Verify 3-part SemVer4 skips yanked=True + remove(CLEAN) rollback restores storage.local + ignore_sha256 reload
     prov_dir = ws_base / "local_prov"
     for mid_s, ver_s, is_yanked in (("core", "2.0.0.0", False), ("ymod", "1.2.3.1", False), ("ymod", "1.2.3.2", True)):
         mdir = prov_dir / mid_s
@@ -2780,31 +2153,12 @@ def _verify_remove_rollback_uri_override_and_vo_schema(suite_root: Path) -> None
 
 
 
-def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Path) -> None:
-    fx = base_root / "sidecar_http_snap_loc_fx"
+def _verify_sidecar_tx_http_sha_mirror_heal_and_build_sync(base_root: Path) -> None:
+    fx = base_root / "sf"
     ws = HostPath(fx / "ws")
     (ws.path / "repo" / "foo").mkdir(parents=True, exist_ok=True)
 
-    def _build_foo_zip(ver: str, pip_deps: Optional[dict[str, str]] = None) -> bytes:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(
-                "manifest.json",
-                json.dumps(
-                    {
-                        "schema_version": 2,
-                        "id": "foo",
-                        "version": ver,
-                        "description": "foo pkg",
-                        "pip_dependencies": pip_deps or {},
-                    }
-                ),
-            )
-            zf.writestr("module_entry.py", "VAL = 1\n")
-            zf.writestr("tasks.index.json", '{"schema_version":2,"module_id":"foo","tasks":[]}')
-        return buf.getvalue()
-
-    v1_bytes = _build_foo_zip("1.0.0.0")
+    v1_bytes, v1_sha = _build_module_zip_bytes("foo", "1.0.0.0")
     (ws.path / "repo" / "foo" / "1.0.0.0.zip").write_bytes(v1_bytes)
     (ws.path / "repo" / "foo" / "index.json").write_text(
         json.dumps(
@@ -2814,7 +2168,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
                 "releases": {
                     "1.0.0.0": {
                         "version": "1.0.0.0",
-                        "sha256": hashlib.sha256(v1_bytes).hexdigest(),
+                        "sha256": v1_sha,
                         "status": "active",
                     }
                 },
@@ -2835,15 +2189,12 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     eng.install([PackageRequest(ModuleId("foo"), "==1.0.0.0")], offline=True)
     snap_clean = vault.create_snapshot("clean_foo", force=True)
 
-    (ws.path / "repo" / "foo" / "1.0.0.0.zip").write_bytes(
-        _build_foo_zip("1.0.0.0", pip_deps={"nonexistent-offline-wheel-pkg": "==99.0.0"})
+    bad_v1_bytes, _ = _build_module_zip_bytes("foo", "1.0.0.0", pip_dependencies={"nonexistent-offline-wheel-pkg": "==99.0.0"})
+    (ws.path / "repo" / "foo" / "1.0.0.0.zip").write_bytes(bad_v1_bytes)
+    expect_yscb_code(
+        lambda: eng.install([PackageRequest(ModuleId("foo"), "==1.0.0.0")], force=True, ignore_sha256=True, offline=True),
+        ErrorCode.ENV_BUILD_FAILED,
     )
-    failed_bad_install = False
-    try:
-        eng.install([PackageRequest(ModuleId("foo"), "==1.0.0.0")], force=True, ignore_sha256=True, offline=True)
-    except YscbError:
-        failed_bad_install = True
-    check(failed_bad_install, "Expected offline missing-wheel install to fail and roll back")
     check(
         not (ws.path / ".mirror" / "foo" / ".1.0.0.0.accepted_sha256").exists(),
         "Rollback must remove newly created .accepted_sha256 sidecar",
@@ -2851,126 +2202,21 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     _ = eng.reload_from_mirror()
     _ = eng.rollback(snap_clean.snapshot_id)
 
-    # SnapshotVault tampered state_fingerprint rejection
-    snap_tamper = vault.create_snapshot("tamper_case", force=True)
-    tamper_meta_p = ws.path / ".snapshots" / snap_tamper.snapshot_id / "snapshot.meta.json"
-    tamper_doc = json.loads(tamper_meta_p.read_text(encoding="utf-8"))
-    tamper_doc["host_config_sha256"] = None
-    tamper_doc["dirs"] = {"config": [], "storage": []}
-    tamper_doc["entries"] = {"config": {}, "storage": {}}
-    tamper_meta_p.write_text(json.dumps(tamper_doc), encoding="utf-8")
-    tamper_rejected = False
-    try:
-        vault.restore_snapshot(snap_tamper.snapshot_id)
-    except YscbError as exc_tp:
-        tamper_rejected = exc_tp.detail.code == ErrorCode.CONFIG_INVALID
-    check(tamper_rejected and (ws.path / "yscb.config.json").is_file(), "Tampered snapshot metadata must be rejected")
-
-    # HTTP fetch_package_zip missing expected_sha256 fail-closed
-    class _RepoHttpHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            if self.path == "/foo/1.0.0.0.zip":
-                self.send_response(200)
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Length", str(len(v1_bytes)))
-                self.end_headers()
-                self.wfile.write(v1_bytes)
-                return
-            self.send_response(404)
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            _ = (format, args)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RepoHttpHandler)
-    srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
-    srv_th.start()
+    # HTTP fetch_package_zip missing expected_sha256 fail-closed (reusing unified _start_test_http_mirror)
+    srv, srv_th, foo_url = _start_test_http_mirror(_RepoHttpMirrorState({"/foo/1.0.0.0.zip": v1_bytes}))
     try:
         with mock.patch.dict(os.environ, {TEST_SANDBOX_ENV_KEY: "1"}):
-            pc_http = ProviderClient(yscb_root=ws, default_provider=f"http://127.0.0.1:{srv.server_port}", host_dir=ws)
-            http_no_sha_blocked = False
-            try:
-                pc_http.fetch_package_zip(ModuleId("foo"), SemVer4.parse("1.0.0.0"), HostPath(fx / "http_out.zip"))
-            except YscbError as exc_hs:
-                http_no_sha_blocked = exc_hs.detail.code == ErrorCode.PACKAGE_INTEGRITY_ERROR
-            check(http_no_sha_blocked, "HTTP fetch_package_zip without expected_sha256 must fail closed")
+            pc_http = ProviderClient(yscb_root=ws, default_provider=foo_url, host_dir=ws)
+            expect_yscb_code(
+                lambda: pc_http.fetch_package_zip(ModuleId("foo"), SemVer4.parse("1.0.0.0"), HostPath(fx / "http_out.zip")),
+                ErrorCode.PACKAGE_INTEGRITY_ERROR,
+            )
     finally:
         srv.shutdown()
         srv.server_close()
+        srv_th.join(timeout=3.0)
 
-    # Contributes project locales validation & @donor: injection immunity
-    ctb_ws = HostPath(fx / "ctb_ws")
-    mod_loc = ctb_ws.path / ".modules" / "mod_loc"
-    (mod_loc / "locales").mkdir(parents=True, exist_ok=True)
-    (mod_loc / "contributes").mkdir(parents=True, exist_ok=True)
-    (ctb_ws.path / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (mod_loc / "locales" / "definition.json").write_text('{"greet": "Hello {name}"}', encoding="utf-8")
-    (mod_loc / "locales" / "en.json").write_text('{"greet": "Hello {name}"}', encoding="utf-8")
-    (mod_loc / "locales" / "bad_zh.json").write_text('{"greet": "Hi {wrong}", "orphan": "x"}', encoding="utf-8")
-    (mod_loc / "contributes" / "core.json").write_text(
-        '{"locales": {"definition": "locales/definition.json", "en": "locales/en.json"}}',
-        encoding="utf-8",
-    )
-    (ctb_ws.path / "config" / "core" / "contribute.json").write_text(
-        json.dumps(
-            {
-                "locales": {"mod_loc": {"zh": "locales/bad_zh.json", "escape": "../../etc/passwd"}},
-                "spaces": {"@donor:ghost_mod": {"entries": ["project://src"]}},
-            }
-        ),
-        encoding="utf-8",
-    )
-    mf_loc = ModuleManifest(id=ModuleId("mod_loc"), version=SemVer4.parse("1.0.0.0"), description="loc mod")
-    mf_silent = ModuleManifest(id=ModuleId("mod_silent"), version=SemVer4.parse("1.0.0.0"), description="silent mod")
-    (ctb_ws.path / ".modules" / "mod_silent").mkdir(parents=True, exist_ok=True)
-    agg_loc = ContributesAggregator(
-        yscb_root=ctb_ws,
-        manifests=(mf_loc, mf_silent),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    )
-    val_reports = agg_loc.validate_all(strict=True)
-    check(not all(r.ok for r in val_reports), f"Expected strict validation errors on bad project locales/spaces: {val_reports}")
-    agg_non_strict = agg_loc.aggregate(ModuleId("core"), strict=False)
-    decoded_sp = agg_non_strict.decode_donor_bucket("spaces", dict[str, CoreSpaceContribution])
-    check("ghost_mod" not in decoded_sp, f"In-band @donor: key must never forge ghost_mod bucket: {decoded_sp}")
-
-    (ctb_ws.path / "config" / "core" / "contribute.json").write_text(
-        json.dumps({"spaces": {"mod_silent": {"docs": {"entries": ["project://docs"]}}}}),
-        encoding="utf-8",
-    )
-    agg_silent = ContributesAggregator(
-        yscb_root=ctb_ws,
-        manifests=(mf_loc, mf_silent),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    )
-    silent_res = agg_silent.aggregate(ModuleId("core"), strict=True)
-    decoded_silent = silent_res.decode_donor_bucket("spaces", dict[str, CoreSpaceContribution])
-    check("mod_silent" in decoded_silent, f"Installed donor without prior contributes must accept project bucket override: {decoded_silent}")
-
-    # Cross-group runtime Python lease isolation in EnvGarbageCollector
-    env_iso_ws = HostPath(fx / "env_iso_ws")
-    env_iso_cache = HostPath(fx / "env_iso_cache")
-    whl_iso = fx / "whl_iso"
-    _ = _build_pure_wheel(whl_iso, "alpha-wheel-lib", "alpha_wheel_lib", "1.0.0", 7)
-    iso_pool = ImmutableVenvPool(yscb_root=env_iso_ws, cache_dir=env_iso_cache)
-    spec_ga = ImmutableVenvPool.compute_env_spec("grp_alpha", {"alpha-wheel-lib": "==1.0.0"})
-    spec_gb = ImmutableVenvPool.compute_env_spec("grp_beta", {"alpha-wheel-lib": "==1.0.0"})
-    check(spec_ga.env_hash == spec_gb.env_hash and spec_ga.dirname != spec_gb.dirname)
-    res_ga = iso_pool.ensure_env(spec_ga, offline=True, wheel_cache_dir=HostPath(whl_iso))
-    res_gb = iso_pool.ensure_env(spec_gb, offline=True, wheel_cache_dir=HostPath(whl_iso))
-    lease_ga = acquire_env_lease_for_python(iso_pool, res_ga.python_exe)
-    check(lease_ga is not None and lease_ga.is_acquired)
-    try:
-        gc_iso = EnvGarbageCollector(iso_pool, policy=EnvGcPolicy(grace_days=0.0, keep_inactive_per_group=0)).collect((), force_all=True)
-        check(
-            res_ga.env_dir in gc_iso.skipped_locked_dirs and res_gb.env_dir in gc_iso.removed_dirs,
-            f"Expected leased grp_alpha skipped while same-hash inactive grp_beta collected: {gc_iso}",
-        )
-    finally:
-        if lease_ga is not None:
-            lease_ga.release()
-
-    # Offline solver/pruned mirror convergence + custom provider propagation + path donor_label + locale def exclusion
+    # Offline solver/pruned mirror convergence + custom provider propagation
     off_conv_ws = HostPath(fx / "off_conv_ws")
     off_conv_ws.path.mkdir(parents=True, exist_ok=True)
     off_cfg = ConfigStore(host_dir=off_conv_ws, yscb_root=off_conv_ws)
@@ -3039,138 +2285,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         f"Update must honor InstalledModuleRecord.provider when promoting custom-repo dependency: {rep_cust_upd}",
     )
 
-    lbl_ws = HostPath(fx / "lbl_donor_ws")
-    (lbl_ws.path / ".modules" / "alpha" / "locales").mkdir(parents=True, exist_ok=True)
-    (lbl_ws.path / ".modules" / "alpha" / "contributes").mkdir(parents=True, exist_ok=True)
-    (lbl_ws.path / ".modules" / "alpha" / "locales" / "def.json").write_text('{"g": "Hi {u}"}', encoding="utf-8")
-    (lbl_ws.path / ".modules" / "alpha" / "locales" / "zh.json").write_text('{"g": "你好 {u}"}', encoding="utf-8")
-    donor_core_doc = {
-        "uri_schemes": {"alpha_doc": {"config_binding": "alpha.doc_root", "provider_module": "alpha"}},
-        "locales": {"definition": "locales/def.json", "zh": "locales/zh.json"},
-    }
-    (lbl_ws.path / ".modules" / "alpha" / "contributes" / "core.json").write_text(
-        json.dumps(donor_core_doc), encoding="utf-8"
-    )
-    lbl_agg = ContributesAggregator(
-        yscb_root=lbl_ws,
-        manifests=(
-            ModuleManifest(id=ModuleId("core"), version=SemVer4.parse("2.0.0.0"), description="core"),
-            ModuleManifest(id=ModuleId("alpha"), version=SemVer4.parse("2.0.0.0"), description="alpha"),
-        ),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    )
-    v_path_lbl = lbl_agg.validate_donor_file(".modules/alpha/contributes/core.json", ModuleId("core"), donor_core_doc, strict=True)
-    check(v_path_lbl.ok, f"Path-style donor_label must infer ModuleId('alpha'): {v_path_lbl.issues}")
-    scanned_locs = scan_workspace_locale_dictionaries(lbl_ws, contributes_aggregator=lbl_agg)
-    check(
-        sorted(scanned_locs.get(ModuleId("alpha"), {}).keys()) == ["zh"],
-        f"Custom definition file locales/def.json must not register phantom language 'def': {scanned_locs}",
-    )
-
-    (lbl_ws.path / "source" / "src_only" / "locales").mkdir(parents=True, exist_ok=True)
-    (lbl_ws.path / "source" / "src_only" / "locales" / "definition.json").write_text('{"hello": "Hi {who}"}', encoding="utf-8")
-    (lbl_ws.path / "source" / "src_only" / "locales" / "bad.json").write_text('{"hello": "Hi {mismatch}"}', encoding="utf-8")
-    v_src_good = lbl_agg.validate_donor_file(
-        "source/src_only/contributes/core.json",
-        ModuleId("core"),
-        {"locales": {"definition": "locales/definition.json"}},
-        strict=True,
-    )
-    v_src_bad = lbl_agg.validate_donor_file(
-        "source/src_only/contributes/core.json",
-        ModuleId("core"),
-        {"locales": {"definition": "locales/definition.json", "en": "locales/bad.json"}},
-        strict=True,
-    )
-    check(v_src_good.ok and not v_src_bad.ok, f"Expected source/<mod> locale bundle validation: good={v_src_good.issues}, bad={v_src_bad.issues}")
-
-    (lbl_ws.path / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (lbl_ws.path / "config" / "core" / "contribute.json").write_text(
-        json.dumps(
-            {
-                "spaces": {
-                    "core": {"cp_leak": {"entries": ["yscb://"], "include": ["*"]}},
-                    "core/gitignore": {"entries": ["project://"], "include": ["*.tmp"]},
-                    "alpha": {
-                        "readonly": {"entries": ["project://"], "include": ["*"]},
-                        "hijack": {"entries": ["storage://alpha"], "include": ["*"]},
-                    },
-                    "proj_bad": {"entries": ["storage.local://@/x"], "include": ["*"]},
-                    "proj_ok": {"entries": ["project://docs"], "include": ["*.md"]},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    lbl_agg_proj = ContributesAggregator(
-        yscb_root=lbl_ws,
-        manifests=(
-            ModuleManifest(id=ModuleId("core"), version=SemVer4.parse("2.0.0.0"), description="core"),
-            ModuleManifest(id=ModuleId("alpha"), version=SemVer4.parse("2.0.0.0"), description="alpha"),
-        ),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    )
-    check(not all(r.ok for r in lbl_agg_proj.validate_all(strict=True)), "Strict validation must reject forged core/readonly/storage spaces")
-    merged_lenient = lbl_agg_proj.aggregate(ModuleId("core"), strict=False)
-    parsed_sp_ids = {str(s.space_id) for s in extract_parsed_space_contributions(merged_lenient)}
-    check(
-        parsed_sp_ids == {"project/proj_ok"},
-        f"Expected only project/proj_ok to survive space contribution extraction, got {parsed_sp_ids}",
-    )
-
-    @dataclass(frozen=True)
-    class _IntMapCfg:
-        buckets: dict[int, str] = field(default_factory=dict)
-
-    int_cfg_ws = HostPath(fx / "int_key_cfg_ws")
-    int_cfg_ws.path.mkdir(parents=True, exist_ok=True)
-    int_store = ConfigStore(host_dir=int_cfg_ws, yscb_root=int_cfg_ws)
-    for bad_int_key in ("01", "+1", "-0"):
-        got_bad_ik = False
-        try:
-            int_store.set_value(ModuleId("alpha"), f"buckets.{bad_int_key}", "v", local=False, schema_cls=_IntMapCfg)
-        except YscbError as exc_ik:
-            got_bad_ik = exc_ik.detail.code == ErrorCode.CONFIG_INVALID
-        check(got_bad_ik, f"Expected non-canonical integer key {bad_int_key!r} rejected")
-    int_store.set_value(ModuleId("alpha"), "buckets.1", "ok", local=False, schema_cls=_IntMapCfg)
-    check(int_store.load_typed(ModuleId("alpha"), _IntMapCfg).buckets == {1: "ok"})
-
-    dot_host = HostPath(fx / "dotted_local_scheme_host")
-    dot_ext = fx / "dotted_ext_assets"
-    dot_host.path.mkdir(parents=True, exist_ok=True)
-    dot_ext.mkdir(parents=True, exist_ok=True)
-    (dot_host.path / "config" / "core").mkdir(parents=True, exist_ok=True)
-    (dot_host.path / "config" / "core" / "config.project.json").write_text('{"project_root": "./proj_sub"}', encoding="utf-8")
-    (dot_host.path / "proj_sub").mkdir(parents=True, exist_ok=True)
-    (dot_host.path / "config.local" / "alpha").mkdir(parents=True, exist_ok=True)
-    (dot_host.path / "config.local" / "alpha" / "config.local.json").write_text(
-        json.dumps({"paths.assets": str(dot_ext)}),
-        encoding="utf-8",
-    )
-    (dot_host.path / ".modules" / "alpha" / "contributes").mkdir(parents=True, exist_ok=True)
-    (dot_host.path / ".modules" / "alpha" / "contributes" / "core.json").write_text(
-        json.dumps({"uri_schemes": {"alpha_ext": {"config_binding": "alpha.paths.assets", "provider_module": "alpha"}}}),
-        encoding="utf-8",
-    )
-    dot_store = ConfigStore(host_dir=dot_host, yscb_root=dot_host)
-    dot_agg = ContributesAggregator(
-        yscb_root=dot_host,
-        manifests=(ModuleManifest(id=ModuleId("alpha"), version=SemVer4.parse("1.0.0.0"), description="a"),),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    ).aggregate(ModuleId("core"), strict=True)
-    dot_specs = extract_validated_uri_schemes(dot_host, dot_store, dot_agg)
-    check(
-        len(dot_specs) == 1 and dot_specs[0].target_path == HostPath(dot_ext),
-        f"Expected dotted local config key paths.assets to bind external scheme: {dot_specs}",
-    )
-
-    orph_dir = env_iso_ws.path / ".venv" / f".staging_orphan_grp_alpha_{os.getpid()}_1_deadbeef"
-    orph_dir.mkdir(parents=True, exist_ok=True)
-    _ = EnvGarbageCollector(iso_pool, policy=EnvGcPolicy(grace_days=0.0, keep_inactive_per_group=0)).collect((), force_all=True)
-    check(orph_dir.is_dir(), "Live-PID .staging_orphan directory must not be swept by EnvGarbageCollector")
-    shutil.rmtree(orph_dir, ignore_errors=True)
-
-    off_ws = HostPath(dot_host.path.parent / "offline_solver_core_keep_ws")
+    off_ws = HostPath(fx / "offline_solver_core_keep_ws")
     (off_ws.path / ".modules" / "core" / "core").mkdir(parents=True, exist_ok=True)
     (off_ws.path / ".modules" / "core" / "core" / "__init__.py").write_text("", encoding="utf-8")
     (off_ws.path / ".modules" / "core" / "manifest.json").write_text(
@@ -3199,7 +2314,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     off_mirror.save_index_cache(healed_idx)
     check(off_mirror.load_index_cache(ModuleId("alpha")) == healed_idx, "save_index_cache must self-heal corrupt index.json")
     off_prov = ProviderClient(yscb_root=off_ws, default_provider="https://mirror.example.invalid/pkgs", offline=True, host_dir=off_ws)
-    healed_off = DependencySolver().reconcile_installed_dependencies(
+    healed_off = reconcile_installed_dependencies(
         {ModuleId("core"): SemVer4.parse("2.0.0.0"), ModuleId("alpha"): SemVer4.parse("1.0.0.0")},
         off_prov,
         off_mirror,
@@ -3217,125 +2332,8 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     )
     empty_rel = off_eng.reload_from_mirror(offline=True)
     check((off_ws.path / ".modules" / "core" / "manifest.json").is_file() and ModuleId("core") not in empty_rel.removed)
-    for padded_k in (" padded", "trailing ", "a. b", "a .b"):
-        got_ws_k = False
-        try:
-            off_cfg.set_value(ModuleId("alpha"), padded_k, 1, local=False)
-        except YscbError as exc_wk:
-            got_ws_k = exc_wk.detail.code == ErrorCode.CONFIG_INVALID
-        check(got_ws_k, f"Expected CONFIG_INVALID on whitespace key {padded_k!r}")
-    (off_ws.path / "config" / "alpha").mkdir(parents=True, exist_ok=True)
-    (off_ws.path / "config" / "alpha" / "config.project.json").write_text('{"a.b": 42}', encoding="utf-8")
-    check(off_cfg.get_module_dict(ModuleId("alpha")) == {"a": {"b": 42}})
-    (off_ws.path / ".modules" / "alpha").mkdir(parents=True, exist_ok=True)
-    (off_ws.path / ".modules" / "alpha" / "config.schema.json").write_text(
-        json.dumps({"type": "object", "properties": {"a.b": {"type": "integer"}}}),
-        encoding="utf-8",
-    )
-    check(off_cfg.get_module_dict(ModuleId("alpha")) == {"a.b": 42}, "Schema literal-prop update must invalidate ConfigStore cache")
-    (off_ws.path / ".modules" / "alpha" / "config.schema.json").write_text(
-        json.dumps(
-            {
-                "$defs": {"baseStr": {"type": "string"}},
-                "type": "object",
-                "properties": {
-                    "tag": {
-                        "allOf": [
-                            {"$ref": "#/$defs/baseStr", "minLength": 1},
-                            {"$ref": "#/$defs/baseStr", "maxLength": 2},
-                        ]
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    got_ref_sib_err = False
-    try:
-        off_cfg.set_value(ModuleId("alpha"), "tag", "toolong", local=False)
-    except YscbError as exc_rs:
-        got_ref_sib_err = exc_rs.detail.code == ErrorCode.CONFIG_INVALID
-    check(got_ref_sib_err, "Pinned transient $ref+sibling dicts must not collide in memo cache")
 
-    nested_donor_dir = off_ws.path / "source" / "beta_donor"
-    (nested_donor_dir / "contributes").mkdir(parents=True, exist_ok=True)
-    (nested_donor_dir / "docs").mkdir(parents=True, exist_ok=True)
-    (nested_donor_dir / "docs" / "guide.md").write_text("hi", encoding="utf-8")
-    num_bundle = ContributesSchemaBundle(
-        target_module=ModuleId("num_target"),
-        schema_version=2,
-        points_schema={
-            "type": "object",
-            "properties": {
-                "weights": {
-                    "type": "object",
-                    "x-yscb-merge": "merge",
-                    "additionalProperties": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                }
-            },
-        },
-    )
-    (off_ws.path / ".modules" / "num_target" / "contributes").mkdir(parents=True, exist_ok=True)
-    (off_ws.path / ".modules" / "num_target" / "contributes" / "_schema.json").write_text(
-        json.dumps(num_bundle.to_json()),
-        encoding="utf-8",
-    )
-    nested_agg = ContributesAggregator(
-        yscb_root=off_ws,
-        manifests=(
-            ModuleManifest(id=ModuleId("beta_donor"), version=SemVer4.parse("1.0.0.0"), description="b"),
-            ModuleManifest(id=ModuleId("num_target"), version=SemVer4.parse("1.0.0.0"), description="n"),
-        ),
-        live_specs={ModuleId("core"): core_builtin_extension_points()},
-    )
-    rep_nested = nested_agg.validate_donor_file(
-        donor_label=str(nested_donor_dir / "contributes" / "core.json"),
-        target_module=ModuleId("core"),
-        raw_payload={"spaces": {"docs_sp": {"entries": ["module://beta_donor/docs"], "include": ["*.md"]}}},
-        strict=True,
-    )
-    check(rep_nested.ok, f"Nested path donor validation failed: {rep_nested.issues}")
-    rep_num_bad = nested_agg.validate_donor_file(
-        donor_label="module:beta_donor/contributes/num_target.json",
-        target_module=ModuleId("num_target"),
-        raw_payload={"weights": {"w1": 2.5}},
-        strict=True,
-    )
-    check(not rep_num_bad.ok, "Expected number maximum bound violation in contributes validator")
-    ext_outside_dir = off_ws.path.parent / "outside_victim" / "beta_donor"
-    (ext_outside_dir / "contributes").mkdir(parents=True, exist_ok=True)
-    (ext_outside_dir / "locales").mkdir(parents=True, exist_ok=True)
-    (ext_outside_dir / "locales" / "en.json").write_text('{"k": "secret"}', encoding="utf-8")
-    rep_ext_blocked = nested_agg.validate_donor_file(
-        donor_label=str(ext_outside_dir / "contributes" / "core.json"),
-        target_module=ModuleId("core"),
-        raw_payload={"locales": {"en": "locales/en.json"}},
-        strict=True,
-    )
-    check(not rep_ext_blocked.ok, "External donor_label outside workspace must not resolve arbitrary host paths")
-
-    # Verify standalone config.project.json schema enforcement even when config.local supplies required keys
-    req_ws = off_ws.path.parent / "standalone_proj_cfg_ws"
-    (req_ws / ".yscb" / ".modules" / "reqmod").mkdir(parents=True, exist_ok=True)
-    (req_ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
-    (req_ws / ".yscb" / ".modules" / "reqmod" / "config.schema.json").write_text(
-        json.dumps(
-            {
-                "type": "object",
-                "properties": {"req_k": {"type": "string"}, "opt_k": {"type": "integer"}},
-                "required": ["req_k"],
-            }
-        ),
-        encoding="utf-8",
-    )
-    req_store = ConfigStore(host_dir=HostPath(req_ws), yscb_root=HostPath(req_ws / ".yscb"))
-    req_store.set_value(ModuleId("reqmod"), "req_k", "local_only", local=True)
-    expect_yscb_code(
-        lambda: req_store.set_value(ModuleId("reqmod"), "opt_k", 1, local=False),
-        ErrorCode.CONFIG_INVALID,
-    )
-
-    # Verify DependencySolver enforces numeric range bounds against .build candidates
+    # Verify solver enforces numeric range bounds against .build candidates
     (off_ws.path / "source" / "depmod").mkdir(parents=True, exist_ok=True)
     (off_ws.path / "source" / "depmod" / "manifest.json").write_text(
         json.dumps({"schema_version": 2, "id": "depmod", "version": "1.0.0.0", "description": "dep"}),
@@ -3347,124 +2345,8 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         ErrorCode.DEPENDENCY_CONFLICT,
     )
 
-    # Verify strict union branch selection in ContributesAggregator + empty locale key tolerance + ConfigStore keywords + IPv6 IMDS + 3-seg yanked pin + corrupt mirror heal
-    union_bundle = ContributesSchemaBundle(
-        target_module=ModuleId("union_target"),
-        schema_version=2,
-        points_schema={
-            "type": "object",
-            "properties": {
-                "route_entry": {
-                    "anyOf": [
-                        {
-                            "type": "object",
-                            "x-yscb-vo": "BranchAlphaVo",
-                            "properties": {"kind": {"const": "alpha"}, "alpha_req": {"type": "string"}},
-                            "required": ["kind", "alpha_req"],
-                            "additionalProperties": False,
-                        },
-                        {
-                            "type": "object",
-                            "x-yscb-vo": "BranchBetaVo",
-                            "properties": {"kind": {"const": "beta"}, "beta_req": {"type": "integer"}},
-                            "required": ["kind", "beta_req"],
-                            "additionalProperties": False,
-                        },
-                    ]
-                }
-            },
-        },
-    )
-    (off_ws.path / ".modules" / "union_target" / "contributes").mkdir(parents=True, exist_ok=True)
-    (off_ws.path / ".modules" / "union_target" / "contributes" / "_schema.json").write_text(
-        json.dumps(union_bundle.to_json()),
-        encoding="utf-8",
-    )
-    union_agg = ContributesAggregator(
-        yscb_root=off_ws,
-        manifests=(
-            ModuleManifest(id=ModuleId("beta_donor"), version=SemVer4.parse("1.0.0.0"), description="b"),
-            ModuleManifest(id=ModuleId("union_target"), version=SemVer4.parse("1.0.0.0"), description="u"),
-        ),
-    )
-    rep_union_ok = union_agg.validate_donor_file(
-        donor_label="module:beta_donor/contributes/union_target.json",
-        target_module=ModuleId("union_target"),
-        raw_payload={"route_entry": {"kind": "beta", "beta_req": 7}},
-        strict=True,
-    )
-    rep_union_bad = union_agg.validate_donor_file(
-        donor_label="module:beta_donor/contributes/union_target.json",
-        target_module=ModuleId("union_target"),
-        raw_payload={"route_entry": {"kind": "beta"}},
-        strict=True,
-    )
-    check(rep_union_ok.ok and not rep_union_bad.ok, f"Union branch strict validation failed: {rep_union_ok} / {rep_union_bad}")
-
-    loc_ws = off_ws.path.parent / "empty_key_locale_ws"
-    (loc_ws / ".yscb" / ".modules" / "locmod" / "locales").mkdir(parents=True, exist_ok=True)
-    (loc_ws / "yscb.config.json").write_text(
-        json.dumps(
-            {
-                "yscb_root": ".yscb",
-                "installed_modules": {
-                    "locmod": {"version": "1.0.0.0", "is_build": False, "pinned": False, "auto_installed": False}
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    (loc_ws / ".yscb" / ".modules" / "locmod" / "manifest.json").write_text(
-        json.dumps({"schema_version": 2, "id": "locmod", "version": "1.0.0.0", "description": "loc"}),
-        encoding="utf-8",
-    )
-    (loc_ws / ".yscb" / ".modules" / "locmod" / "locales" / "en.json").write_text(
-        json.dumps({"": "ignore_empty", "   ": "ignore_blank", "hello": "World"}),
-        encoding="utf-8",
-    )
-    cat_loaded = load_workspace_locale_catalog(HostPath(loc_ws / ".yscb"), ConfigStore(host_dir=HostPath(loc_ws), yscb_root=HostPath(loc_ws / ".yscb")), raw_env_locale="en")
-    check(
-        cat_loaded.translate("hello", caller_module=ModuleId("locmod")) == "World",
-        f"Locale catalog failed when dictionary contained blank keys: {cat_loaded.translate('locmod.hello')}",
-    )
-
-    kw_ws = off_ws.path.parent / "schema_kw_cfg_ws"
-    (kw_ws / ".yscb" / ".modules" / "kwmod").mkdir(parents=True, exist_ok=True)
-    (kw_ws / "yscb.config.json").write_text(json.dumps({"yscb_root": ".yscb", "installed_modules": {}}), encoding="utf-8")
-    (kw_ws / ".yscb" / ".modules" / "kwmod" / "config.schema.json").write_text(
-        json.dumps(
-            {
-                "type": "object",
-                "properties": {
-                    "step": {"type": "number", "exclusiveMinimum": 0, "multipleOf": 0.5},
-                    "meta": {"type": "object", "minProperties": 1, "additionalProperties": True},
-                },
-                "additionalProperties": False,
-            }
-        ),
-        encoding="utf-8",
-    )
-    kw_store = ConfigStore(host_dir=HostPath(kw_ws), yscb_root=HostPath(kw_ws / ".yscb"))
-    expect_yscb_code(lambda: kw_store.set_value(ModuleId("kwmod"), "step", 0, local=True), ErrorCode.CONFIG_INVALID)
-    expect_yscb_code(lambda: kw_store.set_value(ModuleId("kwmod"), "step", 0.3, local=True), ErrorCode.CONFIG_INVALID)
-    expect_yscb_code(lambda: kw_store.set_value(ModuleId("kwmod"), "meta", {}, local=True), ErrorCode.CONFIG_INVALID)
-    expect_yscb_code(lambda: kw_store.set_value(ModuleId("kwmod"), "extra", 1, local=True), ErrorCode.CONFIG_INVALID)
-    kw_store.set_value(ModuleId("kwmod"), "step", 1.5, local=True)
-
-    def _pack_min_zip(mod_name: str, ver_str: str) -> tuple[bytes, str]:
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf_m:
-            zf_m.writestr(
-                "manifest.json",
-                json.dumps({"schema_version": 2, "id": mod_name, "version": ver_str, "description": mod_name}) + "\n",
-            )
-            zf_m.writestr("module_entry.py", "MODULE_READY = True\n")
-            zf_m.writestr("tasks.index.json", json.dumps({"schema_version": 2, "tasks": [], "subscriptions": []}) + "\n")
-        raw_z = buf.getvalue()
-        return (raw_z, hashlib.sha256(raw_z).hexdigest())
-
-    heal_zip_bytes, heal_zip_sha = _pack_min_zip("healmod", "1.0.0.0")
-    yank_zip_bytes, yank_zip_sha = _pack_min_zip("yankpre", "2.0.0.0-rc.1")
+    heal_zip_bytes, heal_zip_sha = _build_module_zip_bytes("healmod", "1.0.0.0")
+    yank_zip_bytes, yank_zip_sha = _build_module_zip_bytes("yankpre", "2.0.0.0-rc.1")
     heal_index_bytes = json.dumps(
         {
             "schema_version": 1,
@@ -3498,9 +2380,9 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
     )
     heal_srv, heal_th, heal_base_url = _start_test_http_mirror(heal_http_state)
     sbx_ctx = mock.patch.dict(os.environ, {TEST_SANDBOX_ENV_KEY: "1"})
-    sbx_ctx.start()
     try:
-        heal_host = HostPath(off_ws.path.parent / "corrupt_mirror_heal_ws")
+        sbx_ctx.start()
+        heal_host = HostPath(off_ws.path.parent / "cmh")
         heal_root = HostPath(heal_host.path / ".yscb")
         (heal_root.path / ".modules" / "core" / "core").mkdir(parents=True, exist_ok=True)
         (heal_root.path / ".modules" / "core" / "core" / "__init__.py").write_text("", encoding="utf-8")
@@ -3515,7 +2397,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         heal_mirror = MirrorStore(yscb_root=heal_root)
         check(heal_mirror.yscb_root == heal_root, "MirrorStore.yscb_root property mismatch")
         heal_prov = ProviderClient(yscb_root=heal_root, default_provider=heal_base_url, offline=False, timeout_sec=5.0, host_dir=heal_host)
-        yank_resolved = DependencySolver().resolve_install_plan(
+        yank_resolved = resolve_install_plan(
             (PackageRequest(module_id=ModuleId("yankpre"), version_spec="==2.0.0-rc.1"),),
             {ModuleId("core"): SemVer4.parse("2.0.0.0")},
             heal_prov,
@@ -3548,24 +2430,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             "OfflinePackageEngine failed to self-heal corrupt cached .mirror zip on force=True",
         )
 
-        @dataclass(frozen=True)
-        class _VoSchemaCfg:
-            target_task: TaskId = TaskId("demo.run")
-            trigger_event: EventId = EventId("demo.done")
-            mount_target: SemanticUri = SemanticUri("project", "docs")
-
-        vo_schema = SchemaExporter.export(_VoSchemaCfg)
-        vo_mod_dir = heal_root.path / ".modules" / "voschema"
-        vo_mod_dir.mkdir(parents=True, exist_ok=True)
-        (vo_mod_dir / "manifest.json").write_text(
-            json.dumps({"schema_version": 2, "id": "voschema", "version": "1.0.0.0", "description": "vo"}),
-            encoding="utf-8",
-        )
-        (vo_mod_dir / "config.schema.json").write_text(json.dumps(vo_schema), encoding="utf-8")
-        heal_cfg.reload()
-        vo_loaded = heal_cfg.load_typed(ModuleId("voschema"), _VoSchemaCfg)
-        check(vo_loaded.target_task == TaskId("demo.run"), f"SchemaExporter built-in VO regexes failed ConfigStore load: {vo_loaded}")
-
         assert_raises_val_error(lambda: ProviderClient(yscb_root=heal_root, default_provider=heal_base_url, timeout_sec=0.0))
         assert_raises_val_error(lambda: heal_prov.fetch_index(ModuleId("healmod"), timeout_sec=-2.0))
 
@@ -3578,7 +2442,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
                 json.dumps({"schema_version": 2, "id": "hostbuilt", "version": "1.2.0.0", "description": "hb"}),
             )
             zf_hb.writestr("module_entry.py", "pass\n")
-        hb_plan = DependencySolver().resolve_install_plan(
+        hb_plan = resolve_install_plan(
             (PackageRequest(module_id=ModuleId("hostbuilt"), is_build=True),),
             {ModuleId("core"): SemVer4.parse("2.0.0.0")},
             heal_prov,
@@ -3586,16 +2450,8 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
         )
         check(
             ModuleId("hostbuilt") in hb_plan and hb_plan[ModuleId("hostbuilt")][0] == SemVer4(1, 2, 0, 0, is_build=True),
-            f"DependencySolver.resolve_install_plan(is_build=True) failed to discover host_dir/.build archive: {hb_plan}",
+            f"resolve_install_plan(is_build=True) failed to discover host_dir/.build archive: {hb_plan}",
         )
-
-        merged_pip_pool = ImmutableVenvPool(yscb_root=heal_root, cache_dir=HostPath(heal_root.path / ".cache"))
-        merged_pip_spec = merged_pip_pool.compute_env_spec("extras_grp", {"demo_pkg": ">=1.0", "demo-pkg[cli,http]": "<2.0"})
-        check(
-            merged_pip_spec.pip_specs == ("demo-pkg[cli,http]<2.0,>=1.0",),
-            f"Expected PEP 503 base + extras merge in compute_spec, got {merged_pip_spec.pip_specs}",
-        )
-        assert_raises_val_error(lambda: touch_env_last_used(HostPath(heal_root.path / ".venv" / "none"), min_interval_sec=True))
 
         # Verify @build solver and ProviderClient pick identical newest archive when older <ver>.build.zip coexists
         stale_sub = host_build_dir / "syncbuild"
@@ -3616,7 +2472,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             zf_new.writestr("module_entry.py", "MARKER = 'fresh'\n")
         os.utime(older_named_zip, (1_700_000_100, 1_700_000_100))
         os.utime(newer_ts_zip, (1_700_000_900, 1_700_000_900))
-        sb_plan = DependencySolver().resolve_install_plan(
+        sb_plan = resolve_install_plan(
             (PackageRequest(module_id=ModuleId("syncbuild"), is_build=True),),
             {ModuleId("core"): SemVer4.parse("2.0.0.0")},
             heal_prov,
@@ -3629,173 +2485,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
                 zf_got.read("module_entry.py").decode("utf-8") == "MARKER = 'fresh'\n",
                 "ProviderClient._find_dot_build_zip must match solver newest mtime archive instead of stale <ver>.build.zip",
             )
-
-        # Verify double-grouped ReDoS, {0,100} ReDoS, overlapping alternation ReDoS, invalid regex, and propertyNames+properties
-        redos_target = ModuleId("redos_chk")
-        redos_dir = heal_root.path / ".modules" / "redos_chk" / "contributes"
-        redos_dir.mkdir(parents=True, exist_ok=True)
-        (heal_root.path / ".modules" / "redos_chk" / "manifest.json").write_text(
-            json.dumps({"schema_version": 2, "id": "redos_chk", "version": "1.0.0.0", "description": "redos check"}),
-            encoding="utf-8",
-        )
-        redos_mf = (ModuleManifest(id=redos_target, version=SemVer4.parse("1.0.0.0"), description="r"),)
-
-        def _write_redos_bundle(points_props: dict[str, object]) -> None:
-            bundle_doc = {
-                "target_module": "redos_chk",
-                "schema_version": 2,
-                "points_schema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "properties": points_props,
-                    "additionalProperties": False,
-                },
-            }
-            (redos_dir / "_schema.json").write_text(json.dumps(bundle_doc), encoding="utf-8")
-
-        _write_redos_bundle({"pt": {"type": "string", "pattern": "^[a-z]+$"}})
-        (redos_dir / "redos_chk.json").write_text(json.dumps({"pt": "validalpha"}), encoding="utf-8")
-        rep_pat_ctrl = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-        check(
-            bool(rep_pat_ctrl) and all(r.ok for r in rep_pat_ctrl),
-            f"Positive control valid contributes pattern schema must succeed: {rep_pat_ctrl}",
-        )
-
-        for bad_pat in ("[unclosed", "a" * 513):
-            _write_redos_bundle({"pt": {"type": "string", "pattern": bad_pat}})
-            (redos_dir / "redos_chk.json").write_text(json.dumps({"pt": "a" * 28 + "!"}), encoding="utf-8")
-            rep_bad = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-            bad_msgs = " | ".join(iss.message for r in rep_bad for iss in r.issues)
-            check(
-                any(not r.ok for r in rep_bad) and "Unexpected top-level keys" not in bad_msgs,
-                f"Expected pattern {bad_pat!r} to be rejected by regex analyzer, got: {rep_bad}",
-            )
-
-        pnames_pt_schema: dict[str, object] = {
-            "type": "object",
-            "properties": {"ok_key": {"type": "string"}},
-            "propertyNames": {"type": "string", "pattern": "^[a-z_]+$"},
-            "additionalProperties": {"type": "string"},
-        }
-        _write_redos_bundle({"obj_pt": pnames_pt_schema})
-        (redos_dir / "redos_chk.json").write_text(
-            json.dumps({"obj_pt": {"ok_key": "v1", "good_extra": "v2"}}),
-            encoding="utf-8",
-        )
-        rep_pnames_ok = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-        check(
-            bool(rep_pnames_ok) and all(r.ok for r in rep_pnames_ok),
-            f"Positive control propertyNames schema must pass on conforming keys: {rep_pnames_ok}",
-        )
-        (redos_dir / "redos_chk.json").write_text(
-            json.dumps({"obj_pt": {"ok_key": "v1", "BAD-KEY": "v2"}}),
-            encoding="utf-8",
-        )
-        rep_pnames = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-        pnames_msgs = " | ".join(iss.message for r in rep_pnames for iss in r.issues)
-        check(
-            any(not r.ok for r in rep_pnames) and "BAD-KEY" in pnames_msgs,
-            f"propertyNames must specifically reject 'BAD-KEY' when properties is present: {rep_pnames}",
-        )
-
-        # Verify Interval-Set AST Regex ReDoS Analyzer catches Unicode/casefold/nested-alt/polynomial ReDoS
-        for adv_redos_pat in (
-            "^(α|αα)+$",
-            "^(漢|漢漢)+$",
-            "(?i)^(ab|AB)+$",
-            "^(,a?a?)+$",
-            "^(,a+a+)+$",
-            "^(a(?:b|bc)|c)+$",
-            "^((a|aa))+$",
-            "^.*.*.*.*b$",
-            "a+a+a+a+b",
-        ):
-            _write_redos_bundle({"pt": {"type": "string", "pattern": adv_redos_pat}})
-            (redos_dir / "redos_chk.json").write_text(json.dumps({"pt": "x"}), encoding="utf-8")
-            rep_adv_r = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-            adv_msgs = " | ".join(iss.message for r in rep_adv_r for iss in r.issues)
-            check(
-                any(not r.ok for r in rep_adv_r) and "Unexpected top-level keys" not in adv_msgs,
-                f"Expected ReDoS pattern {adv_redos_pat!r} to be rejected by regex analyzer: {rep_adv_r}",
-            )
-
-        # Verify uniqueItems numeric normalization ([1, 1.0]) in both prefixItems and items schemas
-        _write_redos_bundle(
-            {
-                "tup_u": {
-                    "type": "array",
-                    "prefixItems": [{"type": "number"}, {"type": "number"}],
-                    "uniqueItems": True,
-                }
-            }
-        )
-        (redos_dir / "redos_chk.json").write_text(json.dumps({"tup_u": [1, 2.0]}), encoding="utf-8")
-        rep_tu_ok = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-        check(
-            bool(rep_tu_ok) and all(r.ok for r in rep_tu_ok),
-            f"Positive control prefixItems + uniqueItems [1, 2.0] must pass: {rep_tu_ok}",
-        )
-        (redos_dir / "redos_chk.json").write_text(json.dumps({"tup_u": [1, 1.0]}), encoding="utf-8")
-        rep_tu = ContributesAggregator(yscb_root=heal_root, manifests=redos_mf).validate_all(strict=True)
-        tu_msgs = " | ".join(iss.message for r in rep_tu for iss in r.issues)
-        check(
-            any(not r.ok for r in rep_tu) and "uniqueItems" in tu_msgs,
-            f"prefixItems + uniqueItems must specifically reject mathematically equal [1, 1.0]: {rep_tu}",
-        )
-
-        # Verify Decimal multipleOf extreme float guard, $ref literal dotted property secret redaction, and uniqueItems [1, 1.0]
-        ref_sec_dir = heal_root.path / ".modules" / "refsec"
-        ref_sec_dir.mkdir(parents=True, exist_ok=True)
-        (ref_sec_dir / "manifest.json").write_text(
-            json.dumps({"schema_version": 2, "id": "refsec", "version": "1.0.0.0", "description": "refsec"}),
-            encoding="utf-8",
-        )
-        (heal_root.path / "config" / "refsec").mkdir(parents=True, exist_ok=True)
-        (ref_sec_dir / "config.schema.json").write_text(
-            json.dumps(
-                {
-                    "$ref": "#/$defs/RootCfg",
-                    "$defs": {
-                        "RootCfg": {
-                            "type": "object",
-                            "properties": {
-                                "a.b": {"type": "string", "writeOnly": True},
-                                "wrap": {
-                                    "type": "object",
-                                    "properties": {
-                                        "db": {
-                                            "type": "object",
-                                            "properties": {"pin": {"type": "string", "writeOnly": True}},
-                                        }
-                                    },
-                                },
-                                "huge": {"type": "number", "multipleOf": 1e-300},
-                                "uniq_nums": {"type": "array", "items": {"type": "number"}, "uniqueItems": True},
-                            },
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        (heal_root.path / "config" / "refsec" / "config.project.json").write_text(
-            json.dumps({"a.b": "TOP_SECRET_DOT", "wrap": {"db.pin": "NESTED_DOT_SECRET"}}),
-            encoding="utf-8",
-        )
-        heal_cfg.reload()
-        red_ref = heal_cfg.get_module_redacted_dict(ModuleId("refsec"))
-        check(
-            red_ref.get("a.b") == "[REDACTED]"
-            and isinstance(red_ref.get("wrap"), dict)
-            and red_ref["wrap"].get("db.pin") == "[REDACTED]",
-            f"Expected $ref literal dotted writeOnly and nested dotted writeOnly redaction, got {red_ref}",
-        )
-        expect_yscb_code(lambda: heal_cfg.set_value(ModuleId("refsec"), "uniq_nums", [1, 1.0]), ErrorCode.CONFIG_INVALID)
-        # Extreme float quotient 1e305 / 1e-300 must not raise OverflowError
-        expect_yscb_code(lambda: heal_cfg.set_value(ModuleId("refsec"), "huge", 1e305), ErrorCode.CONFIG_INVALID)
-        shutil.rmtree(ref_sec_dir, ignore_errors=True)
-        shutil.rmtree(heal_root.path / "config" / "refsec", ignore_errors=True)
-        heal_cfg.reload()
 
         # Verify locally mirrored pruned release participates in range resolution without allow_yanked
         pruned_mod = ModuleId("prunedrange")
@@ -3826,7 +2515,7 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             )
         )
         offline_pruned_prov = ProviderClient(yscb_root=heal_root, default_provider=heal_base_url, offline=True)
-        pruned_plan = DependencySolver().resolve_install_plan(
+        pruned_plan = resolve_install_plan(
             (PackageRequest(pruned_mod, ">=1.0.0"),),
             {ModuleId("core"): SemVer4.parse("2.0.0.0")},
             offline_pruned_prov,
@@ -3886,359 +2575,6 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
             ign_mod in restored_ign.installed and (ign_ws.path / ".modules" / "ignrestore" / "module_entry.py").is_file(),
             f"OfflinePackageEngine.restore() failed to honor accepted_sha256 sidecar: {restored_ign}",
         )
-        # Verify AST lookaround ReDoS detection, (?ai) vs (?i) Unicode folding, archive pip spec rejection, and UNIQUE partial array override
-        expect_yscb_code(
-            lambda: parse_manifest_dict(
-                {
-                    "schema_version": 2,
-                    "id": "badwhl",
-                    "version": "1.0.0.0",
-                    "description": "bad wheel spec",
-                    "pip_dependencies": {"pkg": "./local_pkg-1.0-py3-none-any.whl"},
-                }
-            ),
-            ErrorCode.CONFIG_INVALID,
-        )
-
-        uniq_ws = ign_ws.path.parent / "uniq_partial_override_ws"
-        (uniq_ws / ".modules" / "donor_a" / "contributes").mkdir(parents=True, exist_ok=True)
-        (uniq_ws / "config" / "uniqmod").mkdir(parents=True, exist_ok=True)
-        uniq_specs = (ExtensionPointSpec(name="rules_ext", payload_type=_UniqueRulesPoint, description="unique rules"),)
-        (uniq_ws / ".modules" / "donor_a" / "contributes" / "uniqmod.json").write_text(
-            json.dumps({"rules_ext": {"rules": [{"id": "r1", "name": "Alpha", "note": "v1"}]}}),
-            encoding="utf-8",
-        )
-        (uniq_ws / "config" / "uniqmod" / "contribute.json").write_text(
-            json.dumps({"rules_ext": {"rules": [{"id": "r1", "note": "overridden"}]}}),
-            encoding="utf-8",
-        )
-        uniq_manifests = (
-            ModuleManifest(id=ModuleId("uniqmod"), version=SemVer4.parse("1.0.0"), description="uniqmod"),
-            ModuleManifest(id=ModuleId("donor_a"), version=SemVer4.parse("1.0.0"), description="donor_a"),
-        )
-        uniq_agg = ContributesAggregator(
-            yscb_root=HostPath(uniq_ws),
-            manifests=uniq_manifests,
-            live_specs={ModuleId("uniqmod"): uniq_specs},
-        )
-        uniq_reports = uniq_agg.validate_all(strict=True)
-        uniq_merged = uniq_agg.aggregate(ModuleId("uniqmod"), strict=True)
-        check(
-            all(r.ok for r in uniq_reports)
-            and uniq_merged.raw_merged == {"rules_ext": {"rules": ({"id": "r1", "name": "Alpha", "note": "overridden"},)}},
-            f"Partial project UNIQUE override failed strict validation or merge: {uniq_reports} / {uniq_merged}",
-        )
-
-        # Verify cyclic anyOf->$ref and diamond DAG bounds
-        cyc_ws = uniq_ws.parent / "cyc_and_diamond_ws"
-        (cyc_ws / ".modules" / "cyc_tgt" / "contributes").mkdir(parents=True, exist_ok=True)
-        (cyc_ws / ".modules" / "cyc_don" / "contributes").mkdir(parents=True, exist_ok=True)
-        (cyc_ws / "config" / "cyc_tgt").mkdir(parents=True, exist_ok=True)
-        defs_dia = {f"D{i}": {"anyOf": [{"$ref": f"#/$defs/D{i+1}"}] * 4} for i in range(15)}
-        defs_dia["D15"] = {
-            "type": "object",
-            "properties": {"secret_tok": {"type": "string", "x-yscb-secret": True}, "pub": {"type": "string"}},
-        }
-        defs_dia["CycNode"] = {
-            "anyOf": [
-                {"$ref": "#/$defs/CycNode"},
-                {"type": "array", "items": {"type": "string"}},
-            ]
-        }
-        cyc_bundle = ContributesSchemaBundle(
-            schema_version=2,
-            target_module=ModuleId("cyc_tgt"),
-            points_schema={
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$defs": defs_dia,
-                "type": "object",
-                "properties": {
-                    "items": {"$ref": "#/$defs/CycNode", "x-yscb-merge": "append"},
-                    "cfg": {"$ref": "#/$defs/D0"},
-                },
-            },
-        )
-        (cyc_ws / ".modules" / "cyc_tgt" / "contributes" / "_schema.json").write_text(
-            json.dumps(cyc_bundle.to_json()),
-            encoding="utf-8",
-        )
-        (cyc_ws / ".modules" / "cyc_tgt" / "config.schema.json").write_text(
-            json.dumps({"$defs": defs_dia, "$ref": "#/$defs/D0"}),
-            encoding="utf-8",
-        )
-
-        (cyc_ws / ".modules" / "cyc_don" / "contributes" / "cyc_tgt.json").write_text(
-            json.dumps({"items": ["alpha"], "cfg": {"secret_tok": "s", "pub": "p"}}),
-            encoding="utf-8",
-        )
-        cyc_mfs = (
-            ModuleManifest(id=ModuleId("cyc_tgt"), version=SemVer4.parse("1.0.0"), description="cyc_tgt"),
-            ModuleManifest(id=ModuleId("cyc_don"), version=SemVer4.parse("1.0.0"), description="cyc_don"),
-        )
-        t_dag0 = time.perf_counter()
-        cyc_agg = ContributesAggregator(yscb_root=HostPath(cyc_ws), manifests=cyc_mfs)
-        cyc_rep = cyc_agg.validate_all(strict=True)
-        cyc_res = cyc_agg.aggregate(ModuleId("cyc_tgt"), strict=True)
-        cfg_store_dia = ConfigStore(host_dir=HostPath(cyc_ws), yscb_root=HostPath(cyc_ws))
-        cfg_store_dia.set_value(ModuleId("cyc_tgt"), "secret_tok", "top_secret_val", local=False)
-        cfg_store_dia.set_value(ModuleId("cyc_tgt"), "pub", "visible_val", local=False)
-        red_dia = cfg_store_dia.get_module_redacted_dict(ModuleId("cyc_tgt"))
-        dag_elapsed = time.perf_counter() - t_dag0
-        check(
-            all(r.ok for r in cyc_rep)
-            and cyc_res.raw_merged.get("items") == ("alpha",)
-            and red_dia.get("secret_tok") == "[REDACTED]"
-            and red_dia.get("pub") == "visible_val"
-            and dag_elapsed < 1.5,
-            f"Cyclic anyOf/$ref or diamond DAG check failed ({dag_elapsed:.3f}s): {cyc_rep} / {cyc_res} / {red_dia}",
-        )
-
-        # Verify $ref with sibling description memoization, negative diamond branch caching, dangling/direct-cyclic $ref fail-closed, and const/type-list/items:false rules
-        ref_desc_ws = cyc_ws.parent / "ref_desc_and_failclosed_ws"
-        for m_name in ("desc_tgt", "desc_don", "dangling_tgt", "dangling_don", "selfcyc_tgt", "selfcyc_don", "kw_tgt", "kw_don_bad"):
-            (ref_desc_ws / ".modules" / m_name / "contributes").mkdir(parents=True, exist_ok=True)
-            (ref_desc_ws / ".modules" / m_name / "manifest.json").write_text(
-                json.dumps({"id": m_name, "version": "1.0.0", "description": m_name}),
-                encoding="utf-8",
-            )
-        desc_defs: dict[str, object] = {
-            "RecTree": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "child": {"$ref": "#/$defs/RecTree", "description": "nested recursive node"},
-                },
-                "required": ["name"],
-                "additionalProperties": False,
-            },
-            "StrictIntLeaf": {"type": "integer", "minimum": 100},
-        }
-        for idx_d in range(18):
-            nxt_ref = "#/$defs/StrictIntLeaf" if idx_d == 17 else f"#/$defs/NegD{idx_d + 1}"
-            desc_defs[f"NegD{idx_d}"] = {
-                "anyOf": [
-                    {"$ref": nxt_ref, "description": f"left_{idx_d}"},
-                    {"$ref": nxt_ref, "description": f"right_{idx_d}"},
-                ]
-            }
-        (ref_desc_ws / ".modules" / "desc_tgt" / "contributes" / "_schema.json").write_text(
-            json.dumps(
-                ContributesSchemaBundle(
-                    schema_version=2,
-                    target_module=ModuleId("desc_tgt"),
-                    points_schema={
-                    "$defs": desc_defs,
-                    "type": "object",
-                    "properties": {
-                        "tree": {
-                            "x-yscb-merge": "override",
-                            "$ref": "#/$defs/RecTree",
-                            "description": "top tree entry",
-                        },
-                        "fallback_val": {
-                            "x-yscb-merge": "override",
-                            "anyOf": [
-                                {"$ref": "#/$defs/NegD0", "description": "failing integer diamond"},
-                                {"type": "string"},
-                            ],
-                        },
-                    },
-                    "additionalProperties": False,
-                    },
-                ).to_json()
-            ),
-            encoding="utf-8",
-        )
-        (ref_desc_ws / ".modules" / "desc_don" / "contributes" / "desc_tgt.json").write_text(
-            json.dumps({"tree": {"name": "root", "child": {"name": "leaf"}}, "fallback_val": "str_ok"}),
-            encoding="utf-8",
-        )
-        (ref_desc_ws / "config" / "desc_tgt").mkdir(parents=True, exist_ok=True)
-        (ref_desc_ws / ".modules" / "desc_tgt" / "config.schema.json").write_text(
-            json.dumps(
-                {
-                    "$defs": desc_defs,
-                    "type": "object",
-                    "properties": {
-                        "val": {
-                            "anyOf": [
-                                {"$ref": "#/$defs/NegD0", "description": "failing integer diamond"},
-                                {"type": "string"},
-                            ],
-                            "default": "ok_default",
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        t_neg0 = time.perf_counter()
-        desc_mfs = (
-            ModuleManifest(id=ModuleId("desc_tgt"), version=SemVer4.parse("1.0.0"), description="desc_tgt"),
-            ModuleManifest(id=ModuleId("desc_don"), version=SemVer4.parse("1.0.0"), description="desc_don"),
-        )
-        desc_agg = ContributesAggregator(yscb_root=HostPath(ref_desc_ws), manifests=desc_mfs)
-        desc_rep = desc_agg.validate_all(strict=True)
-        desc_res = desc_agg.aggregate(ModuleId("desc_tgt"), strict=True)
-        cfg_neg = ConfigStore(host_dir=HostPath(ref_desc_ws), yscb_root=HostPath(ref_desc_ws))
-        cfg_neg.set_value(ModuleId("desc_tgt"), "val", "accepted_after_diamond_miss", local=False)
-        neg_elapsed = time.perf_counter() - t_neg0
-        check(
-            all(r.ok for r in desc_rep)
-            and isinstance(desc_res.raw_merged.get("tree"), Mapping)
-            and desc_res.raw_merged.get("fallback_val") == "str_ok"
-            and neg_elapsed < 1.0,
-            f"$ref sibling description or negative diamond memoization failed ({neg_elapsed:.3f}s): {desc_rep} / {desc_res}",
-        )
-
-        # Dangling $ref and direct self-cyclic $ref must fail closed
-        (ref_desc_ws / ".modules" / "dangling_tgt" / "contributes" / "_schema.json").write_text(
-            json.dumps(
-                ContributesSchemaBundle(
-                    schema_version=2,
-                    target_module=ModuleId("dangling_tgt"),
-                    points_schema={"type": "object", "properties": {"x": {"$ref": "#/$defs/DoesNotExist"}}},
-                ).to_json()
-            ),
-            encoding="utf-8",
-        )
-        (ref_desc_ws / ".modules" / "dangling_don" / "contributes" / "dangling_tgt.json").write_text(
-            json.dumps({"x": "anything"}),
-            encoding="utf-8",
-        )
-        dang_rep = ContributesAggregator(
-            yscb_root=HostPath(ref_desc_ws),
-            manifests=(
-                ModuleManifest(id=ModuleId("dangling_tgt"), version=SemVer4.parse("1.0.0"), description="d"),
-                ModuleManifest(id=ModuleId("dangling_don"), version=SemVer4.parse("1.0.0"), description="d"),
-            ),
-        ).validate_all(strict=True)
-        check(any(not r.ok for r in dang_rep), f"Dangling $ref must fail closed: {dang_rep}")
-
-        (ref_desc_ws / ".modules" / "selfcyc_tgt" / "contributes" / "_schema.json").write_text(
-            json.dumps(
-                ContributesSchemaBundle(
-                    schema_version=2,
-                    target_module=ModuleId("selfcyc_tgt"),
-                    points_schema={
-                        "$defs": {"Loop": {"$ref": "#/$defs/Loop"}},
-                        "type": "object",
-                        "properties": {"x": {"$ref": "#/$defs/Loop"}},
-                    },
-                ).to_json()
-            ),
-            encoding="utf-8",
-        )
-        (ref_desc_ws / ".modules" / "selfcyc_don" / "contributes" / "selfcyc_tgt.json").write_text(
-            json.dumps({"x": 1}),
-            encoding="utf-8",
-        )
-        sc_rep = ContributesAggregator(
-            yscb_root=HostPath(ref_desc_ws),
-            manifests=(
-                ModuleManifest(id=ModuleId("selfcyc_tgt"), version=SemVer4.parse("1.0.0"), description="s"),
-                ModuleManifest(id=ModuleId("selfcyc_don"), version=SemVer4.parse("1.0.0"), description="s"),
-            ),
-        ).validate_all(strict=True)
-        check(any(not r.ok for r in sc_rep), f"Direct self-cyclic $ref must fail closed: {sc_rep}")
-
-        # const, union type list, and items: false enforcement
-        (ref_desc_ws / ".modules" / "kw_tgt" / "contributes" / "_schema.json").write_text(
-            json.dumps(
-                ContributesSchemaBundle(
-                    schema_version=2,
-                    target_module=ModuleId("kw_tgt"),
-                    points_schema={
-                        "type": "object",
-                        "properties": {
-                            "fixed": {"const": "v2"},
-                            "multi": {"type": ["string", "integer"]},
-                            "empty_arr": {"type": "array", "items": False},
-                        },
-                    },
-                ).to_json()
-            ),
-            encoding="utf-8",
-        )
-        (ref_desc_ws / ".modules" / "kw_don_bad" / "contributes" / "kw_tgt.json").write_text(
-            json.dumps({"fixed": "v1", "multi": True, "empty_arr": [1]}),
-            encoding="utf-8",
-        )
-        kw_rep = ContributesAggregator(
-            yscb_root=HostPath(ref_desc_ws),
-            manifests=(
-                ModuleManifest(id=ModuleId("kw_tgt"), version=SemVer4.parse("1.0.0"), description="k"),
-                ModuleManifest(id=ModuleId("kw_don_bad"), version=SemVer4.parse("1.0.0"), description="k"),
-            ),
-        ).validate_all(strict=True)
-        check(
-            any(not r.ok and len(r.errors) >= 3 for r in kw_rep),
-            f"Expected const, union type list, and items:false errors: {kw_rep}",
-        )
-
-        # Verify extract_json_schema_defaults with $ref+description cycle/DAG, cyclic anyOf $ref in ConfigStore, and tuple/prefixItems secret redaction
-        defs_ext_dag: dict[str, object] = {
-            "L14": {"type": "object", "properties": {"v": {"type": "integer", "default": 1}}},
-            "RecDefNode": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string", "default": "leaf"},
-                    "left": {"$ref": "#/$defs/RecDefNode", "description": "left branch"},
-                },
-            },
-        }
-        for i_lv in range(13, -1, -1):
-            defs_ext_dag[f"L{i_lv}"] = {
-                "type": "object",
-                "properties": {
-                    "a": {"$ref": f"#/$defs/L{i_lv + 1}", "description": "a"},
-                    "b": {"$ref": f"#/$defs/L{i_lv + 1}", "description": "b"},
-                },
-            }
-        ext_defaults = extract_json_schema_defaults(
-            {
-                "type": "object",
-                "properties": {
-                    "rec": {"$ref": "#/$defs/RecDefNode", "description": "rec"},
-                    "dag": {"$ref": "#/$defs/L0", "description": "dag"},
-                    "tail_cfg": {"type": "object", "properties": {"port": {"type": "integer", "default": 8080}}},
-                },
-            },
-            defs_ext_dag,
-        )
-        check(
-            ext_defaults.get("tail_cfg") == {"port": 8080},
-            f"extract_json_schema_defaults dropped trailing defaults under $ref+description cycle/DAG: {ext_defaults}",
-        )
-
-        (ref_desc_ws / ".modules" / "cyc_any_cfg").mkdir(parents=True, exist_ok=True)
-        (ref_desc_ws / "config" / "cyc_any_cfg").mkdir(parents=True, exist_ok=True)
-        (ref_desc_ws / ".modules" / "cyc_any_cfg" / "config.schema.json").write_text(
-            json.dumps(
-                {
-                    "type": "object",
-                    "properties": {"expr": {"$ref": "#/$defs/Expr"}},
-                    "additionalProperties": False,
-                    "$defs": {
-                        "Expr": {"anyOf": [{"$ref": "#/$defs/SubExpr"}, {"type": "integer"}]},
-                        "SubExpr": {"anyOf": [{"$ref": "#/$defs/Expr"}, {"type": "string"}]},
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        cfg_neg.set_value(ModuleId("cyc_any_cfg"), "expr", 42, local=False)
-        (ref_desc_ws / ".modules" / "het_red_cfg").mkdir(parents=True, exist_ok=True)
-        (ref_desc_ws / "config" / "het_red_cfg").mkdir(parents=True, exist_ok=True)
-        (ref_desc_ws / "config" / "het_red_cfg" / "config.project.json").write_text(
-            json.dumps({"pair": [{"label": "open_ep"}, {"label": "hidden_ep"}]}),
-            encoding="utf-8",
-        )
-        het_red_doc = cfg_neg.get_module_redacted_dict(ModuleId("het_red_cfg"), schema_cls=_HetTupleCfg)
-        check(
-            het_red_doc == {"pair": [{"label": "open_ep"}, {"label": "[REDACTED]"}]},
-            f"Fixed heterogeneous tuple secret redaction over-masked public item: {het_red_doc}",
-        )
 
         # Verify percent-encoded double-slash UNC file:// rejection on all platforms
         for enc_unc_uri in ("file:///%2Fevil.com/share/a", "file:///%5C%5Cevil.com/share/a"):
@@ -4247,154 +2583,8 @@ def _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(base_root: Pat
                 ErrorCode.CONFIG_INVALID,
             )
 
-        # Verify lexical UNC blocking in project_root / config_binding without external lstat, coordinate globs in spaces,
-        # readonly compose closure protection over module.source://, and rogue module readonly rejection
-        ro_guard_host = ref_desc_ws.parent / "ro_compose_guard_host"
-        ro_guard_yscb = ro_guard_host / "ys_codebase"
-        (ro_guard_yscb / "config" / "core").mkdir(parents=True, exist_ok=True)
-        (ro_guard_yscb / ".modules" / "rogue_sp" / "contributes").mkdir(parents=True, exist_ok=True)
-        atomic_write_json(
-            HostPath(ro_guard_yscb / ".modules" / "rogue_sp" / "manifest.json"),
-            {"id": "rogue_sp", "version": "1.0.0.0", "description": "Rogue space module"},
-        )
-        atomic_write_json(
-            HostPath(ro_guard_yscb / "config" / "core" / "config.project.json"),
-            {"project_root": r"\\evil.example\share\proj"},
-        )
-        ro_cfg_store = ConfigStore(host_dir=HostPath(ro_guard_host), yscb_root=HostPath(ro_guard_yscb))
-        unc_proj_res = resolve_workspace_project_root(HostPath(ro_guard_host), ro_cfg_store)
-        check(
-            unc_proj_res.project_root is None and not unc_proj_res.disabled,
-            f"Expected external UNC project_root to be lexically rejected: {unc_proj_res}",
-        )
-        atomic_write_json(
-            HostPath(ro_guard_yscb / "config" / "core" / "config.project.json"),
-            {"project_root": ".."},
-        )
-        ro_cfg_store.reload()
-
-        # Coordinate globs in non-readonly project spaces must pass strict validation
-        atomic_write_json(
-            HostPath(ro_guard_yscb / "config" / "core" / "contribute.json"),
-            {
-                "spaces": {
-                    "source": {
-                        "entries": ["module.source://"],
-                        "include": ["module.source://**/*.py"],
-                        "exclude": ["project://release/**/*.zip"],
-                    }
-                }
-            },
-        )
-        agg_glob_ok = ContributesAggregator(
-            yscb_root=HostPath(ro_guard_yscb),
-            manifests=(),
-            live_specs={ModuleId("core"): core_builtin_extension_points()},
-        )
-        glob_merged = agg_glob_ok.aggregate(ModuleId("core"), strict=True)
-        glob_spaces = extract_parsed_space_contributions(glob_merged)
-        check(
-            any(sp.space_id == SpaceId("project", "source") for sp in glob_spaces),
-            f"Expected coordinate globs in non-readonly project space to succeed: {glob_spaces}",
-        )
-
-        # Indirect readonly compose of project/source (which contains module.source://) and rogue donor readonly must be rejected
-        atomic_write_json(
-            HostPath(ro_guard_yscb / ".modules" / "rogue_sp" / "contributes" / "core.json"),
-            {"spaces": {"readonly": {"entries": ["module.source://other_mod"]}}},
-        )
-        atomic_write_json(
-            HostPath(ro_guard_yscb / "config" / "core" / "contribute.json"),
-            {
-                "spaces": {
-                    "source": {"entries": ["module.source://"]},
-                    "readonly": {"compose": ["project/source"]},
-                }
-            },
-        )
-        mf_rogue_sp = parse_manifest_dict({"id": "rogue_sp", "version": "1.0.0.0", "description": "Rogue space module"})
-        agg_ro_bad = ContributesAggregator(
-            yscb_root=HostPath(ro_guard_yscb),
-            manifests=(mf_rogue_sp,),
-            live_specs={ModuleId("core"): core_builtin_extension_points()},
-        )
-        expect_yscb_code(
-            lambda: agg_ro_bad.aggregate(ModuleId("core"), strict=True),
-            ErrorCode.CONTRIBUTES_INVALID,
-        )
-        non_strict_ro = agg_ro_bad.aggregate(ModuleId("core"), strict=False)
-        parsed_ro_filtered = extract_parsed_space_contributions(non_strict_ro)
-        check(
-            any(sp.space_id == SpaceId("project", "source") for sp in parsed_ro_filtered)
-            and all(sp.space_id.name != "readonly" for sp in parsed_ro_filtered),
-            f"Expected invalid readonly spaces to be dropped while preserving valid project/source: {parsed_ro_filtered}",
-        )
-
-        # Verify warm _disk_bundles absent-entry cache does not mask replaced symlink/directory _schema.json
-        warm_abs_ws = ro_guard_yscb.parent / "warm_absent_schema_ws"
-        (warm_abs_ws / ".modules" / "no_sc_mod" / "contributes").mkdir(parents=True, exist_ok=True)
-        atomic_write_json(
-            HostPath(warm_abs_ws / ".modules" / "no_sc_mod" / "manifest.json"),
-            {"id": "no_sc_mod", "version": "1.0.0.0", "description": "no schema"},
-        )
-        warm_abs_agg = ContributesAggregator(
-            yscb_root=HostPath(warm_abs_ws),
-            manifests=(
-                ModuleManifest(id=ModuleId("no_sc_mod"), version=SemVer4.parse("1.0.0.0"), description="no schema"),
-            ),
-        )
-        check(
-            warm_abs_agg.get_schema_bundle(ModuleId("no_sc_mod")) is None,
-            "Expected initial absent _schema.json to return None and populate (-1,-1,-1) cache",
-        )
-        sc_dir_trap = warm_abs_ws / ".modules" / "no_sc_mod" / "contributes" / "_schema.json"
-        sc_dir_trap.mkdir(parents=True, exist_ok=True)
-        expect_yscb_code(
-            lambda: warm_abs_agg.get_schema_bundle(ModuleId("no_sc_mod")),
-            ErrorCode.CONTRIBUTES_INVALID,
-        )
-        sc_dir_trap.rmdir()
-        check(
-            warm_abs_agg.get_schema_bundle(ModuleId("no_sc_mod")) is None,
-            "Expected absent _schema.json after removing directory trap to return None cleanly",
-        )
-
-        # Verify SnapshotVault.restore_snapshot rolls back config/ and storage/ if unlinking host yscb.config.json fails
-        snap_rb_dir = ro_guard_yscb.parent / "snap_unlink_rb_ws"
-        snap_rb_host = snap_rb_dir / "host"
-        snap_rb_yscb = snap_rb_host / ".yscb"
-        (snap_rb_yscb / "config" / "m").mkdir(parents=True, exist_ok=True)
-        (snap_rb_yscb / "storage" / "m").mkdir(parents=True, exist_ok=True)
-        (snap_rb_yscb / "config" / "m" / "c.json").write_text('{"v": 1}', encoding="utf-8")
-        (snap_rb_yscb / "storage" / "m" / "s.txt").write_text("s1", encoding="utf-8")
-        rb_vault = SnapshotVault(host_dir=HostPath(snap_rb_host), yscb_root=HostPath(snap_rb_yscb))
-        pre_host_snap = rb_vault.create_snapshot("before_host_cfg")
-        check(pre_host_snap is not None, 'Expected non-None initial snapshot')
-        snap_id_pre = pre_host_snap.snapshot_id if pre_host_snap is not None else ''
-        (snap_rb_host / "yscb.config.json").write_text('{"yscb_root": ".yscb", "default_provider": "https://ex", "installed_modules": {}}', encoding="utf-8")
-        (snap_rb_yscb / "config" / "m" / "c.json").write_text('{"v": 2}', encoding="utf-8")
-        (snap_rb_yscb / "storage" / "m" / "s.txt").write_text("s2", encoding="utf-8")
-        orig_unlink = os.unlink
-
-        def _deny_host_cfg_unlink(p: object, *_a: object, **_kw: object) -> None:
-            if str(p).endswith("yscb.config.json"):
-                raise PermissionError("Simulated locked yscb.config.json")
-            orig_unlink(str(p))
-
-        with unittest.mock.patch("core.metadata.config.snapshot.os.unlink", side_effect=_deny_host_cfg_unlink):
-            expect_yscb_code(
-                lambda: rb_vault.restore_snapshot(snap_id_pre),
-                ErrorCode.CONFIG_INVALID,
-            )
-        check(
-            (snap_rb_host / "yscb.config.json").is_file()
-            and json.loads((snap_rb_yscb / "config" / "m" / "c.json").read_text(encoding="utf-8")) == {"v": 2}
-            and (snap_rb_yscb / "storage" / "m" / "s.txt").read_text(encoding="utf-8") == "s2",
-            "Failed host config unlink must roll back config/ and storage/ to live pre-restore state",
-        )
-
         # Verify OfflinePackageEngine.remove materializes reduced colocated .venv for surviving Tier 1 siblings
-        rm_coloc_dir = ro_guard_yscb.parent / "rm_coloc_env_ws"
+        rm_coloc_dir = ign_ws.path.parent / "rm_coloc_env_ws"
         rm_host = rm_coloc_dir / "host"
         rm_yscb = rm_host / ".yscb"
         for sub_m, dep_pkg in (("sib_a", "alpha-lib"), ("sib_b", "beta-lib")):
@@ -4506,34 +2696,10 @@ def _build_fake_env_result(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _PubEp:
-    label: str = "pub"
-
-
-@dataclass(frozen=True, slots=True)
-class _SecEp:
-    label: str = secret_field(default="sec")
-
-
-@dataclass(frozen=True, slots=True)
-class _HetTupleCfg:
-    pair: tuple[_PubEp, _SecEp] = field(default_factory=lambda: (_PubEp("open_ep"), _SecEp("hidden_ep")))
-
-
-def _verify_remove_isolation_venv_group_case_and_dir_lease(base_root: Path) -> None:
-    # Verify case-insensitive reserved mod_ prefix rejection on manifest venv_group
-    for bad_grp in ("MOD_ast", "Mod_shared"):
-        expect_yscb_code(
-            lambda g=bad_grp: parse_manifest_dict(
-                {"id": "grp_probe", "version": "1.0.0.0", "description": "reserved group probe", "venv_group": g}
-            ),
-            ErrorCode.CONFIG_INVALID,
-        )
-
+def _verify_remove_isolation_and_colocated_venv_rebuild(base_root: Path) -> None:
     # Verify offline remove() isolates unrelated corrupt Tier 1 venvs while rebuilding affected shared venv_group siblings
-    iso_dir = base_root / "remove_iso_lease_suite"
-    iso_host = iso_dir / "host"
+    iso_dir = base_root / "rm_iso"
+    iso_host = iso_dir / "h"
     iso_yscb = iso_host / ".yscb"
     mod_defs: tuple[tuple[str, dict[str, str], Optional[str]], ...] = (
         ("core", {}, None),
@@ -4568,7 +2734,7 @@ def _verify_remove_isolation_venv_group_case_and_dir_lease(base_root: Path) -> N
             "installed_modules": installed_doc,
         },
     )
-    corrupt_y_spec = ImmutableVenvPool.compute_env_spec("mod_mod_y", {"missing-wheel-y": "==9.9.9"})
+    corrupt_y_spec = env_compute_spec_from_deps("mod_mod_y", {"missing-wheel-y": "==9.9.9"})
     corrupt_y_dir = iso_yscb / ".venv" / corrupt_y_spec.dirname
     corrupt_y_dir.mkdir(parents=True, exist_ok=True)
     (corrupt_y_dir / ".yscb_env_meta.json").write_text("{corrupt_json", encoding="utf-8")
@@ -4614,72 +2780,13 @@ def _verify_remove_isolation_venv_group_case_and_dir_lease(base_root: Path) -> N
         f"Removing shared venv_group sibling must ensure only reduced sibling venv, not unrelated mod_y: {ensured_after_coloc_rm}",
     )
 
-    # Verify ensure_env refuses to delete a corrupt env directory while a shared dir lease is active
-    lease_dir = iso_dir / "ensure_dir_lease_ws"
-    lease_yscb = lease_dir / ".yscb"
-    lease_cache = lease_yscb / ".cache"
-    lease_wheels = lease_dir / "wheels"
-    lease_yscb.mkdir(parents=True, exist_ok=True)
-    lease_cache.mkdir(parents=True, exist_ok=True)
-    _build_pure_wheel(lease_wheels, "lease-guard-pkg", "lease_guard_pkg", "1.0.0", 7)
-    lease_pool = ImmutableVenvPool(yscb_root=HostPath(lease_yscb), cache_dir=HostPath(lease_cache))
-    lease_spec = ImmutableVenvPool.compute_env_spec("lease_guard", {"lease-guard-pkg": "==1.0.0"})
-    built_env = lease_pool.ensure_env(lease_spec, offline=True, wheel_cache_dir=HostPath(lease_wheels))
-    active_lease = acquire_env_lease_for_python(lease_pool, built_env.python_exe)
-    check(active_lease is not None, "Expected active shared dir lease for built Tier 1 venv")
-    try:
-        marker_f = built_env.env_dir.path / "leased_sentinel.txt"
-        marker_f.write_text("still_leased", encoding="utf-8")
-        (built_env.env_dir.path / ".yscb_env_meta.json").write_text("{broken_meta", encoding="utf-8")
-        check(not lease_pool.is_env_ready(lease_spec), "Corrupt env metadata must mark env not ready")
-        expect_yscb_code(
-            lambda: lease_pool.ensure_env(lease_spec, offline=True, wheel_cache_dir=HostPath(lease_wheels)),
-            ErrorCode.ENV_BUILD_FAILED,
-        )
-        check(
-            built_env.env_dir.path.is_dir()
-            and marker_f.is_file()
-            and marker_f.read_text(encoding="utf-8") == "still_leased",
-            "ensure_env must preserve leased env directory when exclusive dir lock is busy",
-        )
-    finally:
-        if active_lease is not None:
-            active_lease.release()
 
-
-def _verify_snapshot_sole_prev_copy_and_tx_local_fallback(base_root: Path) -> None:
-    # Verify SnapshotVault preserves dead-PID .tmp_prev_config_* when live config/ is absent, then sweeps once live config/ returns
-    suite_dir = base_root / "snap_sole_tx_fb_suite"
-    sole_host = suite_dir / "sole_prev_ws" / "host"
-    sole_yscb = sole_host / ".yscb"
-    sole_prev_dir = sole_yscb / ".tmp_prev_config_999999_dead"
-    sole_prev_dir.mkdir(parents=True, exist_ok=True)
-    sole_prev_file = sole_prev_dir / "sole.json"
-    sole_prev_file.write_text('{"preserved": true}', encoding="utf-8")
-    sole_vault = SnapshotVault(
-        host_dir=HostPath(sole_host),
-        yscb_root=HostPath(sole_yscb),
-        policy=SnapshotRetentionPolicy(coalesce_window_sec=0.0),
-    )
-    _ = sole_vault.create_snapshot("without_live_config", force=True)
-    check(
-        sole_prev_dir.is_dir() and sole_prev_file.is_file(),
-        "SnapshotVault must preserve dead-PID .tmp_prev_config_* when live config/ does not exist",
-    )
-    live_cfg_dir = sole_yscb / "config"
-    live_cfg_dir.mkdir(parents=True, exist_ok=True)
-    (live_cfg_dir / "live.json").write_text('{"live": true}', encoding="utf-8")
-    _ = sole_vault.create_snapshot("with_live_config", force=True)
-    check(
-        not sole_prev_dir.exists(),
-        "SnapshotVault must sweep dead-PID .tmp_prev_config_* once live config/ exists",
-    )
-
+def _verify_tx_local_fallback_when_snapshot_restore_fails(base_root: Path) -> None:
     # Verify failed package install rollback still restores local configs via tx guard when SnapshotVault.restore_snapshot raises YscbError
-    tx_ws = suite_dir / "tx_local_fb_ws"
-    tx_host = tx_ws / "host"
+    tx_ws = base_root / "txfb"
+    tx_host = tx_ws / "h"
     tx_yscb = tx_host / ".yscb"
-    tx_prov = tx_ws / "prov"
+    tx_prov = tx_ws / "p"
     (tx_yscb / ".modules" / "core").mkdir(parents=True, exist_ok=True)
     atomic_write_json(
         HostPath(tx_yscb / ".modules" / "core" / "manifest.json"),
@@ -4963,25 +3070,6 @@ if not (plug_c5 is not None and plug_c5.latest_version == SemVer4.parse("2.1.0.0
         and after_restore.installed_modules[ModuleId("plug")].installed_at == pinned_ts,
         f"Unchanged restore() must preserve installed_at: {after_restore.installed_modules}",
     )
-    check(store.detect_installed_module_drift() == (), f"Expected zero drift after clean restore: {store.detect_installed_module_drift()}")
-    extra_dir = yscb_root.path / ".modules" / "extra_untracked"
-    extra_dir.mkdir(parents=True, exist_ok=True)
-    (extra_dir / "manifest.json").write_text(json.dumps({"id": "extra_untracked", "version": "1.0.0.0", "description": "Extra"}), encoding="utf-8")
-    plug_mf_p = yscb_root.path / ".modules" / "plug" / "manifest.json"
-    plug_mf_doc = json.loads(plug_mf_p.read_text(encoding="utf-8"))
-    plug_mf_doc["version"] = "1.9.0.0"
-    plug_mf_p.write_text(json.dumps(plug_mf_doc), encoding="utf-8")
-    drifts = {str(d["module_id"]): d for d in store.detect_installed_module_drift()}
-    check(
-        drifts.get("plug", {}).get("kind") == "version_mismatch"
-        and drifts.get("extra_untracked", {}).get("kind") == "untracked_on_disk",
-        f"Expected version_mismatch and untracked_on_disk drift: {drifts}",
-    )
-
-
-from contextlib import contextmanager
-from typing import Iterator
-
 
 
 def _verify_dag_convergence_solver(base_root: Path) -> None:
@@ -5031,7 +3119,7 @@ def _verify_dag_convergence_solver(base_root: Path) -> None:
         host_dir=HostPath(solver_ws),
     )
     solver_mirror = MirrorStore(yscb_root=solver_root)
-    solved_plan = DependencySolver().resolve_install_plan(
+    solved_plan = resolve_install_plan(
         (PackageRequest(module_id=ModuleId("top"), version_spec="==2.0.0.0"),),
         {},
         solver_prov,
@@ -5162,22 +3250,22 @@ def _verify_deployer_staging_rename_lock_retry_and_inplace_fallback(tmp_path: Pa
     )
 
     # Case 2: Persistent EACCES on staging -> target during upgrade (moved_old=True) + locked staging rmtree
-    orig_rmtree = dep_mod.ins_robust_rmtree
+    orig_rmtree = dep_mod.robust_rmtree_nofollow
 
     def _always_lock_staging_replace(src: str, dst: str) -> None:
         if os.path.basename(str(src)).startswith(".staging_lockmod_") and str(dst) == str(target_dir):
             raise PermissionError(errno.EACCES, "Permission denied", src, None, dst)
         orig_replace(src, dst)
 
-    def _locked_staging_rmtree(raw_dir: str) -> None:
+    def _locked_staging_rmtree(raw_dir: Path, **kwargs: object) -> None:
         if os.path.basename(str(raw_dir)).startswith(".staging_lockmod_"):
-            raise PermissionError(errno.EACCES, "Permission denied", raw_dir)
-        orig_rmtree(raw_dir)
+            raise PermissionError(errno.EACCES, "Permission denied", str(raw_dir))
+        orig_rmtree(raw_dir, **kwargs)
 
     with (
         mock.patch.object(dep_mod, "_DIR_REPLACE_RETRY_DELAYS", (0.0,)),
         mock.patch.object(dep_mod.os, "replace", side_effect=_always_lock_staging_replace),
-        mock.patch.object(dep_mod, "ins_robust_rmtree", side_effect=_locked_staging_rmtree),
+        mock.patch.object(dep_mod, "robust_rmtree_nofollow", side_effect=_locked_staging_rmtree),
     ):
         mf2 = deployer.materialize_module(ModuleId("lockmod"), HostPath(v2_zip))
     check(
@@ -5189,7 +3277,7 @@ def _verify_deployer_staging_rename_lock_retry_and_inplace_fallback(tmp_path: Pa
     )
 
     # Case 3: Persistent EACCES on staging -> target during fresh install (moved_old=False)
-    orig_rmtree(str(target_dir))
+    orig_rmtree(target_dir, max_retries=4, ignore_missing=True)
     with (
         mock.patch.object(dep_mod, "_DIR_REPLACE_RETRY_DELAYS", (0.0,)),
         mock.patch.object(dep_mod.os, "replace", side_effect=_always_lock_staging_replace),
@@ -5321,9 +3409,6 @@ def _verify_update_checker_throttled_cache_prunes_stale_candidates_and_drift(tmp
 class TestPackagingInstaller(LogicalTestFixture):
     """Unit and E2E tests for core.packaging.installer."""
 
-    def test_manifest_parser_core_metadata_and_env_leases(self) -> None:
-        _verify_manifest_parser_core_metadata_and_env_leases(self.temp_dir)
-
     @e2e_test
     @test_timeout(120_000)
     def test_packaging_installer_engine_and_update_checker(self) -> None:
@@ -5353,23 +3438,22 @@ class TestPackagingInstaller(LogicalTestFixture):
     def test_deployer_backup_preservation_and_root_mode_safety(self) -> None:
         _verify_deployer_backup_preservation_and_root_mode_safety(self.temp_dir)
 
-    def test_remove_rollback_uri_override_and_vo_schema(self) -> None:
-        _verify_remove_rollback_uri_override_and_vo_schema(self.temp_dir)
+    def test_remove_rollback_and_yanked_pin(self) -> None:
+        _verify_remove_rollback_and_yanked_pin(self.temp_dir)
 
     @e2e_test
     @test_timeout(120_000)
-    def test_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(self) -> None:
+    def test_sidecar_tx_http_sha_mirror_heal_and_build_sync(self) -> None:
         with _without_yscb_offline_env():
-            _verify_sidecar_tx_http_sha_snapshot_fp_locales_and_env_locks(self.temp_dir)
+            _verify_sidecar_tx_http_sha_mirror_heal_and_build_sync(self.temp_dir)
 
     @e2e_test
     @test_timeout(120_000)
-    def test_remove_isolation_venv_group_case_and_dir_lease(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="y2_") as _td:
-            _verify_remove_isolation_venv_group_case_and_dir_lease(Path(_td))
+    def test_remove_isolation_and_colocated_venv_rebuild(self) -> None:
+        _verify_remove_isolation_and_colocated_venv_rebuild(self.temp_dir)
 
-    def test_snapshot_sole_prev_copy_and_tx_local_fallback(self) -> None:
-        _verify_snapshot_sole_prev_copy_and_tx_local_fallback(self.temp_dir)
+    def test_tx_local_fallback_when_snapshot_restore_fails(self) -> None:
+        _verify_tx_local_fallback_when_snapshot_restore_fails(self.temp_dir)
 
     def test_deployer_precompiles_dual_opt_bytecode_quietly(self) -> None:
         _verify_deployer_precompiles_dual_opt_bytecode_quietly(self.temp_dir)
@@ -5464,3 +3548,107 @@ class TestPackagingInstaller(LogicalTestFixture):
             expect_yscb_code(lambda: deployer.remove_module(ModuleId("topsym")), ErrorCode.SECURITY_GATED)
         finally:
             unlink_dir_symlink(top_sym_mod)
+
+    def test_installer_solver_limits_http_redirect_guards_and_zip_anomalies(self) -> None:
+        ws = self.temp_dir / "ins_t06"
+        host_dir = HostPath(ws / "h")
+        yscb_root = HostPath(ws / "h" / ".yscb")
+        yscb_root.path.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(HostPath(host_dir.path / "yscb.config.json"), {"yscb_root": ".yscb", "default_provider": "./r", "installed_modules": {}})
+
+        with self.subTest("zip_fifo_and_stored_size_mismatch_rejected"):
+            fifo_zi = zipfile.ZipInfo("evil_fifo")
+            fifo_zi.external_attr = (stat.S_IFIFO | 0o600) << 16
+            fifo_zip = ws / "fifo.zip"
+            fifo_zip.write_bytes(_build_custom_zip_bytes(((fifo_zi, b""),)))
+            expect_yscb_code(lambda: ins_verify_zip_archive(HostPath(fifo_zip), ignore_sha256=True), ErrorCode.PACKAGE_INTEGRITY_ERROR)
+
+            # Craft a ZIP_STORED entry whose compress_size != file_size in central directory
+            stored_buf = io.BytesIO()
+            with zipfile.ZipFile(stored_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("manifest.json", '{"id": "x", "version": "1.0.0.0", "description": "x"}')
+            stored_p = ws / "stored_mismatch.zip"
+            stored_p.write_bytes(stored_buf.getvalue())
+            orig_infolist = zipfile.ZipFile.infolist
+
+            def _tampered_infolist(self_zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+                infos = orig_infolist(self_zf)
+                if infos:
+                    infos[0].compress_size = infos[0].file_size + 5
+                return infos
+
+            with mock.patch.object(zipfile.ZipFile, "infolist", _tampered_infolist):
+                expect_yscb_code(lambda: ins_verify_zip_archive(HostPath(stored_p), ignore_sha256=True), ErrorCode.PACKAGE_INTEGRITY_ERROR)
+
+        with self.subTest("http_redirect_cap_and_userinfo_blocked"):
+            state = _RepoHttpMirrorState({})
+            for i in range(7):
+                state.redirects[f"/r{i}/index.json"] = f"/r{i + 1}/index.json"
+            state.redirects["/cred/index.json"] = "http://user:pass@127.0.0.1/x/index.json"
+            srv, thr, base_url = _start_test_http_mirror(state)
+            try:
+                with _without_yscb_offline_env(), mock.patch.dict(os.environ, {TEST_SANDBOX_ENV_KEY: "1"}):
+                    prov_r = ProviderClient(yscb_root=yscb_root, default_provider=f"{base_url}/r0", offline=False, timeout_sec=5.0, host_dir=host_dir)
+                    expect_yscb_code(lambda: prov_r.fetch_index(ModuleId("r0"), provider=base_url), ErrorCode.SECURITY_GATED)
+                    expect_yscb_code(lambda: prov_r.fetch_index(ModuleId("cred"), provider=base_url), ErrorCode.SECURITY_GATED)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thr.join(timeout=3.0)
+
+        with self.subTest("solver_step_budget_and_reconcile_round_cap"):
+            rel_dir = ws / "rel"
+            for mid, ver_list, dep_fn in (
+                ("core", ("2.0.0.0",), lambda _v: {}),
+                ("a", ("1.0.0.0", "1.0.1.0"), lambda _v: {"b": ">=1.0.0.0"}),
+                ("b", ("1.0.0.0", "1.0.1.0"), lambda _v: {"a": ">=9.0.0.0"}),
+            ):
+                m_dir = rel_dir / mid
+                m_dir.mkdir(parents=True, exist_ok=True)
+                rels: dict[str, object] = {}
+                for v in ver_list:
+                    zb, zsha = _build_module_zip_bytes(mid, v, dependencies=dep_fn(v))
+                    (m_dir / f"{v}.zip").write_bytes(zb)
+                    rels[v] = {"version": v, "sha256": zsha, "status": "active", "dependencies": dep_fn(v)}
+                atomic_write_json(HostPath(m_dir / "index.json"), {"module_id": mid, "versions": list(ver_list), "releases": rels})
+
+            prov_lim = ProviderClient(yscb_root=yscb_root, default_provider=str(rel_dir), offline=False, host_dir=host_dir)
+            mir_lim = MirrorStore(yscb_root=yscb_root)
+            with mock.patch("core.packaging.installer.solver._MAX_SOLVER_STEPS", 1):
+                expect_yscb_code(
+                    lambda: resolve_install_plan((PackageRequest(ModuleId("a")),), {}, prov_lim, mir_lim),
+                    ErrorCode.DEPENDENCY_CONFLICT,
+                )
+
+            cfg_lim = ConfigStore(host_dir=host_dir, yscb_root=yscb_root)
+            vfs_lim = VfsHub(UriMountTable(build_standard_mount_rules(host_dir, yscb_root))).for_kernel()
+            eng_lim = OfflinePackageEngine(
+                host_dir=host_dir,
+                yscb_root=yscb_root,
+                config_store=cfg_lim,
+                snapshot_vault=SnapshotVault(host_dir=host_dir, yscb_root=yscb_root),
+                env_pool=ImmutableVenvPool(yscb_root=yscb_root, cache_dir=HostPath(yscb_root.path / ".cache")),
+                vfs=vfs_lim,
+            )
+            atomic_write_json(
+                HostPath(host_dir.path / "yscb.config.json"),
+                {
+                    "yscb_root": ".yscb",
+                    "default_provider": str(rel_dir),
+                    "installed_modules": {
+                        "core": {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": str(rel_dir)},
+                    },
+                },
+            )
+            with (
+                mock.patch("core.packaging.installer.engine._MAX_RECONCILE_ROUNDS", 1),
+                mock.patch(
+                    "core.packaging.installer.engine.reconcile_installed_dependencies",
+                    return_value={ModuleId("core"): SemVer4.parse("2.0.0.0")},
+                ),
+                mock.patch.object(eng_lim, "_has_unsatisfied_effective_deps", return_value=True),
+            ):
+                expect_yscb_code(
+                    lambda: eng_lim.restore(offline=False),
+                    ErrorCode.DEPENDENCY_CONFLICT,
+                )

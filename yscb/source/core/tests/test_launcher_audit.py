@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import inspect
+import json
 from pathlib import Path
 import sys
+import threading
 import types
 from typing import Final, Iterator, Sequence
+from unittest import mock
+import warnings
 
 from dev.testing import LogicalTestFixture
 
@@ -168,11 +174,17 @@ class TestLauncherAudit(LogicalTestFixture):
     def test_launcher_and_bootstrap_py311_fstring_compat(self) -> None:
         launcher_path = self._resolve_launcher_path()
         targets: list[Path] = [launcher_path]
-        cabin_boot = launcher_path.parent / "scripts" / "bootstrap_cabin.py"
-        if cabin_boot.is_file():
-            targets.append(cabin_boot)
+        for script_rel in ("bootstrap_cabin.py", "ci_release_pipeline.py"):
+            cand = launcher_path.parent / "scripts" / script_rel
+            if cand.is_file():
+                targets.append(cand)
         for py_path in targets:
             _assert_py311_fstring_compat(py_path.read_bytes(), py_path.name)
+            if py_path != launcher_path:
+                _audit_pure_stdlib_imports(
+                    ast.parse(py_path.read_text(encoding="utf-8"), filename=py_path.name),
+                    py_path.name,
+                )
 
     def test_launcher_and_core_default_urls_sync(self) -> None:
         from core.surface.cli import (
@@ -221,3 +233,204 @@ class TestLauncherAudit(LogicalTestFixture):
         bad_fstr = 'x = f"{\\"a\\"}"\n'.encode("utf-8")
         with self.assertRaises((AssertionError, SyntaxError)):
             _assert_py311_fstring_compat(bad_fstr, "bad_fstr.py")
+
+    def test_launcher_http_security_socket_close_and_flag_decoupling(self) -> None:
+        launcher_path = self._resolve_launcher_path()
+        with _load_launcher_module(launcher_path) as (mod, _mod_name):
+            for bad_url in (
+                "https://user:pass@example.com/yscb/core/index.json",
+                "http://user@127.0.0.1:8000/index.json",
+                "http://example.com/yscb/core/index.json",
+                "https://example.com/bad\r\nheader",
+            ):
+                with self.assertRaises(mod._BootstrapSecurityError):
+                    mod._validate_http_url(bad_url)
+
+            # Verify HTTPError stream is closed cleanly without ResourceWarning
+            class _Err404Handler(BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    self.send_response(404)
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self.wfile.write(b"not found")
+
+                def log_message(self, format: str, *args: object) -> None:
+                    _ = (format, args)
+
+            srv = HTTPServer(("127.0.0.1", 0), _Err404Handler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                url_404 = f"http://127.0.0.1:{srv.server_port}/missing.json"
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    with self.assertRaises(mod._BootstrapTransportError) as ctx_err:
+                        mod._fetch_bytes_from_source(url_404, self.temp_dir, 4096)
+                    self.assertEqual(ctx_err.exception.http_status, 404)
+                    check(not [w for w in caught if issubclass(w.category, ResourceWarning)], f"Socket leaked: {caught}")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5.0)
+
+            # Verify generic --host-dir extraction without business-flag hardcoding
+            hd1, rest1 = mod._extract_host_dir_flag(["dev", "check", "--unknown-flag", "--host-dir", "/tmp/ws"])
+            self.assertEqual(hd1, "/tmp/ws")
+            self.assertEqual(rest1, ["dev", "check", "--unknown-flag"])
+            hd2, rest2 = mod._extract_host_dir_flag(["ast", "grep", "--pattern", "--host-dir=lit", "--host-dir", "/tmp/ws"])
+            self.assertEqual(hd2, "/tmp/ws")
+            self.assertEqual(rest2, ["ast", "grep", "--pattern", "--host-dir=lit"])
+
+            # Verify self-update rejects malformed --sha256 before network I/O
+            rc_bad_sha = mod._handle_self_update(
+                ["--sha256=not_hex", "--allow-bootstrap-mutation"],
+                self.temp_dir,
+                self.temp_dir,
+                launcher_path,
+                json_mode=False,
+            )
+            self.assertEqual(rc_bad_sha, 2)
+
+    @contextlib.contextmanager
+    def _load_root_script(self, script_rel: str, mod_name: str) -> Iterator[types.ModuleType]:
+        script_path = self._resolve_launcher_path().parent / "scripts" / script_rel
+        check(script_path.is_file(), f"Missing root script: {script_path}")
+        spec = importlib.util.spec_from_file_location(mod_name, str(script_path))
+        if spec is None or spec.loader is None:
+            raise AssertionError(f"Unable to build import spec for {script_path}")
+        mod = importlib.util.module_from_spec(spec)
+        prev = sys.modules.get(mod_name)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+            yield mod
+        finally:
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
+
+    def test_bootstrap_cabin_rolls_back_host_config_on_early_nonzero_rc(self) -> None:
+        with self._load_root_script("bootstrap_cabin.py", "_yscb_test_bootstrap_cabin") as boot_mod:
+            ws = self.temp_dir / "boot_rb"
+            for mid in ("core", "dev"):
+                src = ws / "yscb" / "source" / mid
+                (src / "configurable").mkdir(parents=True, exist_ok=True)
+                (src / "manifest.json").write_text(
+                    json.dumps({"id": mid, "version": "2.0.0.0", "description": mid}),
+                    encoding="utf-8",
+                )
+                if mid == "core":
+                    (src / "configurable" / "config.project.json.tmpl").write_text(
+                        json.dumps({"project_root": "./"}), encoding="utf-8"
+                    )
+            launcher = ws / "yscb.py"
+            launcher.write_text("# stub\n", encoding="utf-8")
+            script_stub = ws / "scripts" / "bootstrap_cabin.py"
+            script_stub.parent.mkdir(parents=True, exist_ok=True)
+            paths = boot_mod.resolve_cabin_paths(script_stub)
+
+            # Case 1: Existing yscb.config.json with extra modules must be atomically restored on non-zero rc
+            orig_doc = {
+                "yscb_root": "./yscb",
+                "default_provider": "./yscb/release",
+                "installed_modules": {
+                    "core": {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "./yscb/release"},
+                    "ast": {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "./yscb/release"},
+                },
+            }
+            orig_bytes = (json.dumps(orig_doc, indent=2) + "\n").encode("utf-8")
+            paths.host_config_path.write_bytes(orig_bytes)
+
+            with mock.patch.object(boot_mod, "_run_cabin_cli", return_value=7):
+                rc = boot_mod.bootstrap_cabin(paths, force_reseed=True)
+            self.assertEqual(rc, 7)
+            self.assertEqual(paths.host_config_path.read_bytes(), orig_bytes)
+
+            # Case 2: Fresh checkout (no prior yscb.config.json) cleans partial config on failure
+            paths.host_config_path.unlink()
+            with mock.patch.object(boot_mod, "_run_cabin_cli", return_value=3):
+                rc_fresh = boot_mod.bootstrap_cabin(paths, force_reseed=True)
+            self.assertEqual(rc_fresh, 3)
+            self.assertFalse(paths.host_config_path.exists())
+
+    def test_ci_release_pipeline_semver_constraints_detect_and_cascade_hold(self) -> None:
+        with self._load_root_script("ci_release_pipeline.py", "_yscb_test_ci_pipeline") as ci_mod:
+            sv_alpha = ci_mod.SemVer4.parse("2.0.0.0-alpha.1")
+            sv_rc = ci_mod.SemVer4.parse("2.0.0.0-rc.1")
+            sv_rel = ci_mod.SemVer4.parse("2.0.0.0")
+            sv_rev1 = ci_mod.SemVer4.parse("2.0.0.1")
+            check(sv_alpha < sv_rc < sv_rel < sv_rev1, "Prerelease ordering mismatch")
+            self.assertEqual(str(sv_rc), "2.0.0-rc.1")
+            self.assertTrue(ci_mod.version_satisfies(ci_mod.SemVer4.parse("2.3.0.0"), "~=2.0.0.0"))
+            self.assertFalse(ci_mod.version_satisfies(ci_mod.SemVer4.parse("3.0.0.0"), "~=2.0.0.0"))
+            self.assertTrue(ci_mod.version_satisfies(ci_mod.SemVer4.parse("2.1.0.0"), "^=2.0.0.0"))
+            self.assertTrue(ci_mod.version_satisfies(ci_mod.SemVer4.parse("2.0.4.0"), "2.0.*"))
+            self.assertFalse(ci_mod.version_satisfies(sv_rc, "2.0.*"))
+            self.assertTrue(ci_mod.version_satisfies(ci_mod.SemVer4.parse("2.2.0.0"), ">=2.0.0.0,!=2.1.*,<3.0.0.0"))
+            self.assertFalse(ci_mod.version_satisfies(ci_mod.SemVer4.parse("2.1.5.0"), ">=2.0.0.0,!=2.1.*,<3.0.0.0"))
+
+            # Verify URL validation & atomic write
+            for bad_u in ("http://example.com/a", "https://u:p@example.com/a"):
+                with self.assertRaises(ValueError):
+                    ci_mod._validate_remote_url(bad_u)
+            out_json = self.temp_dir / "ci_out.json"
+            ci_mod._atomic_write_json(out_json, {"ok": True})
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8")), {"ok": True})
+            self.assertEqual([p.name for p in self.temp_dir.glob("*.tmp")], [])
+
+            # Verify detect_releases immutable field guard + plan_publish cascade hold
+            repo = self.temp_dir / "ci_repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            (repo / "yscb.py").write_text('__version__: Final[str] = "2.0.0.0"\n', encoding="utf-8")
+            sha_a = hashlib.sha256(b"a").hexdigest()
+            sha_b = hashlib.sha256(b"b").hexdigest()
+            sha_bad = hashlib.sha256(b"tampered").hexdigest()
+            for mid, ver, deps, sha in (
+                ("alpha", "2.0.1.0", {}, sha_a),
+                ("beta", "2.0.0.0", {"alpha": "~=2.0.1.0"}, sha_b),
+            ):
+                (repo / "yscb" / "source" / mid).mkdir(parents=True, exist_ok=True)
+                (repo / "yscb" / "source" / mid / "manifest.json").write_text(
+                    json.dumps({"id": mid, "version": ver, "dependencies": deps}), encoding="utf-8"
+                )
+                (repo / "yscb" / "release" / mid).mkdir(parents=True, exist_ok=True)
+                (repo / "yscb" / "release" / mid / "index.json").write_text(
+                    json.dumps({
+                        "module_id": mid,
+                        "versions": [ver],
+                        "releases": {
+                            ver: {"version": ver, "sha256": sha, "released_at": "2026-01-01T00:00:00Z", "status": "active", "yanked": False, "dependencies": deps}
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+
+            det_ok = ci_mod.detect_releases(repo, remote_fetcher=lambda _u: None)
+            self.assertEqual(det_ok["detect_errors"], {})
+            self.assertIn("alpha", det_ok["pending_modules"])
+            self.assertIn("beta", det_ok["pending_modules"])
+
+            plan = ci_mod.plan_publish(
+                repo,
+                det_ok,
+                {"alpha": {"ok": False, "error": "unit fail"}, "beta": {"ok": True}},
+            )
+            self.assertIn("alpha", plan["failed_modules"])
+            self.assertIn("beta", plan["held_modules"])
+            self.assertEqual(plan["publish_modules"], [])
+
+            # Immutable sha256 mutation must be caught by detect_releases
+            remote_tampered = json.dumps({
+                "module_id": "alpha",
+                "versions": ["2.0.1.0"],
+                "releases": {
+                    "2.0.1.0": {"version": "2.0.1.0", "sha256": sha_bad, "released_at": "2026-01-01T00:00:00Z", "status": "active", "yanked": False, "dependencies": {}}
+                },
+            }).encode("utf-8")
+            det_bad = ci_mod.detect_releases(
+                repo,
+                remote_fetcher=lambda u: remote_tampered if u.endswith("/alpha/index.json") else None,
+            )
+            self.assertIn("alpha", det_bad["detect_errors"])
+            self.assertIn("Immutable field 'sha256'", det_bad["detect_errors"]["alpha"])

@@ -17,6 +17,7 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
 )
 from core.foundation import (
+    HOST_CONTROL_FILENAMES,
     HostPath,
     LocaleCatalog,
     ModuleId,
@@ -24,11 +25,10 @@ from core.foundation import (
     YscbError,
     strict_parse_json_object,
 )
-from core.metadata.config import ConfigStore, ModuleManifest, parse_locale_chain_tokens, parse_manifest_dict
+from core.metadata.config import CORE_MODULE_ID, ConfigStore, ModuleManifest, parse_locale_chain_tokens, parse_manifest_dict
 from core.metadata.contributes.aggregator import ContributesAggregator
 from core.metadata.contributes.spec import ExtensionPointSpec, MergeStrategy
 
-_CORE_ID: Final[ModuleId] = ModuleId("core")
 _MODULES_DIR: Final[str] = ".modules"
 
 
@@ -63,49 +63,60 @@ _ISOLATED_YSCB_SUBTREES: Final[tuple[str, ...]] = (
     "storage.local",
     ".cache",
 )
-_HOST_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
-    {
-        "yscb.config.json",
-        "yscb.config.local.json",
-        "yscb.py",
-        ".gitignore",
-    }
-)
-
-
 _PROTECTED_YSCB_SUBTREES_CF: Final[tuple[str, ...]] = tuple(s.casefold() for s in _PROTECTED_YSCB_SUBTREES)
 _ISOLATED_YSCB_SUBTREES_CF: Final[tuple[str, ...]] = tuple(s.casefold() for s in _ISOLATED_YSCB_SUBTREES)
-_HOST_CONTROL_FILENAMES_CF: Final[frozenset[str]] = frozenset(n.casefold() for n in _HOST_CONTROL_FILENAMES)
+_HOST_CONTROL_FILENAMES_CF: Final[frozenset[str]] = frozenset(n.casefold() for n in HOST_CONTROL_FILENAMES)
 
 
-def _posix_is_proper_ancestor(anc: str, desc: str) -> bool:
-    """兩正規化 POSIX 絕對路徑字串 -> 判斷 anc 是否為 desc 之真祖先（無 I/O） -> 回傳 bool。"""
-    if anc == "/":
-        return len(desc) > 1 and desc.startswith("/")
+def _norm_cmp_key(hp: HostPath) -> str:
+    """HostPath -> 正規化為統一 `/` 分隔之跨平台比較鍵（保留根 `/` 或 `c:/`）。"""
+    norm = hp.comparison_key.replace("\\", "/")
+    if len(norm) > 1 and norm.endswith("/") and not (len(norm) == 3 and norm[1] == ":"):
+        norm = norm.rstrip("/")
+    return norm
+
+
+def _cmp_is_proper_ancestor(anc: str, desc: str) -> bool:
+    """兩正規化跨平台比較鍵 -> 判斷 anc 是否為 desc 之真祖先（無 I/O） -> 回傳 bool。"""
+    if anc.endswith("/"):
+        return len(desc) > len(anc) and desc.startswith(anc)
     a_len = len(anc)
     return len(desc) > a_len and desc.startswith(anc) and desc[a_len] == "/"
 
 
-def _posix_rel_parts(desc: str, anc: str) -> Optional[tuple[str, ...]]:
-    """兩正規化 POSIX 絕對路徑字串 -> 取 desc 相對 anc 之分段元組（相等回 ()，無關回 None） -> 回傳 tuple 或 None。"""
+def _cmp_rel_parts(desc: str, anc: str, *, raw_desc_path: Optional[Path] = None) -> Optional[tuple[str, ...]]:
+    """兩正規化跨平台比較鍵 -> 取 desc 相對 anc 之分段元組（若給 raw_desc_path 則保留原始大小寫） -> 回傳 tuple 或 None。"""
     if desc == anc:
         return ()
-    if anc == "/":
-        return tuple(s for s in desc[1:].split("/") if s) if desc.startswith("/") else None
-    a_len = len(anc)
-    if len(desc) > a_len and desc.startswith(anc) and desc[a_len] == "/":
-        return tuple(desc[a_len + 1 :].split("/"))
-    return None
+    if anc.endswith("/"):
+        if not desc.startswith(anc):
+            return None
+        parts = tuple(s for s in desc[len(anc) :].split("/") if s)
+    else:
+        a_len = len(anc)
+        if not (len(desc) > a_len and desc.startswith(anc) and desc[a_len] == "/"):
+            return None
+        parts = tuple(desc[a_len + 1 :].split("/"))
+    if raw_desc_path is not None and parts:
+        raw_parts = raw_desc_path.parts
+        if len(raw_parts) >= len(parts):
+            return tuple(raw_parts[-len(parts) :])
+    return parts
 
 
-def _posix_parent_and_name(raw_path: str) -> tuple[str, str]:
-    """正規化 POSIX 絕對路徑字串 -> 拆為 (parent_str, name) -> 回傳二元組。"""
-    if raw_path == "/":
-        return ("/", "")
-    idx = raw_path.rfind("/")
-    if idx <= 0:
-        return ("/", raw_path[1:] if idx == 0 else raw_path)
-    return (raw_path[:idx], raw_path[idx + 1 :])
+def _cmp_parent_and_name(norm_path: str) -> tuple[str, str]:
+    """正規化跨平台比較鍵 -> 拆為 (parent_key, name) -> 回傳二元組。"""
+    if norm_path.endswith("/"):
+        return (norm_path, "")
+    idx = norm_path.rfind("/")
+    if idx < 0:
+        return ("", norm_path)
+    if idx == 0:
+        return ("/", norm_path[1:])
+    parent = norm_path[:idx]
+    if len(parent) == 2 and parent[1] == ":":
+        parent = f"{parent}/"
+    return (parent, norm_path[idx + 1 :])
 
 
 def _is_reserved_yscb_rel_parts(
@@ -182,7 +193,7 @@ def _is_reserved_yscb_rel_parts(
     return False
 
 
-# Why: 全程 casefold 比對，防大小寫不敏感系統繞過 .git、config 或跨模組 storage 隔離。
+# Why: 全程以正規化比較鍵與 casefold 比對，跨 POSIX/Windows 單一演算法防繞過 .git、config 或跨模組 storage 隔離。
 def is_control_plane_reserved_path(
     hp: HostPath,
     *,
@@ -194,98 +205,52 @@ def is_control_plane_reserved_path(
     allow_any_module_storage: bool = False,
     authorized_schemes: frozenset[str] = frozenset(),
 ) -> bool:
-    """HostPath、邊界與 owner -> 以 casefold 比對 .git、保護樹與跨模組區（無I/O） -> 觸禁區回傳 True。"""
+    """HostPath、邊界與 owner -> 以統一比較鍵與 casefold 比對 .git、保護樹與跨模組區（無 I/O） -> 觸禁區回傳 True。"""
     if owner == "core":
         return False
-    if os.name != "nt":
-        p_s = hp.comparison_key
-        yscb_s = yscb_root.comparison_key
-        host_s = host_dir.comparison_key
-        if _posix_is_proper_ancestor(p_s, yscb_s) or _posix_is_proper_ancestor(p_s, host_s) or p_s == host_s:
-            return True
-        eff_proj_s: Optional[str] = (
-            None
-            if project_root_disabled
-            else (project_root.comparison_key if project_root is not None else None)
-        )
-        rel_yscb = _posix_rel_parts(p_s, yscb_s)
-        if rel_yscb is not None:
-            overlaps_project = (
-                eff_proj_s is not None
-                and (yscb_s == eff_proj_s or _posix_is_proper_ancestor(yscb_s, eff_proj_s))
-                and (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s))
-            )
-            if _is_reserved_yscb_rel_parts(
-                rel_yscb,
-                owner=owner,
-                allow_any_module_storage=allow_any_module_storage,
-                authorized_schemes=authorized_schemes,
-                overlaps_project=overlaps_project,
-                yscb_equals_host=(yscb_s == host_s),
-            ):
-                return True
-        elif _posix_is_proper_ancestor(host_s, p_s) and not allow_any_module_storage:
-            if eff_proj_s is None or not (p_s == eff_proj_s or _posix_is_proper_ancestor(eff_proj_s, p_s)):
-                return True
-        p_parent, p_name = _posix_parent_and_name(p_s)
-        p_name_cf = p_name.casefold()
-        if p_parent == host_s and p_name_cf in _HOST_CONTROL_FILENAMES_CF:
-            return True
-        proj_s = project_root.comparison_key if project_root is not None else None
-        if proj_s is not None and p_parent == proj_s and p_name_cf == ".gitignore":
-            return True
-        if ".git" in p_s.lower():
-            for base_s in (host_s, proj_s):
-                if base_s is None:
-                    continue
-                rel_out = _posix_rel_parts(p_s, base_s)
-                if rel_out is not None and any(seg.casefold() == ".git" for seg in rel_out):
-                    return True
-        return False
-
-    p = hp.path
-    yscb_p = yscb_root.path
-    host_p = host_dir.path
-    if p in yscb_p.parents or p in host_p.parents or p == host_p:
+    p_s = _norm_cmp_key(hp)
+    yscb_s = _norm_cmp_key(yscb_root)
+    host_s = _norm_cmp_key(host_dir)
+    if _cmp_is_proper_ancestor(p_s, yscb_s) or _cmp_is_proper_ancestor(p_s, host_s) or p_s == host_s:
         return True
-    eff_proj_p: Optional[Path] = (
+    eff_proj_s: Optional[str] = (
         None
         if project_root_disabled
-        else (project_root.path if project_root is not None else None)
+        else (_norm_cmp_key(project_root) if project_root is not None else None)
     )
-    if p == yscb_p or yscb_p in p.parents:
-        rel_parts = () if p == yscb_p else p.relative_to(yscb_p).parts
+    rel_yscb = _cmp_rel_parts(p_s, yscb_s, raw_desc_path=hp.path)
+    if rel_yscb is not None:
         overlaps_project = (
-            eff_proj_p is not None
-            and (yscb_p == eff_proj_p or yscb_p in eff_proj_p.parents)
-            and (p == eff_proj_p or eff_proj_p in p.parents)
+            eff_proj_s is not None
+            and (yscb_s == eff_proj_s or _cmp_is_proper_ancestor(yscb_s, eff_proj_s))
+            and (p_s == eff_proj_s or _cmp_is_proper_ancestor(eff_proj_s, p_s))
         )
         if _is_reserved_yscb_rel_parts(
-            rel_parts,
+            rel_yscb,
             owner=owner,
             allow_any_module_storage=allow_any_module_storage,
             authorized_schemes=authorized_schemes,
             overlaps_project=overlaps_project,
-            yscb_equals_host=(yscb_p == host_p),
+            yscb_equals_host=(yscb_s == host_s),
         ):
             return True
-    elif host_p in p.parents and not allow_any_module_storage:
-        if eff_proj_p is None or not (p == eff_proj_p or eff_proj_p in p.parents):
+    elif _cmp_is_proper_ancestor(host_s, p_s) and not allow_any_module_storage:
+        if eff_proj_s is None or not (p_s == eff_proj_s or _cmp_is_proper_ancestor(eff_proj_s, p_s)):
             return True
-
-    if p.parent == host_p and p.name.casefold() in _HOST_CONTROL_FILENAMES_CF:
+    p_parent, p_name = _cmp_parent_and_name(p_s)
+    p_name_cf = p_name.casefold()
+    if p_parent == host_s and p_name_cf in _HOST_CONTROL_FILENAMES_CF:
         return True
-    if project_root is not None and p.parent == project_root.path and p.name.casefold() == ".gitignore":
+    proj_s = _norm_cmp_key(project_root) if project_root is not None else None
+    if proj_s is not None and p_parent == proj_s and p_name_cf == ".gitignore":
         return True
-    for base_dir in (host_p, project_root.path if project_root is not None else None):
-        if base_dir is None:
-            continue
-        try:
-            rel_parts_out = p.relative_to(base_dir).parts
-        except ValueError:
-            continue
-        if any(seg.casefold() == ".git" for seg in rel_parts_out):
-            return True
+    if ".git" in p_s.lower():
+        for base_s in (host_s, proj_s):
+            if base_s is None:
+                continue
+            rel_out = _cmp_rel_parts(p_s, base_s)
+            if rel_out is not None and any(seg.casefold() == ".git" for seg in rel_out):
+                return True
     return False
 
 
@@ -403,9 +368,9 @@ def discover_installed_manifests_map(yscb_root: HostPath) -> dict[ModuleId, Modu
                 continue
             if mf.id.value == ent.name:
                 found[mf.id] = mf
-    if _CORE_ID not in found:
-        found[_CORE_ID] = ModuleManifest(
-            id=_CORE_ID,
+    if CORE_MODULE_ID not in found:
+        found[CORE_MODULE_ID] = ModuleManifest(
+            id=CORE_MODULE_ID,
             version=SemVer4.parse("2.0.0.0"),
             description="YS-Codebase Core Microkernel",
         )
@@ -438,7 +403,7 @@ def scan_workspace_locale_dictionaries(
     contributed_locales: Mapping[str, object] = {}
     if contributes_aggregator is not None:
         try:
-            core_agg = contributes_aggregator.aggregate(_CORE_ID, strict=False)
+            core_agg = contributes_aggregator.aggregate(CORE_MODULE_ID, strict=False)
             raw_loc_bucket = core_agg.raw_merged.get("locales")
             if isinstance(raw_loc_bucket, Mapping):
                 contributed_locales = raw_loc_bucket
@@ -536,6 +501,7 @@ def load_workspace_locale_catalog(
 
 __all__ = (
     "CoreGatedAllowRule",
+    "CoreHealthCheckContribution",
     "CoreSpaceContribution",
     "CoreUriSchemeContribution",
     "core_builtin_extension_points",

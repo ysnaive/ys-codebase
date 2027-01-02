@@ -6,13 +6,10 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import difflib
 from enum import Enum
-import json
 import math
 import re
 from typing import Final, Optional, Sequence
@@ -26,26 +23,18 @@ from core.foundation.json_strict import (
     clone_strict_json_object,
 )
 from core.foundation.primitives import (
-    INT64_MAX,
-    INT64_MIN,
-    EnvHash,
-    EventId,
-    HostPath,
     ModuleId,
-    SemVer4,
-    SemanticUri,
-    SnapshotGen,
-    SpaceId,
-    SpacePath,
-    TaskId,
-    VersionConstraint,
     require_pure_str,
     require_typed_tuple,
+)
+from core.metadata.config import (
+    SCHEMA_VO_VALIDATORS,
+    canonical_json_key,
+    validate_strict_base64_str,
 )
 from core.metadata.contributes.provenance import ctb_join_pointer
 from core.metadata.contributes.spec import ContributesSchemaBundle
 
-_CTB_CANONICAL_INT_STR_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0|-?[1-9][0-9]*)$")
 _CTB_MAX_REGEX_PATTERN_LEN: Final[int] = 512
 
 
@@ -176,22 +165,6 @@ def ctb_suggest_close_match(word: str, candidates: Sequence[str]) -> Optional[st
     return f"Did you mean '{matches[0]}'?" if matches else None
 
 
-def _ctb_normalize_json_numbers(val: JsonValue) -> JsonValue:
-    """接收任意合法 JsonValue -> 純記憶體無鎖遞迴將有限整數值 float 轉為 int 並嚴格保留 bool 與 int 區別（零 I/O） -> 回傳正規化新容器或純量，不改原值且不拋錯。"""
-    if type(val) is float and math.isfinite(val) and val.is_integer():
-        return int(val)
-    if isinstance(val, (list, tuple)):
-        return [_ctb_normalize_json_numbers(sub) for sub in val]
-    if isinstance(val, Mapping):
-        return {str(k): _ctb_normalize_json_numbers(v) for k, v in val.items()}
-    return val
-
-
-def ctb_canonical_json_key(val: JsonValue) -> str:
-    """接收 JsonValue -> 整數正規化後以排序鍵與 allow_nan=False 序列化（零鎖零 I/O） -> 回傳決定性 JSON 字串，含 NaN 或非法型別拋 ValueError/TypeError。"""
-    return json.dumps(_ctb_normalize_json_numbers(val), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-
-
 def ctb_extract_unique_item_id(item: JsonValue) -> str:
     """接收 UNIQUE 陣列元素 -> 字典依序取 token/id/name/key 非空 str 或純 int，否則回退標準化 JSON 或純量型別前綴（零鎖零 I/O） -> 回傳命名空間隔離之唯一鍵字串。"""
     if isinstance(item, Mapping):
@@ -202,10 +175,10 @@ def ctb_extract_unique_item_id(item: JsonValue) -> str:
                     return f"{field_key}:{raw_id}"
                 if type(raw_id) is int:
                     return f"{field_key}:{raw_id}"
-        return f"object:{ctb_canonical_json_key(item)}"
+        return f"object:{canonical_json_key(item)}"
     if item is None or type(item) in (bool, int, float, str):
         return f"scalar:{type(item).__name__}:{item}"
-    return f"value:{ctb_canonical_json_key(item)}"
+    return f"value:{canonical_json_key(item)}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +210,7 @@ def ctb_deref_schema_info(schema: JsonObject, defs: JsonObject) -> CtbDerefResul
         ek_items: list[tuple[str, str]] = []
         for k in _CTB_NON_DESC_EXTRA_KEYS:
             if k in schema:
-                ek_items.append((k, ctb_canonical_json_key(schema[k])))
+                ek_items.append((k, canonical_json_key(schema[k])))
         return CtbDerefResult(
             resolved=schema,
             base_target=schema,
@@ -276,7 +249,7 @@ def ctb_deref_schema_info(schema: JsonObject, defs: JsonObject) -> CtbDerefResul
             if extra_key in cur and extra_key not in outer_extras:
                 outer_extras[extra_key] = cur[extra_key]
     extras_key = tuple(
-        sorted((k, ctb_canonical_json_key(v)) for k, v in outer_extras.items() if k != "description")
+        sorted((k, canonical_json_key(v)) for k, v in outer_extras.items() if k != "description")
     )
     if not outer_extras or cur is schema:
         merged_out: JsonObject = cur
@@ -302,56 +275,22 @@ def _ctb_issue_severity(strict: bool) -> ValidationSeverity:
     return ValidationSeverity.ERROR if strict else ValidationSeverity.WARNING
 
 
-def _ctb_validate_vo_string(
-    vo_tag: str,
-    raw_str: str,
-) -> Optional[str]:
-    """接收 x-yscb-vo 標籤與字串 -> 分派值物件解析 -> 合規回傳 None，違規回傳淨化錯誤摘要。"""
+def _ctb_validate_vo_string(vo_tag: str, raw_str: str) -> Optional[str]:
+    """接收 x-yscb-vo 標籤與字串 -> 查表委派 CFG_VO_VALIDATORS 驗證 -> 合規回傳 None，違規回傳淨化錯誤摘要。"""
+    validator = SCHEMA_VO_VALIDATORS.get(vo_tag)
+    if validator is None:
+        return None
     try:
-        if vo_tag == "ModuleId":
-            ModuleId(raw_str)
-        elif vo_tag == "TaskId":
-            TaskId(raw_str)
-        elif vo_tag == "EventId":
-            EventId(raw_str)
-        elif vo_tag == "HostPath":
-            HostPath(raw_str)
-        elif vo_tag == "SemVer4":
-            SemVer4.parse(raw_str)
-        elif vo_tag == "VersionConstraint":
-            VersionConstraint.parse(raw_str)
-        elif vo_tag == "SemanticUri":
-            SemanticUri.parse(raw_str)
-        elif vo_tag == "SpaceId":
-            SpaceId.parse(raw_str)
-        elif vo_tag == "SpacePath":
-            SpacePath.parse(raw_str)
-        elif vo_tag == "EnvHash":
-            EnvHash(raw_str)
-        elif vo_tag == "int_key":
-            if _CTB_CANONICAL_INT_STR_RE.fullmatch(raw_str) is None:
-                return f"Invalid canonical integer key {raw_str!r}."
-            parsed_i = int(raw_str)
-            if not (INT64_MIN <= parsed_i <= INT64_MAX):
-                return f"Integer key {raw_str!r} out of int64 range."
-        elif vo_tag in ("SnapshotGen", "SnapshotGen_key"):
-            if _CTB_CANONICAL_INT_STR_RE.fullmatch(raw_str) is None:
-                return f"Invalid {vo_tag} value {raw_str!r}."
-            SnapshotGen(int(raw_str))
+        validator(raw_str)
     except (ValueError, TypeError, YscbError) as exc:
         return safe_exception_summary(exc)
     return None
 
 
 def _ctb_validate_base64_str(raw_str: str) -> Optional[str]:
-    """接收待驗字串 -> 以 ASCII 執行 b64decode(validate=True) 並重編碼核對標準填充（零鎖零 I/O） -> 合規回傳 None，非 ASCII、非法字元或非標準編碼回傳錯誤字串且不拋錯。"""
-    try:
-        decoded = base64.b64decode(raw_str.encode("ascii"), validate=True)
-    except (UnicodeEncodeError, binascii.Error) as exc:
-        return f"Invalid base64 string: {safe_exception_summary(exc)}"
-    if base64.b64encode(decoded).decode("ascii") != raw_str:
-        return "Non-canonical base64 string encoding."
-    return None
+    """接收待驗字串 -> 委派共用嚴格 ASCII Base64 核對（零鎖零 I/O） -> 合規回傳 None，否則回傳淨化錯誤字串。"""
+    err = validate_strict_base64_str(raw_str)
+    return sanitize_utf8_text(err) if err is not None else None
 
 
 def _ctb_validate_string_constraints(
@@ -518,8 +457,63 @@ def _ctb_validate_any_of(
     return _CtbNodeValidation(valid=False, sanitized=None)
 
 
-def _ctb_validate_array_node(
-    val: JsonValue,
+def _ctb_validate_tuple_array_node(
+    val: Sequence[JsonValue],
+    schema: JsonObject,
+    prefix_items: Sequence[JsonValue],
+    ptr: str,
+    ctx: _CtbSchemaEvalCtx,
+    depth: int,
+    issues: list[ValidationIssue],
+) -> _CtbNodeValidation:
+    """驗含 prefixItems 之定長／元組陣列節點與 uniqueItems 約束。"""
+    if schema.get("items") is False and len(val) > len(prefix_items):
+        issues.append(
+            ValidationIssue(
+                severity=_ctb_issue_severity(ctx.strict),
+                source_label=ctx.source_label,
+                json_pointer=ptr,
+                message=f"Expected tuple of length {len(prefix_items)}, got {len(val)}.",
+            )
+        )
+        return _CtbNodeValidation(valid=False, sanitized=None)
+    sanitized_tuple: list[JsonValue] = []
+    seen_tuple_canon: set[str] = set()
+    tuple_unique_req = schema.get("uniqueItems") is True
+    all_ok = True
+    for idx, item in enumerate(val):
+        item_ptr = f"{ptr}/{idx}"
+        item_sc = prefix_items[idx] if idx < len(prefix_items) else schema.get("items")
+        san_t_item: JsonValue = item
+        if isinstance(item_sc, Mapping):
+            res = _ctb_validate_schema_value(
+                item, item_sc, item_ptr, ctx, existing_node=None, depth=depth + 1, issues=issues
+            )
+            if not res.valid:
+                all_ok = False
+                sanitized_tuple.append(None)
+                continue
+            san_t_item = res.sanitized
+        if tuple_unique_req:
+            t_ck = canonical_json_key(san_t_item)
+            if t_ck in seen_tuple_canon:
+                issues.append(
+                    ValidationIssue(
+                        severity=_ctb_issue_severity(ctx.strict),
+                        source_label=ctx.source_label,
+                        json_pointer=item_ptr,
+                        message="Duplicate array item violates uniqueItems constraint.",
+                    )
+                )
+                all_ok = False
+            else:
+                seen_tuple_canon.add(t_ck)
+        sanitized_tuple.append(san_t_item)
+    return _CtbNodeValidation(valid=all_ok, sanitized=sanitized_tuple if all_ok else None)
+
+
+def _ctb_validate_list_array_node(
+    val: Sequence[JsonValue],
     schema: JsonObject,
     ptr: str,
     ctx: _CtbSchemaEvalCtx,
@@ -527,87 +521,7 @@ def _ctb_validate_array_node(
     depth: int,
     issues: list[ValidationIssue],
 ) -> _CtbNodeValidation:
-    """接收值、array 綱要、ptr、ctx、舊節點與 issues -> 驗長度、元組或元素（支援唯一鍵對齊覆寫）、uniqueItems 與同源去重（零鎖零 I/O） -> 回傳 _CtbNodeValidation。"""
-    if not isinstance(val, (list, tuple)):
-        issues.append(
-            ValidationIssue(
-                severity=_ctb_issue_severity(ctx.strict),
-                source_label=ctx.source_label,
-                json_pointer=ptr,
-                message=f"Expected JSON array, got {type(val).__name__}.",
-            )
-        )
-        return _CtbNodeValidation(valid=False, sanitized=None)
-
-    min_items = schema.get("minItems")
-    max_items = schema.get("maxItems")
-    if type(min_items) is int and len(val) < min_items:
-        issues.append(
-            ValidationIssue(
-                severity=_ctb_issue_severity(ctx.strict),
-                source_label=ctx.source_label,
-                json_pointer=ptr,
-                message=f"Array length {len(val)} is less than minimum {min_items}.",
-            )
-        )
-        return _CtbNodeValidation(valid=False, sanitized=None)
-    if type(max_items) is int and len(val) > max_items:
-        issues.append(
-            ValidationIssue(
-                severity=_ctb_issue_severity(ctx.strict),
-                source_label=ctx.source_label,
-                json_pointer=ptr,
-                message=f"Array length {len(val)} exceeds maximum {max_items}.",
-            )
-        )
-        return _CtbNodeValidation(valid=False, sanitized=None)
-
-    prefix_items = schema.get("prefixItems")
-    if isinstance(prefix_items, (list, tuple)):
-        if schema.get("items") is False and len(val) > len(prefix_items):
-            issues.append(
-                ValidationIssue(
-                    severity=_ctb_issue_severity(ctx.strict),
-                    source_label=ctx.source_label,
-                    json_pointer=ptr,
-                    message=f"Expected tuple of length {len(prefix_items)}, got {len(val)}.",
-                )
-            )
-            return _CtbNodeValidation(valid=False, sanitized=None)
-        sanitized_tuple: list[JsonValue] = []
-        seen_tuple_canon: set[str] = set()
-        tuple_unique_req = schema.get("uniqueItems") is True
-        all_ok = True
-        for idx, item in enumerate(val):
-            item_ptr = f"{ptr}/{idx}"
-            item_sc = prefix_items[idx] if idx < len(prefix_items) else schema.get("items")
-            san_t_item: JsonValue = item
-            if isinstance(item_sc, Mapping):
-                res = _ctb_validate_schema_value(
-                    item, item_sc, item_ptr, ctx, existing_node=None, depth=depth + 1, issues=issues
-                )
-                if not res.valid:
-                    all_ok = False
-                    sanitized_tuple.append(None)
-                    continue
-                san_t_item = res.sanitized
-            if tuple_unique_req:
-                t_ck = ctb_canonical_json_key(san_t_item)
-                if t_ck in seen_tuple_canon:
-                    issues.append(
-                        ValidationIssue(
-                            severity=_ctb_issue_severity(ctx.strict),
-                            source_label=ctx.source_label,
-                            json_pointer=item_ptr,
-                            message="Duplicate array item violates uniqueItems constraint.",
-                        )
-                    )
-                    all_ok = False
-                else:
-                    seen_tuple_canon.add(t_ck)
-            sanitized_tuple.append(san_t_item)
-        return _CtbNodeValidation(valid=all_ok, sanitized=sanitized_tuple if all_ok else None)
-
+    """驗一般同質陣列節點、專案覆寫唯一鍵對齊、uniqueItems 與同源去重。"""
     item_schema = schema.get("items")
     if item_schema is False and len(val) > 0:
         issues.append(
@@ -649,7 +563,7 @@ def _ctb_validate_array_node(
                 continue
             san_item = res.sanitized
         if unique_req:
-            ck = ctb_canonical_json_key(san_item)
+            ck = canonical_json_key(san_item)
             if ck in seen_canon:
                 issues.append(
                     ValidationIssue(
@@ -666,9 +580,7 @@ def _ctb_validate_array_node(
 
     if schema.get("x-yscb-merge") == "unique":
         prev_issue_len = len(issues)
-        out_items = _ctb_check_intra_donor_unique_list(
-            out_items, ptr, ctx.source_label, ctx.strict, issues
-        )
+        out_items = _ctb_check_intra_donor_unique_list(out_items, ptr, ctx.source_label, ctx.strict, issues)
         if len(issues) > prev_issue_len:
             had_error = True
     if ctx.strict and had_error:
@@ -676,7 +588,7 @@ def _ctb_validate_array_node(
     return _CtbNodeValidation(valid=True, sanitized=out_items)
 
 
-def _ctb_validate_object_node(
+def _ctb_validate_array_node(
     val: JsonValue,
     schema: JsonObject,
     ptr: str,
@@ -685,118 +597,147 @@ def _ctb_validate_object_node(
     depth: int,
     issues: list[ValidationIssue],
 ) -> _CtbNodeValidation:
-    """接收值、object 綱要、ptr、ctx、舊節點與 issues -> 驗鍵名、欄位、未知鍵建議與必填項（非 replace 覆寫可沿用舊鍵，零鎖零 I/O） -> 回傳 _CtbNodeValidation。"""
-    if not isinstance(val, Mapping):
+    """接收值、array 綱要與上下文 -> 驗型別與長度後分派元組或列表校驗器（零鎖零 I/O） -> 回傳 _CtbNodeValidation。"""
+    if not isinstance(val, (list, tuple)):
         issues.append(
             ValidationIssue(
                 severity=_ctb_issue_severity(ctx.strict),
                 source_label=ctx.source_label,
                 json_pointer=ptr,
-                message=f"Expected JSON object, got {type(val).__name__}.",
+                message=f"Expected JSON array, got {type(val).__name__}.",
             )
         )
         return _CtbNodeValidation(valid=False, sanitized=None)
-
-    existing_map: Optional[Mapping[str, JsonValue]] = existing_node if isinstance(existing_node, Mapping) else None
-    props = schema.get("properties")
-    if isinstance(props, Mapping):
-        req_raw = schema.get("required")
-        required_set = (
-            {r for r in req_raw if type(r) is str}
-            if isinstance(req_raw, (list, tuple))
-            else set()
+    min_items = schema.get("minItems")
+    max_items = schema.get("maxItems")
+    if type(min_items) is int and len(val) < min_items:
+        issues.append(
+            ValidationIssue(
+                severity=_ctb_issue_severity(ctx.strict),
+                source_label=ctx.source_label,
+                json_pointer=ptr,
+                message=f"Array length {len(val)} is less than minimum {min_items}.",
+            )
         )
-        known_fields = [k for k in props.keys() if type(k) is str]
-        prop_names_sc = schema.get("propertyNames")
-        add_props = schema.get("additionalProperties", True)
-        out_obj: MutableJsonObject = {}
-        fatal_obj = False
+        return _CtbNodeValidation(valid=False, sanitized=None)
+    if type(max_items) is int and len(val) > max_items:
+        issues.append(
+            ValidationIssue(
+                severity=_ctb_issue_severity(ctx.strict),
+                source_label=ctx.source_label,
+                json_pointer=ptr,
+                message=f"Array length {len(val)} exceeds maximum {max_items}.",
+            )
+        )
+        return _CtbNodeValidation(valid=False, sanitized=None)
+    prefix_items = schema.get("prefixItems")
+    if isinstance(prefix_items, (list, tuple)):
+        return _ctb_validate_tuple_array_node(val, schema, prefix_items, ptr, ctx, depth, issues)
+    return _ctb_validate_list_array_node(val, schema, ptr, ctx, existing_node, depth, issues)
 
-        for key, raw_v in val.items():
-            key_ptr = ctb_join_pointer(ptr, key)
-            if isinstance(prop_names_sc, Mapping):
-                key_res = _ctb_validate_schema_value(
-                    key, prop_names_sc, key_ptr, ctx, existing_node=None, depth=depth + 1, issues=issues
-                )
-                if not key_res.valid:
-                    if ctx.strict or (key in required_set and not (existing_map is not None and key in existing_map)):
-                        fatal_obj = True
-                    continue
-            prop_sc = props.get(key)
-            if isinstance(prop_sc, Mapping):
-                child_existing = existing_map.get(key) if existing_map is not None else None
-                res = _ctb_validate_schema_value(
-                    raw_v,
-                    prop_sc,
-                    key_ptr,
-                    ctx,
-                    existing_node=child_existing,
-                    depth=depth + 1,
-                    issues=issues,
-                )
-                if res.valid:
-                    out_obj[key] = res.sanitized
-                elif ctx.strict:
+
+def _ctb_validate_fixed_object_node(
+    val: Mapping[str, JsonValue],
+    schema: JsonObject,
+    props: Mapping[str, JsonValue],
+    ptr: str,
+    ctx: _CtbSchemaEvalCtx,
+    existing_map: Optional[Mapping[str, JsonValue]],
+    depth: int,
+    issues: list[ValidationIssue],
+) -> _CtbNodeValidation:
+    """驗宣告 properties 之固定欄位物件（含必填項、未知鍵建議與非 replace 專案覆寫沿用）。"""
+    req_raw = schema.get("required")
+    required_set = (
+        {r for r in req_raw if type(r) is str}
+        if isinstance(req_raw, (list, tuple))
+        else set()
+    )
+    known_fields = [k for k in props.keys() if type(k) is str]
+    prop_names_sc = schema.get("propertyNames")
+    add_props = schema.get("additionalProperties", True)
+    out_obj: MutableJsonObject = {}
+    fatal_obj = False
+
+    for key, raw_v in val.items():
+        key_ptr = ctb_join_pointer(ptr, key)
+        if isinstance(prop_names_sc, Mapping):
+            key_res = _ctb_validate_schema_value(
+                key, prop_names_sc, key_ptr, ctx, existing_node=None, depth=depth + 1, issues=issues
+            )
+            if not key_res.valid:
+                if ctx.strict or (key in required_set and not (existing_map is not None and key in existing_map)):
                     fatal_obj = True
-                elif key in required_set and not (existing_map is not None and key in existing_map):
-                    fatal_obj = True
-            elif isinstance(add_props, Mapping):
-                res = _ctb_validate_schema_value(
-                    raw_v, add_props, key_ptr, ctx, existing_node=None, depth=depth + 1, issues=issues
-                )
-                if res.valid:
-                    out_obj[key] = res.sanitized
-                elif ctx.strict:
-                    fatal_obj = True
-            elif not ctx.point_strict_fields:
                 continue
-            elif add_props is False:
-                hint = ctb_suggest_close_match(key, known_fields)
+        prop_sc = props.get(key)
+        if isinstance(prop_sc, Mapping):
+            child_existing = existing_map.get(key) if existing_map is not None else None
+            res = _ctb_validate_schema_value(
+                raw_v, prop_sc, key_ptr, ctx, existing_node=child_existing, depth=depth + 1, issues=issues
+            )
+            if res.valid:
+                out_obj[key] = res.sanitized
+            elif ctx.strict or (key in required_set and not (existing_map is not None and key in existing_map)):
+                fatal_obj = True
+        elif isinstance(add_props, Mapping):
+            res = _ctb_validate_schema_value(
+                raw_v, add_props, key_ptr, ctx, existing_node=None, depth=depth + 1, issues=issues
+            )
+            if res.valid:
+                out_obj[key] = res.sanitized
+            elif ctx.strict:
+                fatal_obj = True
+        elif not ctx.point_strict_fields:
+            continue
+        elif add_props is False:
+            issues.append(
+                ValidationIssue(
+                    severity=_ctb_issue_severity(ctx.strict),
+                    source_label=ctx.source_label,
+                    json_pointer=key_ptr,
+                    message=f"Unknown field '{key}'.",
+                    suggestion=ctb_suggest_close_match(key, known_fields),
+                )
+            )
+            if ctx.strict:
+                fatal_obj = True
+        else:
+            out_obj[key] = raw_v
+
+    allow_existing_fill = (
+        ctx.is_project_override and existing_map is not None and schema.get("x-yscb-merge") != "replace"
+    )
+    for req_key in sorted(required_set):
+        present_before = allow_existing_fill and existing_map is not None and req_key in existing_map
+        if req_key not in out_obj and not present_before:
+            if req_key not in val:
                 issues.append(
                     ValidationIssue(
                         severity=_ctb_issue_severity(ctx.strict),
                         source_label=ctx.source_label,
-                        json_pointer=key_ptr,
-                        message=f"Unknown field '{key}'.",
-                        suggestion=hint,
+                        json_pointer=ctb_join_pointer(ptr, req_key),
+                        message=f"Missing required field '{req_key}'.",
                     )
                 )
-                if ctx.strict:
-                    fatal_obj = True
-            else:
-                out_obj[key] = raw_v
+            fatal_obj = True
 
-        eff_merge = schema.get("x-yscb-merge")
-        allow_existing_fill = (
-            ctx.is_project_override
-            and existing_map is not None
-            and eff_merge != "replace"
-        )
-        for req_key in sorted(required_set):
-            present_now = req_key in out_obj
-            present_before = allow_existing_fill and existing_map is not None and req_key in existing_map
-            if not present_now and not present_before:
-                req_ptr = ctb_join_pointer(ptr, req_key)
-                if req_key not in val:
-                    issues.append(
-                        ValidationIssue(
-                            severity=_ctb_issue_severity(ctx.strict),
-                            source_label=ctx.source_label,
-                            json_pointer=req_ptr,
-                            message=f"Missing required field '{req_key}'.",
-                        )
-                    )
-                fatal_obj = True
+    return _CtbNodeValidation(valid=not fatal_obj, sanitized=None if fatal_obj else out_obj)
 
-        if fatal_obj:
-            return _CtbNodeValidation(valid=False, sanitized=None)
-        return _CtbNodeValidation(valid=True, sanitized=out_obj)
 
+def _ctb_validate_dynamic_object_node(
+    val: Mapping[str, JsonValue],
+    schema: JsonObject,
+    ptr: str,
+    ctx: _CtbSchemaEvalCtx,
+    existing_map: Optional[Mapping[str, JsonValue]],
+    depth: int,
+    issues: list[ValidationIssue],
+) -> _CtbNodeValidation:
+    """驗無 properties 之動態字典物件（propertyNames 與 additionalProperties）。"""
     prop_names_sc = schema.get("propertyNames")
     add_props_sc = schema.get("additionalProperties", True)
     dyn_out: MutableJsonObject = {}
     had_dyn_err = False
-
     for key, raw_v in val.items():
         key_ptr = ctb_join_pointer(ptr, key)
         if isinstance(prop_names_sc, Mapping):
@@ -809,13 +750,7 @@ def _ctb_validate_object_node(
         if isinstance(add_props_sc, Mapping):
             child_existing = existing_map.get(key) if existing_map is not None else None
             val_res = _ctb_validate_schema_value(
-                raw_v,
-                add_props_sc,
-                key_ptr,
-                ctx,
-                existing_node=child_existing,
-                depth=depth + 1,
-                issues=issues,
+                raw_v, add_props_sc, key_ptr, ctx, existing_node=child_existing, depth=depth + 1, issues=issues
             )
             if not val_res.valid:
                 had_dyn_err = True
@@ -833,10 +768,36 @@ def _ctb_validate_object_node(
             had_dyn_err = True
         else:
             dyn_out[key] = raw_v
-
     if ctx.strict and had_dyn_err:
         return _CtbNodeValidation(valid=False, sanitized=None)
     return _CtbNodeValidation(valid=True, sanitized=dyn_out)
+
+
+def _ctb_validate_object_node(
+    val: JsonValue,
+    schema: JsonObject,
+    ptr: str,
+    ctx: _CtbSchemaEvalCtx,
+    existing_node: JsonValue,
+    depth: int,
+    issues: list[ValidationIssue],
+) -> _CtbNodeValidation:
+    """接收值、object 綱要與上下文 -> 依是否具 properties 分派固定欄位或動態字典校驗器（零鎖零 I/O） -> 回傳 _CtbNodeValidation。"""
+    if not isinstance(val, Mapping):
+        issues.append(
+            ValidationIssue(
+                severity=_ctb_issue_severity(ctx.strict),
+                source_label=ctx.source_label,
+                json_pointer=ptr,
+                message=f"Expected JSON object, got {type(val).__name__}.",
+            )
+        )
+        return _CtbNodeValidation(valid=False, sanitized=None)
+    existing_map: Optional[Mapping[str, JsonValue]] = existing_node if isinstance(existing_node, Mapping) else None
+    props = schema.get("properties")
+    if isinstance(props, Mapping):
+        return _ctb_validate_fixed_object_node(val, schema, props, ptr, ctx, existing_map, depth, issues)
+    return _ctb_validate_dynamic_object_node(val, schema, ptr, ctx, existing_map, depth, issues)
 
 
 def _ctb_validate_schema_value(
@@ -1144,6 +1105,134 @@ def ctb_schema_branch_matches_strict(
     return res.valid and not probe_issues
 
 
+def _ctb_is_project_donor_bucket_override(
+    raw_bk: str,
+    raw_bv: Mapping[str, JsonValue],
+    *,
+    point_val: Mapping[str, JsonValue],
+    known_donors: frozenset[str],
+    fixed_props: frozenset[str],
+    raw_fixed_props: object,
+    defs_map: JsonObject,
+) -> bool:
+    """判定專案覆寫分桶擴充點之單一鍵值是否針對特定已知 donor 模組進行分桶覆寫（無 I/O）。"""
+    if raw_bk not in known_donors:
+        return False
+    if not fixed_props or raw_bk not in fixed_props:
+        return True
+    prop_sc = raw_fixed_props.get(raw_bk) if isinstance(raw_fixed_props, Mapping) else None
+    deref_prop = ctb_deref_schema(prop_sc, defs_map) if isinstance(prop_sc, Mapping) else {}
+    prop_accepts_obj = (
+        deref_prop.get("type") == "object"
+        or "properties" in deref_prop
+        or "additionalProperties" in deref_prop
+    )
+    matches_outer_props = bool(raw_bv) and all(type(sk) is str and sk in fixed_props for sk in raw_bv.keys())
+    if not prop_accepts_obj:
+        return matches_outer_props
+    has_sibling_own_prop = any(
+        type(ok) is str and ok != raw_bk and ok in fixed_props and ok not in known_donors
+        for ok in point_val.keys()
+    )
+    sub_props_raw = deref_prop.get("properties")
+    sub_props = (
+        frozenset(k for k in sub_props_raw.keys() if type(k) is str)
+        if isinstance(sub_props_raw, Mapping)
+        else frozenset()
+    )
+    matches_inner_props = bool(raw_bv) and bool(sub_props) and all(
+        type(sk) is str and sk in sub_props for sk in raw_bv.keys()
+    )
+    return not has_sibling_own_prop and matches_outer_props and not matches_inner_props
+
+
+def _ctb_validate_project_bucket_point(
+    *,
+    point_name: str,
+    point_ptr: str,
+    point_val: Mapping[str, JsonValue],
+    point_schema: JsonObject,
+    target_module: ModuleId,
+    existing_merged: Optional[JsonObject],
+    existing_point_val: JsonValue,
+    installed_donor_ids: frozenset[str],
+    eval_ctx: _CtbSchemaEvalCtx,
+    issues: list[ValidationIssue],
+) -> tuple[bool, Optional[MutableJsonObject], dict[str, MutableJsonObject]]:
+    """分流專案同構覆寫中之自訂條目與指定 donor 分桶覆寫，並阻擋覆寫 core 保留 spaces。"""
+    bucket_existing = (
+        existing_merged.get(point_name)
+        if (existing_merged is not None and isinstance(existing_merged.get(point_name), Mapping))
+        else None
+    )
+    bucket_map: Mapping[str, JsonValue] = bucket_existing if isinstance(bucket_existing, Mapping) else {}
+    forbid_core_donor = target_module.value == "core" and point_name == "spaces"
+    excluded_donors = {"core", "project"} if forbid_core_donor else {"project"}
+    known_donors = (
+        frozenset(k for k in bucket_map.keys() if type(k) is str) | (installed_donor_ids - excluded_donors)
+    ) - excluded_donors
+    deref_pt = ctb_deref_schema(point_schema, eval_ctx.defs)
+    raw_fixed_props = deref_pt.get("properties")
+    fixed_props: frozenset[str] = (
+        frozenset(k for k in raw_fixed_props.keys() if type(k) is str)
+        if isinstance(raw_fixed_props, Mapping)
+        else frozenset()
+    )
+    proj_own_entries: MutableJsonObject = {}
+    donor_targeted_entries: dict[str, MutableJsonObject] = {}
+    for raw_bk, raw_bv in point_val.items():
+        if type(raw_bk) is not str:
+            continue
+        if forbid_core_donor and (raw_bk == "core" or raw_bk.startswith("core/")):
+            issues.append(
+                ValidationIssue(
+                    severity=_ctb_issue_severity(eval_ctx.strict),
+                    source_label=eval_ctx.source_label,
+                    json_pointer=ctb_join_pointer(point_ptr, raw_bk),
+                    message=f"Project override cannot define or override reserved 'core' space '{raw_bk}'.",
+                )
+            )
+            continue
+        if "/" in raw_bk and not fixed_props and isinstance(raw_bv, Mapping):
+            d_part, sp_part = raw_bk.split("/", 1)
+            if d_part in known_donors and sp_part:
+                donor_targeted_entries.setdefault(d_part, {})[sp_part] = raw_bv
+                continue
+        if isinstance(raw_bv, Mapping) and _ctb_is_project_donor_bucket_override(
+            raw_bk, raw_bv, point_val=point_val, known_donors=known_donors,
+            fixed_props=fixed_props, raw_fixed_props=raw_fixed_props, defs_map=eval_ctx.defs,
+        ):
+            sub_tgt = donor_targeted_entries.setdefault(raw_bk, {})
+            for sub_k, sub_v in raw_bv.items():
+                if type(sub_k) is str:
+                    sub_tgt[sub_k] = sub_v
+        else:
+            proj_own_entries[raw_bk] = raw_bv
+
+    point_donor_san: dict[str, MutableJsonObject] = {}
+    proj_own_san: Optional[MutableJsonObject] = None
+    all_bucket_ok = True
+    for tgt_donor, tgt_payload in donor_targeted_entries.items():
+        d_res = _ctb_validate_schema_value(
+            tgt_payload, point_schema, ctb_join_pointer(point_ptr, tgt_donor),
+            eval_ctx, existing_node=bucket_map.get(tgt_donor), depth=0, issues=issues,
+        )
+        if not d_res.valid:
+            all_bucket_ok = False
+        elif isinstance(d_res.sanitized, Mapping):
+            point_donor_san[tgt_donor] = dict(d_res.sanitized)
+    if proj_own_entries or not donor_targeted_entries:
+        p_res = _ctb_validate_schema_value(
+            proj_own_entries, point_schema, point_ptr,
+            eval_ctx, existing_node=existing_point_val, depth=0, issues=issues,
+        )
+        if not p_res.valid:
+            all_bucket_ok = False
+        elif isinstance(p_res.sanitized, Mapping):
+            proj_own_san = dict(p_res.sanitized)
+    return (all_bucket_ok, proj_own_san, point_donor_san)
+
+
 def ctb_validate_donor_payload(
     *,
     source_label: str,
@@ -1252,122 +1341,19 @@ def ctb_validate_donor_payload(
         pre_issue_len = len(issues)
         # Why: config/<target>/contribute.json 採頂層同構格式，需辨識 <donor>/<subkey> 或已知模組鍵分流跨模組分桶覆寫，並阻擋覆寫 core 保留 spaces。
         if is_project_override and is_bucket and isinstance(point_val, Mapping):
-            bucket_existing = (
-                existing_merged.get(point_name)
-                if (existing_merged is not None and isinstance(existing_merged.get(point_name), Mapping))
-                else None
+            all_bucket_ok, proj_own_san, point_donor_san = _ctb_validate_project_bucket_point(
+                point_name=point_name,
+                point_ptr=point_ptr,
+                point_val=point_val,
+                point_schema=point_schema,
+                target_module=target_module,
+                existing_merged=existing_merged,
+                existing_point_val=existing_point_val,
+                installed_donor_ids=installed_donor_ids,
+                eval_ctx=eval_ctx,
+                issues=issues,
             )
-            bucket_map: Mapping[str, JsonValue] = bucket_existing if isinstance(bucket_existing, Mapping) else {}
-            forbid_core_donor = target_module.value == "core" and point_name == "spaces"
-            excluded_donors = {"core", "project"} if forbid_core_donor else {"project"}
-            eff_installed_donors = installed_donor_ids - excluded_donors
-            known_donors = (
-                frozenset(k for k in bucket_map.keys() if type(k) is str) | eff_installed_donors
-            ) - excluded_donors
-            deref_pt = ctb_deref_schema(point_schema, defs_map)
-            raw_fixed_props = deref_pt.get("properties")
-            fixed_props: frozenset[str] = (
-                frozenset(k for k in raw_fixed_props.keys() if type(k) is str)
-                if isinstance(raw_fixed_props, Mapping)
-                else frozenset()
-            )
-            proj_own_entries: MutableJsonObject = {}
-            donor_targeted_entries: dict[str, MutableJsonObject] = {}
-            for raw_bk, raw_bv in point_val.items():
-                if type(raw_bk) is not str:
-                    continue
-                if forbid_core_donor and (raw_bk == "core" or raw_bk.startswith("core/")):
-                    issues.append(
-                        ValidationIssue(
-                            severity=ValidationSeverity.ERROR if strict else ValidationSeverity.WARNING,
-                            source_label=source_label,
-                            json_pointer=ctb_join_pointer(point_ptr, raw_bk),
-                            message=f"Project override cannot define or override reserved 'core' space '{raw_bk}'.",
-                        )
-                    )
-                    continue
-                if "/" in raw_bk and not fixed_props and isinstance(raw_bv, Mapping):
-                    d_part, sp_part = raw_bk.split("/", 1)
-                    if d_part in known_donors and sp_part:
-                        donor_targeted_entries.setdefault(d_part, {})[sp_part] = raw_bv
-                        continue
-                is_donor_override_obj = False
-                if raw_bk in known_donors and isinstance(raw_bv, Mapping):
-                    if not fixed_props or raw_bk not in fixed_props:
-                        is_donor_override_obj = True
-                    else:
-                        prop_sc = raw_fixed_props.get(raw_bk) if isinstance(raw_fixed_props, Mapping) else None
-                        deref_prop = ctb_deref_schema(prop_sc, defs_map) if isinstance(prop_sc, Mapping) else {}
-                        prop_accepts_obj = (
-                            deref_prop.get("type") == "object"
-                            or "properties" in deref_prop
-                            or "additionalProperties" in deref_prop
-                        )
-                        if not prop_accepts_obj:
-                            is_donor_override_obj = bool(raw_bv) and all(
-                                type(sk) is str and sk in fixed_props for sk in raw_bv.keys()
-                            )
-                        else:
-                            has_sibling_own_prop = any(
-                                type(ok) is str and ok != raw_bk and ok in fixed_props and ok not in known_donors
-                                for ok in point_val.keys()
-                            )
-                            sub_props_raw = deref_prop.get("properties")
-                            sub_props = (
-                                frozenset(k for k in sub_props_raw.keys() if type(k) is str)
-                                if isinstance(sub_props_raw, Mapping)
-                                else frozenset()
-                            )
-                            matches_outer_props = bool(raw_bv) and all(
-                                type(sk) is str and sk in fixed_props for sk in raw_bv.keys()
-                            )
-                            matches_inner_props = bool(raw_bv) and bool(sub_props) and all(
-                                type(sk) is str and sk in sub_props for sk in raw_bv.keys()
-                            )
-                            if not has_sibling_own_prop and matches_outer_props and not matches_inner_props:
-                                is_donor_override_obj = True
-                if is_donor_override_obj and isinstance(raw_bv, Mapping):
-                    sub_tgt = donor_targeted_entries.setdefault(raw_bk, {})
-                    for sub_k, sub_v in raw_bv.items():
-                        if type(sub_k) is str:
-                            sub_tgt[sub_k] = sub_v
-                else:
-                    proj_own_entries[raw_bk] = raw_bv
-
-            point_donor_san: dict[str, MutableJsonObject] = {}
-            proj_own_san: Optional[MutableJsonObject] = None
-            all_bucket_ok = True
-            for tgt_donor, tgt_payload in donor_targeted_entries.items():
-                d_res = _ctb_validate_schema_value(
-                    tgt_payload,
-                    point_schema,
-                    ctb_join_pointer(point_ptr, tgt_donor),
-                    eval_ctx,
-                    existing_node=bucket_map.get(tgt_donor),
-                    depth=0,
-                    issues=issues,
-                )
-                if not d_res.valid:
-                    all_bucket_ok = False
-                elif isinstance(d_res.sanitized, Mapping):
-                    point_donor_san[tgt_donor] = dict(d_res.sanitized)
-            if proj_own_entries or not donor_targeted_entries:
-                p_res = _ctb_validate_schema_value(
-                    proj_own_entries,
-                    point_schema,
-                    point_ptr,
-                    eval_ctx,
-                    existing_node=existing_point_val,
-                    depth=0,
-                    issues=issues,
-                )
-                if not p_res.valid:
-                    all_bucket_ok = False
-                elif isinstance(p_res.sanitized, Mapping):
-                    proj_own_san = dict(p_res.sanitized)
-            if not all_bucket_ok:
-                continue
-            if strict and len(issues) > pre_issue_len:
+            if not all_bucket_ok or (strict and len(issues) > pre_issue_len):
                 continue
             if point_donor_san:
                 donor_bucket_overrides[point_name] = point_donor_san

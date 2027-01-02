@@ -42,35 +42,17 @@ from core.packaging.env import (
     ImmutableVenvPool,
     acquire_env_lease_for_python,
     acquire_env_shared_lease,
+    env_compute_spec_from_deps,
+    env_resolve_manifest_specs,
     touch_env_last_used,
 )
-from _unit_helpers import assert_raises_val_error, check, expect_yscb_code, unlink_dir_symlink
-
-
-def _build_pure_wheel(wheel_dir: Path, dist_name: str, pkg_import_name: str, version: str, marker_val: int) -> Path:
-    wheel_dir.mkdir(parents=True, exist_ok=True)
-    whl_name = f"{pkg_import_name}-{version}-py3-none-any.whl"
-    whl_path = wheel_dir / whl_name
-    init_bytes = f"MARKER_VALUE = {marker_val}\nVERSION = {version!r}\n".encode("utf-8")
-    meta_bytes = f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n".encode("utf-8")
-    wheel_meta = b"Wheel-Version: 1.0\nGenerator: yscb-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-    rec_lines: list[str] = []
-    entries = (
-        (f"{pkg_import_name}/__init__.py", init_bytes),
-        (f"{pkg_import_name}-{version}.dist-info/METADATA", meta_bytes),
-        (f"{pkg_import_name}-{version}.dist-info/WHEEL", wheel_meta),
-    )
-    for arc_name, payload in entries:
-        b64_hash = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
-        rec_lines.append(f"{arc_name},sha256={b64_hash},{len(payload)}")
-    rec_arc = f"{pkg_import_name}-{version}.dist-info/RECORD"
-    rec_lines.append(f"{rec_arc},,")
-    rec_bytes = ("\n".join(rec_lines) + "\n").encode("utf-8")
-    with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for arc_name, payload in entries:
-            zf.writestr(arc_name, payload)
-        zf.writestr(rec_arc, rec_bytes)
-    return whl_path
+from _unit_helpers import (
+    assert_raises_val_error,
+    build_pure_wheel as _build_pure_wheel,
+    check,
+    expect_yscb_code,
+    unlink_dir_symlink,
+)
 
 
 def _build_sdist_tar_gz(wheel_dir: Path, dist_name: str, version: str) -> Path:
@@ -108,11 +90,11 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
     _build_pure_wheel(wheels_hp.path, "alpha-wheel-lib", "alpha_wheel_lib", "1.3.0", 130)
 
     pool = ImmutableVenvPool(yscb_root=yscb_hp, cache_dir=cache_hp)
-    spec_a = ImmutableVenvPool.compute_env_spec("code_intel", {"Alpha_Wheel.Lib": ">=1.0.0"})
-    spec_b = ImmutableVenvPool.compute_env_spec("code_intel", {"alpha-wheel-lib": ">=1.0.0"})
+    spec_a = env_compute_spec_from_deps("code_intel", {"Alpha_Wheel.Lib": ">=1.0.0"})
+    spec_b = env_compute_spec_from_deps("code_intel", {"alpha-wheel-lib": ">=1.0.0"})
     check(spec_a == spec_b and spec_a.env_hash == spec_b.env_hash, "PEP 503 normalization hash mismatch")
-    assert_raises_val_error(lambda: ImmutableVenvPool.compute_env_spec("empty_grp", {}))
-    assert_raises_val_error(lambda: ImmutableVenvPool.compute_env_spec(".hidden_grp", {"alpha-wheel-lib": ">=1.0.0"}))
+    assert_raises_val_error(lambda: env_compute_spec_from_deps("empty_grp", {}))
+    assert_raises_val_error(lambda: env_compute_spec_from_deps(".hidden_grp", {"alpha-wheel-lib": ">=1.0.0"}))
     for bad_direct_spec in (
         "https://evil.example/pkg-1.0-py3-none-any.whl",
         "pkg@https://evil.example/pkg.whl",
@@ -147,7 +129,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
         pip_dependencies={"beta-wheel-lib": "==2.0.0"},
         venv_group="ast",
     )
-    mod_prefix_specs = ImmutableVenvPool.resolve_group_specs((mf_mod_prefix, mf_plain_ast, mf_shared_ast_grp))
+    mod_prefix_specs = env_resolve_manifest_specs((mf_mod_prefix, mf_plain_ast, mf_shared_ast_grp))
     check(
         mod_prefix_specs[ModuleId("mod_ast")].group == "mod_mod_ast"
         and mod_prefix_specs[ModuleId("ast")].group == "mod_ast"
@@ -172,7 +154,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
         pip_dependencies={"Alpha.Wheel_Lib": "<1.3.0"},
         venv_group="code_intel",
     )
-    group_map = ImmutableVenvPool.resolve_group_specs((mf_zero, mf_one, mf_two))
+    group_map = env_resolve_manifest_specs((mf_zero, mf_one, mf_two))
     check(ModuleId("dev") not in group_map, "Tier 0 module must not resolve an EnvSpec")
     colocated_spec = group_map[ModuleId("ast")]
     check(
@@ -190,7 +172,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
         caught_cancel = True
     check(caught_cancel and not pool.is_env_ready(colocated_spec), "Cancelled ensure_env must not leave ready env")
 
-    missing_spec = ImmutableVenvPool.compute_env_spec("missing_pkg", {"nonexistent-wheel-xyz": "==9.9.9"})
+    missing_spec = env_compute_spec_from_deps("missing_pkg", {"nonexistent-wheel-xyz": "==9.9.9"})
     expect_yscb_code(
         lambda: pool.ensure_env(missing_spec, offline=True, wheel_cache_dir=wheels_hp),
         ErrorCode.ENV_BUILD_FAILED,
@@ -224,7 +206,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
     repaired = probe.repair(colocated_spec, offline=True, wheel_cache_dir=wheels_hp)
     check((not repaired.reused) and pool.is_env_ready(colocated_spec), "EnvHealthProbe.repair failed to rebuild env")
 
-    upgraded_spec = ImmutableVenvPool.compute_env_spec("code_intel", {"alpha-wheel-lib": ">=1.3.0"})
+    upgraded_spec = env_compute_spec_from_deps("code_intel", {"alpha-wheel-lib": ">=1.3.0"})
     build_v2 = pool.ensure_env(upgraded_spec, offline=True, wheel_cache_dir=wheels_hp)
     check(build_v2.env_dir != build_v1.env_dir and pool.is_env_ready(upgraded_spec))
 
@@ -285,7 +267,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
         f"Environment touched concurrently after GC scan start must not be deleted even under force_all: {gc_fresh_touch}",
     )
 
-    nometa_spec = ImmutableVenvPool.compute_env_spec("nometa_grp", {"alpha-wheel-lib": "==1.2.0"})
+    nometa_spec = env_compute_spec_from_deps("nometa_grp", {"alpha-wheel-lib": "==1.2.0"})
     nometa_dir = pool.get_env_dir(nometa_spec)
     nometa_dir.path.mkdir(parents=True, exist_ok=True)
     (nometa_dir.path / "marker.txt").write_text("inflight", encoding="utf-8")
@@ -317,7 +299,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
     )
 
     _build_sdist_tar_gz(wheels_hp.path, "sdist-only-pkg", "1.0.0")
-    sdist_spec = ImmutableVenvPool.compute_env_spec("sdist_grp", {"sdist-only-pkg": "==1.0.0"})
+    sdist_spec = env_compute_spec_from_deps("sdist_grp", {"sdist-only-pkg": "==1.0.0"})
     expect_yscb_code(
         lambda: pool.ensure_env(sdist_spec, offline=True, wheel_cache_dir=wheels_hp),
         ErrorCode.ENV_BUILD_FAILED,
@@ -325,7 +307,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
 
     for idx_w in range(6):
         _build_pure_wheel(wheels_hp.path, f"cancel-pkg-{idx_w}", f"cancel_pkg_{idx_w}", "1.0.0", idx_w)
-    mid_cancel_spec = ImmutableVenvPool.compute_env_spec(
+    mid_cancel_spec = env_compute_spec_from_deps(
         "mid_cancel_grp",
         {f"cancel-pkg-{idx_w}": "==1.0.0" for idx_w in range(6)},
     )
@@ -361,7 +343,7 @@ def _verify_packaging_env_pool_probe_and_gc(suite_root: Path) -> None:
         "Mid-flight cancelled ensure_env must clean up all .staging_* directories",
     )
 
-    conc_spec = ImmutableVenvPool.compute_env_spec("conc_grp", {"alpha-wheel-lib": "==1.3.0"})
+    conc_spec = env_compute_spec_from_deps("conc_grp", {"alpha-wheel-lib": "==1.3.0"})
     barrier = threading.Barrier(4)
     conc_results: list[EnvBuildResult] = []
     conc_errs: list[BaseException] = []
@@ -408,7 +390,7 @@ class TestPackagingEnv(LogicalTestFixture):
         cache_dir = yscb_root / ".cache"
         (cache_dir / "locks").mkdir(parents=True, exist_ok=True)
         pool = ImmutableVenvPool(yscb_root=HostPath(yscb_root), cache_dir=HostPath(cache_dir))
-        spec = ImmutableVenvPool.resolve_group_specs(
+        spec = env_resolve_manifest_specs(
             (
                 ModuleManifest(
                     id=ModuleId("alpha"),
@@ -457,7 +439,7 @@ class TestPackagingEnv(LogicalTestFixture):
         finally:
             os.chmod(ext_dir, stat.S_IWRITE | stat.S_IREAD | stat.S_IXUSR)
 
-        sp_spec = ImmutableVenvPool.compute_env_spec("sp_guard", {"demo-lib": ">=1.0.0"})
+        sp_spec = env_compute_spec_from_deps("sp_guard", {"demo-lib": ">=1.0.0"})
         sp_env_dir = env_pool.get_env_dir(sp_spec)
         sp_env_dir.path.mkdir(parents=True, exist_ok=True)
         ext_sp_target = ws / "outside_site_packages"
@@ -471,3 +453,193 @@ class TestPackagingEnv(LogicalTestFixture):
             )
         finally:
             unlink_dir_symlink(sym_lib)
+
+    def test_env_leases_gc_isolation_site_packages_and_extras(self) -> None:
+        # Short paths & group names prevent Windows MAX_PATH (260-char) overflow during pip venv build
+        ws = self.temp_dir / "el"
+        yscb_root = HostPath(ws / ".yscb")
+        cache_dir = HostPath(yscb_root.path / ".cache")
+        wheels_dir = HostPath(ws / "wh")
+        for d in (yscb_root.path, cache_dir.path, wheels_dir.path):
+            d.mkdir(parents=True, exist_ok=True)
+        pool = ImmutableVenvPool(yscb_root=yscb_root, cache_dir=cache_dir)
+
+        with self.subTest("site_packages_extras_and_custom_cache_lease"):
+            sp_spec = env_compute_spec_from_deps("ig", {"demo_pkg": ">=1.0", "demo-pkg[cli,http]": "<2.0"})
+            check(sp_spec.pip_specs == ("demo-pkg[cli,http]<2.0,>=1.0",), f"PEP 503 extras merge failed: {sp_spec.pip_specs}")
+            posix_sp, win_sp = pool.get_site_packages_dirs(sp_spec)
+            check("site-packages" in str(posix_sp) and str(win_sp).endswith(os.path.join("Lib", "site-packages")))
+            assert_raises_val_error(lambda: touch_env_last_used(HostPath(yscb_root.path / ".venv" / "none"), min_interval_sec=True))
+            custom_cache = HostPath(ws / "cc")
+            c_pool = ImmutableVenvPool(yscb_root=yscb_root, cache_dir=custom_cache)
+            sample_h = EnvHash("a" * 64)
+            c_lease = acquire_env_shared_lease(c_pool, sample_h)
+            check(c_lease is not None)
+            try:
+                check((custom_cache.path / "locks" / f"env_{sample_h.short(16)}.lock").is_file())
+            finally:
+                if c_lease is not None:
+                    c_lease.release()
+
+        with self.subTest("shared_lease_gc_protection_corrupt_dir_guard_and_cross_group_isolation"):
+            _build_pure_wheel(wheels_dir.path, "lw-lib", "lw_lib", "1.0.0", 100)
+            spec_a = env_compute_spec_from_deps("ga", {"lw-lib": "==1.0.0"})
+            spec_b = env_compute_spec_from_deps("gb", {"lw-lib": "==1.0.0"})
+            check(spec_a.env_hash == spec_b.env_hash and spec_a.dirname != spec_b.dirname)
+            built_a = pool.ensure_env(spec_a, offline=True, wheel_cache_dir=wheels_dir)
+            built_b = pool.ensure_env(spec_b, offline=True, wheel_cache_dir=wheels_dir)
+            env_dir = built_a.env_dir
+            meta_p = env_dir.path / ".yscb_env_meta.json"
+            st_before = os.lstat(meta_p)
+            check(touch_env_last_used(env_dir, min_interval_sec=3600.0) is False)
+            check(os.lstat(meta_p).st_mtime_ns == st_before.st_mtime_ns)
+            check(touch_env_last_used(env_dir, min_interval_sec=0.0) is True)
+
+            aged = json.loads(meta_p.read_text(encoding="utf-8"))
+            aged["last_used_epoch_sec"] = time.time() - (9.0 * 86400.0)
+            meta_p.write_text(json.dumps(aged), encoding="utf-8")
+            check(touch_env_last_used(env_dir, min_interval_sec=3600.0) is True)
+            gc_pol = EnvGcPolicy(grace_days=7.0, keep_inactive_per_group=1)
+            gc_ret = EnvGarbageCollector(pool, policy=gc_pol).collect((), force_all=False)
+            check(env_dir in gc_ret.retained_rollback_dirs and env_dir.path.is_dir())
+            check(touch_env_last_used(HostPath(ws / "missing_env")) is False)
+
+            l1 = acquire_env_shared_lease(pool, spec_a.env_hash)
+            l2 = acquire_env_shared_lease(pool, spec_a.env_hash)
+            try:
+                check(l1 is not None and l1.is_shared and l2 is not None and l2.is_shared)
+                gc_held = EnvGarbageCollector(pool, policy=gc_pol).collect((), force_all=True)
+                check(env_dir in gc_held.skipped_locked_dirs and env_dir not in gc_held.removed_dirs)
+            finally:
+                if l2 is not None:
+                    l2.release()
+                if l1 is not None:
+                    l1.release()
+
+            check(acquire_env_lease_for_python(pool, HostPath(sys.executable)) is None)
+            py_l = acquire_env_lease_for_python(pool, built_a.python_exe)
+            check(py_l is not None and py_l.is_shared)
+            try:
+                # Cross-group isolation: leased ga skipped while same-hash gb is collected
+                gc_iso = EnvGarbageCollector(pool, policy=EnvGcPolicy(grace_days=0.0, keep_inactive_per_group=0)).collect((), force_all=True)
+                check(built_a.env_dir in gc_iso.skipped_locked_dirs and built_b.env_dir in gc_iso.removed_dirs)
+
+                # Active dir lease blocks ensure_env from deleting corrupt env dir
+                sentinel_f = env_dir.path / "leased_sentinel.txt"
+                sentinel_f.write_text("still_leased", encoding="utf-8")
+                meta_p.write_text("{broken_meta", encoding="utf-8")
+                check(not pool.is_env_ready(spec_a))
+                expect_yscb_code(lambda: pool.ensure_env(spec_a, offline=True, wheel_cache_dir=wheels_dir), ErrorCode.ENV_BUILD_FAILED)
+                check(env_dir.path.is_dir() and sentinel_f.read_text(encoding="utf-8") == "still_leased")
+            finally:
+                if py_l is not None:
+                    py_l.release()
+
+            # Live-PID .staging_orphan must not be swept by GC
+            orph_dir = yscb_root.path / ".venv" / f".staging_orphan_ga_{os.getpid()}_1_deadbeef"
+            orph_dir.mkdir(parents=True, exist_ok=True)
+            _ = EnvGarbageCollector(pool, policy=EnvGcPolicy(grace_days=0.0, keep_inactive_per_group=0)).collect((), force_all=True)
+            check(orph_dir.is_dir(), "Live-PID .staging_orphan must not be swept")
+            shutil.rmtree(orph_dir, ignore_errors=True)
+
+    def test_env_probe_timeout_and_repair_rollback_negatives(self) -> None:
+        ws = self.temp_dir / "ep"
+        yscb_root = HostPath(ws / ".yscb")
+        cache_dir = HostPath(yscb_root.path / ".cache")
+        wheels_dir = HostPath(ws / "wh")
+        for d in (yscb_root.path, cache_dir.path, wheels_dir.path):
+            d.mkdir(parents=True, exist_ok=True)
+        pool = ImmutableVenvPool(yscb_root=yscb_root, cache_dir=cache_dir)
+        probe = EnvHealthProbe(pool)
+        spec = env_compute_spec_from_deps("pr", {"pr-lib": "==1.0.0"})
+
+        with self.subTest("invalid_import_modules_rejected_and_excl_lock_refuses_shared_lease"):
+            for bad_mod in ("", "123mod", "bad;import", "os..path"):
+                assert_raises_val_error(lambda m=bad_mod: probe.check_deep(spec, import_modules=(m,)))
+            excl_hash = EnvHash("0" * 16)
+            excl_lock = FileLock(cache_dir.join("locks", f"env_{excl_hash.short(16)}.lock"), allow_transitions=False)
+            excl_lock.acquire(shared=False, blocking=False)
+            try:
+                check(acquire_env_shared_lease(pool, excl_hash) is None)
+            finally:
+                excl_lock.release()
+
+        with self.subTest("deep_probe_timeout_kills_process_and_reports_unhealthy"):
+            _build_pure_wheel(wheels_dir.path, "pr-lib", "pr_lib", "1.0.0", 1)
+            built = pool.ensure_env(spec, offline=True, wheel_cache_dir=wheels_dir)
+
+            class _SlowProcTree:
+                def __init__(self, *_a: object, **_kw: object) -> None:
+                    self.killed = False
+
+                def __enter__(self) -> _SlowProcTree:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def poll(self) -> Optional[int]:
+                    return None
+
+                def kill_tree_now(self) -> None:
+                    self.killed = True
+
+            slow_holder: list[_SlowProcTree] = []
+
+            def _make_slow(*args: object, **kwargs: object) -> _SlowProcTree:
+                inst = _SlowProcTree(*args, **kwargs)
+                slow_holder.append(inst)
+                return inst
+
+            with mock.patch("core.packaging.env.probe.ManagedProcessTree", side_effect=_make_slow):
+                rep = probe.check_deep(spec, import_modules=("pr_lib",), timeout_sec=0.05)
+            check(
+                rep.quick_ok is True
+                and rep.deep_import_ok is False
+                and any("timed out" in iss for iss in rep.issues)
+                and bool(slow_holder)
+                and slow_holder[0].killed is True,
+                f"Expected deep probe timeout to kill process tree: {rep}",
+            )
+
+            # Repair promote failure must roll back evicted directory back to target_dir
+            from core.packaging.env.pool import env_repair_under_lock
+
+            sentinel = built.env_dir.path / "repair_keep.txt"
+            sentinel.write_text("keep_me", encoding="utf-8")
+            real_replace = os.replace
+
+            def _fail_staging_promote(src: object, dst: object, *a: object, **kw: object) -> None:
+                bn = os.path.basename(os.fspath(src))
+                if bn.startswith(".staging_") and not bn.startswith(".staging_repair_"):
+                    raise OSError("Simulated promote failure")
+                real_replace(src, dst, *a, **kw)
+
+            with mock.patch("core.packaging.env.pool.os.replace", side_effect=_fail_staging_promote):
+                expect_yscb_code(
+                    lambda: env_repair_under_lock(pool, spec, offline=True, wheel_cache_dir=wheels_dir),
+                    ErrorCode.ENV_BUILD_FAILED,
+                )
+            check(
+                built.env_dir.path.is_dir() and sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "keep_me",
+                "Failed repair promote must restore evicted env directory intact",
+            )
+
+        if not IS_WINDOWS and os.geteuid() != 0:
+            with self.subTest("posix_readonly_parent_skips_gc_eviction"):
+                ro_ws = ws / "ro_gc"
+                ro_pool = ImmutableVenvPool(yscb_root=HostPath(ro_ws / ".yscb"), cache_dir=HostPath(ro_ws / ".yscb" / ".cache"))
+                ro_spec = env_compute_spec_from_deps("ro", {"demo-lib": "==1.0.0"})
+                ro_dir = ro_pool.get_env_dir(ro_spec)
+                ro_dir.path.mkdir(parents=True, exist_ok=True)
+                (ro_dir.path / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+                (ro_dir.path / ".yscb_env_meta.json").write_text(
+                    json.dumps({"group": ro_spec.group, "env_hash": ro_spec.env_hash.value, "py_tag": ro_spec.py_tag, "platform_tag": ro_spec.platform_tag, "pip_specs": list(ro_spec.pip_specs), "created_at_utc": "2026-11-22T00:00:00Z", "last_used_epoch_sec": 100.0, "complete": True}),
+                    encoding="utf-8",
+                )
+                os.chmod(ro_dir.path.parent, stat.S_IREAD | stat.S_IXUSR)
+                try:
+                    res_ro = EnvGarbageCollector(ro_pool).collect((), force_all=True)
+                    check(ro_dir in res_ro.skipped_locked_dirs and (ro_dir.path / "pyvenv.cfg").is_file())
+                finally:
+                    os.chmod(ro_dir.path.parent, stat.S_IWRITE | stat.S_IREAD | stat.S_IXUSR)

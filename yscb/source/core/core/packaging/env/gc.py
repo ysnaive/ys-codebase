@@ -16,6 +16,7 @@ from typing import Final, Optional, Sequence
 from core.filesystem.fs import (
     is_symlink_or_reparse,
     resolve_contained_subpath,
+    robust_rmtree_nofollow,
     try_resolve_contained_subpath,
 )
 from core.foundation.errors import YscbError
@@ -38,11 +39,22 @@ from core.packaging.env.spec import (
     EnvMetadata,
     EnvSpec,
     env_read_metadata,
-    env_robust_rmtree,
 )
 
 _STAGING_PREFIX: Final[str] = ".staging_"
 _SECONDS_PER_DAY: Final[float] = 86400.0
+_WIN_ERROR_ACCESS_DENIED: Final[int] = 5
+_WIN_ERROR_SHARING_VIOLATION: Final[int] = 32
+_WIN_ERROR_LOCK_VIOLATION: Final[int] = 33
+_WIN_ERROR_DIR_NOT_EMPTY: Final[int] = 145
+_WIN_LOCKED_ERRCODES: Final[frozenset[int]] = frozenset(
+    {
+        _WIN_ERROR_ACCESS_DENIED,
+        _WIN_ERROR_SHARING_VIOLATION,
+        _WIN_ERROR_LOCK_VIOLATION,
+        _WIN_ERROR_DIR_NOT_EMPTY,
+    }
+)
 _LOCKED_ERRNOS: Final[frozenset[int]] = frozenset(
     {
         errno.EACCES,
@@ -93,7 +105,7 @@ def _is_locked_os_error(exc: OSError) -> bool:
         return True
     if IS_WINDOWS:
         win_err = exc.winerror
-        if isinstance(win_err, int) and win_err in (5, 32, 33, 145):
+        if isinstance(win_err, int) and win_err in _WIN_LOCKED_ERRCODES:
             return True
     return False
 
@@ -101,7 +113,7 @@ def _is_locked_os_error(exc: OSError) -> bool:
 def _try_remove_env_tree(target_dir: HostPath) -> bool:
     """入目錄->禁穿透刪樹遇鎖略過->回bool或拋OSError"""
     try:
-        env_robust_rmtree(target_dir.path, clear_readonly_files=True)
+        robust_rmtree_nofollow(target_dir.path, max_retries=1, ignore_missing=True)
         return True
     except OSError as exc:
         if _is_locked_os_error(exc):
@@ -184,6 +196,140 @@ class EnvGarbageCollector:
             self._gc_seq += 1
             return self._gc_seq
 
+    def _partition_inactive_envs(
+        self,
+        active_keys: frozenset[str],
+        *,
+        force_all: bool,
+        scan_started_epoch: float,
+        grace_sec: float,
+        keep_count: int,
+    ) -> tuple[
+        list[HostPath],
+        dict[str, int],
+        list[tuple[HostPath, Optional[EnvMetadata], Optional[tuple[int, int]]]],
+    ]:
+        """分群整理非活躍環境 -> 依保留視窗拆分為保留回滾串列與待驅逐串列。"""
+        eligible_by_group: dict[str, list[_EnvInactiveCandidate]] = {}
+        slated_for_removal: list[tuple[HostPath, Optional[EnvMetadata], Optional[tuple[int, int]]]] = []
+        for env_dir, meta in self._pool.list_envs():
+            if env_dir.comparison_key in active_keys:
+                continue
+            if (
+                not force_all
+                and keep_count > 0
+                and grace_sec > 0.0
+                and meta is not None
+                and meta.complete
+                and env_find_python_exe(env_dir) is not None
+                and (scan_started_epoch - meta.last_used_epoch_sec) < grace_sec
+            ):
+                eligible_by_group.setdefault(meta.group, []).append(
+                    _EnvInactiveCandidate(env_dir=env_dir, meta=meta)
+                )
+            else:
+                slated_for_removal.append((env_dir, meta, _stat_env_meta_sig(env_dir)))
+
+        retained_rollback: list[HostPath] = []
+        retained_per_group: dict[str, int] = {}
+        for group_name in sorted(eligible_by_group):
+            ranked = sorted(
+                eligible_by_group[group_name],
+                key=lambda item: (-item.meta.last_used_epoch_sec, str(item.env_dir)),
+            )
+            kept_slice = ranked[:keep_count]
+            retained_per_group[group_name] = len(kept_slice)
+            retained_rollback.extend(kept_item.env_dir for kept_item in kept_slice)
+            for excess_item in ranked[keep_count:]:
+                slated_for_removal.append(
+                    (excess_item.env_dir, excess_item.meta, _stat_env_meta_sig(excess_item.env_dir))
+                )
+        return (retained_rollback, retained_per_group, slated_for_removal)
+
+    def _evict_single_inactive_env(
+        self,
+        venv_root: HostPath,
+        target_dir: HostPath,
+        target_meta: Optional[EnvMetadata],
+        init_sig: Optional[tuple[int, int]],
+        *,
+        force_all: bool,
+        scan_started_epoch: float,
+        grace_sec: float,
+        keep_count: int,
+        retained_per_group: dict[str, int],
+        retained_rollback: list[HostPath],
+        removed: list[HostPath],
+        skipped_locked: list[HostPath],
+    ) -> None:
+        """非阻塞試取三獨占鎖、重驗 TOCTOU 簽章並原子移出刪除非活躍環境。"""
+        cand_hash = (
+            target_meta.env_hash
+            if target_meta is not None
+            else env_extract_dirname_tail_hash(target_dir.path.name)
+        )
+        # Why: 非阻塞試取三獨占鎖，競爭即跳過保零阻塞
+        held_locks = env_try_acquire_gc_locks_nonblocking(self._pool, target_dir.path.name, cand_hash)
+        if held_locks is None:
+            skipped_locked.append(target_dir)
+            return
+        try:
+            if not os.path.lexists(str(target_dir)):
+                return
+            fresh_meta = env_read_metadata(target_dir)
+            if fresh_meta is not None and fresh_meta.complete:
+                prev_used = (
+                    target_meta.last_used_epoch_sec
+                    if (target_meta is not None and target_meta.complete)
+                    else -1.0
+                )
+                # Why: 獲鎖重驗簽章防掃描後復活之TOCTOU誤刪
+                fresh_sig = _stat_env_meta_sig(target_dir)
+                if (
+                    fresh_meta.last_used_epoch_sec > scan_started_epoch
+                    or fresh_meta.last_used_epoch_sec > prev_used
+                    or (init_sig is not None and fresh_sig is not None and fresh_sig != init_sig)
+                ):
+                    return
+            if (
+                not force_all
+                and keep_count > 0
+                and grace_sec > 0.0
+                and fresh_meta is not None
+                and fresh_meta.complete
+                and (time.time() - fresh_meta.last_used_epoch_sec) < grace_sec
+                and retained_per_group.get(fresh_meta.group, 0) < keep_count
+            ):
+                retained_per_group[fresh_meta.group] = retained_per_group.get(fresh_meta.group, 0) + 1
+                retained_rollback.append(target_dir)
+                return
+            evict_name = f".staging_gc_{target_dir.path.name}_{os.getpid()}_{self._next_gc_seq()}"
+            evict_dir = resolve_contained_subpath(venv_root, evict_name)
+            try:
+                os.replace(str(target_dir), str(evict_dir))
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if _is_locked_os_error(exc):
+                    skipped_locked.append(target_dir)
+                    return
+                raise
+            if _try_remove_env_tree(evict_dir):
+                removed.append(target_dir)
+            else:
+                orphan_evict = resolve_contained_subpath(
+                    venv_root,
+                    f".staging_gc_orphan_{self._next_gc_seq()}_{target_dir.path.name}",
+                )
+                try:
+                    os.replace(str(evict_dir), str(orphan_evict))
+                except OSError:
+                    pass
+                skipped_locked.append(target_dir)
+        finally:
+            for lk in reversed(held_locks):
+                lk.release()
+
     def collect(
         self,
         active_specs: Sequence[EnvSpec],
@@ -203,121 +349,35 @@ class EnvGarbageCollector:
         cleaned_staging: list[HostPath] = []
         skipped_locked: list[HostPath] = []
         removed: list[HostPath] = []
-        retained_rollback: list[HostPath] = []
 
         _sweep_orphan_staging_dirs(venv_root, cleaned_staging, skipped_locked)
-
-        active_keys = {self._pool.get_env_dir(spec).comparison_key for spec in active_tup}
+        active_keys = frozenset(self._pool.get_env_dir(spec).comparison_key for spec in active_tup)
         scan_started_epoch = time.time()
         grace_sec = self._policy.grace_days * _SECONDS_PER_DAY
         keep_count = self._policy.keep_inactive_per_group
 
-        eligible_by_group: dict[str, list[_EnvInactiveCandidate]] = {}
-        slated_for_removal: list[tuple[HostPath, Optional[EnvMetadata], Optional[tuple[int, int]]]] = []
-
-        for env_dir, meta in self._pool.list_envs():
-            if env_dir.comparison_key in active_keys:
-                continue
-            if (
-                not force_all
-                and keep_count > 0
-                and grace_sec > 0.0
-                and meta is not None
-                and meta.complete
-                and env_find_python_exe(env_dir) is not None
-                and (scan_started_epoch - meta.last_used_epoch_sec) < grace_sec
-            ):
-                eligible_by_group.setdefault(meta.group, []).append(
-                    _EnvInactiveCandidate(env_dir=env_dir, meta=meta)
-                )
-            else:
-                slated_for_removal.append((env_dir, meta, _stat_env_meta_sig(env_dir)))
-
-        retained_per_group: dict[str, int] = {}
-        for group_name in sorted(eligible_by_group):
-            ranked = sorted(
-                eligible_by_group[group_name],
-                key=lambda item: (-item.meta.last_used_epoch_sec, str(item.env_dir)),
-            )
-            kept_slice = ranked[:keep_count]
-            retained_per_group[group_name] = len(kept_slice)
-            for kept_item in kept_slice:
-                retained_rollback.append(kept_item.env_dir)
-            for excess_item in ranked[keep_count:]:
-                slated_for_removal.append((excess_item.env_dir, excess_item.meta, _stat_env_meta_sig(excess_item.env_dir)))
-
+        retained_rollback, retained_per_group, slated_for_removal = self._partition_inactive_envs(
+            active_keys,
+            force_all=force_all,
+            scan_started_epoch=scan_started_epoch,
+            grace_sec=grace_sec,
+            keep_count=keep_count,
+        )
         for target_dir, target_meta, init_sig in slated_for_removal:
-            cand_hash = (
-                target_meta.env_hash
-                if target_meta is not None
-                else env_extract_dirname_tail_hash(target_dir.path.name)
+            self._evict_single_inactive_env(
+                venv_root,
+                target_dir,
+                target_meta,
+                init_sig,
+                force_all=force_all,
+                scan_started_epoch=scan_started_epoch,
+                grace_sec=grace_sec,
+                keep_count=keep_count,
+                retained_per_group=retained_per_group,
+                retained_rollback=retained_rollback,
+                removed=removed,
+                skipped_locked=skipped_locked,
             )
-            # Why: 非阻塞試取三獨占鎖，競爭即跳過保零阻塞
-            held_locks = env_try_acquire_gc_locks_nonblocking(
-                self._pool,
-                target_dir.path.name,
-                cand_hash,
-            )
-            if held_locks is None:
-                skipped_locked.append(target_dir)
-                continue
-            try:
-                if not os.path.lexists(str(target_dir)):
-                    continue
-                fresh_meta = env_read_metadata(target_dir)
-                if fresh_meta is not None and fresh_meta.complete:
-                    prev_used = (
-                        target_meta.last_used_epoch_sec
-                        if (target_meta is not None and target_meta.complete)
-                        else -1.0
-                    )
-                    # Why: 獲鎖重驗簽章防掃描後復活之TOCTOU誤刪
-                    fresh_sig = _stat_env_meta_sig(target_dir)
-                    if (
-                        fresh_meta.last_used_epoch_sec > scan_started_epoch
-                        or fresh_meta.last_used_epoch_sec > prev_used
-                        or (init_sig is not None and fresh_sig is not None and fresh_sig != init_sig)
-                    ):
-                        continue
-                if (
-                    not force_all
-                    and keep_count > 0
-                    and grace_sec > 0.0
-                    and fresh_meta is not None
-                    and fresh_meta.complete
-                    and (time.time() - fresh_meta.last_used_epoch_sec) < grace_sec
-                    and retained_per_group.get(fresh_meta.group, 0) < keep_count
-                ):
-                    retained_per_group[fresh_meta.group] = retained_per_group.get(fresh_meta.group, 0) + 1
-                    retained_rollback.append(target_dir)
-                    continue
-                evict_name = f".staging_gc_{target_dir.path.name}_{os.getpid()}_{self._next_gc_seq()}"
-                evict_dir = resolve_contained_subpath(venv_root, evict_name)
-                try:
-                    os.replace(str(target_dir), str(evict_dir))
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    if _is_locked_os_error(exc):
-                        skipped_locked.append(target_dir)
-                        continue
-                    raise
-                if _try_remove_env_tree(evict_dir):
-                    removed.append(target_dir)
-                else:
-                    orphan_evict = resolve_contained_subpath(
-                        venv_root,
-                        f".staging_gc_orphan_{self._next_gc_seq()}_{target_dir.path.name}",
-                    )
-                    try:
-                        os.replace(str(evict_dir), str(orphan_evict))
-                    except OSError:
-                        pass
-                    skipped_locked.append(target_dir)
-            finally:
-                if held_locks is not None:
-                    for lk in reversed(held_locks):
-                        lk.release()
 
         return EnvGcResult(
             removed_dirs=tuple(removed),

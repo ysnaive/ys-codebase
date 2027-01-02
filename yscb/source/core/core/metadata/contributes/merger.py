@@ -12,12 +12,12 @@ from dataclasses import dataclass, field
 from typing import Final, Optional
 
 from core.foundation.json_strict import JsonObject, JsonValue, MutableJsonObject
+from core.metadata.config import canonical_json_key
 from core.metadata.contributes.provenance import CtbProvenanceTracker, ctb_join_pointer
 from core.metadata.contributes.spec import ContributesSchemaBundle, MergeStrategy
 from core.metadata.contributes.validator import (
     ValidationIssue,
     ValidationSeverity,
-    ctb_canonical_json_key,
     ctb_deref_schema,
     ctb_deref_schema_info,
     ctb_extract_unique_item_id,
@@ -31,8 +31,11 @@ _CTB_UNIQUE_SCAN_MAX_NODES: Final[int] = 2048
 
 @dataclass(slots=True)
 class _CtbMergeCtx:
-    """單次貢獻合併期間傳遞嚴格度、專案覆寫旗標、UNIQUE 擁有者表、診斷串列與記憶化表之私有短期可變上下文。"""
+    """單次貢獻合併期間傳遞定義、貢獻者、溯源器、嚴格度、UNIQUE 擁有者表與診斷之私有短期可變上下文。"""
 
+    defs: JsonObject
+    donor: str
+    prov: CtbProvenanceTracker
     source_label: str
     strict: bool
     is_project_override: bool
@@ -40,6 +43,16 @@ class _CtbMergeCtx:
     issues: list[ValidationIssue]
     unique_schema_memo: dict[int, bool] = field(default_factory=dict)
     unique_schema_pinned: list[object] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CtbMergeTargetState:
+    """封裝單一目標模組聚合期間之可變累加狀態（raw_merged、prov、unique_owners、issues）。"""
+
+    raw_merged: MutableJsonObject
+    prov: CtbProvenanceTracker
+    unique_owners: dict[str, dict[str, str]]
+    issues: list[ValidationIssue]
 
 
 def _ctb_clone_json_value(val: JsonValue) -> JsonValue:
@@ -498,15 +511,13 @@ def _ctb_seed_unique_owners_recursive(
     ptr: str,
     val: JsonValue,
     schema: JsonObject,
-    defs: JsonObject,
-    donor: str,
     ctx: _CtbMergeCtx,
 ) -> None:
-    """輸入新節點 ptr、val、schema、$defs、donor 與上下文 -> 對 UNIQUE 層登記擁有者並遞迴走訪子樹（無 I/O） -> 原地更新 unique_owners 不拋錯。"""
-    if not _ctb_schema_has_unique_strategy(schema, defs, ctx):
+    """輸入新節點 ptr、val、schema 與上下文 -> 對 UNIQUE 層登記擁有者並遞迴走訪子樹（無 I/O） -> 原地更新 unique_owners 不拋錯。"""
+    if not _ctb_schema_has_unique_strategy(schema, ctx.defs, ctx):
         return
-    resolved = _ctb_deref_preserving_meta(schema, defs)
-    active_sc = _ctb_select_branch_for_value(resolved, val, defs)
+    resolved = _ctb_deref_preserving_meta(schema, ctx.defs)
+    active_sc = _ctb_select_branch_for_value(resolved, val, ctx.defs)
     raw_m = resolved.get("x-yscb-merge")
     if raw_m is None:
         raw_m = active_sc.get("x-yscb-merge")
@@ -515,26 +526,26 @@ def _ctb_seed_unique_owners_recursive(
         owners = ctx.unique_owners.setdefault(ptr, {})
         if isinstance(val, Mapping):
             for k in val:
-                owners[k] = donor
+                owners[k] = ctx.donor
         elif isinstance(val, list):
             for item in val:
-                owners[ctb_extract_unique_item_id(item)] = donor
+                owners[ctb_extract_unique_item_id(item)] = ctx.donor
         else:
-            owners["__self__"] = donor
+            owners["__self__"] = ctx.donor
     if isinstance(val, Mapping):
         for k, v in val.items():
-            child_sc, _ = _ctb_resolve_child_schema(active_sc, k, defs, v)
-            _ctb_seed_unique_owners_recursive(ctb_join_pointer(ptr, k), v, child_sc, defs, donor, ctx)
+            child_sc, _ = _ctb_resolve_child_schema(active_sc, k, ctx.defs, v)
+            _ctb_seed_unique_owners_recursive(ctb_join_pointer(ptr, k), v, child_sc, ctx)
     elif isinstance(val, list):
         pfx = active_sc.get("prefixItems")
         if isinstance(pfx, (list, tuple)):
             for idx, item in enumerate(val):
                 elem_sc = pfx[idx] if idx < len(pfx) and isinstance(pfx[idx], Mapping) else {}
-                _ctb_seed_unique_owners_recursive(f"{ptr}/{idx}", item, elem_sc, defs, donor, ctx)
+                _ctb_seed_unique_owners_recursive(f"{ptr}/{idx}", item, elem_sc, ctx)
         else:
-            item_sc = _ctb_resolve_array_item_schema(active_sc, defs)
+            item_sc = _ctb_resolve_array_item_schema(active_sc, ctx.defs)
             for idx, item in enumerate(val):
-                _ctb_seed_unique_owners_recursive(f"{ptr}/{idx}", item, item_sc, defs, donor, ctx)
+                _ctb_seed_unique_owners_recursive(f"{ptr}/{idx}", item, item_sc, ctx)
 
 
 def _ctb_extend_list(
@@ -549,10 +560,10 @@ def _ctb_extend_list(
     prov.touch(ptr, donor)
     if dedupe:
         seen_canon: dict[str, int] = {
-            ctb_canonical_json_key(item): idx for idx, item in enumerate(existing)
+            canonical_json_key(item): idx for idx, item in enumerate(existing)
         }
         for item in incoming:
-            ck = ctb_canonical_json_key(item)
+            ck = canonical_json_key(item)
             if ck in seen_canon:
                 dup_idx = seen_canon[ck]
                 prov.touch(f"{ptr}/{dup_idx}", donor, update_owner=False)
@@ -576,14 +587,12 @@ def _ctb_merge_unique_container(
     incoming: JsonValue,
     ptr: str,
     schema: JsonObject,
-    defs: JsonObject,
-    donor: str,
-    prov: CtbProvenanceTracker,
     ctx: _CtbMergeCtx,
 ) -> JsonValue:
-    """輸入 UNIQUE 新舊值、Schema、donor、溯源器與上下文 -> 攔截跨模組碰撞記診斷，放行專案覆寫並互斥清理 /uri_schemes（無 I/O） -> 回傳合併值不拋錯。"""
+    """輸入 UNIQUE 新舊值、Schema 與上下文 -> 攔截跨模組碰撞記診斷，放行專案覆寫並互斥清理 /uri_schemes（無 I/O） -> 回傳合併值不拋錯。"""
     owners = ctx.unique_owners.setdefault(ptr, {})
     severity = ValidationSeverity.ERROR if ctx.strict else ValidationSeverity.WARNING
+    defs, donor, prov = ctx.defs, ctx.donor, ctx.prov
 
     if isinstance(existing, dict) and isinstance(incoming, Mapping):
         active_map_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
@@ -623,15 +632,13 @@ def _ctb_merge_unique_container(
                         elif raw_inc.get("config_binding") is not None and "target_uri" in ex_scheme_dict:
                             ex_scheme_dict.pop("target_uri", None)
                             prov.prune_pointer(ctb_join_pointer(child_ptr, "target_uri"))
-                existing[key] = _ctb_merge_node(
-                    existing[key], raw_inc, child_ptr, child_sc, defs, MergeStrategy.MERGE, donor, prov, ctx
-                )
+                existing[key] = _ctb_merge_node(existing[key], raw_inc, child_ptr, child_sc, MergeStrategy.MERGE, ctx)
             else:
                 touched_any = True
                 cloned_v = _ctb_clone_json_value(raw_inc)
                 existing[key] = cloned_v
                 owners[key] = donor
-                _ctb_seed_unique_owners_recursive(child_ptr, cloned_v, child_sc, defs, donor, ctx)
+                _ctb_seed_unique_owners_recursive(child_ptr, cloned_v, child_sc, ctx)
                 prov.record_subtree(child_ptr, cloned_v, donor)
         if touched_any:
             prov.touch(ptr, donor)
@@ -664,9 +671,7 @@ def _ctb_merge_unique_container(
                     )
                     continue
                 touched_any = True
-                existing[exist_idx] = _ctb_merge_node(
-                    existing[exist_idx], raw_inc, elem_ptr, item_sc, defs, MergeStrategy.MERGE, donor, prov, ctx
-                )
+                existing[exist_idx] = _ctb_merge_node(existing[exist_idx], raw_inc, elem_ptr, item_sc, MergeStrategy.MERGE, ctx)
             else:
                 touched_any = True
                 new_idx = len(existing)
@@ -674,7 +679,7 @@ def _ctb_merge_unique_container(
                 existing.append(cloned_item)
                 id_to_idx[uid] = new_idx
                 owners[uid] = donor
-                _ctb_seed_unique_owners_recursive(f"{ptr}/{new_idx}", cloned_item, item_sc, defs, donor, ctx)
+                _ctb_seed_unique_owners_recursive(f"{ptr}/{new_idx}", cloned_item, item_sc, ctx)
                 prov.record_subtree(f"{ptr}/{new_idx}", cloned_item, donor)
         if touched_any:
             prov.touch(ptr, donor)
@@ -694,29 +699,21 @@ def _ctb_merge_unique_container(
             )
         )
         return existing
-    cloned_val = _ctb_clone_json_value(incoming)
-    prov.prune_descendants(ptr)
-    _ctb_prune_unique_owners(ptr, ctx)
-    _ctb_seed_unique_owners_recursive(ptr, cloned_val, schema, defs, donor, ctx)
-    prov.record_subtree(ptr, cloned_val, donor)
-    return cloned_val
+    return _ctb_replace_subtree(incoming, ptr, schema, ctx)
 
 
 def _ctb_replace_subtree(
     incoming: JsonValue,
     ptr: str,
     schema: JsonObject,
-    defs: JsonObject,
-    donor: str,
-    prov: CtbProvenanceTracker,
     ctx: _CtbMergeCtx,
 ) -> JsonValue:
-    """輸入替換新值、ptr、Schema、donor、溯源器與上下文 -> 深拷貝並修剪舊子孫溯源／唯一鍵後重建子樹紀錄（無 I/O） -> 回傳新值。"""
+    """輸入替換新值、ptr、Schema 與上下文 -> 深拷貝並修剪舊子孫溯源／唯一鍵後重建子樹紀錄（無 I/O） -> 回傳新值。"""
     cloned = _ctb_clone_json_value(incoming)
-    prov.prune_descendants(ptr)
+    ctx.prov.prune_descendants(ptr)
     _ctb_prune_unique_owners(ptr, ctx)
-    _ctb_seed_unique_owners_recursive(ptr, cloned, schema, defs, donor, ctx)
-    prov.record_subtree(ptr, cloned, donor)
+    _ctb_seed_unique_owners_recursive(ptr, cloned, schema, ctx)
+    ctx.prov.record_subtree(ptr, cloned, ctx.donor)
     return cloned
 
 
@@ -725,19 +722,17 @@ def _ctb_merge_node(
     incoming: JsonValue,
     ptr: str,
     raw_schema: JsonObject,
-    defs: JsonObject,
     strategy: MergeStrategy,
-    donor: str,
-    prov: CtbProvenanceTracker,
     ctx: _CtbMergeCtx,
 ) -> JsonValue:
-    """輸入新舊值、ptr、Schema、策略、donor、溯源器與上下文 -> 分派非分桶策略並在覆寫時修剪重建溯源與唯一鍵表（無 I/O） -> 回傳合併後 JsonValue 不拋錯。"""
+    """輸入新舊值、ptr、Schema、策略與上下文 -> 分派非分桶策略並在覆寫時修剪重建溯源與唯一鍵表（無 I/O） -> 回傳合併後 JsonValue 不拋錯。"""
+    defs, donor, prov = ctx.defs, ctx.donor, ctx.prov
     schema = _ctb_deref_preserving_meta(raw_schema, defs)
     if strategy == MergeStrategy.REPLACE:
-        return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
+        return _ctb_replace_subtree(incoming, ptr, schema, ctx)
 
     if strategy == MergeStrategy.UNIQUE:
-        return _ctb_merge_unique_container(existing, incoming, ptr, schema, defs, donor, prov, ctx)
+        return _ctb_merge_unique_container(existing, incoming, ptr, schema, ctx)
 
     if strategy == MergeStrategy.EXTEND:
         if isinstance(existing, list) and isinstance(incoming, list):
@@ -747,12 +742,12 @@ def _ctb_merge_node(
                     compat_list_sc.get("x-yscb-dedupe") is not False
                 )
                 return _ctb_extend_list(existing, incoming, ptr, dedupe, donor, prov)
-        return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
+        return _ctb_replace_subtree(incoming, ptr, schema, ctx)
 
     if isinstance(existing, dict) and isinstance(incoming, Mapping):
         compat_obj_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
         if compat_obj_sc is None:
-            return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
+            return _ctb_replace_subtree(incoming, ptr, schema, ctx)
         if not incoming:
             prov.touch(ptr, donor)
             return existing
@@ -762,16 +757,14 @@ def _ctb_merge_node(
             child_sc, explicit_strat = _ctb_resolve_child_schema(compat_obj_sc, key, defs, raw_inc)
             if key in existing:
                 eff_strat = explicit_strat if explicit_strat is not None else MergeStrategy.MERGE
-                existing[key] = _ctb_merge_node(
-                    existing[key], raw_inc, child_ptr, child_sc, defs, eff_strat, donor, prov, ctx
-                )
+                existing[key] = _ctb_merge_node(existing[key], raw_inc, child_ptr, child_sc, eff_strat, ctx)
                 if prov.has_donor(child_ptr, donor):
                     any_child_touched = True
             else:
                 any_child_touched = True
                 cloned_v = _ctb_clone_json_value(raw_inc)
                 existing[key] = cloned_v
-                _ctb_seed_unique_owners_recursive(child_ptr, cloned_v, child_sc, defs, donor, ctx)
+                _ctb_seed_unique_owners_recursive(child_ptr, cloned_v, child_sc, ctx)
                 prov.record_subtree(child_ptr, cloned_v, donor)
         if any_child_touched:
             prov.touch(ptr, donor)
@@ -780,40 +773,41 @@ def _ctb_merge_node(
     if isinstance(existing, list) and isinstance(incoming, list):
         compat_arr_sc = _ctb_resolve_compatible_branch(schema, existing, incoming, defs)
         if compat_arr_sc is None or "prefixItems" in schema or "prefixItems" in compat_arr_sc:
-            return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
+            return _ctb_replace_subtree(incoming, ptr, schema, ctx)
         dedupe = (schema.get("x-yscb-dedupe") is not False) and (compat_arr_sc.get("x-yscb-dedupe") is not False)
         return _ctb_extend_list(existing, incoming, ptr, dedupe, donor, prov)
 
-    return _ctb_replace_subtree(incoming, ptr, schema, defs, donor, prov, ctx)
+    return _ctb_replace_subtree(incoming, ptr, schema, ctx)
 
 
 def ctb_apply_validated_donor_points(
+    state: CtbMergeTargetState,
     *,
-    raw_merged: MutableJsonObject,
     sanitized_points: Mapping[str, JsonValue],
     bundle: Optional[ContributesSchemaBundle],
     donor: str,
     source_label: str,
     strict: bool,
     is_project_override: bool,
-    prov: CtbProvenanceTracker,
-    unique_owners: dict[str, dict[str, str]],
-    issues: list[ValidationIssue],
     donor_bucket_overrides: Optional[Mapping[str, Mapping[str, MutableJsonObject]]] = None,
 ) -> None:
-    """輸入累積 raw_merged、淨化擴充點與桶覆寫、Bundle、溯源器及唯一鍵表 -> 套用專案桶覆寫與分桶或策略合併並更新溯源（無 I/O） -> 原地更新無回傳不拋錯。"""
+    """輸入累積 state、淨化擴充點與桶覆寫及 Bundle -> 套用專案桶覆寫與分桶或策略合併並更新溯源（無 I/O） -> 原地更新無回傳不拋錯。"""
     if (not sanitized_points and not donor_bucket_overrides) or bundle is None:
         return
     raw_props = bundle.points_schema.get("properties")
     points_props: Mapping[str, JsonValue] = raw_props if isinstance(raw_props, Mapping) else {}
     raw_defs = bundle.points_schema.get("$defs")
     defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
+    raw_merged, prov = state.raw_merged, state.prov
     merge_ctx = _CtbMergeCtx(
+        defs=defs_map,
+        donor=donor,
+        prov=prov,
         source_label=source_label,
         strict=strict,
         is_project_override=is_project_override,
-        unique_owners=unique_owners,
-        issues=issues,
+        unique_owners=state.unique_owners,
+        issues=state.issues,
     )
     if is_project_override and donor_bucket_overrides:
         for point_name, targeted_map in donor_bucket_overrides.items():
@@ -831,7 +825,7 @@ def ctb_apply_validated_donor_points(
                 tgt_ptr = ctb_join_pointer(point_ptr, tgt_d)
                 if tgt_d in existing_bucket:
                     existing_bucket[tgt_d] = _ctb_merge_node(
-                        existing_bucket[tgt_d], bk_val, tgt_ptr, pt_schema_ov, defs_map, MergeStrategy.MERGE, donor, prov, merge_ctx
+                        existing_bucket[tgt_d], bk_val, tgt_ptr, pt_schema_ov, MergeStrategy.MERGE, merge_ctx
                     )
                     if prov.has_donor(tgt_ptr, donor):
                         bucket_touched = True
@@ -839,7 +833,7 @@ def ctb_apply_validated_donor_points(
                     bucket_touched = True
                     cloned_t = _ctb_clone_json_value(bk_val)
                     existing_bucket[tgt_d] = cloned_t
-                    _ctb_seed_unique_owners_recursive(tgt_ptr, cloned_t, pt_schema_ov, defs_map, donor, merge_ctx)
+                    _ctb_seed_unique_owners_recursive(tgt_ptr, cloned_t, pt_schema_ov, merge_ctx)
                     prov.record_subtree(tgt_ptr, cloned_t, donor)
             if bucket_touched:
                 prov.touch("", donor)
@@ -861,7 +855,7 @@ def ctb_apply_validated_donor_points(
             donor_ptr = ctb_join_pointer(point_ptr, donor)
             if donor in existing_bucket:
                 existing_bucket[donor] = _ctb_merge_node(
-                    existing_bucket[donor], point_val, donor_ptr, pt_schema, defs_map, MergeStrategy.MERGE, donor, prov, merge_ctx
+                    existing_bucket[donor], point_val, donor_ptr, pt_schema, MergeStrategy.MERGE, merge_ctx
                 )
                 if prov.has_donor(donor_ptr, donor):
                     prov.touch("", donor)
@@ -869,7 +863,7 @@ def ctb_apply_validated_donor_points(
             else:
                 cloned_bucket_val = _ctb_clone_json_value(point_val)
                 existing_bucket[donor] = cloned_bucket_val
-                _ctb_seed_unique_owners_recursive(donor_ptr, cloned_bucket_val, pt_schema, defs_map, donor, merge_ctx)
+                _ctb_seed_unique_owners_recursive(donor_ptr, cloned_bucket_val, pt_schema, merge_ctx)
                 prov.touch("", donor)
                 prov.touch(point_ptr, donor)
                 prov.record_subtree(donor_ptr, cloned_bucket_val, donor)
@@ -878,13 +872,13 @@ def ctb_apply_validated_donor_points(
         pt_strategy = _ctb_parse_strategy_tag(pt_schema.get("x-yscb-merge"), default=MergeStrategy.MERGE)
         if point_name in raw_merged:
             raw_merged[point_name] = _ctb_merge_node(
-                raw_merged[point_name], point_val, point_ptr, pt_schema, defs_map, pt_strategy, donor, prov, merge_ctx
+                raw_merged[point_name], point_val, point_ptr, pt_schema, pt_strategy, merge_ctx
             )
             if prov.has_donor(point_ptr, donor):
                 prov.touch("", donor)
         else:
             cloned_pt = _ctb_clone_json_value(point_val)
             raw_merged[point_name] = cloned_pt
-            _ctb_seed_unique_owners_recursive(point_ptr, cloned_pt, pt_schema, defs_map, donor, merge_ctx)
+            _ctb_seed_unique_owners_recursive(point_ptr, cloned_pt, pt_schema, merge_ctx)
             prov.touch("", donor)
             prov.record_subtree(point_ptr, cloned_pt, donor)

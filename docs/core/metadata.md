@@ -13,7 +13,7 @@ related_docs:
   - "./filesystem.md"
   - "./packaging.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-30"
+last_updated: "2027-01-02"
 ---
 
 # `core.metadata`：強型別組態矩陣、智能快照與 Contributes 2.0 擴充引擎
@@ -65,7 +65,7 @@ flowchart TD
 | `release` | 選填（`None`） | `ReleaseMeta`（`release_type`/`type`、`urgency: ReleaseUrgency`、`summary`；禁止同時提供 `type` 與 `release_type`）。 |
 
 > [!NOTE]
-> `metadata.config.manifest` 另透過弱引用旁路表提供 `register_compiled_module_surface_meta` 與 `lookup_compiled_module_*` 輔助函式，供編譯期安全掛載模組別名、描述、根預設任務與指令群組摘要而不阻礙模組 GC。
+> `metadata.config.surface_registry` 另透過弱引用旁路表提供 `register_compiled_module_surface_meta` 與 `lookup_compiled_module_*` 輔助函式，供編譯期安全掛載模組別名、描述、根預設任務與指令群組摘要而不阻礙模組 GC。
 
 ### 2.2 2×2 組態合併、型別載入與原地補齊（`ConfigStore` & `infill_json_object`）
 
@@ -138,7 +138,7 @@ flowchart TD
 - **`spaces`**：由 `extract_parsed_space_contributions` 轉為 `ParsedSpaceContribution`，禁止專案覆寫 `core/*` 空間或經由 `spaces`/`readonly` 越權鎖定受保護子樹。
 - **`locales`**：經 `validate_locale_bundle` 驗證無符號連結圍欄、孤兒鍵與 `{placeholder}` 一致性，由 `load_workspace_locale_catalog` 組裝為 `LocaleCatalog`。
 - **`gated_allow_rules`（`CoreGatedAllowRule`）**：新建規則必填非空純字串 `pattern`（專案覆寫既有 `rule_key` 可省略 `pattern` 僅設 `enabled: false`）；所有非空 `pattern` 皆以 `re.compile` 預檢，非法正則或非布林 `enabled` 產出 `ValidationIssue` 並過濾剔除。
-- **`health_checks`（`CoreHealthCheckContribution`，`BUCKET_BY_DONOR`）**：各模組宣告指向自身純唯讀 `SAFE` 探針之 `task_id`（驗證 `TaskId.module_id == donor_module`、`timeout_sec` 介於 `0.1..60.0`、布林 `supports_remote` / `enabled`），供 `yscb doctor` 兩階段安全聚合。
+- **`health_checks`（`CoreHealthCheckContribution`，`BUCKET_BY_DONOR`）**：各模組宣告指向自身純唯讀 `SAFE` 探針之 `task_id`（驗證 `TaskId.module_id == donor_module`、`timeout_sec` 介於 `0.1..60.0`、布林 `supports_remote` / `enabled`），由 `extract_validated_health_checks` 轉為強型別 `ValidatedHealthCheckEntry` 元組，供 `yscb doctor` 兩階段安全聚合。
 
 ### 5.1 雙重驗證模式與工作區內建輔助
 - **Strict Egress（`strict=True`）**：供 `yscb contributes check` 與 `dev check` 使用；未知擴充點、未知欄位、型別錯誤、`UNIQUE` 跨模組衝突、`gated_allow_rules` 非法正則與 `locales` 契約違規皆產出 `ValidationSeverity.ERROR`，並透過近似匹配提供 `Did you mean` 修正建議。

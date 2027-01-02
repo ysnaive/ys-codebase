@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-from pathlib import Path
 from typing import Callable, Final, Mapping, Optional
 
 from core.filesystem.fs import (
@@ -23,7 +22,12 @@ from core.foundation import (
     SpaceId,
     YscbError,
 )
-from core.metadata.config import ConfigStore
+from core.metadata.config import (
+    CORE_MODULE_ID,
+    ConfigStore,
+    collect_ancestor_dirs_nonsymlink,
+    resolve_nonsymlink_path,
+)
 from core.metadata.contributes.aggregator import AggregatedContributes
 from core.metadata.contributes.core_policy import (
     CTB_RESERVED_BUILTIN_URI_SCHEMES,
@@ -34,28 +38,13 @@ from core.metadata.contributes.core_policy import (
     ctb_extract_embedded_space_rule_uri,
 )
 from core.metadata.contributes.provenance import ctb_join_pointer
-from core.metadata.contributes.workspace_builtins import is_control_plane_reserved_path
+from core.metadata.contributes.workspace_builtins import (
+    CoreHealthCheckContribution,
+    is_control_plane_reserved_path,
+)
 
-_CORE_ID: Final[ModuleId] = ModuleId("core")
 _MODULES_DIR: Final[str] = ".modules"
 _VALID_SPACE_HASH_POLICIES: Final[frozenset[str]] = frozenset({"stat_only", "adaptive", "full_hash"})
-
-
-def _try_resolve_nonsymlink_host_path(base_dir: Path, raw_text: str) -> Optional[HostPath]:
-    """base_dir 與候選字串 -> 攔截空值、NUL、UNC、半限定路徑與 symlink 正規化為 HostPath（唯讀I/O） -> 合法回傳 HostPath，否則 None。"""
-    trimmed = raw_text.strip()
-    if not trimmed or "\x00" in trimmed or trimmed.startswith(("\\\\", "//")):
-        return None
-    cand = Path(trimmed)
-    if (cand.drive or cand.anchor) and not cand.is_absolute():
-        return None
-    raw_target = str(cand) if cand.is_absolute() else str(base_dir / cand)
-    if has_symlink_raw_path(raw_target) or is_symlink_or_reparse(raw_target):
-        return None
-    try:
-        return HostPath(raw_target)
-    except ValueError:
-        return None
 
 
 def _lookup_dotted_in_raw_doc(doc_node: Mapping[str, object], dotted: str) -> object:
@@ -78,25 +67,18 @@ def probe_workspace_host_dir(target_ws: HostPath) -> Optional[HostPath]:
     raw_target = str(target_ws)
     if has_symlink_raw_path(raw_target) or is_symlink_or_reparse(raw_target) or not os.path.isdir(raw_target):
         return None
-    cur_anc = target_ws.path
-    for _depth in range(64):
-        raw_anc = str(cur_anc)
-        if has_symlink_raw_path(raw_anc) or is_symlink_or_reparse(raw_anc):
-            break
+    for cur_anc in collect_ancestor_dirs_nonsymlink(target_ws):
         cfg_file = cur_anc / "yscb.config.json"
         if cfg_file.is_file() and not is_symlink_or_reparse(str(cfg_file)):
             try:
                 anc_hp = HostPath(cur_anc)
                 probe_store = ConfigStore(host_dir=anc_hp, yscb_root=target_ws)
                 host_cfg = probe_store.load_host_config()
-                resolved_cand = _try_resolve_nonsymlink_host_path(cur_anc, host_cfg.yscb_root)
+                resolved_cand = resolve_nonsymlink_path(cur_anc, host_cfg.yscb_root)
                 if resolved_cand is not None and resolved_cand == target_ws:
                     return anc_hp
             except (OSError, ValueError, YscbError):
                 pass
-        if cur_anc.parent == cur_anc:
-            break
-        cur_anc = cur_anc.parent
     return None
 
 
@@ -231,7 +213,7 @@ class ResolvedProjectRoot:
 def resolve_workspace_project_root(host_dir: HostPath, cfg_store: ConfigStore) -> ResolvedProjectRoot:
     """host_dir 與 ConfigStore -> 讀 project_root 判 !undefined 並攔 symlink（唯讀I/O） -> 回傳 ResolvedProjectRoot。"""
     try:
-        raw_proj = cfg_store.get_module_value(_CORE_ID, "project_root", default=None)
+        raw_proj = cfg_store.get_module_value(CORE_MODULE_ID, "project_root", default=None)
     except YscbError:
         return ResolvedProjectRoot(None, False)
     if type(raw_proj) is not str:
@@ -239,7 +221,7 @@ def resolve_workspace_project_root(host_dir: HostPath, cfg_store: ConfigStore) -
     rel_txt = raw_proj.strip()
     if not rel_txt or rel_txt.lower() == "!undefined":
         return ResolvedProjectRoot(None, True)
-    return ResolvedProjectRoot(_try_resolve_nonsymlink_host_path(host_dir.path, rel_txt), False)
+    return ResolvedProjectRoot(resolve_nonsymlink_path(host_dir.path, rel_txt), False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +237,158 @@ class ValidatedUriSchemeSpec:
     description: str
 
 
+def _resolve_uri_scheme_config_binding(
+    cfg_bind: object,
+    *,
+    owner: str,
+    host_dir: HostPath,
+    cfg_store: ConfigStore,
+    proj_cache: list[Optional[ResolvedProjectRoot]],
+) -> tuple[bool, Optional[SemanticUri], Optional[HostPath]]:
+    """解算 uri_schemes 條目之 config_binding（支援 SemanticUri 與受限實體路徑） -> 回 (ok, target_uri, target_path)。"""
+    if type(cfg_bind) is not str or "." not in cfg_bind:
+        return (False, None, None)
+    mod_part, key_part = cfg_bind.split(".", 1)
+    try:
+        bound_mod_id: Optional[ModuleId] = ModuleId(mod_part)
+        bound_val: object = cfg_store.get_module_value(bound_mod_id, key_part, default=None)
+    except (ValueError, YscbError):
+        bound_mod_id = None
+        bound_val = None
+    if (
+        bound_mod_id is None
+        or type(bound_val) is not str
+        or not bound_val.strip()
+        or bound_val.strip().lower() == "!undefined"
+    ):
+        return (True, None, None)
+    if "://" in bound_val:
+        try:
+            cand_uri = SemanticUri.parse(bound_val.strip())
+        except ValueError:
+            return (False, None, None)
+        if owner != "core":
+            if ctb_check_contributed_target_uri(cand_uri, owner) is not None:
+                return (False, None, None)
+            if owner != "project" and cand_uri.uses_module_placeholder:
+                cand_uri = cand_uri.bind_module(ModuleId(owner))
+        elif cand_uri.uses_module_placeholder:
+            cand_uri = cand_uri.bind_module(bound_mod_id)
+        return (True, cand_uri, None)
+    in_local_cfg = False
+    if owner != "core":
+        try:
+            local_only_doc = cfg_store.get_module_local_dict(bound_mod_id)
+        except YscbError:
+            local_only_doc = {}
+        in_local_cfg = _lookup_dotted_in_raw_doc(local_only_doc, key_part) == bound_val
+        if not in_local_cfg:
+            if proj_cache[0] is None:
+                proj_cache[0] = resolve_workspace_project_root(host_dir, cfg_store)
+            if proj_cache[0].project_root is None or proj_cache[0].disabled:
+                return (False, None, None)
+    cand_hp = resolve_nonsymlink_path(host_dir.path, bound_val)
+    if cand_hp is None:
+        return (False, None, None)
+    if owner != "core" and not in_local_cfg:
+        if proj_cache[0] is None:
+            proj_cache[0] = resolve_workspace_project_root(host_dir, cfg_store)
+        proj_info = proj_cache[0]
+        in_explicit_proj = (
+            proj_info.project_root is not None
+            and not proj_info.disabled
+            and (cand_hp == proj_info.project_root or proj_info.project_root.path in cand_hp.path.parents)
+        )
+        if not in_explicit_proj:
+            return (False, None, None)
+    return (True, None, cand_hp)
+
+
+def _extract_single_uri_scheme_spec(
+    scheme_name: str,
+    spec_raw: object,
+    *,
+    host_dir: HostPath,
+    cfg_store: ConfigStore,
+    core_agg: AggregatedContributes,
+    proj_cache: list[Optional[ResolvedProjectRoot]],
+) -> Optional[ValidatedUriSchemeSpec]:
+    """單筆 uri_schemes 條目驗證與解算 -> 合規回 ValidatedUriSchemeSpec，無效回 None。"""
+    if not isinstance(spec_raw, Mapping):
+        return None
+    tok_raw = spec_raw.get("token")
+    if tok_raw is not None and (type(tok_raw) is not str or tok_raw != scheme_name):
+        return None
+    scheme_ptr = ctb_join_pointer("/uri_schemes", scheme_name)
+    prov_entry = core_agg.provenance.origin_for(scheme_ptr)
+    if prov_entry is None:
+        return None
+    desc = spec_raw.get("description") if type(spec_raw.get("description")) is str else ""
+    t_uri_s = spec_raw.get("target_uri")
+    cfg_bind = spec_raw.get("config_binding")
+    if t_uri_s is not None and cfg_bind is not None:
+        return None
+    route_prov = (
+        core_agg.provenance.origin_for(f"{scheme_ptr}/target_uri")
+        if t_uri_s is not None
+        else (core_agg.provenance.origin_for(f"{scheme_ptr}/config_binding") if cfg_bind is not None else None)
+    )
+    owner = route_prov.final_owner if route_prov is not None else prov_entry.final_owner
+    prov_s = spec_raw.get("provider_module")
+    prov_mod: Optional[ModuleId] = None
+    if prov_s is not None:
+        if type(prov_s) is not str:
+            return None
+        try:
+            prov_mod = ModuleId(prov_s)
+        except ValueError:
+            return None
+    if owner != "core" and scheme_name in CTB_RESERVED_BUILTIN_URI_SCHEMES:
+        return None
+    if owner not in ("core", "project"):
+        try:
+            donor_mod = ModuleId(owner)
+        except ValueError:
+            return None
+        if prov_mod is not None and prov_mod != donor_mod:
+            return None
+        prov_mod = donor_mod
+        if cfg_bind is not None and (type(cfg_bind) is not str or "." not in cfg_bind or cfg_bind.split(".", 1)[0] != owner):
+            return None
+    elif owner == "project" and (prov_mod is not None or cfg_bind is not None):
+        return None
+
+    target_uri: Optional[SemanticUri] = None
+    target_path: Optional[HostPath] = None
+    if t_uri_s is not None:
+        if type(t_uri_s) is not str or not t_uri_s.strip():
+            return None
+        try:
+            target_uri = SemanticUri.parse(t_uri_s.strip())
+        except ValueError:
+            return None
+        if owner != "core":
+            if ctb_check_contributed_target_uri(target_uri, owner) is not None:
+                return None
+            if owner != "project" and target_uri.uses_module_placeholder:
+                target_uri = target_uri.bind_module(ModuleId(owner))
+    elif cfg_bind is not None:
+        ok, target_uri, target_path = _resolve_uri_scheme_config_binding(
+            cfg_bind, owner=owner, host_dir=host_dir, cfg_store=cfg_store, proj_cache=proj_cache
+        )
+        if not ok:
+            return None
+    return ValidatedUriSchemeSpec(
+        scheme=scheme_name,
+        owner=owner,
+        target_path=target_path,
+        target_uri=target_uri,
+        provider_module=prov_mod,
+        config_binding=cfg_bind if type(cfg_bind) is str else None,
+        description=desc,
+    )
+
+
 # Why: 專案外第三方 config_binding 須核對 get_module_local_dict，防版控組態越界掛載。
 def extract_validated_uri_schemes(
     host_dir: HostPath,
@@ -265,146 +399,14 @@ def extract_validated_uri_schemes(
     raw_schemes = core_agg.raw_merged.get("uri_schemes")
     if not isinstance(raw_schemes, Mapping):
         return ()
-    proj_info: Optional[ResolvedProjectRoot] = None
+    proj_cache: list[Optional[ResolvedProjectRoot]] = [None]
     validated: list[ValidatedUriSchemeSpec] = []
     for scheme_name, spec_raw in sorted((k, v) for k, v in raw_schemes.items() if type(k) is str):
-        if not isinstance(spec_raw, Mapping):
-            continue
-        tok_raw = spec_raw.get("token")
-        if tok_raw is not None and (type(tok_raw) is not str or tok_raw != scheme_name):
-            continue
-        scheme_ptr = ctb_join_pointer("/uri_schemes", scheme_name)
-        prov_entry = core_agg.provenance.origin_for(scheme_ptr)
-        if prov_entry is None:
-            continue
-
-        desc = spec_raw.get("description") if type(spec_raw.get("description")) is str else ""
-        t_uri_s = spec_raw.get("target_uri")
-        cfg_bind = spec_raw.get("config_binding")
-        if t_uri_s is not None and cfg_bind is not None:
-            continue
-        route_prov = (
-            core_agg.provenance.origin_for(f"{scheme_ptr}/target_uri")
-            if t_uri_s is not None
-            else (
-                core_agg.provenance.origin_for(f"{scheme_ptr}/config_binding")
-                if cfg_bind is not None
-                else None
-            )
+        item = _extract_single_uri_scheme_spec(
+            scheme_name, spec_raw, host_dir=host_dir, cfg_store=cfg_store, core_agg=core_agg, proj_cache=proj_cache
         )
-        owner = route_prov.final_owner if route_prov is not None else prov_entry.final_owner
-        prov_s = spec_raw.get("provider_module")
-        prov_mod: Optional[ModuleId] = None
-        if prov_s is not None:
-            if type(prov_s) is not str:
-                continue
-            try:
-                prov_mod = ModuleId(prov_s)
-            except ValueError:
-                continue
-
-        if owner != "core" and scheme_name in CTB_RESERVED_BUILTIN_URI_SCHEMES:
-            continue
-
-        if owner not in ("core", "project"):
-            try:
-                donor_mod = ModuleId(owner)
-            except ValueError:
-                continue
-            if prov_mod is not None and prov_mod != donor_mod:
-                continue
-            prov_mod = donor_mod
-            if cfg_bind is not None:
-                if type(cfg_bind) is not str or "." not in cfg_bind or cfg_bind.split(".", 1)[0] != owner:
-                    continue
-        elif owner == "project":
-            if prov_mod is not None:
-                continue
-            if cfg_bind is not None:
-                continue
-
-        target_uri: Optional[SemanticUri] = None
-        target_path: Optional[HostPath] = None
-        if t_uri_s is not None:
-            if type(t_uri_s) is not str or not t_uri_s.strip():
-                continue
-            try:
-                target_uri = SemanticUri.parse(t_uri_s.strip())
-            except ValueError:
-                continue
-            if owner != "core":
-                if ctb_check_contributed_target_uri(target_uri, owner) is not None:
-                    continue
-                if owner != "project" and target_uri.uses_module_placeholder:
-                    target_uri = target_uri.bind_module(ModuleId(owner))
-        elif cfg_bind is not None:
-            if type(cfg_bind) is not str or "." not in cfg_bind:
-                continue
-            mod_part, key_part = cfg_bind.split(".", 1)
-            try:
-                bound_mod_id = ModuleId(mod_part)
-                bound_val = cfg_store.get_module_value(bound_mod_id, key_part, default=None)
-            except (ValueError, YscbError):
-                bound_mod_id = None
-                bound_val = None
-            if (
-                bound_mod_id is not None
-                and type(bound_val) is str
-                and bound_val.strip()
-                and bound_val.strip().lower() != "!undefined"
-            ):
-                if "://" in bound_val:
-                    try:
-                        cand_uri = SemanticUri.parse(bound_val.strip())
-                    except ValueError:
-                        continue
-                    if owner != "core":
-                        if ctb_check_contributed_target_uri(cand_uri, owner) is not None:
-                            continue
-                        if owner != "project" and cand_uri.uses_module_placeholder:
-                            cand_uri = cand_uri.bind_module(ModuleId(owner))
-                    elif cand_uri.uses_module_placeholder:
-                        cand_uri = cand_uri.bind_module(bound_mod_id)
-                    target_uri = cand_uri
-                else:
-                    in_local_cfg = False
-                    if owner != "core":
-                        try:
-                            local_only_doc = cfg_store.get_module_local_dict(bound_mod_id)
-                        except YscbError:
-                            local_only_doc = {}
-                        in_local_cfg = _lookup_dotted_in_raw_doc(local_only_doc, key_part) == bound_val
-                        if not in_local_cfg:
-                            if proj_info is None:
-                                proj_info = resolve_workspace_project_root(host_dir, cfg_store)
-                            if proj_info.project_root is None or proj_info.disabled:
-                                continue
-                    cand_hp = _try_resolve_nonsymlink_host_path(host_dir.path, bound_val)
-                    if cand_hp is None:
-                        continue
-                    if owner != "core" and not in_local_cfg:
-                        if proj_info is None:
-                            proj_info = resolve_workspace_project_root(host_dir, cfg_store)
-                        in_explicit_proj = (
-                            proj_info.project_root is not None
-                            and not proj_info.disabled
-                            and (cand_hp == proj_info.project_root or proj_info.project_root.path in cand_hp.path.parents)
-                        )
-                        if not in_explicit_proj:
-                            continue
-                    target_path = cand_hp
-
-        validated.append(
-            ValidatedUriSchemeSpec(
-                scheme=scheme_name,
-                owner=owner,
-                target_path=target_path,
-                target_uri=target_uri,
-                provider_module=prov_mod,
-                config_binding=cfg_bind if type(cfg_bind) is str else None,
-                description=desc,
-            )
-        )
+        if item is not None:
+            validated.append(item)
     return tuple(validated)
 
 
@@ -453,6 +455,170 @@ def _require_str_seq(raw_seq: object) -> Optional[tuple[str, ...]]:
     return tuple(raw_seq)
 
 
+@dataclass(frozen=True, slots=True)
+class ValidatedHealthCheckEntry:
+    """經驗證之模組 health_checks 貢獻條目（frozen/slots 不可變）。"""
+
+    donor_module: str
+    check_key: str
+    contribution: CoreHealthCheckContribution
+
+
+def extract_validated_health_checks(
+    core_agg: AggregatedContributes,
+) -> tuple[ValidatedHealthCheckEntry, ...]:
+    """core_agg -> 將 core.health_checks 分桶負載轉為排序強型別 ValidatedHealthCheckEntry 元組（無 I/O） -> 回傳 tuple。"""
+    raw_buckets = core_agg.raw_merged.get("health_checks")
+    if not isinstance(raw_buckets, Mapping):
+        return ()
+    entries: list[ValidatedHealthCheckEntry] = []
+    for donor_id in sorted(k for k in raw_buckets.keys() if type(k) is str):
+        bucket = raw_buckets[donor_id]
+        if not isinstance(bucket, Mapping):
+            continue
+        for check_key in sorted(k for k in bucket.keys() if type(k) is str):
+            raw_item = bucket[check_key]
+            if not isinstance(raw_item, Mapping):
+                continue
+            raw_tid = raw_item.get("task_id")
+            raw_lbl = raw_item.get("label", "")
+            raw_rem = raw_item.get("supports_remote", False)
+            raw_tmo = raw_item.get("timeout_sec", 5.0)
+            raw_en = raw_item.get("enabled", True)
+            if type(raw_rem) is not bool or type(raw_en) is not bool:
+                continue
+            if type(raw_tmo) not in (int, float) or not (0.0 < float(raw_tmo) <= 60.0):
+                continue
+            tid_str: Optional[str] = None
+            if raw_tid is not None:
+                if type(raw_tid) is not str or not raw_tid.strip():
+                    continue
+                tid_str = raw_tid.strip()
+                if donor_id != "core" and not tid_str.startswith(f"{donor_id}."):
+                    continue
+            if raw_lbl is not None and type(raw_lbl) is not str:
+                continue
+            contrib = CoreHealthCheckContribution(
+                task_id=tid_str,
+                label=raw_lbl if raw_lbl is not None else "",
+                supports_remote=raw_rem,
+                timeout_sec=float(raw_tmo),
+                enabled=raw_en,
+            )
+            entries.append(
+                ValidatedHealthCheckEntry(
+                    donor_module=donor_id,
+                    check_key=check_key,
+                    contribution=contrib,
+                )
+            )
+    return tuple(entries)
+
+
+def _space_uri_violates_boundary(
+    uri: SemanticUri,
+    *,
+    clean_donor: str,
+    sid: SpaceId,
+    list_ptr: str,
+    idx: int,
+    list_contribs: frozenset[str],
+    core_agg: AggregatedContributes,
+    auth_map: Mapping[str, frozenset[str]],
+) -> bool:
+    """判定單一 space 規則或入口 URI 是否觸犯所屬權限與唯讀空間授權邊界（無 I/O）。"""
+    item_contribs = core_agg.provenance.contributors_for(f"{list_ptr}/{idx}")
+    from_proj = (
+        clean_donor == "project"
+        or ("project" in item_contribs)
+        or (not item_contribs and "project" in list_contribs)
+    )
+    eff_owner = "project" if from_proj else sid.owner
+    is_ro = sid.name == "readonly"
+    auth = auth_map.get(eff_owner, frozenset()) if is_ro else frozenset()
+    return ctb_check_space_uri_boundary(uri, eff_owner, is_readonly_space=is_ro, authorized_schemes=auth) is not None
+
+
+def _parse_single_space_entry(
+    donor_key: str,
+    clean_donor: str,
+    sp_name: str,
+    sp_raw: object,
+    *,
+    core_agg: AggregatedContributes,
+    auth_map: Mapping[str, frozenset[str]],
+) -> Optional[ParsedSpaceContribution]:
+    """驗證並解析單筆 spaces 條目 -> 合規回 ParsedSpaceContribution，違規回 None。"""
+    if not isinstance(sp_raw, Mapping):
+        return None
+    try:
+        sid = SpaceId.parse(sp_name) if "/" in sp_name else SpaceId(clean_donor, sp_name)
+        if sid.owner != clean_donor:
+            return None
+        sp_ptr = ctb_join_pointer(ctb_join_pointer("/spaces", donor_key), sp_name)
+        sp_contribs = core_agg.provenance.contributors_for(sp_ptr)
+        if clean_donor == "core" and "project" in sp_contribs:
+            return None
+        if clean_donor != "project" and sid.name == "readonly" and "project" in sp_contribs:
+            return None
+        entries_s = _require_str_seq(sp_raw.get("entries", []))
+        inc_s = _require_str_seq(sp_raw.get("include", []))
+        exc_s = _require_str_seq(sp_raw.get("exclude", []))
+        pre_s = _require_str_seq(sp_raw.get("presets", []))
+        comp_s = _require_str_seq(sp_raw.get("compose", []))
+        if entries_s is None or inc_s is None or exc_s is None or pre_s is None or comp_s is None:
+            return None
+        raw_hp = sp_raw.get("hash_policy", "adaptive")
+        if raw_hp is None:
+            eff_hp_name = "adaptive"
+        elif type(raw_hp) is str:
+            hp_low = raw_hp.strip().lower()
+            eff_hp_name = hp_low if hp_low in _VALID_SPACE_HASH_POLICIES else "adaptive"
+        else:
+            return None
+        raw_desc = sp_raw.get("description", "")
+        if raw_desc is None:
+            desc_s = ""
+        elif type(raw_desc) is str:
+            desc_s = raw_desc
+        else:
+            return None
+        raw_watch = sp_raw.get("watch")
+        if raw_watch is None:
+            eff_watch = False if sid.name in ("gitignore", "readonly") else True
+        elif type(raw_watch) is bool:
+            eff_watch = raw_watch
+        else:
+            return None
+        parsed_entry_uris = tuple(SemanticUri.parse(u) for u in entries_s)
+        ent_ptr = ctb_join_pointer(sp_ptr, "entries")
+        list_contribs = core_agg.provenance.contributors_for(ent_ptr)
+        for idx_u, u in enumerate(parsed_entry_uris):
+            if _space_uri_violates_boundary(
+                u, clean_donor=clean_donor, sid=sid, list_ptr=ent_ptr, idx=idx_u,
+                list_contribs=list_contribs, core_agg=core_agg, auth_map=auth_map,
+            ):
+                return None
+        for r_field, r_seq in (("include", inc_s), ("exclude", exc_s)):
+            r_ptr = ctb_join_pointer(sp_ptr, r_field)
+            r_list_contribs = core_agg.provenance.contributors_for(r_ptr)
+            for idx_r, r_str in enumerate(r_seq):
+                if "://" not in r_str:
+                    continue
+                emb_u = ctb_extract_embedded_space_rule_uri(r_str)
+                if emb_u is not None and _space_uri_violates_boundary(
+                    emb_u, clean_donor=clean_donor, sid=sid, list_ptr=r_ptr, idx=idx_r,
+                    list_contribs=r_list_contribs, core_agg=core_agg, auth_map=auth_map,
+                ):
+                    return None
+        return ParsedSpaceContribution(
+            space_id=sid, entries=parsed_entry_uris, include=inc_s, exclude=exc_s,
+            presets=pre_s, compose=comp_s, watch=eff_watch, hash_policy_name=eff_hp_name, description=desc_s,
+        )
+    except (ValueError, YscbError):
+        return None
+
+
 def extract_parsed_space_contributions(
     core_agg: AggregatedContributes,
     *,
@@ -464,120 +630,16 @@ def extract_parsed_space_contributions(
     if not isinstance(raw_bucket, Mapping):
         return ()
     parsed: list[ParsedSpaceContribution] = []
-    sorted_donors = sorted((k, v) for k, v in raw_bucket.items() if type(k) is str)
-    for donor_key, donor_spaces in sorted_donors:
+    for donor_key, donor_spaces in sorted((k, v) for k, v in raw_bucket.items() if type(k) is str):
         clean_donor = donor_key.strip()
         if not clean_donor or not isinstance(donor_spaces, Mapping):
             continue
-        sorted_spaces = sorted((k, v) for k, v in donor_spaces.items() if type(k) is str)
-        for sp_name, sp_raw in sorted_spaces:
-            if not isinstance(sp_raw, Mapping):
-                continue
-            try:
-                sid = SpaceId.parse(sp_name) if "/" in sp_name else SpaceId(clean_donor, sp_name)
-                if sid.owner != clean_donor:
-                    continue
-                sp_ptr = ctb_join_pointer(ctb_join_pointer("/spaces", donor_key), sp_name)
-                sp_contribs = core_agg.provenance.contributors_for(sp_ptr)
-                if clean_donor == "core" and "project" in sp_contribs:
-                    continue
-                if clean_donor != "project" and sid.name == "readonly" and "project" in sp_contribs:
-                    continue
-                entries_s = _require_str_seq(sp_raw.get("entries", []))
-                inc_s = _require_str_seq(sp_raw.get("include", []))
-                exc_s = _require_str_seq(sp_raw.get("exclude", []))
-                pre_s = _require_str_seq(sp_raw.get("presets", []))
-                comp_s = _require_str_seq(sp_raw.get("compose", []))
-                if (
-                    entries_s is None
-                    or inc_s is None
-                    or exc_s is None
-                    or pre_s is None
-                    or comp_s is None
-                ):
-                    continue
-                raw_hp = sp_raw.get("hash_policy", "adaptive")
-                if raw_hp is None:
-                    eff_hp_name = "adaptive"
-                elif type(raw_hp) is str:
-                    hp_low = raw_hp.strip().lower()
-                    eff_hp_name = hp_low if hp_low in _VALID_SPACE_HASH_POLICIES else "adaptive"
-                else:
-                    continue
-                raw_desc = sp_raw.get("description", "")
-                if raw_desc is None:
-                    desc_s = ""
-                elif type(raw_desc) is str:
-                    desc_s = raw_desc
-                else:
-                    continue
-                raw_watch = sp_raw.get("watch")
-                if raw_watch is None:
-                    eff_watch = False if sid.name in ("gitignore", "readonly") else True
-                elif type(raw_watch) is bool:
-                    eff_watch = raw_watch
-                else:
-                    continue
-                parsed_entry_uris = tuple(SemanticUri.parse(u) for u in entries_s)
-                is_ro_space = sid.name == "readonly"
-
-                def _violates_space_uri_boundary(
-                    uri: SemanticUri,
-                    list_ptr: str,
-                    idx: int,
-                    list_contribs: frozenset[str],
-                ) -> bool:
-                    item_contribs = core_agg.provenance.contributors_for(f"{list_ptr}/{idx}")
-                    from_proj = (
-                        clean_donor == "project"
-                        or ("project" in item_contribs)
-                        or (not item_contribs and "project" in list_contribs)
-                    )
-                    eff_owner = "project" if from_proj else sid.owner
-                    auth = auth_map.get(eff_owner, frozenset()) if is_ro_space else frozenset()
-                    return (
-                        ctb_check_space_uri_boundary(
-                            uri, eff_owner, is_readonly_space=is_ro_space, authorized_schemes=auth
-                        )
-                        is not None
-                    )
-
-                ent_ptr = ctb_join_pointer(sp_ptr, "entries")
-                list_contribs = core_agg.provenance.contributors_for(ent_ptr)
-                bad_space_uri = any(
-                    _violates_space_uri_boundary(u, ent_ptr, idx_u, list_contribs)
-                    for idx_u, u in enumerate(parsed_entry_uris)
-                )
-                if not bad_space_uri:
-                    for r_field, r_seq in (("include", inc_s), ("exclude", exc_s)):
-                        r_ptr = ctb_join_pointer(sp_ptr, r_field)
-                        r_list_contribs = core_agg.provenance.contributors_for(r_ptr)
-                        for idx_r, r_str in enumerate(r_seq):
-                            if "://" not in r_str:
-                                continue
-                            emb_u = ctb_extract_embedded_space_rule_uri(r_str)
-                            if emb_u is not None and _violates_space_uri_boundary(emb_u, r_ptr, idx_r, r_list_contribs):
-                                bad_space_uri = True
-                                break
-                        if bad_space_uri:
-                            break
-                if bad_space_uri:
-                    continue
-                parsed.append(
-                    ParsedSpaceContribution(
-                        space_id=sid,
-                        entries=parsed_entry_uris,
-                        include=inc_s,
-                        exclude=exc_s,
-                        presets=pre_s,
-                        compose=comp_s,
-                        watch=eff_watch,
-                        hash_policy_name=eff_hp_name,
-                        description=desc_s,
-                    )
-                )
-            except (ValueError, YscbError):
-                continue
+        for sp_name, sp_raw in sorted((k, v) for k, v in donor_spaces.items() if type(k) is str):
+            entry = _parse_single_space_entry(
+                donor_key, clean_donor, sp_name, sp_raw, core_agg=core_agg, auth_map=auth_map
+            )
+            if entry is not None:
+                parsed.append(entry)
     nodes_by_owner: dict[str, dict[str, CtbSpaceClosureNode]] = {}
     for item in parsed:
         nodes_by_owner.setdefault(item.space_id.owner, {})[item.space_id.name] = CtbSpaceClosureNode(
@@ -605,8 +667,10 @@ def extract_parsed_space_contributions(
 __all__ = (
     "ParsedSpaceContribution",
     "ResolvedProjectRoot",
+    "ValidatedHealthCheckEntry",
     "ValidatedUriSchemeSpec",
     "extract_parsed_space_contributions",
+    "extract_validated_health_checks",
     "extract_validated_uri_schemes",
     "hash_json_dir_shallow",
     "hash_workspace_surface_trees",

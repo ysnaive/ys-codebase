@@ -22,11 +22,12 @@ from core.foundation.primitives import (
     SpaceId,
     TaskId,
 )
+from core.metadata.config import CORE_MODULE_ID
 from core.metadata.contributes.locale_validator import validate_locale_bundle
 from core.metadata.contributes.provenance import ctb_join_pointer
 from core.metadata.contributes.validator import ValidationIssue, ValidationSeverity
 
-_CORE_TARGET_ID: Final[ModuleId] = ModuleId("core")
+_CORE_TARGET_ID: Final[ModuleId] = CORE_MODULE_ID
 
 # Why: 嚴禁非 core 組態覆寫內建 14 組標準掛載與控制面保留 URI Scheme，亦禁止經由 spaces 或 readonly compose 越權掛載受保護子樹。
 CTB_RESERVED_BUILTIN_URI_SCHEMES: Final[frozenset[str]] = frozenset(
@@ -985,81 +986,88 @@ def _ctb_validate_core_project_overrides(
             clean_bucket_ov.pop("spaces", None)
 
 
+@dataclass(frozen=True, slots=True)
+class CtbCorePolicyCtx:
+    """封裝 core 內建擴充點附加政策校驗之共享上下文（frozen/slots 不可變）。"""
+
+    yscb_root: HostPath
+    target_module: ModuleId
+    donor_module: Optional[ModuleId]
+    source_label: str
+    strict: bool
+    is_project_override: bool = False
+    existing_merged: Optional[Mapping[str, JsonValue]] = None
+    donor_root_override: Optional[HostPath] = None
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None
+
+
 def ctb_validate_core_builtin_extras(
+    ctx: CtbCorePolicyCtx,
     *,
-    yscb_root: HostPath,
-    target_module: ModuleId,
-    donor_module: Optional[ModuleId],
-    source_label: str,
     sanitized_points: Mapping[str, JsonValue],
-    strict: bool,
     issues: list[ValidationIssue],
-    existing_merged: Optional[Mapping[str, JsonValue]] = None,
     donor_bucket_overrides: Optional[Mapping[str, Mapping[str, MutableJsonObject]]] = None,
-    is_project_override: bool = False,
-    donor_root_override: Optional[HostPath] = None,
-    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
 ) -> tuple[Mapping[str, JsonValue], Mapping[str, Mapping[str, MutableJsonObject]]]:
-    """輸入目標與 donor、初驗擴充點與桶覆寫及根路徑 -> 對 core 校驗 uri_schemes、讀檔驗 locales 及攔截越權 spaces -> 回傳過濾後雙映射並記診斷。"""
+    """輸入策略上下文、初驗擴充點與桶覆寫 -> 對 core 校驗 uri_schemes、讀檔驗 locales 及攔截越權 spaces -> 回傳過濾後雙映射並記診斷。"""
     clean_bucket_ov: dict[str, dict[str, MutableJsonObject]] = (
         {pt: {dk: dict(dv) for dk, dv in dm.items()} for pt, dm in donor_bucket_overrides.items()}
         if donor_bucket_overrides
         else {}
     )
-    if target_module != _CORE_TARGET_ID or (not sanitized_points and not clean_bucket_ov):
+    if ctx.target_module != _CORE_TARGET_ID or (not sanitized_points and not clean_bucket_ov):
         return (sanitized_points, clean_bucket_ov)
 
-    severity = ValidationSeverity.ERROR if strict else ValidationSeverity.WARNING
+    severity = ValidationSeverity.ERROR if ctx.strict else ValidationSeverity.WARNING
     out_points: dict[str, JsonValue] = dict(sanitized_points)
 
     _ctb_validate_core_uri_schemes_point(
         out_points,
-        donor_module=donor_module,
-        is_project_override=is_project_override,
-        existing_merged=existing_merged,
+        donor_module=ctx.donor_module,
+        is_project_override=ctx.is_project_override,
+        existing_merged=ctx.existing_merged,
         severity=severity,
-        source_label=source_label,
+        source_label=ctx.source_label,
         issues=issues,
     )
     _ctb_validate_core_gated_rules_point(
         out_points,
-        is_project_override=is_project_override,
-        existing_merged=existing_merged,
+        is_project_override=ctx.is_project_override,
+        existing_merged=ctx.existing_merged,
         severity=severity,
-        source_label=source_label,
+        source_label=ctx.source_label,
         issues=issues,
     )
     _ctb_validate_core_health_checks_point(
         out_points,
-        donor_module=donor_module,
+        donor_module=ctx.donor_module,
         severity=severity,
-        source_label=source_label,
+        source_label=ctx.source_label,
         issues=issues,
     )
 
-    if donor_module is not None and "locales" in out_points:
+    if ctx.donor_module is not None and "locales" in out_points:
         raw_loc_ptrs = out_points["locales"]
         if isinstance(raw_loc_ptrs, Mapping):
             str_ptrs = {k: v for k, v in raw_loc_ptrs.items() if type(k) is str and type(v) is str}
             donor_root = (
-                donor_root_override
-                if donor_root_override is not None
-                else try_resolve_contained_subpath(yscb_root, ".modules", donor_module.value)
+                ctx.donor_root_override
+                if ctx.donor_root_override is not None
+                else try_resolve_contained_subpath(ctx.yscb_root, ".modules", ctx.donor_module.value)
             )
             if donor_root is None:
                 issues.append(
                     ValidationIssue(
                         severity=severity,
-                        source_label=source_label,
+                        source_label=ctx.source_label,
                         json_pointer="/locales",
-                        message=f"Donor module directory missing or unsafe for '{donor_module.value}'.",
+                        message=f"Donor module directory missing or unsafe for '{ctx.donor_module.value}'.",
                     )
                 )
-                if strict:
+                if ctx.strict:
                     out_points.pop("locales", None)
             else:
-                loc_issues = validate_locale_bundle(donor_module, donor_root, str_ptrs)
-                if strict:
+                loc_issues = validate_locale_bundle(ctx.donor_module, donor_root, str_ptrs)
+                if ctx.strict:
                     issues.extend(loc_issues)
                     if any(li.severity == ValidationSeverity.ERROR for li in loc_issues):
                         out_points.pop("locales", None)
@@ -1074,30 +1082,30 @@ def ctb_validate_core_builtin_extras(
                                 suggestion=li.suggestion,
                             )
                         )
-    if donor_module is not None and donor_module != _CORE_TARGET_ID and "spaces" in out_points:
+    if ctx.donor_module is not None and ctx.donor_module != _CORE_TARGET_ID and "spaces" in out_points:
         donor_auth_schemes = (
-            authorized_readonly_schemes.get(donor_module.value, frozenset())
-            if authorized_readonly_schemes is not None
+            ctx.authorized_readonly_schemes.get(ctx.donor_module.value, frozenset())
+            if ctx.authorized_readonly_schemes is not None
             else frozenset()
         )
         _ctb_filter_owner_spaces_point(
             out_points,
-            owner=donor_module.value,
+            owner=ctx.donor_module.value,
             severity=severity,
-            source_label=source_label,
+            source_label=ctx.source_label,
             issues=issues,
-            strict=strict,
+            strict=ctx.strict,
             authorized_schemes=donor_auth_schemes,
         )
-    elif is_project_override:
+    elif ctx.is_project_override:
         _ctb_validate_core_project_overrides(
             out_points,
             clean_bucket_ov,
-            yscb_root=yscb_root,
-            existing_merged=existing_merged,
+            yscb_root=ctx.yscb_root,
+            existing_merged=ctx.existing_merged,
             severity=severity,
-            source_label=source_label,
-            strict=strict,
+            source_label=ctx.source_label,
+            strict=ctx.strict,
             issues=issues,
         )
 

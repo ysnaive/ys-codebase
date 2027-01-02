@@ -71,7 +71,7 @@ from core.metadata.contributes import (
     discover_installed_manifests_map,
     is_control_plane_reserved_path,
 )
-from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool
+from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool, env_resolve_manifest_specs
 from core.packaging.installer import DeploymentReport, PackageRequest, ProviderClient, UpgradeTransition
 from core.surface.bootstrap import (
     ClearDynamicSpaceInput,
@@ -2101,7 +2101,7 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
         )
         pool = ImmutableVenvPool(yscb_root=target_root_hp, cache_dir=HostPath(target_root_hp.path / ".cache"))
         mfs_map = discover_installed_manifests_map(target_root_hp)
-        grp_specs = ImmutableVenvPool.resolve_group_specs(tuple(mfs_map.values()))
+        grp_specs = env_resolve_manifest_specs(tuple(mfs_map.values()))
         pool.ensure_env(grp_specs[ModuleId("t1dial")], offline=True, wheel_cache_dir=wheel_house_hp)
         t1_hcfg_p = target_root_hp.path.parent / "yscb.config.json"
         if t1_hcfg_p.is_file():
@@ -2499,7 +2499,7 @@ def run_cli_bootstrap_and_obs_group(suite_dir: Path) -> None:
     )
     t1_pool = ImmutableVenvPool(yscb_root=wk_root_hp, cache_dir=HostPath(wk_root_hp.path / ".cache"))
     t1_mfs_map = discover_installed_manifests_map(wk_root_hp)
-    t1_grp_specs = ImmutableVenvPool.resolve_group_specs(tuple(t1_mfs_map.values()))
+    t1_grp_specs = env_resolve_manifest_specs(tuple(t1_mfs_map.values()))
     t1_pool.ensure_env(t1_grp_specs[ModuleId("t1fd1")], offline=True, wheel_cache_dir=wheel_house_hp)
 
     fd1_k = WorkspaceKernelFactory.create(wk_host_hp, wk_root_hp, force_cold=True)

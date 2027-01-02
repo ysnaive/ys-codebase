@@ -1128,7 +1128,7 @@ from dev.testing import LogicalTestFixture
 
 
 def _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(fx_root: Path) -> None:
-    from core.metadata.contributes.aggregator import ctb_check_contributed_target_uri
+    from core.metadata.contributes.core_policy import ctb_check_contributed_target_uri
 
     check(
         ctb_check_contributed_target_uri(SemanticUri.parse("yscb://release"), "dev") is None,
@@ -2542,12 +2542,12 @@ class TestSurfaceBootstrap(LogicalTestFixture):
         beta_mod = _BetaMod()
 
         from types import SimpleNamespace
-        from core.packaging.env import ImmutableVenvPool
+        import core.packaging.env as _env_mod
 
         kernel = WorkspaceKernelFactory.create(HostPath(ws_host), HostPath(ws_yscb), force_cold=True, extra_modules=(alpha_mod, beta_mod))
         try:
             with (
-                mock.patch.object(ImmutableVenvPool, "resolve_group_specs", return_value={ModuleId("beta"): object()}),
+                mock.patch.object(_env_mod, "env_resolve_manifest_specs", return_value={ModuleId("beta"): object()}),
                 mock.patch.object(kernel.env_probe, "check_quick", return_value=SimpleNamespace(quick_ok=True, issues=())),
             ):
                 out = kernel.dispatcher.invoke(InvokeRequest(TaskId("core.doctor"), {"remote": False, "strict": False}, HostPath(ws_yscb), HostPath(ws_host)))

@@ -8,13 +8,10 @@ from __future__ import annotations
 import ast
 import hashlib
 from http.client import HTTPException
-import io
 import os
 import time
 from typing import Final, Mapping, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-import urllib.request
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -36,21 +33,23 @@ from core.foundation.primitives import (
     require_pure_str,
 )
 from core.foundation.proc import is_public_env_truthy, is_test_sandbox_active
-from core.metadata.config import ConfigStore, ReleaseUrgency
+from core.metadata.config import CORE_MODULE_ID, ConfigStore, ReleaseUrgency
 from core.packaging.installer.models import (
     RemoteModuleIndex,
     UpdateCandidate,
     UpdateCheckReport,
+    ins_collect_index_versions,
+    ins_core_first_key,
     ins_utc_now_iso,
 )
 from core.packaging.installer.provider import (
     ProviderClient,
-    ins_build_safe_http_opener,
+    ins_http_stream_bounded_bytes,
     ins_resolve_file_uri_to_host_path,
 )
 from core.packaging.installer.solver import ins_version_satisfies_constraint
 
-_CORE_MODULE_ID: Final[ModuleId] = ModuleId("core")
+_CORE_MODULE_ID: Final[ModuleId] = CORE_MODULE_ID
 _URGENCY_RANK: Final[tuple[tuple[ReleaseUrgency, int], ...]] = (
     (ReleaseUrgency.OPTIONAL, 1),
     (ReleaseUrgency.RECOMMENDED, 2),
@@ -168,40 +167,16 @@ def _fetch_remote_or_local_yscb_bytes(
         return None
     lower = cleaned.lower()
     if lower.startswith(("http://", "https://")):
-        chunks: list[bytes] = []
-        total = 0
         try:
-            parsed = urlparse(cleaned)
-            _ = parsed.port
-            if not parsed.hostname:
-                return None
-            req = urllib.request.Request(
+            return ins_http_stream_bounded_bytes(
                 cleaned,
-                headers={"User-Agent": "yscb-update-checker/2.0", "Connection": "close"},
+                max_bytes=_MAX_SCRIPT_BYTES,
+                timeout_sec=timeout_sec,
+                user_agent="yscb-update-checker/2.0",
+                raise_security_error=False,
+                deadline_multiplier=2.0,
+                min_stream_deadline_sec=4.0,
             )
-            opener = ins_build_safe_http_opener(cleaned, raise_security_error=False)
-            eff_timeout = max(0.05, float(timeout_sec))
-            with opener.open(req, timeout=eff_timeout) as resp:
-                try:
-                    cl_header = resp.headers.get("Content-Length") if resp.headers is not None else None
-                    if isinstance(cl_header, str) and cl_header.strip().isdigit() and int(cl_header.strip()) > _MAX_SCRIPT_BYTES:
-                        return None
-                    stream_deadline = time.monotonic() + max(eff_timeout * 2.0, 4.0)
-                    while True:
-                        if time.monotonic() >= stream_deadline:
-                            return None
-                        chunk = resp.read1(65536) if isinstance(resp, io.BufferedIOBase) else resp.read(65536)
-                        if not chunk:
-                            break
-                        if time.monotonic() >= stream_deadline:
-                            return None
-                        total += len(chunk)
-                        if total > _MAX_SCRIPT_BYTES:
-                            return None
-                        chunks.append(chunk)
-                finally:
-                    resp.close()
-            return b"".join(chunks)
         except URLError as exc:
             if isinstance(exc, HTTPError):
                 try:
@@ -321,33 +296,11 @@ class UpdateChecker:
             and not effective_core_version.is_build
         )
         active_newer: list[SemVer4] = []
-        for cand_v in index.versions:
-            if cand_v.is_build or cand_v <= current_version or cand_v.major != current_version.major:
+        for cand_v in ins_collect_index_versions(index, active_only=True, allow_yanked=False):
+            if cand_v <= current_version or cand_v.major != current_version.major:
                 continue
             rel_rec = index.releases.get(str(cand_v))
-            if rel_rec is not None and (rel_rec.status != "active" or rel_rec.yanked):
-                continue
             if check_core and effective_core_version is not None and rel_rec is not None:
-                core_constraint = rel_rec.dependencies.get(_CORE_MODULE_ID)
-                if core_constraint is not None and not ins_version_satisfies_constraint(
-                    effective_core_version,
-                    core_constraint,
-                ):
-                    continue
-            if cand_v not in active_newer:
-                active_newer.append(cand_v)
-        for rel_rec in index.releases.values():
-            cand_v = rel_rec.version
-            if (
-                cand_v.is_build
-                or cand_v <= current_version
-                or cand_v.major != current_version.major
-                or rel_rec.status != "active"
-                or rel_rec.yanked
-                or cand_v in active_newer
-            ):
-                continue
-            if check_core and effective_core_version is not None:
                 core_constraint = rel_rec.dependencies.get(_CORE_MODULE_ID)
                 if core_constraint is not None and not ins_version_satisfies_constraint(
                     effective_core_version,
@@ -360,15 +313,11 @@ class UpdateChecker:
             return None
         latest_ver = max(active_newer)
 
-        intermediate_vers: set[SemVer4] = set()
-        for v in index.versions:
-            if not v.is_build and current_version < v <= latest_ver:
-                rec = index.releases.get(str(v))
-                if rec is None or not rec.yanked:
-                    intermediate_vers.add(v)
-        for rec in index.releases.values():
-            if not rec.version.is_build and not rec.yanked and current_version < rec.version <= latest_ver:
-                intermediate_vers.add(rec.version)
+        intermediate_vers = {
+            v
+            for v in ins_collect_index_versions(index, active_only=False, allow_yanked=False)
+            if current_version < v <= latest_ver
+        }
 
         max_urg = ReleaseUrgency.OPTIONAL
         has_any_rec = False
@@ -523,7 +472,7 @@ class UpdateChecker:
         )
         ordered_mods = sorted(
             host_cfg.installed_modules.keys(),
-            key=lambda m: (0 if m.value == "core" else 1, m.value),
+            key=ins_core_first_key,
         )
         for mod_id in ordered_mods:
             inst_rec = host_cfg.installed_modules[mod_id]

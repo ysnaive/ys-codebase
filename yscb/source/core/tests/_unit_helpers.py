@@ -287,3 +287,33 @@ __all__ = (
     "wait_file_marker",
     "wait_until",
 )
+
+
+def build_pure_wheel(wheel_dir: Path, dist_name: str, pkg_import_name: str, version: str, marker_val: int) -> Path:
+    import base64
+    import hashlib
+    import zipfile
+
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    whl_name = f"{pkg_import_name}-{version}-py3-none-any.whl"
+    whl_path = wheel_dir / whl_name
+    init_bytes = f"MARKER_VALUE = {marker_val}\nVERSION = {version!r}\n".encode("utf-8")
+    meta_bytes = f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n".encode("utf-8")
+    wheel_meta = b"Wheel-Version: 1.0\nGenerator: yscb-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    rec_lines: list[str] = []
+    entries = (
+        (f"{pkg_import_name}/__init__.py", init_bytes),
+        (f"{pkg_import_name}-{version}.dist-info/METADATA", meta_bytes),
+        (f"{pkg_import_name}-{version}.dist-info/WHEEL", wheel_meta),
+    )
+    for arc_name, payload in entries:
+        b64_hash = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode("ascii")
+        rec_lines.append(f"{arc_name},sha256={b64_hash},{len(payload)}")
+    rec_arc = f"{pkg_import_name}-{version}.dist-info/RECORD"
+    rec_lines.append(f"{rec_arc},,")
+    rec_bytes = ("\n".join(rec_lines) + "\n").encode("utf-8")
+    with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arc_name, payload in entries:
+            zf.writestr(arc_name, payload)
+        zf.writestr(rec_arc, rec_bytes)
+    return whl_path

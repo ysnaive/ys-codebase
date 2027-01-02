@@ -1,140 +1,50 @@
-"""Surface CLI & yscb.py launcher E2E suite (launcher lifecycle)."""
+"""Surface CLI & yscb.py launcher E2E suite (launcher lifecycle & negative gates)."""
 
 from __future__ import annotations
 
-from abc import ABC
-from dataclasses import dataclass, field, replace
-from enum import Enum
-import gc
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from importlib.abc import MetaPathFinder
-from importlib.machinery import ModuleSpec
-import io
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import stat
 import subprocess
 import sys
-import threading
 import time
-from types import ModuleType
-from typing import Annotated, Generic, Literal, Mapping, Optional, Sequence, TypeVar
-import unittest.mock
+from typing import Mapping
 import zipfile
 
 from dev.testing import e2e_test, test_timeout
 
-from core.execution.daemon import query_daemon_control
-from core.execution.lifecycle import ContainerState
-from core.execution.rpc import FrameKind, probe_daemon_endpoint
-from core.execution.runtime import (
-    CallPropagationContext,
-    CallerSurface,
-    ClientRoutingPolicy,
-    DispatchMode,
-    InvokeRequest,
-    ModuleDescriptor,
-    ProtectedModuleLoader,
-    SecurityTier,
-    TaskContext,
-    TaskExposure,
-    TaskOutcome,
-    bind_locale_getter_dialect,
-    build_workspace_module_services_factory,
-    lookup_cold_workspace_dialect,
-    lookup_cold_workspace_dialect_state,
-)
-from core.filesystem.fs import FileLock, atomic_write_json
+from core.execution.runtime import InvokeRequest, TaskContext, TaskOutcome
 from core.filesystem.space import SpaceDiffBatch, SpaceSpec
 from core.foundation import (
     DataclassCodec,
-    EnvHash,
     ErrorCode,
-    EventId,
     HostPath,
-    IS_WINDOWS,
     ModuleId,
-    ProfilerSession,
-    ProgressEvent,
     SemVer4,
     SemanticUri,
     SpaceId,
     TaskId,
     YscbError,
 )
-from core.metadata.config import ConfigStore
-from core.metadata.contributes import (
-    discover_installed_manifests_map,
-    is_control_plane_reserved_path,
-)
-from core.packaging.env import EnvGarbageCollector, EnvSpec, ImmutableVenvPool
-from core.packaging.installer import DeploymentReport, PackageRequest, ProviderClient, UpgradeTransition
 from core.surface.bootstrap import (
     ClearDynamicSpaceInput,
-    ConfigGetInput,
-    ConfigSetInput,
-    CoreSystemModule,
     SetDynamicSpaceInput,
-    SpaceAckCursorInput,
     SpaceScanInput,
-    SystemResultView,
-    TasksListInput,
-    WorkspaceKernel,
     WorkspaceKernelFactory,
 )
-from core.surface.cli import (
-    ApprovalTokenStore,
-    CallerMode,
-    CliOptionSpec,
-    CliRouteKind,
-    GlobalCliFlags,
-    HelpRenderer,
-    IndexedTaskEntry,
-    ModuleTasksIndex,
-    WorkspaceTasksIndexCache,
-    build_cli_command_tree,
-    compile_tasks_index,
-    detect_caller_environment,
-    evaluate_security_gate,
-    extract_global_flags,
-    format_canonical_cli_command,
-    main as cli_main,
-    render_task_help,
-    resolve_cli_invocation,
-)
-from core.surface.sdk import (
-    Arg,
-    ExitCodeProvider,
-    HumanRenderable,
-    MigrationRequest,
-    Module,
-    ModuleEnv,
-    Option,
-    TaskGroup,
-    on_migrate,
-    periodic,
-    task,
-)
-from core.surface.sdk.advanced import (
-    InMemoryModule,
-    YscbClient,
-    format_output,
-)
+from core.surface.cli import main as cli_main
+from core.surface.sdk.advanced import InMemoryModule, YscbClient
 from _e2e_fixture import _OrphanAwareE2EFixture
 from _e2e_harness import stop_daemon_cleanly
-from _paths import CORE_SRC_ROOT, CORE_V2_ROOT, LAUNCHER_2_0_PATH
+from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
 from _unit_helpers import (
     check,
-    expect_yscb_code,
     init_minimal_workspace as _init_minimal_workspace,
     log,
-    subprocess_creationflags,
-    unlink_dir_symlink,
 )
 from _cli_e2e_helpers import (
     _MockTtyInput,
@@ -142,13 +52,8 @@ from _cli_e2e_helpers import (
     _build_sanitized_subproc_env,
     _package_core_release_zip,
     _package_demo_module_zip,
-    _pkg_simple_module_zip,
-    _readline_subproc_with_timeout,
     _run_gated_cli_two_step,
-    _run_gated_cli_two_step_expect_fail,
     _run_yscb_subproc,
-    _terminate_and_close_subproc,
-    load_launcher_module,
 )
 
 
@@ -693,7 +598,6 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
 
     kernel = WorkspaceKernelFactory.create(host_hp, root_hp, force_cold=True, extra_modules=(rogue_mod,))
     try:
-        top_sp = SpaceSpec(space_id=SpaceId("demo", "top_hijack"), entries=(SemanticUri("project", ""),), include=("*.py",))
         top_out = kernel.dispatcher.invoke(
             InvokeRequest(
                 task_id=TaskId("core.space.set_dynamic"),
@@ -720,7 +624,6 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
             not top_out.ok and top_out.error is not None and top_out.error.code == ErrorCode.ACCESS_DENIED,
             f"Top-level unauthenticated dynamic space mutation must fail with ACCESS_DENIED: {top_out}",
         )
-        _ = top_sp
 
         hijack_out = kernel.dispatcher.invoke(
             InvokeRequest(
@@ -957,9 +860,82 @@ def _verify_yscb_e2e_lifecycle(tmp_root: Path) -> None:
 
 
 class TestSurfaceCliE2ELauncher(_OrphanAwareE2EFixture):
-    """Core CLI launcher full lifecycle E2E checks."""
+    """Core CLI launcher full lifecycle and negative gate E2E checks."""
 
     @e2e_test
     @test_timeout(240_000)
     def test_yscb_e2e_lifecycle(self) -> None:
         _verify_yscb_e2e_lifecycle(self.temp_dir)
+
+    @e2e_test
+    @test_timeout(120_000)
+    def test_launcher_negative_gates_and_auto_restore_json_purity(self) -> None:
+        e2e_root = self.temp_dir / "e2e_neg"
+        prov_dir = e2e_root / "prov"
+        host_dir = e2e_root / "ws"
+        host_dir.mkdir(parents=True, exist_ok=True)
+        _ = _package_core_release_zip(prov_dir, "2.0.0.1", status="active")
+        _package_demo_module_zip(prov_dir, "1.0.0.0")
+
+        with self.subTest("init_and_nonhuman_mutation_gate"):
+            cp_init = _run_yscb_subproc(host_dir, ["init", f"--provider={prov_dir}"])
+            check(cp_init.returncode == 0, f"init failed: {cp_init.stderr}")
+            cp_fix_blocked = _run_yscb_subproc(host_dir, ["init", "--fix", "--json"])
+            check(
+                cp_fix_blocked.returncode == 4
+                and json.loads(cp_fix_blocked.stdout)["error"]["code"] == ErrorCode.SECURITY_GATED.value,
+                f"Expected non-human init --fix blocked with rc=4: {cp_fix_blocked.stdout}",
+            )
+
+        with self.subTest("self_update_rejects_missing_main_ast"):
+            bad_src = e2e_root / "bad_launcher.py"
+            bad_bytes = b"def helper_only() -> int:\n    return 0\n"
+            bad_src.write_bytes(bad_bytes)
+            bad_sha = hashlib.sha256(bad_bytes).hexdigest()
+            cp_bad_ast = _run_yscb_subproc(
+                host_dir,
+                ["self-update", "--allow-bootstrap-mutation", f"--url={bad_src}", f"--sha256={bad_sha}", "--json"],
+            )
+            check(
+                cp_bad_ast.returncode == 1
+                and json.loads(cp_bad_ast.stdout)["error"]["code"] == "package_integrity_error",
+                f"Expected AST rejection for launcher missing main(): {cp_bad_ast.stdout}",
+            )
+
+        with self.subTest("auto_restore_on_drift_preserves_json_stdout_purity"):
+            _ = _run_gated_cli_two_step(host_dir, ["install", "demo@1.0.0.0", "--cold"])
+            yscb_root = host_dir / ".yscb"
+            core_cfg_p = yscb_root / "config" / "core" / "config.project.json"
+            core_cfg_doc = json.loads(core_cfg_p.read_text(encoding="utf-8"))
+            core_cfg_doc["security"] = {"gated_allow_patterns": [r"^restore(?:\s+--offline)?$"]}
+            core_cfg_p.write_text(json.dumps(core_cfg_doc, indent=2), encoding="utf-8")
+            shutil.rmtree(yscb_root / ".modules" / "demo")
+            stamp_p = yscb_root / ".cache" / "core" / "env_verify_stamp.json"
+            if stamp_p.exists():
+                stamp_p.unlink()
+            cp_heal = _run_yscb_subproc(host_dir, ["demo", "info", "--json", "--cold"])
+            check(cp_heal.returncode == 0, f"Drift auto-restore failed: out={cp_heal.stdout} err={cp_heal.stderr}")
+            heal_doc = json.loads(cp_heal.stdout)
+            check(
+                heal_doc["ok"] is True and heal_doc["value"]["version"] == "1.0.0.0",
+                f"Expected pure JSON stdout after drift auto-restore: {heal_doc}",
+            )
+
+        with self.subTest("bootstrap_protocol_version_mismatch_rc_2"):
+            cli_init = host_dir / ".yscb" / ".modules" / "core" / "core" / "surface" / "cli" / "__init__.py"
+            orig_cli_txt = cli_init.read_text(encoding="utf-8")
+            try:
+                patched_cli = orig_cli_txt.replace(
+                    '"CORE_BOOTSTRAP_PROTOCOL_VERSION": ("core.surface.cli.main", "CORE_BOOTSTRAP_PROTOCOL_VERSION"),',
+                    "",
+                )
+                patched_cli = patched_cli.replace('"CORE_BOOTSTRAP_PROTOCOL_VERSION",', "")
+                cli_init.write_text(patched_cli + "\nCORE_BOOTSTRAP_PROTOCOL_VERSION = 999\n", encoding="utf-8")
+                cp_proto = _run_yscb_subproc(host_dir, ["status", "--cold", "--json"])
+                check(
+                    cp_proto.returncode == 2
+                    and json.loads(cp_proto.stdout)["error"]["code"] == ErrorCode.CONFIG_INVALID.value,
+                    f"Expected protocol mismatch rc=2: rc={cp_proto.returncode} out={cp_proto.stdout}",
+                )
+            finally:
+                cli_init.write_text(orig_cli_txt, encoding="utf-8")

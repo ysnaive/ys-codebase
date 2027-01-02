@@ -278,7 +278,7 @@ _verify_unplugged_walk(
 
 from core.foundation import HostPath, ModuleId, SemVer4
 from core.metadata.config import ModuleManifest
-from core.packaging.env import EnvGarbageCollector, EnvHealthProbe, ImmutableVenvPool
+from core.packaging.env import EnvGarbageCollector, EnvHealthProbe, ImmutableVenvPool, env_resolve_manifest_specs
 
 with tempfile.TemporaryDirectory() as td:
     root_hp = HostPath(Path(td) / ".yscb")
@@ -292,7 +292,7 @@ with tempfile.TemporaryDirectory() as td:
         venv_group="grp",
         pip_dependencies={"demo_pkg": ">=1.0"},
     )
-    resolved = ImmutableVenvPool.resolve_group_specs((mf,))
+    resolved = env_resolve_manifest_specs((mf,))
     spec = resolved[ModuleId("worker")]
     probe = EnvHealthProbe(pool)
     rep = probe.check_quick(spec)

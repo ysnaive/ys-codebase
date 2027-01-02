@@ -1,13 +1,14 @@
 """組態機密路徑收集、合併層遮罩與本機層機密剝離引擎。
 
 職責邊界：
-- 負責：從 `@dataclass` 欄位與 JSON Schema 收集 `writeOnly`/`x-yscb-secret` 路徑，執行合併層脫敏（`_cfg_redact_merged_node`）與本機覆寫層機密剝離（`_cfg_strip_local_secrets`）。
+- 負責：從 `@dataclass` 欄位與 JSON Schema 收集 `writeOnly`/`x-yscb-secret` 路徑，執行合併層脫敏（`cfg_redact_merged_node`）與本機覆寫層機密剝離（`cfg_strip_local_secrets`）。
 - 不負責：組態檔磁碟讀寫、Schema 驗證與 `.tmpl` 部署。
 """
 
 from __future__ import annotations
 
 import collections.abc as cabc
+from dataclasses import dataclass
 import dataclasses
 import re
 import types
@@ -298,8 +299,84 @@ def _cfg_is_dotted_key_secret_by_schema_or_path(
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _CfgSecretWalkCtx:
+    """封裝組態樹機密遮罩與本機機密剝離走訪之共享上下文（無 I/O）。"""
+
+    secret_paths: frozenset[_CfgSecretPath]
+    literal_schema_props: frozenset[str] = frozenset()
+
+
+def _cfg_is_secret_node(
+    path: tuple[Optional[str | int], ...],
+    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...],
+    ctx: _CfgSecretWalkCtx,
+) -> bool:
+    """入節點路徑、活躍 Schema 與上下文 -> 判定是否觸發 Schema 機密標記、機密路徑或敏感鍵名 -> 回 bool。"""
+    is_sc_secret = bool(path) and any(
+        sc_n.get("writeOnly") is True or sc_n.get("x-yscb-secret") is True
+        for sc_n, _defs in active_schemas
+    )
+    return (
+        is_sc_secret
+        or _cfg_matches_secret_path(ctx.secret_paths, path)
+        or (bool(path) and type(path[-1]) is str and is_sensitive_key(path[-1]))
+    )
+
+
+def _cfg_is_dotted_secret_entry(
+    k_str: str,
+    depth: int,
+    path: tuple[Optional[str | int], ...],
+    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...],
+    ctx: _CfgSecretWalkCtx,
+) -> bool:
+    """入鍵名、深度、路徑與 Schema -> 判定非頂層字面屬性之點號鍵是否指向機密欄位 -> 回 bool。"""
+    return (
+        "." in k_str
+        and not (depth == 0 and k_str in ctx.literal_schema_props)
+        and _cfg_is_dotted_key_secret_by_schema_or_path(k_str, path, active_schemas, ctx.secret_paths)
+    )
+
+
+def _cfg_redact_walk(
+    val: JsonValue,
+    path: tuple[Optional[str | int], ...],
+    depth: int,
+    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...],
+    ctx: _CfgSecretWalkCtx,
+) -> JsonValue:
+    """入 val、路徑、深度與上下文 -> 遞迴遮罩機密節點並放行非機密覆寫 -> 回脫敏 JsonValue。"""
+    if depth > 64:
+        return _CFG_REDACTED_LITERAL
+    if _cfg_is_secret_node(path, active_schemas, ctx):
+        return _cfg_mask_secret_leaf(val)
+    if isinstance(val, Mapping):
+        out_map: MutableJsonObject = {}
+        for k, v in val.items():
+            k_str = k if type(k) is str else str(k)
+            if _cfg_is_dotted_secret_entry(k_str, depth, path, active_schemas, ctx):
+                out_map[k_str] = _cfg_mask_secret_leaf(v)
+                continue
+            child_schemas = _cfg_advance_schema_for_prop(active_schemas, k_str) if active_schemas else ()
+            out_map[k_str] = _cfg_redact_walk(v, (*path, k_str), depth + 1, child_schemas, ctx)
+        return out_map
+    if isinstance(val, list):
+        return [
+            _cfg_redact_walk(
+                item,
+                (*path, idx_item),
+                depth + 1,
+                _cfg_advance_schema_for_index(active_schemas, idx_item) if active_schemas else (),
+                ctx,
+            )
+            for idx_item, item in enumerate(val)
+        ]
+    return redact_sensitive_value(val)
+
+
 # Why: 僅對 Schema 機密標記、點號私密鍵、敏感鍵名與內嵌機密字串遮罩，放行 config.local 非機密覆寫明文可見。
-def _cfg_redact_merged_node(
+def cfg_redact_merged_node(
     val: JsonValue,
     secret_paths: frozenset[_CfgSecretPath],
     path: tuple[Optional[str | int], ...],
@@ -308,47 +385,8 @@ def _cfg_redact_merged_node(
     literal_schema_props: frozenset[str] = frozenset(),
 ) -> JsonValue:
     """入 val 與機密集 -> 遞迴遮罩深>64、Schema 機密標記與敏感項（放行非機密 local 覆寫）-> 回脫敏 JsonValue。"""
-    if depth > 64:
-        return _CFG_REDACTED_LITERAL
-    is_sc_secret = bool(path) and any(
-        sc_n.get("writeOnly") is True or sc_n.get("x-yscb-secret") is True
-        for sc_n, _defs in active_schemas
-    )
-    if (
-        is_sc_secret
-        or _cfg_matches_secret_path(secret_paths, path)
-        or (bool(path) and type(path[-1]) is str and is_sensitive_key(path[-1]))
-    ):
-        return _cfg_mask_secret_leaf(val)
-    if isinstance(val, Mapping):
-        out_map: MutableJsonObject = {}
-        for k, v in val.items():
-            k_str = k if type(k) is str else str(k)
-            if (
-                "." in k_str
-                and not (depth == 0 and k_str in literal_schema_props)
-                and _cfg_is_dotted_key_secret_by_schema_or_path(k_str, path, active_schemas, secret_paths)
-            ):
-                out_map[k_str] = _cfg_mask_secret_leaf(v)
-                continue
-            child_schemas = _cfg_advance_schema_for_prop(active_schemas, k_str) if active_schemas else ()
-            out_map[k_str] = _cfg_redact_merged_node(
-                v, secret_paths, (*path, k_str), depth + 1, child_schemas, literal_schema_props
-            )
-        return out_map
-    if isinstance(val, list):
-        return [
-            _cfg_redact_merged_node(
-                item,
-                secret_paths,
-                (*path, idx_item),
-                depth + 1,
-                _cfg_advance_schema_for_index(active_schemas, idx_item) if active_schemas else (),
-                literal_schema_props,
-            )
-            for idx_item, item in enumerate(val)
-        ]
-    return redact_sensitive_value(val)
+    ctx = _CfgSecretWalkCtx(secret_paths=secret_paths, literal_schema_props=literal_schema_props)
+    return _cfg_redact_walk(val, path, depth, active_schemas, ctx)
 
 
 def _cfg_is_non_empty_secret_value(val: JsonValue) -> bool:
@@ -360,27 +398,18 @@ def _cfg_is_non_empty_secret_value(val: JsonValue) -> bool:
     return True
 
 
-def _cfg_strip_local_secrets(
+def _cfg_strip_local_walk(
     val: JsonValue,
-    secret_paths: frozenset[_CfgSecretPath],
     path: tuple[Optional[str | int], ...],
+    depth: int,
+    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...],
+    ctx: _CfgSecretWalkCtx,
     configured_secrets: set[str],
-    depth: int = 0,
-    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...] = (),
-    literal_schema_props: frozenset[str] = frozenset(),
 ) -> tuple[bool, JsonValue]:
-    """入本機覆寫節點與機密集 -> 徹底剔除機密鍵並彙整已設定之點分機密鍵名 -> 回 (keep, cleaned)。"""
+    """入本機覆寫節點與上下文 -> 遞迴剝離機密鍵並彙整已設定之點分機密鍵名 -> 回 (keep, cleaned)。"""
     if depth > 64:
         return (False, None)
-    is_sc_secret = bool(path) and any(
-        sc_n.get("writeOnly") is True or sc_n.get("x-yscb-secret") is True
-        for sc_n, _defs in active_schemas
-    )
-    if (
-        is_sc_secret
-        or _cfg_matches_secret_path(secret_paths, path)
-        or (bool(path) and type(path[-1]) is str and is_sensitive_key(path[-1]))
-    ):
+    if _cfg_is_secret_node(path, active_schemas, ctx):
         if _cfg_is_non_empty_secret_value(val):
             dotted = ".".join(str(seg) for seg in path if seg is not None)
             if dotted:
@@ -391,20 +420,14 @@ def _cfg_strip_local_secrets(
         had_stripped = False
         for k, v in val.items():
             k_str = k if type(k) is str else str(k)
-            if (
-                "." in k_str
-                and not (depth == 0 and k_str in literal_schema_props)
-                and _cfg_is_dotted_key_secret_by_schema_or_path(k_str, path, active_schemas, secret_paths)
-            ):
+            if _cfg_is_dotted_secret_entry(k_str, depth, path, active_schemas, ctx):
                 had_stripped = True
                 if _cfg_is_non_empty_secret_value(v):
                     prefix = ".".join(str(seg) for seg in path if seg is not None)
                     configured_secrets.add(f"{prefix}.{k_str}" if prefix else k_str)
                 continue
             child_schemas = _cfg_advance_schema_for_prop(active_schemas, k_str) if active_schemas else ()
-            keep, cleaned = _cfg_strip_local_secrets(
-                v, secret_paths, (*path, k_str), configured_secrets, depth + 1, child_schemas, literal_schema_props
-            )
+            keep, cleaned = _cfg_strip_local_walk(v, (*path, k_str), depth + 1, child_schemas, ctx, configured_secrets)
             if keep:
                 out_map[k_str] = cleaned
             else:
@@ -415,19 +438,32 @@ def _cfg_strip_local_secrets(
     if isinstance(val, list):
         out_list: list[JsonValue] = []
         for idx_item, item in enumerate(val):
-            keep, cleaned = _cfg_strip_local_secrets(
+            keep, cleaned = _cfg_strip_local_walk(
                 item,
-                secret_paths,
                 (*path, idx_item),
-                configured_secrets,
                 depth + 1,
                 _cfg_advance_schema_for_index(active_schemas, idx_item) if active_schemas else (),
-                literal_schema_props,
+                ctx,
+                configured_secrets,
             )
             if keep:
                 out_list.append(cleaned)
         return (True, out_list)
     return (True, redact_sensitive_value(val))
+
+
+def cfg_strip_local_secrets(
+    val: JsonValue,
+    secret_paths: frozenset[_CfgSecretPath],
+    path: tuple[Optional[str | int], ...],
+    configured_secrets: set[str],
+    depth: int = 0,
+    active_schemas: tuple[tuple[Mapping[str, JsonValue], JsonObject], ...] = (),
+    literal_schema_props: frozenset[str] = frozenset(),
+) -> tuple[bool, JsonValue]:
+    """入本機覆寫節點與機密集 -> 徹底剔除機密鍵並彙整已設定之點分機密鍵名 -> 回 (keep, cleaned)。"""
+    ctx = _CfgSecretWalkCtx(secret_paths=secret_paths, literal_schema_props=literal_schema_props)
+    return _cfg_strip_local_walk(val, path, depth, active_schemas, ctx, configured_secrets)
 
 
 def cfg_build_secret_context(

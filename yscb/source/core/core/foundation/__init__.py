@@ -89,6 +89,7 @@ if TYPE_CHECKING:
         validate_wire_json_object,
     )
     from core.foundation.observability import (
+        LOCALE_TOKEN_RE,
         MAX_LOCALE_INTERPOLATION_DEPTH,
         MAX_TIMEOUT_MS,
         CancellationToken,
@@ -229,6 +230,7 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "JsonObject": "core.foundation.json_strict",
         "JsonPrimitive": "core.foundation.json_strict",
         "JsonValue": "core.foundation.json_strict",
+        "LOCALE_TOKEN_RE": "core.foundation.observability",
         "LocaleCatalog": "core.foundation.observability",
         "LogLevel": "core.foundation.observability",
         "LogRecord": "core.foundation.observability",
@@ -399,6 +401,7 @@ __all__ = (
     "JsonObject",
     "JsonPrimitive",
     "JsonValue",
+    "LOCALE_TOKEN_RE",
     "LocaleCatalog",
     "LogLevel",
     "LogRecord",

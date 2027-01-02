@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gc
 import json
 import os
 from pathlib import Path
@@ -18,10 +19,14 @@ from core.filesystem.fs import atomic_write_json
 from core.foundation import (
     DataclassCodec,
     ErrorCode,
+    EventId,
     HostPath,
     IS_WINDOWS,
     ModuleId,
+    SchemaExporter,
     SemVer4,
+    SemanticUri,
+    TaskId,
     VersionConstraint,
     YscbError,
     secret_field,
@@ -30,6 +35,7 @@ from core.metadata.config import (
     ConfigStore,
     HostConfig,
     InstalledModuleRecord,
+    ModuleConfigLayersSnapshot,
     ModuleManifest,
     OptionalDependencySpec,
     ReleaseMeta,
@@ -37,8 +43,16 @@ from core.metadata.config import (
     SnapshotMeta,
     SnapshotRetentionPolicy,
     SnapshotVault,
+    discover_installed_modules_with_fingerprint,
+    extract_json_schema_defaults,
     infill_json_object,
+    lookup_compiled_module_group_summaries,
+    lookup_compiled_module_root_default_tasks,
+    lookup_compiled_module_surface_meta,
+    parse_manifest_dict,
+    register_compiled_module_surface_meta,
 )
+from _paths import CORE_SRC_ROOT
 from _unit_helpers import assert_raises_val_error, check, expect_yscb_code
 
 
@@ -59,6 +73,21 @@ class _SampleModuleConfigDto:
 @dataclass(frozen=True, slots=True)
 class _TypedKeyQuotaConfigDto:
     quotas: Mapping[ModuleId, int] = field(default_factory=lambda: {ModuleId("core"): 16})
+
+
+@dataclass(frozen=True, slots=True)
+class _HetPubEpDto:
+    label: str = "pub"
+
+
+@dataclass(frozen=True, slots=True)
+class _HetSecEpDto:
+    label: str = secret_field(default="sec")
+
+
+@dataclass(frozen=True, slots=True)
+class _HetPairDto:
+    pair: tuple[_HetPubEpDto, _HetSecEpDto] = field(default_factory=lambda: (_HetPubEpDto(), _HetSecEpDto()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,11 +440,11 @@ def _verify_metadata_config_and_snapshot_vault(suite_root: Path) -> None:
 
 
 
-def _verify_task04_secret_only_redaction_schema_defaults_and_os_locale(base_root: Path) -> None:
+def _verify_secret_only_redaction_schema_defaults_and_os_locale(base_root: Path) -> None:
     import locale as _locale_mod
     from core.metadata.config import parse_locale_chain_tokens
 
-    ws = base_root / "task04_cfg_matrix"
+    ws = base_root / "cfg_matrix"
     host_p = ws / "repo"
     yscb_p = host_p / ".yscb"
     host_p.mkdir(parents=True, exist_ok=True)
@@ -598,24 +627,41 @@ class TestMetadataConfig(LogicalTestFixture):
             sym_target.unlink(missing_ok=True)
 
     def test_secret_only_redaction_schema_defaults_and_os_locale(self) -> None:
-        _verify_task04_secret_only_redaction_schema_defaults_and_os_locale(self.temp_dir)
+        _verify_secret_only_redaction_schema_defaults_and_os_locale(self.temp_dir)
 
     def test_config_matrix_not_schema_cycle_rejected(self) -> None:
-        from core.metadata.config.matrix import _cfg_validate_json_schema_node
+        ws = self.temp_dir / "not_cycle_ws"
+        host_dir = ws / "host"
+        yscb_root = host_dir / ".yscb"
+        mod_dir = yscb_root / ".modules" / "demo_not"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        (host_dir / "yscb.config.json").write_text(
+            json.dumps({"yscb_root": ".yscb", "default_provider": "local", "installed_modules": {}}),
+            encoding="utf-8",
+        )
+        store = ConfigStore(host_dir=HostPath(host_dir), yscb_root=HostPath(yscb_root))
+        mod_id = ModuleId("demo_not")
 
-        cyclic_defs: dict[str, object] = {"loop": {"not": {"$ref": "#/$defs/loop"}}}
-        cyclic_not_schema: dict[str, object] = {"$defs": cyclic_defs, "$ref": "#/$defs/loop"}
+        cyclic_not_schema: dict[str, object] = {
+            "$defs": {"loop": {"not": {"$ref": "#/$defs/loop"}}},
+            "$ref": "#/$defs/loop",
+        }
+        (mod_dir / "config.schema.json").write_text(json.dumps(cyclic_not_schema), encoding="utf-8")
         expect_yscb_code(
-            lambda: _cfg_validate_json_schema_node({"x": 1}, cyclic_not_schema, cyclic_defs, ""),
+            lambda: store.set_value(mod_id, "x", 1, local=False),
             ErrorCode.CONFIG_INVALID,
         )
+
         valid_not_schema: dict[str, object] = {
             "type": "object",
             "properties": {"mode": {"not": {"const": "forbidden"}}},
         }
-        _cfg_validate_json_schema_node({"mode": "allowed"}, valid_not_schema, {}, "")
+        (mod_dir / "config.schema.json").write_text(json.dumps(valid_not_schema), encoding="utf-8")
+        store.reload()
+        store.set_value(mod_id, "mode", "allowed", local=False)
+        check(store.get_module_value(mod_id, "mode") == "allowed", "Non-forbidden value should pass 'not' schema")
         expect_yscb_code(
-            lambda: _cfg_validate_json_schema_node({"mode": "forbidden"}, valid_not_schema, {}, ""),
+            lambda: store.set_value(mod_id, "mode", "forbidden", local=False),
             ErrorCode.CONFIG_INVALID,
         )
 
@@ -643,3 +689,315 @@ class TestMetadataConfig(LogicalTestFixture):
                 got_kbint = True
         check(got_kbint, "Snapshot restore must propagate KeyboardInterrupt instead of wrapping as CONFIG_INVALID")
         check(json.loads(cfg_file.read_text(encoding="utf-8")) == {"v": 2}, "Interrupted restore must leave live config intact")
+
+    def test_config_store_schema_fail_closed_redaction_and_dotted_keys(self) -> None:
+        ws = self.temp_dir / "cfg_edges"
+        host_p = ws / "h"
+        yscb_p = host_p / ".yscb"
+        mod_dir = yscb_p / ".modules" / "demo"
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(HostPath(host_p / "yscb.config.json"), {"yscb_root": ".yscb", "installed_modules": {}})
+        store = ConfigStore(host_dir=HostPath(host_p), yscb_root=HostPath(yscb_p))
+
+        with self.subTest("reserved_ids_and_local_installed_modules_override"):
+            for r_nm in ("locks", "wheels", "daemon", "project"):
+                expect_yscb_code(
+                    lambda n=r_nm: ModuleManifest(id=ModuleId(n), version=SemVer4.parse("2.0.0.0"), description="r"),
+                    ErrorCode.CONFIG_INVALID,
+                )
+            expect_yscb_code(lambda: store.get_module_dict(ModuleId("locks")), ErrorCode.CONFIG_INVALID)
+            loc_cfg = host_p / "yscb.config.local.json"
+            loc_cfg.write_text(json.dumps({"installed_modules": {"rogue": {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "local"}}}), encoding="utf-8")
+            expect_yscb_code(store.load_host_config, ErrorCode.CONFIG_INVALID)
+            loc_cfg.unlink()
+
+        with self.subTest("not_missing_ref_pattern_secret_fallback_and_recursive_secret"):
+            atomic_write_json(HostPath(mod_dir / "config.schema.json"), {"type": "object", "properties": {"val": {"not": {"$ref": "#/$defs/missing_def"}}}})
+            expect_yscb_code(lambda: store.set_value(ModuleId("demo"), "val", "anything"), ErrorCode.CONFIG_INVALID)
+
+            for pat in ("^tok_[0-9]+$", "^secret_" + ("a" * 520) + "$", "[unclosed_re"):
+                atomic_write_json(HostPath(mod_dir / "config.schema.json"), {"type": "object", "patternProperties": {pat: {"type": "string", "x-yscb-secret": True}}})
+                atomic_write_json(HostPath(yscb_p / "config" / "demo" / "config.project.json"), {"tok_42": "CLEAR_SECRET"})
+                store.reload()
+                check(store.get_module_redacted_dict(ModuleId("demo")).get("tok_42") == "[REDACTED]", f"Pattern {pat[:12]} must redact")
+
+            @dataclass(frozen=True, slots=True)
+            class _RecSec:
+                secret_tok: str = secret_field(default="")
+                child: Optional[_RecSec] = None
+
+            atomic_write_json(HostPath(yscb_p / "config" / "recmod" / "config.project.json"), {"secret_tok": "s0", "child": {"secret_tok": "s1", "child": {"secret_tok": "s2"}}})
+            red_rec = json.dumps(store.get_module_redacted_dict(ModuleId("recmod"), schema_cls=_RecSec))
+            check("s0" not in red_rec and "s1" not in red_rec and "s2" not in red_rec, f"Recursive secret leaked: {red_rec}")
+
+        with self.subTest("mixed_flat_nested_precedence_dotted_literal_and_whitespace_keys"):
+            atomic_write_json(HostPath(yscb_p / "config" / "core" / "config.project.json"), {"security": {"ci_approve_gated": True, "agent_env_prefixes": ["P_"]}})
+            atomic_write_json(HostPath(yscb_p / "config.local" / "core" / "config.local.json"), {"security.ci_approve_gated": False, "security.agent_env_prefixes": ["L_"]}, file_mode=0o600)
+            store.reload()
+            check(store.get_module_value(ModuleId("core"), "security.ci_approve_gated") is False)
+            check(store.get_module_value(ModuleId("core"), "security.agent_env_prefixes") == ["L_"])
+
+            atomic_write_json(HostPath(mod_dir / "config.schema.json"), {"type": "object", "required": ["must_keep"], "properties": {"must_keep": {"type": "string"}, "a.b": {"type": "string"}, "nested": {"type": "object", "properties": {"k": {"type": "integer"}}}}})
+            atomic_write_json(HostPath(yscb_p / "config" / "demo" / "config.project.json"), {"must_keep": "ok", "db.host": "proj"})
+            store.reload()
+            expect_yscb_code(lambda: store.unset_value(ModuleId("demo"), "must_keep", local=False), ErrorCode.CONFIG_INVALID)
+            store.set_value(ModuleId("demo"), "db.host", "local.ov", local=True)
+            check(store.get_module_value(ModuleId("demo"), "db.host") == "local.ov")
+            store.set_value(ModuleId("demo"), "a.b", "lit", local=False)
+            store.set_value(ModuleId("demo"), "nested.k", 9, local=False)
+            raw_demo = json.loads((yscb_p / "config" / "demo" / "config.project.json").read_text(encoding="utf-8"))
+            check(raw_demo.get("a.b") == "lit" and raw_demo.get("nested") == {"k": 9})
+            for bad_k in (" padded", "trailing ", "a. b", "a .b"):
+                expect_yscb_code(lambda k=bad_k: store.set_value(ModuleId("demo"), k, 1, local=False), ErrorCode.CONFIG_INVALID)
+
+        with self.subTest("vo_schema_int_keys_decimal_overflow_unique_items_and_het_tuple"):
+            @dataclass(frozen=True, slots=True)
+            class _VoCfg:
+                blob: bytes = b"ok"
+                ver: SemVer4 = SemVer4(1, 0, 0, 0)
+                int_map: Mapping[int, str] = field(default_factory=dict)
+                target_task: TaskId = TaskId("demo.run")
+                trigger_event: EventId = EventId("demo.done")
+                mount_target: SemanticUri = SemanticUri("project", "docs")
+
+            (yscb_p / ".modules" / "t1cfg").mkdir(parents=True, exist_ok=True)
+            atomic_write_json(HostPath(yscb_p / ".modules" / "t1cfg" / "config.schema.json"), SchemaExporter.export(_VoCfg, title="T1"))
+            store.reload()
+            expect_yscb_code(lambda: store.set_value(ModuleId("t1cfg"), "blob", "!!!not_b64!!!"), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: store.set_value(ModuleId("t1cfg"), "ver", "not-semver"), ErrorCode.CONFIG_INVALID)
+            for bad_ik in ("abc", "01", "+1", "-0"):
+                expect_yscb_code(lambda k=bad_ik: store.set_value(ModuleId("t1cfg"), f"int_map.{k}", "v"), ErrorCode.CONFIG_INVALID)
+            store.set_value(ModuleId("t1cfg"), "blob", "aGVsbG8=")
+            store.set_value(ModuleId("t1cfg"), "ver", "2.1.0.0")
+            store.set_value(ModuleId("t1cfg"), "int_map.42", "ok")
+            check(store.load_typed(ModuleId("t1cfg"), _VoCfg).int_map == {42: "ok"})
+
+            (yscb_p / ".modules" / "kwmod").mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                HostPath(yscb_p / ".modules" / "kwmod" / "config.schema.json"),
+                {
+                    "$ref": "#/$defs/Root",
+                    "$defs": {
+                        "Root": {
+                            "type": "object",
+                            "properties": {
+                                "a.b": {"type": "string", "writeOnly": True},
+                                "huge": {"type": "number", "multipleOf": 1e-300},
+                                "step": {"type": "number", "exclusiveMinimum": 0, "multipleOf": 0.5},
+                                "meta": {"type": "object", "minProperties": 1, "additionalProperties": True},
+                                "uniq_nums": {"type": "array", "items": {"type": "number"}, "uniqueItems": True},
+                            },
+                            "additionalProperties": False,
+                        }
+                    },
+                },
+            )
+            store.reload()
+            expect_yscb_code(lambda: store.set_value(ModuleId("kwmod"), "step", 0, local=True), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: store.set_value(ModuleId("kwmod"), "step", 0.3, local=True), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: store.set_value(ModuleId("kwmod"), "meta", {}, local=True), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: store.set_value(ModuleId("kwmod"), "extra", 1, local=True), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: store.set_value(ModuleId("kwmod"), "uniq_nums", [1, 1.0], local=True), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: store.set_value(ModuleId("kwmod"), "huge", 1e305, local=True), ErrorCode.CONFIG_INVALID)
+            store.set_value(ModuleId("kwmod"), "step", 1.5, local=True)
+            store.set_value(ModuleId("kwmod"), "a.b", "TOP_SECRET", local=False)
+            check(store.get_module_redacted_dict(ModuleId("kwmod")).get("a.b") == "[REDACTED]")
+
+            atomic_write_json(HostPath(yscb_p / "config" / "het" / "config.project.json"), {"pair": [{"label": "open"}, {"label": "hidden"}]})
+            check(store.get_module_redacted_dict(ModuleId("het"), schema_cls=_HetPairDto) == {"pair": [{"label": "open"}, {"label": "[REDACTED]"}]})
+
+            ext_defs = {
+                "Rec": {"type": "object", "properties": {"name": {"type": "string", "default": "leaf"}, "left": {"$ref": "#/$defs/Rec", "description": "l"}}},
+            }
+            ext_out = extract_json_schema_defaults({"type": "object", "properties": {"rec": {"$ref": "#/$defs/Rec"}, "tail": {"type": "object", "properties": {"port": {"type": "integer", "default": 8080}}}}}, ext_defs)
+            check(ext_out.get("tail") == {"port": 8080}, f"extract_json_schema_defaults failed: {ext_out}")
+
+    def test_manifest_parser_layers_drift_probe_and_surface_registry(self) -> None:
+        ws = self.temp_dir / "mf_layers"
+        host_p = ws / "h"
+        yscb_p = host_p / ".yscb"
+        yscb_p.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(HostPath(host_p / "yscb.config.json"), {"yscb_root": ".yscb", "default_provider": "", "installed_modules": {}})
+        store = ConfigStore(host_dir=HostPath(host_p), yscb_root=HostPath(yscb_p))
+
+        with self.subTest("manifest_parser_release_and_pip_validation"):
+            mf_spec = parse_manifest_dict(
+                {"schema_version": 2, "id": "rel-spec", "version": "2.1.0.0", "description": "s", "release": {"type": "minor", "urgency": "recommended", "summary": "ok"}},
+                expected_id=ModuleId("rel-spec"),
+            )
+            check(mf_spec.release == ReleaseMeta(release_type="minor", urgency=ReleaseUrgency.RECOMMENDED, summary="ok"))
+            mf_alias = parse_manifest_dict(
+                {"schema_version": 2, "id": "rel-alias", "version": "2.1.0.1", "description": "a", "release": {"release_type": "hotfix", "urgency": "critical", "summary": "fix"}}
+            )
+            check(mf_alias.release == ReleaseMeta(release_type="hotfix", urgency=ReleaseUrgency.CRITICAL, summary="fix"))
+            for bad_rel in ({"type": "minor", "release_type": "minor"}, {"type": "minor", "extra_key": "x"}):
+                expect_yscb_code(lambda r=bad_rel: parse_manifest_dict({"schema_version": 2, "id": "bad", "version": "2.0.0.0", "description": "b", "release": r}), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: parse_manifest_dict({"schema_version": 2, "id": "w", "version": "2.0.0.0", "description": "m"}, expected_id=ModuleId("e")), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: parse_manifest_dict({"schema_version": 2, "id": "u", "version": "2.0.0.0", "description": "u", "extra": 1}), ErrorCode.CONFIG_INVALID)
+            mf_empty_pip = ModuleManifest(id=ModuleId("upip"), version=SemVer4.parse("2.0.0.0"), description="p", pip_dependencies={"demo-wheel": ""})
+            check(mf_empty_pip.pip_dependencies["demo-wheel"] == "")
+            for bad_pip in (
+                {"demo": "--extra-index-url=http://evil"},
+                {"demo": "1.2.0"},
+                {"demo": "^1.2.0"},
+                {"demo": "./local-1.0.whl"},
+                {"demo[-bad]": ">=1.0.0"},
+                {"demo[a,,b]": ">=1.0.0"},
+            ):
+                expect_yscb_code(lambda m=bad_pip: ModuleManifest(id=ModuleId("bpip"), version=SemVer4.parse("2.0.0.0"), description="b", pip_dependencies=m), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: ModuleManifest(id=ModuleId("badgrp"), version=SemVer4.parse("2.0.0.0"), description="g", venv_group="mod_badgrp", pip_dependencies={"a": "==1.0"}), ErrorCode.CONFIG_INVALID)
+
+            core_tmpl = CORE_SRC_ROOT / "configurable" / "config.project.json.tmpl"
+            core_ign = CORE_SRC_ROOT / ".yscbignore"
+            check(core_tmpl.is_file() and core_ign.is_file())
+            tmpl_doc = json.loads(core_tmpl.read_text(encoding="utf-8"))
+            check(tmpl_doc.get("project_root") == "./" and tmpl_doc.get("locale") == ["zh", "en"])
+            check("config.project.json" in store.deploy_configurable(ModuleId("core"), HostPath(CORE_SRC_ROOT / "configurable")))
+
+        with self.subTest("inspect_module_layers_strips_local_secrets"):
+            (yscb_p / ".modules" / "secmod").mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                HostPath(yscb_p / ".modules" / "secmod" / "config.schema.json"),
+                {
+                    "type": "object",
+                    "properties": {
+                        "endpoint": {"type": "string", "default": "https://default.local"},
+                        "api_key": {"type": "string", "x-yscb-secret": True},
+                    },
+                },
+            )
+            atomic_write_json(HostPath(yscb_p / "config" / "secmod" / "config.project.json"), {"endpoint": "https://proj.local"})
+            atomic_write_json(HostPath(yscb_p / "config.local" / "secmod" / "config.local.json"), {"api_key": "SUPER_SECRET_123"}, file_mode=0o600)
+            store.reload()
+            snap = store.inspect_module_layers(ModuleId("secmod"))
+            check(isinstance(snap, ModuleConfigLayersSnapshot))
+            check(snap.project_layer.get("endpoint") == "https://proj.local")
+            check("api_key" not in snap.local_layer and "api_key" in snap.configured_local_secrets, f"Secret leaked or omitted: {snap}")
+
+        with self.subTest("detect_installed_module_drift_all_kinds"):
+            atomic_write_json(
+                HostPath(host_p / "yscb.config.json"),
+                {
+                    "yscb_root": ".yscb",
+                    "default_provider": "./r",
+                    "installed_modules": {
+                        "core": {"version": "2.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "./r"},
+                        "plug": {"version": "1.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "./r"},
+                        "gone": {"version": "1.0.0.0", "installed_at": "2026-01-01T00:00:00Z", "provider": "./r"},
+                        "devb": {"version": "2.0.0.build", "installed_at": "2026-01-01T00:00:00Z", "provider": "./r"},
+                    },
+                },
+            )
+            for mid, ver in (("core", "2.0.0.0"), ("plug", "1.9.0.0"), ("devb", "2.0.0.0"), ("untracked", "1.0.0.0")):
+                d = yscb_p / ".modules" / mid
+                d.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(HostPath(d / "manifest.json"), {"id": mid, "version": ver, "description": mid})
+            store.reload()
+            drifts = {str(d["module_id"]): d for d in store.detect_installed_module_drift()}
+            check(drifts.get("plug", {}).get("kind") == "version_mismatch", f"Expected version_mismatch: {drifts}")
+            check(drifts.get("gone", {}).get("kind") == "missing", f"Expected missing: {drifts}")
+            check(drifts.get("untracked", {}).get("kind") == "untracked_on_disk", f"Expected untracked_on_disk: {drifts}")
+            check("devb" not in drifts and "core" not in drifts, f"Build triple match or exact match must not drift: {drifts}")
+
+        with self.subTest("installed_probe_fail_closed_and_surface_registry_weakref"):
+            bad_probe_dir = ws / "bad_probe"
+            bad_probe_dir.mkdir(parents=True, exist_ok=True)
+            (bad_probe_dir / "yscb.config.json").write_text("{corrupt_json", encoding="utf-8")
+            mods_found, _fp = discover_installed_modules_with_fingerprint(HostPath(bad_probe_dir))
+            check(mods_found == frozenset({ModuleId("core")}), f"Expected Fail-Closed {{core}}, got {mods_found}")
+
+            class _TempMod:
+                pass
+
+            tmp_obj = _TempMod()
+            register_compiled_module_surface_meta(
+                tmp_obj,
+                aliases=("op",),
+                description="Ops",
+                group_summaries={"ops": "Ops group"},
+                root_default_tasks=frozenset({TaskId("ops.run")}),
+            )
+            check(lookup_compiled_module_surface_meta(tmp_obj) == (("op",), "Ops"))
+            check(dict(lookup_compiled_module_group_summaries(tmp_obj)) == {"ops": "Ops group"})
+            check(lookup_compiled_module_root_default_tasks(tmp_obj) == frozenset({TaskId("ops.run")}))
+            del tmp_obj
+            gc.collect()
+
+    def test_snapshot_vault_expiry_tamper_unlink_rollback_and_sole_prev(self) -> None:
+        # Short paths to keep Windows MAX_PATH headroom clean
+        ws = self.temp_dir / "sp"
+        host_p = ws / "h"
+        yscb_p = host_p / ".yscb"
+        yscb_p.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(HostPath(host_p / "yscb.config.json"), {"yscb_root": ".yscb", "default_provider": "", "installed_modules": {}})
+
+        with self.subTest("expired_snapshot_not_reused_and_tampered_fingerprint_rejected"):
+            vault = SnapshotVault(
+                host_dir=HostPath(host_p),
+                yscb_root=HostPath(yscb_p),
+                policy=SnapshotRetentionPolicy(max_snapshots=5, max_age_days=7.0, coalesce_window_sec=60.0),
+            )
+            first_snap = vault.create_snapshot("aged-check", force=True)
+            aged_meta_p = yscb_p / ".snapshots" / first_snap.snapshot_id / "snapshot.meta.json"
+            aged_doc = json.loads(aged_meta_p.read_text(encoding="utf-8"))
+            aged_doc["created_epoch_sec"] = time.time() - (9.0 * 86400.0)
+            aged_meta_p.write_text(json.dumps(aged_doc), encoding="utf-8")
+            refreshed_snap = vault.create_snapshot("post-expiry", force=False)
+            check(not refreshed_snap.reused and refreshed_snap.snapshot_id != first_snap.snapshot_id)
+            _ = vault.prune()
+            check(refreshed_snap.snapshot_id in {m.snapshot_id for m in vault.list_snapshots()})
+
+            tamper_meta_p = yscb_p / ".snapshots" / refreshed_snap.snapshot_id / "snapshot.meta.json"
+            tamper_doc = json.loads(tamper_meta_p.read_text(encoding="utf-8"))
+            tamper_doc["host_config_sha256"] = None
+            tamper_doc["dirs"] = {"config": [], "storage": []}
+            tamper_doc["entries"] = {"config": {}, "storage": {}}
+            tamper_meta_p.write_text(json.dumps(tamper_doc), encoding="utf-8")
+            expect_yscb_code(lambda: vault.restore_snapshot(refreshed_snap.snapshot_id), ErrorCode.CONFIG_INVALID)
+            expect_yscb_code(lambda: vault.restore_snapshot("nonexistent_snap_id"), ErrorCode.CONFIG_INVALID)
+
+        with self.subTest("sole_prev_copy_preserved_without_live_config_then_swept"):
+            sole_h = ws / "s1" / "h"
+            sole_y = sole_h / ".yscb"
+            sole_prev = sole_y / ".tmp_prev_config_999999_dead"
+            sole_prev.mkdir(parents=True, exist_ok=True)
+            (sole_prev / "sole.json").write_text('{"preserved": true}', encoding="utf-8")
+            sole_v = SnapshotVault(
+                host_dir=HostPath(sole_h),
+                yscb_root=HostPath(sole_y),
+                policy=SnapshotRetentionPolicy(coalesce_window_sec=0.0),
+            )
+            _ = sole_v.create_snapshot("no_live", force=True)
+            check(sole_prev.is_dir() and (sole_prev / "sole.json").is_file())
+            (sole_y / "config").mkdir(parents=True, exist_ok=True)
+            (sole_y / "config" / "live.json").write_text('{"live": true}', encoding="utf-8")
+            _ = sole_v.create_snapshot("with_live", force=True)
+            check(not sole_prev.exists())
+
+        with self.subTest("host_config_unlink_failure_rolls_back_config_and_storage"):
+            rb_h = ws / "rb" / "h"
+            rb_y = rb_h / ".yscb"
+            (rb_y / "config" / "m").mkdir(parents=True, exist_ok=True)
+            (rb_y / "storage" / "m").mkdir(parents=True, exist_ok=True)
+            (rb_y / "config" / "m" / "c.json").write_text('{"v": 1}', encoding="utf-8")
+            (rb_y / "storage" / "m" / "s.txt").write_text("s1", encoding="utf-8")
+            rb_v = SnapshotVault(host_dir=HostPath(rb_h), yscb_root=HostPath(rb_y))
+            snap_pre = rb_v.create_snapshot("before_host_cfg")
+            (rb_h / "yscb.config.json").write_text('{"yscb_root": ".yscb", "default_provider": "https://ex", "installed_modules": {}}', encoding="utf-8")
+            (rb_y / "config" / "m" / "c.json").write_text('{"v": 2}', encoding="utf-8")
+            (rb_y / "storage" / "m" / "s.txt").write_text("s2", encoding="utf-8")
+            orig_unlink = os.unlink
+
+            def _deny_host_cfg_unlink(p: object, *_a: object, **_kw: object) -> None:
+                if str(p).endswith("yscb.config.json"):
+                    raise PermissionError("Simulated locked yscb.config.json")
+                orig_unlink(str(p))
+
+            with mock.patch("core.metadata.config.snapshot.os.unlink", side_effect=_deny_host_cfg_unlink):
+                expect_yscb_code(lambda: rb_v.restore_snapshot(snap_pre.snapshot_id), ErrorCode.CONFIG_INVALID)
+            check(
+                (rb_h / "yscb.config.json").is_file()
+                and json.loads((rb_y / "config" / "m" / "c.json").read_text(encoding="utf-8")) == {"v": 2}
+                and (rb_y / "storage" / "m" / "s.txt").read_text(encoding="utf-8") == "s2",
+                "Failed host config unlink must roll back config/ and storage/",
+            )

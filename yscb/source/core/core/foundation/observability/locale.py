@@ -18,7 +18,7 @@ from core.foundation.errors import sanitize_utf8_text
 from core.foundation.primitives import ModuleId, require_pure_str, require_typed_tuple
 
 MAX_LOCALE_INTERPOLATION_DEPTH: Final[int] = 5
-_LOCALE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\{\{|\}\}|\{([a-zA-Z0-9_.:-]+)\}")
+LOCALE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\{\{|\}\}|\{([a-zA-Z0-9_.:-]+)\}")
 
 
 def _normalize_explicit_locale_chain(chain: Sequence[str], *, label: str) -> tuple[str, ...]:
@@ -154,7 +154,7 @@ class LocaleCatalog:
                 depth=depth + 1,
             )
 
-        return _LOCALE_TOKEN_RE.sub(_replace_tok, template)
+        return LOCALE_TOKEN_RE.sub(_replace_tok, template)
 
     def translate(
         self,

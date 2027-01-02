@@ -1189,7 +1189,7 @@ def compile_module_source_contracts_impl(
         venv_py: Optional[HostPath] = None
         for cand_mfs in candidate_manifest_sets:
             try:
-                group_specs = _env.ImmutableVenvPool.resolve_group_specs(cand_mfs)
+                group_specs = _env.env_resolve_manifest_specs(cand_mfs)
             except (ValueError, YscbError):
                 continue
             env_spec = group_specs.get(module_id)

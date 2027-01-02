@@ -54,17 +54,17 @@ from core.metadata.config.infill import (
     cfg_deep_merge_json_objects,
     infill_json_object,
 )
-from core.metadata.config.manifest import CFG_RESERVED_NON_MODULE_IDS, cfg_assert_not_reserved_module_id
+from core.metadata.config.manifest import CORE_MODULE_ID, CFG_RESERVED_NON_MODULE_IDS, cfg_assert_not_reserved_module_id
 from core.metadata.config.schema_validator import (
     _cfg_extract_literal_schema_props_from_doc,
     cfg_extract_schema_defaults_and_literals,
-    _cfg_validate_json_schema_node,
+    cfg_validate_json_schema_node,
     extract_json_schema_defaults,
 )
 from core.metadata.config.secrets import (
     cfg_build_secret_context,
-    _cfg_redact_merged_node,
-    _cfg_strip_local_secrets,
+    cfg_redact_merged_node,
+    cfg_strip_local_secrets,
 )
 from core.metadata.config.templates import (
     _CFG_TMPL_SUFFIX,
@@ -208,13 +208,6 @@ def _cfg_read_strict_json_file(
         ) from exc
 
 
-
-
-
-
-
-
-
 def _cfg_validate_against_loaded_schema(
     schema_doc: Optional[JsonObject],
     candidate_doc: JsonObject,
@@ -230,8 +223,7 @@ def _cfg_validate_against_loaded_schema(
     defs_map: JsonObject = raw_defs if isinstance(raw_defs, Mapping) else {}
     eff_defaults = defaults_doc if defaults_doc is not None else extract_json_schema_defaults(schema_doc, defs_map)
     effective_doc = cfg_deep_merge_json_objects(eff_defaults, candidate_doc)
-    _cfg_validate_json_schema_node(effective_doc, schema_doc, defs_map, "")
-
+    cfg_validate_json_schema_node(effective_doc, schema_doc, defs_map, "")
 
 
 def _cfg_ensure_private_local_dirs(yscb_root: HostPath, mod_id: ModuleId) -> None:
@@ -531,7 +523,7 @@ class ConfigStore:
 
     @contextmanager
     def _config_write_lock(self, *, ensure_root: bool = False) -> Iterator[None]:
-        """寫鎖 contextmanager -> 持 _guard 並取 config_store.lock(15s) -> 逾時拋 ILLEGAL_LOCK_REENTRANCY。"""
+        """寫鎖 contextmanager -> 持 _guard 並取 config_store.lock(15s) -> 逾時透傳 ErrorCode.TASK_TIMEOUT。"""
         with self._guard:
             f_lock: Optional[FileLock] = None
             if self._write_lock_depth == 0 and (ensure_root or os.path.isdir(str(self._yscb_root))):
@@ -539,8 +531,7 @@ class ConfigStore:
                 os.makedirs(str(locks_dir), exist_ok=True)
                 lock_hp = resolve_contained_subpath(locks_dir, "config_store.lock")
                 cand_lock = FileLock(lock_hp, allow_transitions=False)
-                if not cand_lock.acquire(shared=False, blocking=True, timeout_sec=15.0):
-                    raise YscbError(ErrorCode.ILLEGAL_LOCK_REENTRANCY, "Timed out acquiring ConfigStore write lock.")
+                cand_lock.acquire(shared=False, blocking=True, timeout_sec=15.0)
                 f_lock = cand_lock
             self._write_lock_depth += 1
             try:
@@ -994,7 +985,7 @@ class ConfigStore:
                 tolerate_invalid_schema=False,
             )
             secret_paths, expanded_roots = cfg_build_secret_context(schema_cls, disk_schema)
-            redacted = _cfg_redact_merged_node(
+            redacted = cfg_redact_merged_node(
                 merged, secret_paths, (), 0, expanded_roots, lit_props
             )
             return dict(redacted) if isinstance(redacted, Mapping) else {}
@@ -1033,11 +1024,11 @@ class ConfigStore:
             proj_norm = _cfg_expand_dotted_layer_keys(proj_doc, literal_schema_props=lit_props)
             local_norm = _cfg_expand_dotted_layer_keys(local_doc, literal_schema_props=lit_props)
             secret_paths, expanded_roots = cfg_build_secret_context(schema_cls, disk_schema)
-            proj_redacted = _cfg_redact_merged_node(
+            proj_redacted = cfg_redact_merged_node(
                 proj_norm, secret_paths, (), 0, expanded_roots, lit_props
             )
             configured_secrets: set[str] = set()
-            keep_local, local_cleaned = _cfg_strip_local_secrets(
+            keep_local, local_cleaned = cfg_strip_local_secrets(
                 local_norm, secret_paths, (), configured_secrets, 0, expanded_roots, lit_props
             )
             proj_out = dict(proj_redacted) if isinstance(proj_redacted, Mapping) else {}
@@ -1281,7 +1272,7 @@ class ConfigStore:
 
             drifts: list[tuple[tuple[int, str], MutableJsonObject]] = []
             for mod_id, inst_rec in host_cfg.installed_modules.items():
-                sort_key = (0 if mod_id == _CFG_CORE_ID else 1, mod_id.value)
+                sort_key = (0 if mod_id == CORE_MODULE_ID else 1, mod_id.value)
                 if mod_id not in disk_has_manifest or disk_versions.get(mod_id) is None:
                     drifts.append(
                         (
@@ -1317,7 +1308,7 @@ class ConfigStore:
                     )
 
             for mod_id in disk_has_manifest:
-                if mod_id not in host_cfg.installed_modules and mod_id != _CFG_CORE_ID:
+                if mod_id not in host_cfg.installed_modules and mod_id != CORE_MODULE_ID:
                     disk_ver = disk_versions.get(mod_id)
                     drifts.append(
                         (
@@ -1340,6 +1331,3 @@ class ConfigStore:
             self._module_cache.clear()
             self._cached_fp_sig = None
             self._cached_fp_val = None
-
-
-_CFG_CORE_ID: Final[ModuleId] = ModuleId("core")

@@ -27,6 +27,7 @@ from core.filesystem.fs import (
     is_symlink_or_reparse,
     read_nofollow_regular_bytes,
     resolve_contained_subpath,
+    robust_rmtree_nofollow,
     silent_unlink,
     sync_tree_from_manifest,
     try_resolve_contained_subpath,
@@ -35,11 +36,8 @@ from core.filesystem.fs import (
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import IS_WINDOWS, HostPath, ModuleId
 from core.foundation.proc import is_process_alive
-from core.packaging.installer.models import (
-    INS_MAX_ZIP_ARCHIVE_BYTES,
-    INS_RESERVED_NON_MODULE_IDS,
-    ins_robust_rmtree,
-)
+from core.packaging.installer.models import INS_RESERVED_NON_MODULE_IDS
+from core.packaging.installer.zip_guard import INS_MAX_ZIP_ARCHIVE_BYTES
 
 _TX_GUARD_AREAS: Final[tuple[tuple[str, str], ...]] = (
     ("config", "config"),
@@ -140,7 +138,7 @@ class InsMirrorTxJournal:
             os.makedirs(str(temp_root), exist_ok=True)
             bak_dir = resolve_contained_subpath(temp_root, f"mirror_tx_{os.getpid()}_{self._seq}")
             if os.path.lexists(str(bak_dir)):
-                ins_robust_rmtree(str(bak_dir))
+                robust_rmtree_nofollow(bak_dir.path, max_retries=4, ignore_missing=True)
             os.makedirs(str(bak_dir), exist_ok=False)
             self._backup_dir = bak_dir
         self._item_seq += 1
@@ -208,7 +206,7 @@ class InsMirrorTxJournal:
         """入self->刪備份->回None"""
         if self._backup_dir is not None and os.path.lexists(str(self._backup_dir)):
             try:
-                ins_robust_rmtree(str(self._backup_dir))
+                robust_rmtree_nofollow(self._backup_dir.path, max_retries=4, ignore_missing=True)
             except OSError:
                 pass
         _remove_empty_temp_root(self._yscb_root)
@@ -236,7 +234,7 @@ def _sweep_orphan_tx_temp_dirs(yscb_root: HostPath) -> None:
                     if st_pid is None or st_pid == my_pid or is_process_alive(st_pid):
                         continue
                     try:
-                        ins_robust_rmtree(r_ent.path)
+                        robust_rmtree_nofollow(Path(r_ent.path), max_retries=4, ignore_missing=True)
                     except OSError:
                         pass
         except OSError:
@@ -254,7 +252,7 @@ def _sweep_orphan_tx_temp_dirs(yscb_root: HostPath) -> None:
         if owner_pid is None or owner_pid == my_pid or is_process_alive(owner_pid):
             continue
         try:
-            ins_robust_rmtree(ent.path)
+            robust_rmtree_nofollow(Path(ent.path), max_retries=4, ignore_missing=True)
         except OSError:
             pass
 
@@ -329,7 +327,7 @@ def ins_capture_tx_workspace_guard(
     _chmod_private_tx_dir(str(temp_root))
     guard_dir = resolve_contained_subpath(temp_root, f"tx_guard_{os.getpid()}_{seq}")
     if os.path.lexists(str(guard_dir)):
-        ins_robust_rmtree(str(guard_dir))
+        robust_rmtree_nofollow(guard_dir.path, max_retries=4, ignore_missing=True)
     os.makedirs(str(guard_dir), mode=0o700, exist_ok=False)
     ensure_private_dir(guard_dir)
 
@@ -370,28 +368,16 @@ def ins_capture_tx_workspace_guard(
                 raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked workspace directory: '{live_hp}'")
             area_present[area_key] = True
             bak_area = resolve_contained_subpath(guard_dir, area_key)
-            os.makedirs(str(bak_area), exist_ok=True)
-            for cur_dir, entries in walk_nonsymlink_dir_tree(raw_live):
-                rel_cur = os.path.relpath(cur_dir, raw_live)
-                dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
-                dst_sub = resolve_contained_subpath(bak_area, *dir_parts) if dir_parts else bak_area
-                os.makedirs(str(dst_sub), exist_ok=True)
-                for ent in entries:
-                    if ent.name.startswith(IGNORED_FS_PREFIXES) or is_atomic_staging_filename(ent.name):
-                        continue
-                    if ent.is_symlink() or is_symlink_or_reparse(ent.path):
-                        raise YscbError(
-                            ErrorCode.SECURITY_GATED,
-                            f"Refusing symlink inside '{live_hp}': '{ent.path}'",
-                        )
-                    if ent.is_file(follow_symlinks=False):
-                        f_bytes = read_nofollow_regular_bytes(ent.path)
-                        if f_bytes is None:
-                            if has_symlink_raw_path(ent.path):
-                                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked file: '{ent.path}'")
-                            raise YscbError(ErrorCode.CONFIG_INVALID, f"Unreadable regular file: '{ent.path}'")
-                        dst_file_hp = resolve_contained_subpath(dst_sub, ent.name)
-                        atomic_write_bytes(dst_file_hp, f_bytes, file_mode=0o600 if area_key == "config_local" else None)
+            _copy_nonsymlink_tree_to_dir(
+                live_hp,
+                bak_area,
+                filter_ignored_prefixes=True,
+                filter_staging_names=True,
+                skip_symlinks=False,
+                private_mode=(area_key == "config_local"),
+                unreadable_error_code=ErrorCode.CONFIG_INVALID,
+                unreadable_label="Unreadable regular file",
+            )
             if area_key == "config_local":
                 _tighten_private_tree_permissions(str(bak_area))
         return _InsTxWorkspaceGuard(
@@ -406,7 +392,7 @@ def ins_capture_tx_workspace_guard(
     except BaseException:
         if os.path.lexists(str(guard_dir)):
             try:
-                ins_robust_rmtree(str(guard_dir))
+                robust_rmtree_nofollow(guard_dir.path, max_retries=4, ignore_missing=True)
             except OSError:
                 pass
         _remove_empty_temp_root(yscb_root)
@@ -472,32 +458,68 @@ def _restore_single_tx_guard_area(
     )
 
 
-def _copy_private_tree_to_stage(bak_area: HostPath, stage_hp: HostPath) -> None:
-    """入bak/stage->0o600複製->拋錯"""
-    os.makedirs(str(stage_hp), exist_ok=True)
-    _chmod_private_tx_dir(str(stage_hp))
-    raw_bak = str(bak_area)
-    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_bak):
-        rel_cur = os.path.relpath(cur_dir, raw_bak)
+def _copy_nonsymlink_tree_to_dir(
+    src_hp: HostPath,
+    dst_hp: HostPath,
+    *,
+    filter_ignored_prefixes: bool,
+    filter_staging_names: bool,
+    skip_symlinks: bool,
+    private_mode: bool,
+    unreadable_error_code: ErrorCode,
+    unreadable_label: str,
+) -> None:
+    """無連結走訪 src_hp 並複製常規檔至 dst_hp（嚴格保留過濾前綴、暫存檔與私有 0o600/0o700 權限語意）。"""
+    raw_src = str(src_hp)
+    os.makedirs(str(dst_hp), exist_ok=True)
+    if private_mode:
+        _chmod_private_tx_dir(str(dst_hp))
+    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_src):
+        rel_cur = os.path.relpath(cur_dir, raw_src)
         dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
-        dst_dir_hp = resolve_contained_subpath(stage_hp, *dir_parts) if dir_parts else stage_hp
-        os.makedirs(str(dst_dir_hp), exist_ok=True)
-        _chmod_private_tx_dir(str(dst_dir_hp))
+        dst_sub = resolve_contained_subpath(dst_hp, *dir_parts) if dir_parts else dst_hp
+        os.makedirs(str(dst_sub), exist_ok=True)
+        if private_mode:
+            _chmod_private_tx_dir(str(dst_sub))
         for ent in entries:
-            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
+            if filter_ignored_prefixes and ent.name.startswith(IGNORED_FS_PREFIXES):
                 continue
+            if filter_staging_names and is_atomic_staging_filename(ent.name):
+                continue
+            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
+                if skip_symlinks:
+                    continue
+                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{src_hp}': '{ent.path}'")
             if ent.is_dir(follow_symlinks=False):
-                sub_hp = resolve_contained_subpath(dst_dir_hp, ent.name)
-                os.makedirs(str(sub_hp), exist_ok=True)
-                _chmod_private_tx_dir(str(sub_hp))
+                if private_mode:
+                    sub_hp = resolve_contained_subpath(dst_sub, ent.name)
+                    os.makedirs(str(sub_hp), exist_ok=True)
+                    _chmod_private_tx_dir(str(sub_hp))
             elif ent.is_file(follow_symlinks=False):
                 f_bytes = read_nofollow_regular_bytes(ent.path)
                 if f_bytes is None:
-                    raise YscbError(
-                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                        f"Unreadable private backup file during rollback staging: '{ent.path}'",
-                    )
-                atomic_write_bytes(resolve_contained_subpath(dst_dir_hp, ent.name), f_bytes, file_mode=0o600)
+                    if not skip_symlinks and has_symlink_raw_path(ent.path):
+                        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked file: '{ent.path}'")
+                    raise YscbError(unreadable_error_code, f"{unreadable_label}: '{ent.path}'")
+                atomic_write_bytes(
+                    resolve_contained_subpath(dst_sub, ent.name),
+                    f_bytes,
+                    file_mode=0o600 if private_mode else None,
+                )
+
+
+def _copy_private_tree_to_stage(bak_area: HostPath, stage_hp: HostPath) -> None:
+    """入bak/stage->0o600複製->拋錯"""
+    _copy_nonsymlink_tree_to_dir(
+        bak_area,
+        stage_hp,
+        filter_ignored_prefixes=False,
+        filter_staging_names=False,
+        skip_symlinks=True,
+        private_mode=True,
+        unreadable_error_code=ErrorCode.PACKAGE_INTEGRITY_ERROR,
+        unreadable_label="Unreadable private backup file during rollback staging",
+    )
 
 
 def _restore_contained_dir_from_backup(
@@ -518,7 +540,7 @@ def _restore_contained_dir_from_backup(
     raw_prev = str(prev_hp)
     for residual in (raw_stage, raw_prev):
         if os.path.lexists(residual):
-            ins_robust_rmtree(residual)
+            robust_rmtree_nofollow(Path(residual), max_retries=4, ignore_missing=True)
     moved_prev = False
     try:
         if bak_area is not None:
@@ -537,7 +559,7 @@ def _restore_contained_dir_from_backup(
                 _tighten_private_tree_permissions(raw_stage)
             if os.path.lexists(raw_live):
                 if is_symlink_or_reparse(raw_live):
-                    ins_robust_rmtree(raw_live)
+                    robust_rmtree_nofollow(Path(raw_live), max_retries=4, ignore_missing=True)
                 else:
                     try:
                         _replace_dir_with_retry(raw_live, raw_prev)
@@ -566,10 +588,10 @@ def _restore_contained_dir_from_backup(
                 _tighten_private_tree_permissions(raw_live)
         elif os.path.lexists(raw_live):
             if is_symlink_or_reparse(raw_live):
-                ins_robust_rmtree(raw_live)
+                robust_rmtree_nofollow(Path(raw_live), max_retries=4, ignore_missing=True)
             else:
                 try:
-                    ins_robust_rmtree(raw_live)
+                    robust_rmtree_nofollow(Path(raw_live), max_retries=4, ignore_missing=True)
                 except OSError:
                     if not os.path.isdir(raw_live) or is_symlink_or_reparse(raw_live):
                         raise
@@ -578,7 +600,7 @@ def _restore_contained_dir_from_backup(
         for residual in (raw_stage, raw_prev):
             if os.path.lexists(residual):
                 try:
-                    ins_robust_rmtree(residual)
+                    robust_rmtree_nofollow(Path(residual), max_retries=4, ignore_missing=True)
                 except OSError:
                     pass
 
@@ -684,26 +706,16 @@ def ins_capture_module_storage_local_backup(
     bak_mod_hp = resolve_contained_subpath(guard_dir, "storage_local", module_id.value)
     os.makedirs(str(bak_mod_hp), exist_ok=True)
     _chmod_private_tx_dir(str(bak_mod_hp.path.parent))
-    _chmod_private_tx_dir(str(bak_mod_hp))
-    for cur_dir, entries in walk_nonsymlink_dir_tree(raw_live):
-        rel_cur = os.path.relpath(cur_dir, raw_live)
-        dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
-        dst_sub = resolve_contained_subpath(bak_mod_hp, *dir_parts) if dir_parts else bak_mod_hp
-        os.makedirs(str(dst_sub), exist_ok=True)
-        _chmod_private_tx_dir(str(dst_sub))
-        for ent in entries:
-            if is_atomic_staging_filename(ent.name):
-                continue
-            if ent.is_symlink() or is_symlink_or_reparse(ent.path):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{live_mod_hp}': '{ent.path}'")
-            if ent.is_file(follow_symlinks=False):
-                f_bytes = read_nofollow_regular_bytes(ent.path)
-                if f_bytes is None:
-                    if has_symlink_raw_path(ent.path):
-                        raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlinked file: '{ent.path}'")
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Unreadable storage file: '{ent.path}'")
-                dst_file_hp = resolve_contained_subpath(dst_sub, ent.name)
-                atomic_write_bytes(dst_file_hp, f_bytes, file_mode=0o600)
+    _copy_nonsymlink_tree_to_dir(
+        live_mod_hp,
+        bak_mod_hp,
+        filter_ignored_prefixes=False,
+        filter_staging_names=True,
+        skip_symlinks=False,
+        private_mode=True,
+        unreadable_error_code=ErrorCode.CONFIG_INVALID,
+        unreadable_label="Unreadable storage file",
+    )
     return True
 
 

@@ -24,13 +24,15 @@ if TYPE_CHECKING:
         UpgradeTransition,
     )
     from core.packaging.installer.provider import ProviderClient
-    from core.packaging.installer.solver import DependencySolver
+    from core.packaging.installer.solver import (
+        reconcile_installed_dependencies,
+        resolve_install_plan,
+    )
     from core.packaging.installer.update_checker import UpdateChecker
 
 _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
     {
         "AtomicPackageDeployer": "core.packaging.installer.deployer",
-        "DependencySolver": "core.packaging.installer.solver",
         "DeploymentReport": "core.packaging.installer.models",
         "IndexReleaseRecord": "core.packaging.installer.models",
         "MigrationRollbackHandle": "core.packaging.installer.tx_guard",
@@ -44,6 +46,8 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "UpdateCheckReport": "core.packaging.installer.models",
         "UpdateChecker": "core.packaging.installer.update_checker",
         "UpgradeTransition": "core.packaging.installer.models",
+        "reconcile_installed_dependencies": "core.packaging.installer.solver",
+        "resolve_install_plan": "core.packaging.installer.solver",
     }
 )
 
@@ -65,7 +69,6 @@ def __dir__() -> list[str]:
 
 __all__ = (
     "AtomicPackageDeployer",
-    "DependencySolver",
     "DeploymentReport",
     "IndexReleaseRecord",
     "MigrationRollbackHandle",
@@ -79,4 +82,6 @@ __all__ = (
     "UpdateCheckReport",
     "UpdateChecker",
     "UpgradeTransition",
+    "reconcile_installed_dependencies",
+    "resolve_install_plan",
 )

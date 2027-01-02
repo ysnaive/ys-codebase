@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import re
-from typing import Final, Optional
+from typing import Optional
 
 from core.filesystem.fs import (
     MAX_JSON_FILE_BYTES,
@@ -25,6 +25,7 @@ from core.filesystem.fs import (
 )
 from core.foundation.errors import YscbError, safe_exception_summary
 from core.foundation.json_strict import JsonObject, MutableJsonObject, strict_parse_json_object
+from core.foundation import LOCALE_TOKEN_RE
 from core.foundation.primitives import HostPath, ModuleId, is_valid_relative_segment
 from core.metadata.contributes.provenance import ctb_join_pointer
 from core.metadata.contributes.validator import (
@@ -33,15 +34,13 @@ from core.metadata.contributes.validator import (
     ctb_suggest_close_match,
 )
 
-_CTB_LOCALE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\{\{|\}\}|\{([a-zA-Z0-9_.:-]+)\}")
-
 
 def _ctb_extract_locale_placeholders(template: str) -> frozenset[str]:
     """接收語系模板字串 template -> 正則掃描跳過 {{ 與 }} 跳脫並無鎖萃取所有合法 {placeholder} 名稱（零 I/O） -> 回傳去重之 frozenset[str]，絕不拋錯。"""
     if "{" not in template:
         return frozenset()
     tokens: set[str] = set()
-    for match in _CTB_LOCALE_TOKEN_RE.finditer(template):
+    for match in LOCALE_TOKEN_RE.finditer(template):
         whole = match.group(0)
         if whole in ("{{", "}}"):
             continue

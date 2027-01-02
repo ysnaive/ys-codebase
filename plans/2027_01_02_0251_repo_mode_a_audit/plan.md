@@ -43,8 +43,9 @@
 - [x] `aw.research-conclude@repo_macro_synthesis` — [R12_repo_macro_synthesis.md](./R12_repo_macro_synthesis.md)
 - [x] `aw.batch-plan` — [batch_blueprint.md](./batch_blueprint.md)
 - [x] `aw.sub-plan@core_foundation_fs#01` — [sub_01_core_foundation_fs/](./sub_01_core_foundation_fs/plan.md)
-- [/] `aw.sub-plan@core_meta_pkg_root#02` — [sub_02_core_meta_pkg_root/](./sub_02_core_meta_pkg_root/plan.md)
-- [ ] `aw.sub-plan@core_exec_surface#03`
+- [x] `aw.sub-plan@core_meta_pkg_root#02` — [sub_02_core_meta_pkg_root/](./sub_02_core_meta_pkg_root/plan.md)
+- [/] `aw.handoff#01` — [handoff.md](./handoff.md)
+- [ ] `aw.sub-plan@core_exec_surface#03` — [sub_03_core_exec_surface/](./sub_03_core_exec_surface/plan.md)
 - [ ] `aw.sub-plan@core_e2e_purification#04`
 - [ ] `aw.sub-plan@mod_dev_and_testing#05`
 - [ ] `aw.sub-plan@mod_ast#06`
@@ -58,6 +59,8 @@
 
 | 日期時間 | 事件 | 模型 | 摘要 |
 | :--- | :--- | :--- | :--- |
+| 2027-01-02 07:37 | PLAN_INSERT | Gemini Carbon (Medium) | 前沿插隊：aw.handoff#01 |
+| 2027-01-02 07:36 | PASS aw.sub-plan@core_meta_pkg_root#02 | Gemini Carbon (Medium) | 子計畫 sub_02_core_meta_pkg_root 已結案 |
 | 2027-01-02 06:35 | PASS aw.sub-plan@core_foundation_fs#01 | Gemini Carbon (Medium) | 子計畫 sub_01_core_foundation_fs 已結案 |
 | 2027-01-02 05:42 | PLAN_INSERT | Gemini Carbon (Medium) | 前沿插隊：aw.sub-plan@core_foundation_fs#01, aw.sub-plan@core_meta_pkg_root#02, aw.sub-plan@core_exec_surface#03, aw.sub-plan@core_e2e_purification#04, aw.sub-plan@mod_dev_and_testing#05, aw.sub-plan@mod_ast#06, aw.sub-plan@mod_knowledge_db#07, aw.sub-plan@mod_agents_workflow_suite#08, aw.sub-plan@mod_vscode_support#09, aw.sub-plan@mod_gcp_and_gdrive#10 |
 | 2027-01-02 05:42 | PASS aw.batch-plan | Gemini Carbon (Medium) | 完成批次子計畫藍圖與授權簽核 |

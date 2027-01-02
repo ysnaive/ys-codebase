@@ -48,16 +48,18 @@ from core.foundation.primitives import (
 )
 from core.foundation.proc import is_public_env_truthy
 from core.packaging.installer.models import (
-    INS_MAX_ZIP_ARCHIVE_BYTES,
     IndexReleaseRecord,
     RemoteModuleIndex,
-    ins_stat_verified_zip_file,
     ins_assert_not_reserved_module_id,
-    ins_open_verified_regular_fd,
     ins_parse_manifest_dict,
     ins_parse_remote_index,
+)
+from core.packaging.installer.zip_guard import (
+    INS_MAX_ZIP_ARCHIVE_BYTES,
+    ins_open_verified_regular_fd,
     ins_open_verified_zip_stream,
     ins_peek_zip_manifest,
+    ins_stat_verified_zip_file,
     ins_verify_zip_archive,
 )
 
@@ -983,6 +985,67 @@ def _enrich_local_index_missing_deps(
     )
 
 
+def ins_http_stream_bounded_bytes(
+    url: str,
+    *,
+    max_bytes: int,
+    timeout_sec: float,
+    user_agent: str,
+    raise_security_error: bool,
+    deadline_multiplier: float = 2.0,
+    min_stream_deadline_sec: float = 4.0,
+) -> bytes:
+    """入 URL、位元組上限與逾時 -> 經防 SSRF Opener 分塊限時讀取 -> 回 bytes，超限拋 PACKAGE_INTEGRITY_ERROR。"""
+    parsed = urlparse(url)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid HTTP(S) URL '{url}': {exc}") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid HTTP(S) URL: '{url}'.")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise YscbError(
+            ErrorCode.SECURITY_GATED,
+            "Embedded credentials (user:pass@host) are forbidden in package provider URLs.",
+        )
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": user_agent, "Connection": "close"},
+    )
+    opener = ins_build_safe_http_opener(url, raise_security_error=raise_security_error)
+    chunks: list[bytes] = []
+    total = 0
+    eff_timeout = max(0.05, float(timeout_sec))
+    with opener.open(req, timeout=eff_timeout) as resp:
+        try:
+            cl_header = resp.headers.get("Content-Length") if resp.headers is not None else None
+            if isinstance(cl_header, str) and cl_header.strip().isdigit():
+                if int(cl_header.strip()) > max_bytes:
+                    raise YscbError(
+                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                        f"Remote payload at '{url}' declares Content-Length {cl_header.strip()} exceeding {max_bytes} bytes limit.",
+                    )
+            stream_deadline = time.monotonic() + max(eff_timeout * deadline_multiplier, min_stream_deadline_sec)
+            while True:
+                if time.monotonic() >= stream_deadline:
+                    raise TimeoutError(f"Remote download stream deadline exceeded for '{url}'.")
+                chunk = resp.read1(65536) if isinstance(resp, io.BufferedIOBase) else resp.read(65536)
+                if not chunk:
+                    break
+                if time.monotonic() >= stream_deadline:
+                    raise TimeoutError(f"Remote download stream deadline exceeded for '{url}'.")
+                total += len(chunk)
+                if total > max_bytes:
+                    raise YscbError(
+                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                        f"Remote download from '{url}' exceeded {max_bytes} bytes limit.",
+                    )
+                chunks.append(chunk)
+        finally:
+            resp.close()
+    return b"".join(chunks)
+
+
 def ins_collect_build_candidate_roots(
     yscb_root: HostPath,
     provider: ProviderClient,
@@ -991,14 +1054,14 @@ def ins_collect_build_candidate_roots(
     provider_override: Optional[str] = None,
 ) -> tuple[HostPath, ...]:
     """入root/client->集搜尋根->回tuple"""
-    host_dir = provider._host_dir
+    host_dir = provider.host_dir
     roots: list[HostPath] = [yscb_root]
     if host_dir is not None and host_dir not in roots:
         roots.append(host_dir)
     raw_prov = (
         provider_override.strip()
         if isinstance(provider_override, str) and provider_override.strip()
-        else provider._default_provider
+        else provider.default_provider
     )
     if raw_prov and not ins_is_http_provider(raw_prov):
         base_local = host_dir if host_dir is not None else yscb_root
@@ -1128,6 +1191,11 @@ class ProviderClient:
         return self._offline or is_public_env_truthy("YSCB_OFFLINE")
 
     @property
+    def host_dir(self) -> Optional[HostPath]:
+        """入self -> 回傳選配宿主根目錄 HostPath。"""
+        return self._host_dir
+
+    @property
     def default_provider(self) -> str:
         """入self -> 回傳正規化後之預設來源字串。"""
         return self._default_provider
@@ -1152,60 +1220,23 @@ class ProviderClient:
         return self._default_provider
 
     def _http_stream_bytes(self, url: str, *, max_bytes: int, timeout_sec: Optional[float] = None) -> bytes:
-        """入URL、位元組上限與逾時 -> 驗非離線後經防SSRF Opener分塊限時讀取 -> 回bytes，離線或超限拋錯。"""
+        """入URL、位元組上限與逾時 -> 驗非離線後經共用有界 HTTP 串流器讀取 -> 回bytes，離線或超限拋錯。"""
         if self._offline or is_public_env_truthy("YSCB_OFFLINE"):
             raise YscbError(
                 ErrorCode.TRANSPORT_LOST,
                 f"Offline mode forbids remote HTTP(S) request to '{url}'.",
             )
-        try:
-            parsed = urlparse(url)
-            _ = parsed.port
-        except ValueError as exc:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid HTTP(S) provider URL '{url}': {exc}") from exc
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
-            raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid HTTP(S) provider URL: '{url}'.")
-        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
-            raise YscbError(
-                ErrorCode.SECURITY_GATED,
-                "Embedded credentials (user:pass@host) are forbidden in package provider URLs.",
-            )
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "yscb-core/2.0", "Connection": "close"},
-        )
-        opener = ins_build_safe_http_opener(url, raise_security_error=True)
-        chunks: list[bytes] = []
-        total = 0
         eff_timeout = float(timeout_sec) if timeout_sec is not None else float(self._timeout_sec)
         try:
-            with opener.open(req, timeout=eff_timeout) as resp:
-                try:
-                    cl_header = resp.headers.get("Content-Length") if resp.headers is not None else None
-                    if isinstance(cl_header, str) and cl_header.strip().isdigit():
-                        if int(cl_header.strip()) > max_bytes:
-                            raise YscbError(
-                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                                f"Remote payload at '{url}' declares Content-Length {cl_header.strip()} exceeding {max_bytes} bytes limit.",
-                            )
-                    stream_deadline = time.monotonic() + (max(eff_timeout * 2.0, 4.0) if timeout_sec is not None else max(eff_timeout * 4.0, 30.0))
-                    while True:
-                        if time.monotonic() >= stream_deadline:
-                            raise TimeoutError(f"Remote download stream deadline exceeded for '{url}'.")
-                        chunk = resp.read1(65536) if isinstance(resp, io.BufferedIOBase) else resp.read(65536)
-                        if not chunk:
-                            break
-                        if time.monotonic() >= stream_deadline:
-                            raise TimeoutError(f"Remote download stream deadline exceeded for '{url}'.")
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise YscbError(
-                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                                f"Remote download from '{url}' exceeded {max_bytes} bytes limit.",
-                            )
-                        chunks.append(chunk)
-                finally:
-                    resp.close()
+            return ins_http_stream_bounded_bytes(
+                url,
+                max_bytes=max_bytes,
+                timeout_sec=eff_timeout,
+                user_agent="yscb-core/2.0",
+                raise_security_error=True,
+                deadline_multiplier=(2.0 if timeout_sec is not None else 4.0),
+                min_stream_deadline_sec=(4.0 if timeout_sec is not None else 30.0),
+            )
         except YscbError:
             raise
         except HTTPError as exc:
@@ -1223,7 +1254,6 @@ class ProviderClient:
                 ErrorCode.TRANSPORT_LOST,
                 f"Network error fetching '{url}': {safe_exception_summary(exc)}",
             ) from exc
-        return b"".join(chunks)
 
     def fetch_index(
         self,
@@ -1316,6 +1346,156 @@ class ProviderClient:
             return None
         return (resolved.zip_path, resolved.version)
 
+    def _fetch_build_package_zip(
+        self,
+        module_id: ModuleId,
+        version: SemVer4,
+        dest_zip: HostPath,
+        tmp_raw: str,
+        *,
+        provider: Optional[str],
+    ) -> HostPath:
+        """擷取本地 @build 歸檔，未命中則依候選搜尋根即時打包同源碼目錄並原子落盤。"""
+        found_build = self._find_dot_build_zip(module_id, version, provider=provider)
+        if found_build is not None:
+            build_zip, eff_build_ver = found_build
+            return _copy_or_rewrite_build_zip(
+                build_zip, dest_zip, tmp_raw, module_id, eff_build_ver, INS_MAX_ZIP_ARCHIVE_BYTES
+            )
+        search_roots = ins_collect_build_candidate_roots(
+            self._yscb_root, self, module_id, provider_override=provider
+        )
+        for root_cand in search_roots:
+            src_dir = try_resolve_contained_subpath(root_cand, "source", module_id.value)
+            if src_dir is not None and _package_source_dir_to_temp_zip(
+                src_dir, module_id, version, tmp_raw, self.MAX_REMOTE_PACKAGE_BYTES
+            ):
+                ins_verify_zip_archive(HostPath(tmp_raw), expected_sha256=None, ignore_sha256=True)
+                _replace_temp_onto_dest(tmp_raw, dest_zip)
+                return dest_zip
+        raise YscbError(
+            ErrorCode.PACKAGE_INTEGRITY_ERROR,
+            f"Build artifact not found for '{module_id}@{version}' under '.build/' or matching 'source/{module_id.value}/'.",
+        )
+
+    def _fetch_http_package_zip(
+        self,
+        module_id: ModuleId,
+        version: SemVer4,
+        dest_zip: HostPath,
+        tmp_raw: str,
+        *,
+        eff_prov: str,
+        archive_names: tuple[str, ...],
+        local_archive_cap: int,
+        norm_sha: Optional[str],
+        ignore_sha256: bool,
+    ) -> HostPath:
+        """自遠端 HTTP(S) 來源限額下載歸檔、核驗 SHA-256 與清單後原子寫入 dest_zip。"""
+        if not version.is_build and not ignore_sha256 and norm_sha is None:
+            raise YscbError(
+                ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                f"Missing expected SHA-256 digest for remote archive '{module_id}@{version}'.",
+            )
+        if self.is_offline:
+            raise YscbError(
+                ErrorCode.TRANSPORT_LOST,
+                f"Offline mode forbids remote package download for '{module_id}@{version}'.",
+            )
+        raw_zip_bytes: Optional[bytes] = None
+        last_not_found: Optional[YscbError] = None
+        for fname in archive_names:
+            url = f"{eff_prov.rstrip('/')}/{module_id.value}/{fname}"
+            try:
+                raw_zip_bytes = self._http_stream_bytes(url, max_bytes=local_archive_cap)
+                break
+            except YscbError as exc:
+                if exc.detail.code == ErrorCode.DEPENDENCY_CONFLICT:
+                    last_not_found = exc
+                    continue
+                raise
+        if raw_zip_bytes is None:
+            if last_not_found is not None:
+                raise last_not_found
+            raise YscbError(ErrorCode.DEPENDENCY_CONFLICT, f"Remote archive not found for '{module_id}@{version}'.")
+        _write_exclusive_temp_bytes(tmp_raw, raw_zip_bytes)
+        ins_verify_zip_archive(HostPath(tmp_raw), expected_sha256=norm_sha, ignore_sha256=ignore_sha256)
+        ins_peek_zip_manifest(HostPath(tmp_raw), expected_module_id=module_id, expected_version=version)
+        _replace_temp_onto_dest(tmp_raw, dest_zip)
+        return dest_zip
+
+    def _fetch_local_package_zip(
+        self,
+        module_id: ModuleId,
+        version: SemVer4,
+        dest_zip: HostPath,
+        tmp_raw: str,
+        *,
+        eff_prov: str,
+        archive_names: tuple[str, ...],
+        local_archive_cap: int,
+        norm_sha: Optional[str],
+        ignore_sha256: bool,
+    ) -> HostPath:
+        """自本機目錄來源查找預編譯包或嚴格同版 source/ 即時打包並驗簽落盤。"""
+        base_local_dir = self._host_dir if self._host_dir is not None else self._yscb_root
+        prov_dir = _resolve_local_provider_dir(base_local_dir, eff_prov)
+        for mod_dir in _candidate_local_module_dirs(prov_dir, module_id):
+            for fname in archive_names:
+                cand_zip = try_resolve_contained_subpath(mod_dir, fname)
+                if cand_zip is not None and os.path.lexists(str(cand_zip)):
+                    if not ignore_sha256 and norm_sha is None:
+                        raise YscbError(
+                            ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                            f"Missing SHA-256 digest in index.json for prebuilt archive '{cand_zip}'.",
+                        )
+                    return _copy_verified_source_zip(
+                        cand_zip,
+                        dest_zip,
+                        tmp_raw,
+                        max_bytes=local_archive_cap,
+                        expected_sha256=norm_sha,
+                        ignore_sha256=ignore_sha256,
+                        expected_module_id=module_id,
+                        expected_version=version,
+                    )
+        for root_cand in _candidate_local_source_roots(self._yscb_root, prov_dir, module_id, self._host_dir):
+            src_dir = try_resolve_contained_subpath(root_cand, "source", module_id.value)
+            if src_dir is None or not _package_source_dir_to_temp_zip(
+                src_dir, module_id, version, tmp_raw, self.MAX_REMOTE_PACKAGE_BYTES
+            ):
+                continue
+            try:
+                ins_verify_zip_archive(
+                    HostPath(tmp_raw), expected_sha256=norm_sha, ignore_sha256=(norm_sha is None or ignore_sha256)
+                )
+            except YscbError as exc:
+                if (
+                    not ignore_sha256
+                    and norm_sha is not None
+                    and exc.detail.code == ErrorCode.PACKAGE_INTEGRITY_ERROR
+                    and "SHA-256 mismatch" in exc.detail.message
+                ):
+                    raise YscbError(
+                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
+                        (
+                            f"Prebuilt archive '{module_id}@{version}.zip' was not found in local provider '{eff_prov}'; "
+                            f"raw source fallback from '{src_dir}' lacks compiled contract artifacts and failed SHA-256 verification "
+                            f"against index.json ({exc.detail.message})."
+                        ),
+                        remediation=(
+                            f"Run 'python yscb.py dev build {module_id} --release' to build the deterministic release archive, "
+                            f"install '{module_id}@build', or switch to a remote provider."
+                        ),
+                    ) from exc
+                raise
+            _replace_temp_onto_dest(tmp_raw, dest_zip)
+            return dest_zip
+        raise YscbError(
+            ErrorCode.DEPENDENCY_CONFLICT,
+            f"Package archive '{module_id}@{version}.zip' not found in local provider '{eff_prov}' or exact-version 'source/{module_id.value}/'.",
+        )
+
     def fetch_package_zip(
         self,
         module_id: ModuleId,
@@ -1343,175 +1523,22 @@ class ProviderClient:
         assert_no_symlink_raw_path(str(dest_zip))
         tmp_raw = self._next_temp_zip_path(dest_zip)
         local_archive_cap = min(self.MAX_REMOTE_PACKAGE_BYTES, INS_MAX_ZIP_ARCHIVE_BYTES)
-
         try:
             if version.is_build:
-                found_build = self._find_dot_build_zip(module_id, version, provider=provider)
-                if found_build is not None:
-                    build_zip, eff_build_ver = found_build
-                    return _copy_or_rewrite_build_zip(
-                        build_zip,
-                        dest_zip,
-                        tmp_raw,
-                        module_id,
-                        eff_build_ver,
-                        INS_MAX_ZIP_ARCHIVE_BYTES,
-                    )
-                build_source_roots: list[HostPath] = [self._yscb_root]
-                if self._host_dir is not None and self._host_dir not in build_source_roots:
-                    build_source_roots.append(self._host_dir)
-                try:
-                    eff_build_prov = self._effective_provider(provider)
-                except YscbError:
-                    if provider is not None:
-                        raise
-                    eff_build_prov = ""
-                if eff_build_prov and not ins_is_http_provider(eff_build_prov):
-                    base_local_b = self._host_dir if self._host_dir is not None else self._yscb_root
-                    try:
-                        prov_dir_b = _resolve_local_provider_dir(base_local_b, eff_build_prov)
-                    except YscbError:
-                        if provider is not None:
-                            raise
-                        prov_dir_b = None
-                    if prov_dir_b is not None:
-                        for cand_r in _candidate_local_source_roots(
-                            self._yscb_root,
-                            prov_dir_b,
-                            module_id,
-                            self._host_dir,
-                        ):
-                            if cand_r not in build_source_roots:
-                                build_source_roots.append(cand_r)
-                for root_cand in build_source_roots:
-                    src_dir = try_resolve_contained_subpath(root_cand, "source", module_id.value)
-                    if src_dir is not None and _package_source_dir_to_temp_zip(
-                        src_dir,
-                        module_id,
-                        version,
-                        tmp_raw,
-                        self.MAX_REMOTE_PACKAGE_BYTES,
-                    ):
-                        ins_verify_zip_archive(HostPath(tmp_raw), expected_sha256=None, ignore_sha256=True)
-                        _replace_temp_onto_dest(tmp_raw, dest_zip)
-                        return dest_zip
-                raise YscbError(
-                    ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                    f"Build artifact not found for '{module_id}@{version}' under '.build/' or matching 'source/{module_id.value}/'.",
-                )
-
+                return self._fetch_build_package_zip(module_id, version, dest_zip, tmp_raw, provider=provider)
             eff_prov = self._effective_provider(provider)
             norm_sha = expected_sha256.strip() if isinstance(expected_sha256, str) and expected_sha256.strip() else None
             archive_names = _version_archive_filenames(version)
             if ins_is_http_provider(eff_prov):
-                if not version.is_build and not ignore_sha256 and norm_sha is None:
-                    raise YscbError(
-                        ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                        f"Missing expected SHA-256 digest for remote archive '{module_id}@{version}'.",
-                    )
-                if self.is_offline:
-                    raise YscbError(
-                        ErrorCode.TRANSPORT_LOST,
-                        f"Offline mode forbids remote package download for '{module_id}@{version}'.",
-                    )
-                raw_zip_bytes: Optional[bytes] = None
-                last_not_found: Optional[YscbError] = None
-                for fname in archive_names:
-                    url = f"{eff_prov.rstrip('/')}/{module_id.value}/{fname}"
-                    try:
-                        raw_zip_bytes = self._http_stream_bytes(url, max_bytes=local_archive_cap)
-                        break
-                    except YscbError as exc:
-                        if exc.detail.code == ErrorCode.DEPENDENCY_CONFLICT:
-                            last_not_found = exc
-                            continue
-                        raise
-                if raw_zip_bytes is None:
-                    if last_not_found is not None:
-                        raise last_not_found
-                    raise YscbError(
-                        ErrorCode.DEPENDENCY_CONFLICT,
-                        f"Remote archive not found for '{module_id}@{version}'.",
-                    )
-                _write_exclusive_temp_bytes(tmp_raw, raw_zip_bytes)
-                ins_verify_zip_archive(
-                    HostPath(tmp_raw),
-                    expected_sha256=norm_sha,
-                    ignore_sha256=ignore_sha256,
+                return self._fetch_http_package_zip(
+                    module_id, version, dest_zip, tmp_raw,
+                    eff_prov=eff_prov, archive_names=archive_names,
+                    local_archive_cap=local_archive_cap, norm_sha=norm_sha, ignore_sha256=ignore_sha256,
                 )
-                ins_peek_zip_manifest(
-                    HostPath(tmp_raw),
-                    expected_module_id=module_id,
-                    expected_version=version,
-                )
-                _replace_temp_onto_dest(tmp_raw, dest_zip)
-                return dest_zip
-
-            base_local_dir = self._host_dir if self._host_dir is not None else self._yscb_root
-            prov_dir = _resolve_local_provider_dir(base_local_dir, eff_prov)
-            for mod_dir in _candidate_local_module_dirs(prov_dir, module_id):
-                for fname in archive_names:
-                    cand_zip = try_resolve_contained_subpath(mod_dir, fname)
-                    if cand_zip is not None and os.path.lexists(str(cand_zip)):
-                        if not ignore_sha256 and norm_sha is None:
-                            raise YscbError(
-                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                                f"Missing SHA-256 digest in index.json for prebuilt archive '{cand_zip}'.",
-                            )
-                        return _copy_verified_source_zip(
-                            cand_zip,
-                            dest_zip,
-                            tmp_raw,
-                            max_bytes=local_archive_cap,
-                            expected_sha256=norm_sha,
-                            ignore_sha256=ignore_sha256,
-                            expected_module_id=module_id,
-                            expected_version=version,
-                        )
-
-            for root_cand in _candidate_local_source_roots(self._yscb_root, prov_dir, module_id, self._host_dir):
-                src_dir = try_resolve_contained_subpath(root_cand, "source", module_id.value)
-                if src_dir is None:
-                    continue
-                if _package_source_dir_to_temp_zip(
-                    src_dir,
-                    module_id,
-                    version,
-                    tmp_raw,
-                    self.MAX_REMOTE_PACKAGE_BYTES,
-                ):
-                    try:
-                        ins_verify_zip_archive(
-                            HostPath(tmp_raw),
-                            expected_sha256=norm_sha,
-                            ignore_sha256=(norm_sha is None or ignore_sha256),
-                        )
-                    except YscbError as exc:
-                        if (
-                            not ignore_sha256
-                            and norm_sha is not None
-                            and exc.detail.code == ErrorCode.PACKAGE_INTEGRITY_ERROR
-                            and "SHA-256 mismatch" in exc.detail.message
-                        ):
-                            raise YscbError(
-                                ErrorCode.PACKAGE_INTEGRITY_ERROR,
-                                (
-                                    f"Prebuilt archive '{module_id}@{version}.zip' was not found in local provider '{eff_prov}'; "
-                                    f"raw source fallback from '{src_dir}' lacks compiled contract artifacts and failed SHA-256 verification "
-                                    f"against index.json ({exc.detail.message})."
-                                ),
-                                remediation=(
-                                    f"Run 'python yscb.py dev build {module_id} --release' to build the deterministic release archive, "
-                                    f"install '{module_id}@build', or switch to a remote provider."
-                                ),
-                            ) from exc
-                        raise
-                    _replace_temp_onto_dest(tmp_raw, dest_zip)
-                    return dest_zip
-
-            raise YscbError(
-                ErrorCode.DEPENDENCY_CONFLICT,
-                f"Package archive '{module_id}@{version}.zip' not found in local provider '{eff_prov}' or exact-version 'source/{module_id.value}/'.",
+            return self._fetch_local_package_zip(
+                module_id, version, dest_zip, tmp_raw,
+                eff_prov=eff_prov, archive_names=archive_names,
+                local_archive_cap=local_archive_cap, norm_sha=norm_sha, ignore_sha256=ignore_sha256,
             )
         finally:
             if os.path.lexists(tmp_raw):
