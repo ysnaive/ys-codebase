@@ -20,11 +20,10 @@ from core.execution.runtime.daemon_wire import (
     _sanitize_profiler_tree_wire,
 )
 from core.foundation.errors import ErrorDetail
+from core.foundation.json_strict import JsonObject, JsonValue
 from core.foundation.primitives import (
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
     TaskId,
 )

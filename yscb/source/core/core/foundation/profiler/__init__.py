@@ -1,4 +1,4 @@
-"""階層式效能剖析、常駐記憶體探測、機密脫敏與 3+1 JSONL 飛行日誌路由門面。
+"""階層式效能剖析、常駐記憶體探測、機密脫敏與 3 軌 JSONL 飛行日誌路由門面。
 
 職責邊界：
 - 負責：匯聚 `rss`、`redaction`、`session` 與 `flight_log` 四個正交子模組並維持 `core.foundation.profiler` 匯入路徑相容。
@@ -14,7 +14,9 @@ from core.foundation.profiler.flight_log import (
     ProfilerRingBuffer,
 )
 from core.foundation.profiler.redaction import (
+    DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES,
     CliRedactionFlagSpec,
+    ConditionalValueRedactionRule,
     is_sensitive_key,
     redact_cli_args,
     redact_sensitive_value,
@@ -31,7 +33,9 @@ from core.foundation.profiler.session import (
 )
 
 __all__ = (
+    "DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES",
     "CliRedactionFlagSpec",
+    "ConditionalValueRedactionRule",
     "DaemonLogRecord",
     "DailyEventRecord",
     "ExecutionTraceRecord",

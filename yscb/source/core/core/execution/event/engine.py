@@ -13,18 +13,20 @@ from typing import Callable, Generic, Mapping, Optional, Protocol, Sequence, Typ
 
 from core.foundation.codec import DataclassCodec, infer_sequence_element_dataclass
 from core.foundation.errors import EventCycleError
-from core.foundation.primitives import (
-    EventId,
+from core.foundation.json_strict import (
     JsonObject,
     JsonPrimitive,
     JsonValue,
-    TaskId,
     clone_strict_json_object,
+    validate_json_primitive,
+)
+from core.foundation.primitives import (
+    EventId,
+    TaskId,
     is_valid_type_annotation,
     require_pure_bool,
     require_pure_str,
     require_typed_tuple,
-    validate_json_primitive,
 )
 
 TPayload = TypeVar("TPayload")

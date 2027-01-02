@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import errno
+import math
 import os
 from pathlib import Path
+import sys
+import threading
 import time
-from typing import Optional
+from unittest import mock
 
 from dev.testing import LogicalTestFixture
 
@@ -36,50 +39,12 @@ from core.foundation import (
     SemanticUri,
     YscbError,
 )
-from _unit_helpers import assert_raises_val_error, check, expect_yscb_code
-
-
-@dataclass(frozen=True, slots=True)
-class _VfsTestFixture:
-    hub: VfsHub
-    host_dir: HostPath
-    yscb_root: HostPath
-    project_root: Optional[HostPath]
-
-
-def _provision_vfs_hub(
-    base_dir: Path,
-    *,
-    with_project: bool = True,
-    extra_rules: tuple[MountRule, ...] = (),
-    providers: Optional[dict[str, MemoryVfsProvider | PhysicalDirectoryProvider]] = None,
-    access_policy: Optional[AccessPolicy] = None,
-) -> _VfsTestFixture:
-    host_p = base_dir / "host"
-    yscb_p = host_p / ".yscb"
-    proj_p = host_p / "project"
-    host_p.mkdir(parents=True, exist_ok=True)
-    yscb_p.mkdir(parents=True, exist_ok=True)
-    proj_hp: Optional[HostPath] = None
-    if with_project:
-        proj_p.mkdir(parents=True, exist_ok=True)
-        proj_hp = HostPath(proj_p)
-    host_hp = HostPath(host_p)
-    yscb_hp = HostPath(yscb_p)
-    rules = build_standard_mount_rules(
-        host_hp,
-        yscb_hp,
-        project_root=proj_hp,
-        extra_rules=extra_rules,
-    )
-    mount_table = UriMountTable(rules, providers=providers)
-    hub = VfsHub(
-        mount_table,
-        readonly_policy=ReadonlyPolicy(),
-        echo_guard=VfsEchoGuard(ttl_sec=10.0, max_entries=512),
-        access_policy=access_policy,
-    )
-    return _VfsTestFixture(hub=hub, host_dir=host_hp, yscb_root=yscb_hp, project_root=proj_hp)
+from _unit_helpers import (
+    assert_raises_val_error,
+    check,
+    expect_yscb_code,
+    provision_vfs_hub as _provision_vfs_hub,
+)
 
 
 def _verify_vfs_scheme_matrix_and_mount_guards(suite_root: Path) -> None:
@@ -663,6 +628,392 @@ def _verify_vfs_executable_flag(base_root: Path) -> None:
     assert_raises_val_error(lambda: mod_vfs.write_bytes("project://bad.sh", b"x", executable=1))  # type: ignore[arg-type]
 
 
+def _verify_covering_mounts_and_open_read(suite_root: Path) -> tuple[VfsHub, Path, Path]:
+    sec_root = suite_root / "covering_isolation_suite"
+    sec_host = sec_root / "repo"
+    sec_yscb = sec_host / ".yscb"
+    sec_host.mkdir(parents=True, exist_ok=True)
+    sec_yscb.mkdir(parents=True, exist_ok=True)
+
+    ro_plans_rule = MountRule(
+        scheme="ro.plans",
+        target_uri=SemanticUri.parse("project://plans"),
+        capabilities=VfsCapabilities.READABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
+    )
+    ro_masked_rule = MountRule(
+        scheme="ro.masked",
+        target_uri=SemanticUri.parse("project://masked_ro"),
+        capabilities=VfsCapabilities.READABLE | VfsCapabilities.ENUMERABLE,
+    )
+    foreign_cfg_alias = MountRule(
+        scheme="foreign.cfg",
+        target_uri=SemanticUri.parse("config.local://mod-b"),
+        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
+    )
+    foreign_stg_alias = MountRule(
+        scheme="foreign.stg",
+        target_uri=SemanticUri.parse("storage.local://mod-b"),
+        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
+    )
+    mem_rule = MountRule(
+        scheme="mem",
+        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE,
+    )
+    mt = UriMountTable(
+        build_standard_mount_rules(
+            HostPath(sec_host),
+            HostPath(sec_yscb),
+            project_root=HostPath(sec_host),
+            extra_rules=(ro_plans_rule, ro_masked_rule, foreign_cfg_alias, foreign_stg_alias, mem_rule),
+        ),
+        providers={"mem": MemoryVfsProvider("mem")},
+    )
+    hub = VfsHub(mt)
+    kern = hub.for_kernel()
+    mod_a = hub.for_module(ModuleId("mod-a"))
+
+    yscb_py_covers = {sch for sch, _ in mt.iter_covering_mounts(HostPath(sec_host / "yscb.py"))}
+    check({"project", "yscb.host"}.issubset(yscb_py_covers), f"Missing colocated covering mounts: {yscb_py_covers}")
+    plan_covers = {sch for sch, _ in mt.iter_covering_mounts(HostPath(sec_host / "plans" / "secret.md"))}
+    check({"project", "yscb.host", "ro.plans"}.issubset(plan_covers), f"Missing alias covering mount: {plan_covers}")
+    masked_covers = {sch for sch, _ in mt.iter_covering_mounts(HostPath(sec_host / "masked_ro" / "doc.txt"))}
+    check({"project", "ro.masked"}.issubset(masked_covers), f"Missing masked alias covering mount: {masked_covers}")
+
+    for ctrl_rel in ("yscb.py", "yscb.config.json", "yscb.config.local.json", ".gitignore", ".git/config"):
+        kern.write_text(f"project://{ctrl_rel}", f"kernel_{ctrl_rel}\n")
+        check(not mod_a.can_write(f"project://{ctrl_rel}"), f"Control file {ctrl_rel} must not report writable")
+        expect_yscb_code(lambda r=ctrl_rel: mod_a.write_text(f"project://{r}", "tamper"), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda r=ctrl_rel: mod_a.delete(f"project://{r}"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: mod_a.move("project://yscb.py", "project://stolen.py"), ErrorCode.ACCESS_DENIED)
+    mod_a.write_text("project://app/main.py", "ok = 1\n")
+    check(mod_a.read_text("project://app/main.py") == "ok = 1\n")
+
+    kern.write_text("project://plans/secret.md", "locked_plan\n")
+    kern.write_text("project://masked_ro/doc.txt", "locked_masked\n")
+    check(not mod_a.can_write("project://plans/secret.md"))
+    check(not mod_a.can_write("project://masked_ro/doc.txt"))
+    expect_yscb_code(lambda: mod_a.write_text("project://plans/secret.md", "tamper"), ErrorCode.READONLY_VIOLATION)
+    expect_yscb_code(lambda: mod_a.delete("project://plans/secret.md"), ErrorCode.READONLY_VIOLATION)
+    expect_yscb_code(lambda: mod_a.write_text("project://masked_ro/doc.txt", "tamper"), ErrorCode.READONLY_VIOLATION)
+
+    ro_proj_mt = UriMountTable(
+        build_standard_mount_rules(
+            HostPath(sec_host),
+            HostPath(sec_yscb),
+            project_root=HostPath(sec_host),
+            extra_rules=(
+                MountRule(
+                    scheme="ro.proj",
+                    target_uri=SemanticUri.parse("project://"),
+                    capabilities=VfsCapabilities.READABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
+                ),
+            ),
+        )
+    )
+    ro_proj_mod = VfsHub(ro_proj_mt).for_module(ModuleId("mod-a"))
+    check(not ro_proj_mod.can_write("project://blocked.txt"))
+    expect_yscb_code(lambda: ro_proj_mod.write_text("project://blocked.txt", "nope"), ErrorCode.READONLY_VIOLATION)
+
+    with mod_a.open_read("project://app/main.py") as phys_fh:
+        check(phys_fh.read() == b"ok = 1\n", "ScopedVfs.open_read physical stream mismatch")
+    kern.write_bytes("mem://stream/bin.dat", b"\x00\x01\x02")
+    with mod_a.open_read("mem://stream/bin.dat") as mem_fh:
+        check(mem_fh.read() == b"\x00\x01\x02", "ScopedVfs.open_read memory stream mismatch")
+    missing_caught = False
+    try:
+        with mod_a.open_read("project://app/missing.py"):
+            pass
+    except FileNotFoundError:
+        missing_caught = True
+    check(missing_caught, "ScopedVfs.open_read on missing file must raise FileNotFoundError")
+    dir_caught = False
+    try:
+        with mod_a.open_read("project://app"):
+            pass
+    except IsADirectoryError:
+        dir_caught = True
+    check(dir_caught, "ScopedVfs.open_read on directory must raise IsADirectoryError")
+    return (hub, sec_host, sec_yscb)
+
+
+def _verify_covering_mounts_local_isolation_and_read_json(suite_root: Path) -> None:
+    hub, _sec_host, sec_yscb = _verify_covering_mounts_and_open_read(suite_root)
+    kern = hub.for_kernel()
+    mod_a = hub.for_module(ModuleId("mod-a"))
+    mod_b = hub.for_module(ModuleId("mod-b"))
+
+    mod_b.write_json("config.local://@/token.json", {"secret": "mod_b_only"})
+    mod_b.write_bytes("storage.local://@/state.bin", b"private_b")
+    mod_b.write_bytes("cache://@/entry.bin", b"cache_b")
+    mod_a.write_json("config.local://@/own.json", {"owner": "mod_a"})
+    mod_a.write_bytes("storage.local://@/own.bin", b"private_a")
+    kern.write_text("module://mod-b/manifest.json", '{"id":"mod-b"}\n')
+    kern.write_bytes("yscb.venv://bin/py", b"venv_bin")
+    kern.write_bytes("snapshot://s1/meta.json", b"{}")
+    kern.write_bytes("module.mirror://mod-b/pkg.zip", b"PK")
+    kern.write_bytes("yscb://.temp/staging.tmp", b"tmp")
+
+    check(mod_a.can_read("config.local://@/own.json") and mod_a.read_json("config.local://@/own.json") == {"owner": "mod_a"})
+    with mod_a.open_read("storage.local://@/own.bin") as own_fh:
+        check(own_fh.read() == b"private_a")
+    check(mod_a.try_get_physical_path(SemanticUri("storage.local", "")) == HostPath(sec_yscb / "storage.local"))
+
+    surrogate_uri = "storage.local://@/bad_surrogate.json"
+    mod_a.write_bytes(surrogate_uri, b'{"bad": "\\ud800"}')
+    assert_raises_val_error(lambda: mod_a.read_json(surrogate_uri))
+    ok_deep_uri = "storage.local://@/ok_deep_array.json"
+    mod_a.write_bytes(ok_deep_uri, ("[" * 128 + "1" + "]" * 128).encode("utf-8"))
+    check(isinstance(mod_a.read_json(ok_deep_uri), list))
+    deep_uri = "storage.local://@/deep_array.json"
+    mod_a.write_bytes(deep_uri, ("[" * 129 + "1" + "]" * 129).encode("utf-8"))
+    assert_raises_val_error(lambda: mod_a.read_json(deep_uri))
+
+    for readable_uri, expected_bytes in (
+        ("storage.local://mod-b/state.bin", b"private_b"),
+        ("project://.yscb/storage.local/mod-b/state.bin", b"private_b"),
+        ("foreign.stg://state.bin", b"private_b"),
+        ("cache://mod-b/entry.bin", b"cache_b"),
+        ("module://mod-b/manifest.json", b'{"id":"mod-b"}\n'),
+        ("yscb.host://yscb.py", b"kernel_yscb.py\n"),
+        ("yscb.host://yscb.config.json", b"kernel_yscb.config.json\n"),
+        ("project://yscb.config.json", b"kernel_yscb.config.json\n"),
+    ):
+        check(mod_a.can_read(readable_uri), f"Same-workspace read-only URI must be readable: {readable_uri}")
+        check(mod_a.read_bytes(readable_uri) == expected_bytes, f"Read mismatch for {readable_uri}")
+        check(mod_a.exists(readable_uri) and mod_a.stat(readable_uri).exists, f"Stat/exists failed for {readable_uri}")
+    check(any(str(u) == "storage.local://mod-b/state.bin" for u in mod_a.iter_entries("storage.local://", recursive=True)))
+    for write_denied_uri in (
+        "storage.local://mod-b/tamper.bin",
+        "foreign.stg://tamper.bin",
+        "yscb.host://yscb.py",
+        "module://mod-b/manifest.json",
+    ):
+        check(not mod_a.can_write(write_denied_uri), f"Foreign/kernel URI must remain non-writable: {write_denied_uri}")
+        expect_yscb_code(lambda u=write_denied_uri: mod_a.write_bytes(u, b"tamper"), ErrorCode.ACCESS_DENIED)
+
+    for denied_uri in (
+        "config.local://mod-b/token.json",
+        "project://.yscb/config.local/mod-b/token.json",
+        "foreign.cfg://token.json",
+        "yscb.host://yscb.config.local.json",
+        "project://yscb.config.local.json",
+        "yscb://config.local/mod-b/token.json",
+        "yscb://storage.local/mod-b/state.bin",
+        "yscb.venv://bin/py",
+        "project://.yscb/.venv/bin/py",
+        "snapshot://s1/meta.json",
+        "project://.yscb/.snapshots/s1/meta.json",
+        "module.mirror://mod-b/pkg.zip",
+        "project://.yscb/.mirror/mod-b/pkg.zip",
+        "project://.yscb/.temp/staging.tmp",
+    ):
+        check(not mod_a.can_read(denied_uri), f"Protected secret/kernel URI must not report readable: {denied_uri}")
+        expect_yscb_code(lambda u=denied_uri: mod_a.read_bytes(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.read_text(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.read_json(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.open_read(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.exists(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.stat(u), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda u=denied_uri: mod_a.try_get_physical_path(u), ErrorCode.ACCESS_DENIED)
+
+    for forbidden_root in ("config.local://", "config.local://mod-b", "yscb://", "yscb.venv://", "snapshot://", "module.mirror://"):
+        expect_yscb_code(lambda u=forbidden_root: list(mod_a.iter_entries(u, recursive=True)), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: mod_a.try_get_physical_path("config.local://"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: mod_a.try_get_physical_path("yscb://storage.local"), ErrorCode.ACCESS_DENIED)
+
+    host_visible = {str(u) for u in mod_a.iter_entries("yscb.host://", recursive=True)}
+    check(
+        not any(
+            s in item
+            for item in host_visible
+            for s in ("yscb.config.local.json", "config.local/mod-b", ".venv/", ".snapshots/", ".mirror/", ".temp/")
+        ),
+        f"Recursive yscb.host:// listing leaked denied secrets or kernel dirs: {host_visible}",
+    )
+    check(kern.read_json("config.local://mod-b/token.json") == {"secret": "mod_b_only"})
+    check(kern.read_bytes("storage.local://mod-b/state.bin") == b"private_b")
+
+
+def _verify_vfs_move_git_and_cross_provider(base_root: Path) -> None:
+    fx_root = base_root / "vfs_move_xprov"
+    proj = fx_root / "proj"
+    yscb = proj / ".yscb"
+    for d_rel in ("config/core", "config.local/victim", "storage/victim", "storage.local/victim", ".cache/victim", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
+        (yscb / d_rel).mkdir(parents=True, exist_ok=True)
+    (yscb / "storage" / "victim" / "priv.txt").write_text("secret", encoding="utf-8")
+    (yscb / "config.local" / "victim" / "config.local.json").write_text('{"k": "v"}', encoding="utf-8")
+    (proj / "src" / "with_link").mkdir(parents=True, exist_ok=True)
+    (proj / "src" / "target.txt").write_text("ok", encoding="utf-8")
+    (proj / "sub_repo" / ".git").mkdir(parents=True, exist_ok=True)
+    (proj / "sub_repo" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    for locked_scheme in ("config.local", "storage.local", "cache"):
+        assert_raises_val_error(lambda s=locked_scheme: AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({s})}))
+    xp_mem = MemoryVfsProvider("memxp")
+    rules = (
+        *build_standard_mount_rules(HostPath(proj), HostPath(yscb), project_root=HostPath(proj)),
+        MountRule(scheme="donor_alias", target_uri=SemanticUri.parse("config.local://victim"), provider_module=ModuleId("donor")),
+        MountRule(scheme="memxp", target_path=None),
+    )
+    hub = VfsHub(UriMountTable(rules, providers={"memxp": xp_mem}), access_policy=AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({"project"})}))
+    kvfs = hub.for_kernel()
+    svfs = hub.for_module(ModuleId("rogue"))
+    expect_yscb_code(lambda: svfs.write_text("storage://victim/hijack.txt", "bad"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: svfs.read_text("donor_alias://config.local.json"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: svfs.delete("project://sub_repo", recursive=True), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: svfs.move("project://sub_repo", "cache://@/stolen_repo"), ErrorCode.ACCESS_DENIED)
+    expect_yscb_code(lambda: svfs.move("project://sub_repo", "memxp://stolen_git"), ErrorCode.ACCESS_DENIED)
+    if os.name != "nt":
+        (proj / "src" / "with_link" / "inner_sym").symlink_to(proj / "src" / "target.txt")
+        expect_yscb_code(lambda: svfs.move("project://src/with_link", "project://src/moved_dir"), ErrorCode.SECURITY_GATED)
+
+    kvfs.mkdir("memxp://src_dir")
+    kvfs.write_text("memxp://src_dir/a.txt", "payload")
+    kvfs.write_text("project://xp_file_target.txt", "existing_file")
+    kvfs.mkdir("project://xp_nonempty_dir")
+    kvfs.write_text("project://xp_nonempty_dir/keep.txt", "keep")
+    kvfs.write_text("memxp://src_file.txt", "single")
+    for src_u, dst_u, exp_err in (
+        ("memxp://src_dir", "project://xp_file_target.txt", errno.ENOTDIR),
+        ("memxp://src_dir", "project://xp_nonempty_dir", errno.ENOTEMPTY),
+        ("memxp://src_file.txt", "project://xp_nonempty_dir", errno.EISDIR),
+    ):
+        got_err = 0
+        try:
+            kvfs.move(src_u, dst_u)
+        except OSError as exc_os:
+            got_err = exc_os.errno or 0
+        check(got_err == exp_err, f"Expected errno {exp_err} for {src_u}->{dst_u}, got {got_err}")
+
+    xp_hidden_src = proj / "xp_dot_src"
+    (xp_hidden_src / ".staging_keep").mkdir(parents=True, exist_ok=True)
+    (xp_hidden_src / ".staging_keep" / "asset.bin").write_bytes(b"KEEP_ME")
+    kvfs.move("project://xp_dot_src", "memxp://moved_dot_tree")
+    check(kvfs.read_bytes("memxp://moved_dot_tree/.staging_keep/asset.bin") == b"KEEP_ME" and not xp_hidden_src.exists())
+
+    ro_sub_dir = proj / "xp_ro_dest"
+    ro_sub_dir.mkdir(parents=True, exist_ok=True)
+    ro_locked_leaf = ro_sub_dir / "locked.txt"
+    ro_locked_leaf.write_text("IMMUTABLE", encoding="utf-8")
+    hub.readonly_policy.update_matcher(lambda hp, t=HostPath(ro_locked_leaf): hp == t)
+    kvfs.write_text("memxp://ro_attack/fresh.txt", "PARTIAL_WRITE")
+    kvfs.write_text("memxp://ro_attack/locked.txt", "OVERWRITE_LOCKED")
+    expect_yscb_code(lambda: svfs.move("memxp://ro_attack", "project://xp_ro_dest"), ErrorCode.READONLY_VIOLATION)
+    check(not (ro_sub_dir / "fresh.txt").exists() and ro_locked_leaf.read_text(encoding="utf-8") == "IMMUTABLE")
+
+    ro_move_src = proj / "ro_origin"
+    ro_move_src.mkdir(parents=True, exist_ok=True)
+    ro_move_leaf = ro_move_src / "doc.txt"
+    ro_move_leaf.write_text("locked_body", encoding="utf-8")
+    hub.readonly_policy.update_matcher(lambda hp, base=HostPath(ro_move_src): hp.comparison_key.startswith(base.comparison_key))
+    _ = hub.readonly_policy.sync_files((HostPath(ro_move_leaf),))
+    check(hub.readonly_policy.is_os_readonly(HostPath(ro_move_leaf)) is True)
+    kvfs.move("project://ro_origin", "project://rw_moved")
+    check(hub.readonly_policy.is_os_readonly(HostPath(proj / "rw_moved" / "doc.txt")) is False)
+    hub.readonly_policy.update_matcher(lambda _hp: False)
+
+    svfs.mkdir("cache://@/mv_dir_src/nested")
+    svfs.write_bytes("cache://@/mv_dir_src/nested/item.txt", b"payload")
+    svfs.mkdir("cache://@/mv_dir_empty_dst")
+    svfs.move("cache://@/mv_dir_src", "cache://@/mv_dir_empty_dst")
+    check(svfs.read_bytes("cache://@/mv_dir_empty_dst/nested/item.txt") == b"payload")
+    svfs.write_bytes("cache://@/mv_file_one.txt", b"1")
+    with mock.patch("core.filesystem.vfs.provider.os.lstat", wraps=os.lstat):
+        for fn, exc_cls in (
+            (lambda: svfs.move("cache://@/mv_file_one.txt", "cache://@/mv_dir_empty_dst"), IsADirectoryError),
+            (lambda: svfs.move("cache://@/mv_dir_empty_dst", "cache://@/mv_file_one.txt"), NotADirectoryError),
+        ):
+            caught_e = False
+            try:
+                fn()
+            except exc_cls:
+                caught_e = True
+            check(caught_e, f"Expected {exc_cls.__name__}")
+
+
+def _verify_vfs_import_concurrent_and_non_utf8(base_root: Path) -> None:
+    fx_root = base_root / "vfs_import_and_non_utf8"
+    fx = _provision_vfs_hub(fx_root)
+    proj_hp = fx.project_root
+    check(proj_hp is not None)
+    if proj_hp is None:
+        return
+    svfs = fx.hub.for_module(ModuleId("writer"))
+    kvfs = fx.hub.for_kernel()
+
+    # 1. import_tree_dereferencing_symlinks & '@' / escape guards
+    hf_cache = fx_root / "hf_cache_snap"
+    (hf_cache / "blobs").mkdir(parents=True, exist_ok=True)
+    (hf_cache / "snapshots" / "main" / "onnx").mkdir(parents=True, exist_ok=True)
+    (hf_cache / "blobs" / "weights_blob").write_bytes(b"ONNX_GRAPH_BYTES")
+    if not IS_WINDOWS:
+        (hf_cache / "snapshots" / "main" / "onnx" / "model.onnx").symlink_to("../../../blobs/weights_blob")
+    else:
+        (hf_cache / "snapshots" / "main" / "onnx" / "model.onnx").write_bytes(b"ONNX_GRAPH_BYTES")
+    check(svfs.import_tree_dereferencing_symlinks(HostPath(hf_cache), "storage.local://@/models/bge") >= 2)
+    check(svfs.read_bytes("storage.local://@/models/bge/snapshots/main/onnx/model.onnx") == b"ONNX_GRAPH_BYTES")
+
+    imp_at = fx_root / "imp_at_src"
+    imp_at.mkdir(parents=True, exist_ok=True)
+    (imp_at / "@").write_text("bad", encoding="utf-8")
+    expect_yscb_code(lambda: kvfs.import_tree_dereferencing_symlinks(HostPath(imp_at), "project://imp_at"), ErrorCode.SECURITY_GATED)
+
+    # 2. Concurrent atomic write + read on cache://
+    target_uri = "cache://@/hot_swap.bin"
+    svfs.write_bytes(target_uri, b"initial-payload")
+    stop_ev = threading.Event()
+    errors: list[Exception] = []
+
+    def _writer() -> None:
+        for idx in range(30):
+            if stop_ev.is_set():
+                break
+            svfs.write_bytes(target_uri, f"payload-{idx}".encode("ascii"))
+
+    wt = threading.Thread(target=_writer, daemon=True)
+    wt.start()
+    try:
+        for _ in range(45):
+            data = svfs.read_bytes(target_uri)
+            check(data.startswith((b"initial-", b"payload-")))
+    except Exception as exc:
+        errors.append(exc)
+    finally:
+        stop_ev.set()
+        wt.join(timeout=5.0)
+    check(not errors, f"Concurrent atomic write+read failed: {errors}")
+
+    # 3. config.local:// 0o700/0o600 permissions + non-UTF-8 readonly delete/move on POSIX
+    svfs.write_bytes("config.local://@/secrets/api.json", b'{"k":"v"}')
+    svfs.write_bytes("cache://@/staged.json", b'{"moved":true}')
+    svfs.move("cache://@/staged.json", "config.local://@/secrets/moved.json")
+    if not IS_WINDOWS:
+        sec_dir = fx.yscb_root.path / "config.local" / "writer" / "secrets"
+        check((os.lstat(sec_dir).st_mode & 0o777) == 0o700 and (os.lstat(sec_dir / "moved.json").st_mode & 0o777) == 0o600)
+        case_dir = proj_hp.path / "non_utf8_ro_case"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        bad_subdir_raw = os.path.join(str(case_dir), os.fsdecode(b"bad_\xff_dir"))
+        bad_file_raw = os.path.join(bad_subdir_raw, "locked.txt")
+        created_bad = False
+        try:
+            os.mkdir(bad_subdir_raw)
+            fd_ro = os.open(bad_file_raw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd_ro, b"readonly-payload")
+            finally:
+                os.close(fd_ro)
+            os.chmod(bad_file_raw, 0o444)
+            created_bad = True
+        except OSError:
+            created_bad = False
+        if sys.platform.startswith("linux"):
+            check(created_bad, "Linux must support non-UTF-8 test dir")
+        if created_bad:
+            try:
+                expect_yscb_code(lambda: svfs.delete("project://non_utf8_ro_case", recursive=True), ErrorCode.READONLY_VIOLATION)
+                expect_yscb_code(lambda: svfs.move("project://non_utf8_ro_case", "project://non_utf8_ro_moved"), ErrorCode.READONLY_VIOLATION)
+            finally:
+                os.chmod(bad_file_raw, 0o600)
 
 
 class TestVfs(LogicalTestFixture):
@@ -685,3 +1036,82 @@ class TestVfs(LogicalTestFixture):
 
     def test_vfs_executable_flag(self) -> None:
         _verify_vfs_executable_flag(self.temp_dir)
+
+    def test_covering_mounts_local_isolation_and_read_json(self) -> None:
+        _verify_covering_mounts_local_isolation_and_read_json(self.temp_dir)
+
+    def test_vfs_move_git_and_cross_provider(self) -> None:
+        _verify_vfs_move_git_and_cross_provider(self.temp_dir)
+
+    def test_vfs_import_concurrent_and_non_utf8(self) -> None:
+        _verify_vfs_import_concurrent_and_non_utf8(self.temp_dir)
+
+    def test_vfs_echo_guard_dto_and_posix_fast_path_boundaries(self) -> None:
+        from core.filesystem.vfs import provider as prov_mod
+
+        # 1. VfsEchoGuard invalid TTL, TTL expiry cleanup, and max_entries LRU eviction
+        for bad_ttl in (0.0, -1.0, math.nan, math.inf, -math.inf):
+            assert_raises_val_error(lambda t=bad_ttl: VfsEchoGuard(ttl_sec=t))
+        assert_raises_val_error(lambda: VfsEchoGuard(max_entries=0))
+        eg_exp = VfsEchoGuard(ttl_sec=0.04, max_entries=8)
+        p1 = HostPath(self.temp_dir / "eg_1.txt")
+        eg_exp.record_write(p1, 100, 10, 1)
+        check(eg_exp.is_suppressed(p1, 100, 10, 1) is True)
+        time.sleep(0.06)
+        check(eg_exp.is_suppressed(p1, 100, 10, 1) is False, "Expired VfsEchoGuard entry must be cleared")
+
+        eg_lru = VfsEchoGuard(ttl_sec=60.0, max_entries=2)
+        pa = HostPath(self.temp_dir / "lru_a.txt")
+        pb = HostPath(self.temp_dir / "lru_b.txt")
+        pc = HostPath(self.temp_dir / "lru_c.txt")
+        eg_lru.record_write(pa, 1, 1, 1)
+        eg_lru.record_write(pb, 2, 2, 2)
+        eg_lru.record_write(pc, 3, 3, 3)
+        check(
+            not eg_lru.is_suppressed(pa, 1, 1, 1)
+            and eg_lru.is_suppressed(pb, 2, 2, 2)
+            and eg_lru.is_suppressed(pc, 3, 3, 3),
+            "VfsEchoGuard must evict oldest LRU entry when max_entries overflows",
+        )
+
+        # 2. Direct ScopedVfs() construction raises RuntimeError; read_json > 4MiB raises PAYLOAD_TOO_LARGE
+        fx = _provision_vfs_hub(self.temp_dir / "et_vfs_01")
+        with self.assertRaises(RuntimeError):
+            _ = ScopedVfs().module_id
+        mod_a = fx.hub.for_module(ModuleId("mod-a"))
+        oversized_json = b'{"pad":"' + (b"x" * (4 * 1024 * 1024 + 64)) + b'"}'
+        mod_a.write_bytes("storage.local://@/oversized.json", oversized_json)
+        expect_yscb_code(lambda: mod_a.read_json("storage.local://@/oversized.json"), ErrorCode.PAYLOAD_TOO_LARGE)
+
+        # 3. VfsStat & ReadonlySyncResult reject bool masquerading as int
+        assert_raises_val_error(lambda: VfsStat(exists=True, is_dir=False, is_readonly=False, size_bytes=True, mtime_ns=0, ino=0))  # type: ignore[arg-type]
+        assert_raises_val_error(lambda: VfsStat(exists=True, is_dir=False, is_readonly=False, size_bytes=0, mtime_ns=False, ino=0))  # type: ignore[arg-type]
+        assert_raises_val_error(lambda: ReadonlySyncResult(locked_count=True, already_locked_count=0, unlocked_count=0))  # type: ignore[arg-type]
+        assert_raises_val_error(lambda: ReadonlySyncResult(locked_count=0, already_locked_count=0, unlocked_count=False))  # type: ignore[arg-type]
+
+        # 4. POSIX fast path calls os.set_blocking(fd, True) and os.set_inheritable(fd, False) before fdopen
+        sample_f = self.temp_dir / "posix_fast_probe.bin"
+        sample_f.write_bytes(b"fast-bytes")
+        phys_prov = PhysicalDirectoryProvider(
+            "project",
+            HostPath(self.temp_dir),
+            base_capabilities=VfsCapabilities.READABLE | VfsCapabilities.PHYSICAL_PATH,
+        )
+        blocking_calls: list[tuple[int, bool]] = []
+        inheritable_calls: list[tuple[int, bool]] = []
+        real_fd = os.open(str(sample_f), os.O_RDONLY | (getattr(os, "O_BINARY", 0)))
+        fake_st = os.fstat(real_fd)
+        with (
+            mock.patch.object(prov_mod, "IS_WINDOWS", False),
+            mock.patch.object(prov_mod.os, "open", return_value=real_fd),
+            mock.patch.object(prov_mod.os, "fstat", return_value=fake_st),
+            mock.patch.object(prov_mod.os, "set_blocking", create=True, side_effect=lambda fd, b: blocking_calls.append((fd, b))),
+            mock.patch.object(prov_mod.os, "set_inheritable", side_effect=lambda fd, b: inheritable_calls.append((fd, b))),
+        ):
+            data = prov_mod.vfs_read_bytes_posix_fast_path(
+                phys_prov,
+                phys_prov,
+                SemanticUri.parse("project://posix_fast_probe.bin"),
+                str(sample_f),
+            )
+        check(data == b"fast-bytes" and blocking_calls == [(real_fd, True)] and inheritable_calls == [(real_fd, False)])

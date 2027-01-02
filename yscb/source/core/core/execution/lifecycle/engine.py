@@ -14,7 +14,15 @@ from typing import Callable, Generic, Mapping, Optional, Protocol, Sequence, Typ
 from core.execution.event import DoubleBufferedEventQueue, EventBatchEnvelope, RawEventRecord
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
 from core.foundation.observability import MAX_TIMEOUT_MS, CancellationToken, ms_to_safe_sec
-from core.foundation.primitives import JsonValue, ModuleId, invoke_observer_safely, require_pure_int, require_pure_str, require_typed_frozenset, require_typed_tuple
+from core.foundation.json_strict import JsonValue
+from core.foundation.primitives import (
+    ModuleId,
+    invoke_observer_safely,
+    require_pure_int,
+    require_pure_str,
+    require_typed_frozenset,
+    require_typed_tuple,
+)
 
 TOut_co = TypeVar("TOut_co", covariant=True)
 TReq = TypeVar("TReq")

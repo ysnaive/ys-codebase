@@ -1157,8 +1157,8 @@ def _stg_guard_ddl_savepoint(lease: _StgWriteLease, sql: str) -> Iterator[None]:
         if not ok:
             with lease.auth_gate.internal_scope():
                 try:
-                    lease.conn.execute("/*_yscb_int*/ ROLLBACK TO SAVEPOINT _yscb_stmt_guard")
-                    lease.conn.execute("/*_yscb_int*/ RELEASE SAVEPOINT _yscb_stmt_guard")
+                    lease.conn.execute("/*_yscb_int*/ ROLLBACK TO SAVEPOINT _yscb_stmt_guard").close()
+                    lease.conn.execute("/*_yscb_int*/ RELEASE SAVEPOINT _yscb_stmt_guard").close()
                 except sqlite3.Error:
                     pass
 
@@ -1474,22 +1474,6 @@ class ModuleDatabase:
         self._reader_counts_by_tid: dict[int, int] = {}
         self._closed: bool = False
 
-    @staticmethod
-    def open_readonly_connection(
-        physical_path: HostPath,
-        uri_text: str,
-        *,
-        busy_timeout_ms: int = 5000,
-    ) -> sqlite3.Connection:
-        """physical_path,uri_text -> 經 -wal/-shm/-journal symlink 核驗以 ?mode=rw 搭 PRAGMA query_only=ON 唯讀開啟 -> 回傳 Connection。"""
-        return _stg_open_sqlite_conn(
-            physical_path,
-            StorageOpenOptions(busy_timeout_ms=busy_timeout_ms),
-            uri_text,
-            writable=False,
-            verify_files=True,
-        )
-
     @property
     def db_uri(self) -> SemanticUri:
         """ModuleDatabase -> 無鎖無 I/O 讀取經 ScopedVfs 綁定之不可變 self._db_uri -> 回傳 storage.local:// SemanticUri 且不拋錯。"""
@@ -1794,3 +1778,19 @@ class ModuleDatabase:
         """exc_type,exc,tb -> 離開區塊時呼叫 self.close() 排空讀者並釋放所有 SQLite 連線控制代碼 -> 回傳 None（不吞沒業務例外）。"""
         _ = (exc_type, exc, tb)
         self.close()
+
+
+def stg_open_readonly_connection(
+    physical_path: HostPath,
+    uri_text: str,
+    *,
+    busy_timeout_ms: int = 5000,
+) -> sqlite3.Connection:
+    """經 -wal/-shm/-journal symlink 核驗以 ?mode=rw 搭 PRAGMA query_only=ON 唯讀開啟連線（僅供核心內部子系統使用）。"""
+    return _stg_open_sqlite_conn(
+        physical_path,
+        StorageOpenOptions(busy_timeout_ms=busy_timeout_ms),
+        uri_text,
+        writable=False,
+        verify_files=True,
+    )

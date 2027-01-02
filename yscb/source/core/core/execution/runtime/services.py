@@ -33,7 +33,12 @@ from core.filesystem.fs import (
     resolve_contained_subpath,
     try_resolve_contained_subpath,
 )
-from core.filesystem.space import HashPolicy, SpaceRegistry, SpaceSpec
+from core.filesystem.space import (
+    HashPolicy,
+    SpaceSpec,
+    build_stateless_readonly_matcher,
+    build_stateless_readonly_owner_matcher,
+)
 from core.filesystem.vfs import (
     AccessPolicy,
     MemoryVfsProvider,
@@ -1059,14 +1064,14 @@ def _create_workspace_services_factory_impl(
                     )
 
                 ro_policy.update_matcher(
-                    SpaceRegistry.build_stateless_readonly_matcher(
+                    build_stateless_readonly_matcher(
                         probe_hub.for_kernel(),
                         static_specs=static_sp,
                         dynamic_db_path=dyn_db_hp,
                         reserved_filter=_reserved_for_owner,
                         authorized_readonly_schemes=auth_ro_schemes,
                     ),
-                    owner_matcher=SpaceRegistry.build_stateless_readonly_owner_matcher(
+                    owner_matcher=build_stateless_readonly_owner_matcher(
                         probe_hub.for_kernel(),
                         static_specs=static_sp,
                         dynamic_db_path=dyn_db_hp,

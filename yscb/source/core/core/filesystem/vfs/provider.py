@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import errno
 import io
 import os
@@ -15,7 +16,7 @@ import stat
 import threading
 import time
 from collections.abc import Iterable
-from typing import BinaryIO, Final, Iterator, Optional, Protocol
+from typing import BinaryIO, Callable, Final, Iterator, Optional, Protocol, TypeVar
 
 from core.filesystem.fs import (
     BeforeReplaceHook,
@@ -42,6 +43,7 @@ from core.foundation.primitives import (
     safe_realpath,
 )
 
+_TPhysWrite = TypeVar("_TPhysWrite")
 _SCHEME_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)*$")
 # Why: POSIX O_NOFOLLOW 拒末端 symlink，配 O_NONBLOCK 防 FIFO 阻塞；驗明一般檔後切回阻塞。
 _NOFOLLOW_OPEN_FLAGS: Final[int] = (
@@ -51,7 +53,7 @@ _NOFOLLOW_OPEN_FLAGS: Final[int] = (
 )
 
 
-def _validate_vfs_scheme(scheme: str, *, label: str = "scheme") -> str:
+def vfs_validate_scheme(scheme: str, *, label: str = "scheme") -> str:
     """輸入 scheme: str 與 label -> 以 require_pure_str 與 _SCHEME_TOKEN_RE 驗語法（無 OS I/O）-> 回傳 str，不符拋 ValueError。"""
     require_pure_str(scheme, label, non_empty=True)
     if _SCHEME_TOKEN_RE.fullmatch(scheme) is None:
@@ -78,8 +80,10 @@ def _validate_provider_uri(uri: SemanticUri, expected_scheme: str) -> tuple[str,
     return tuple(uri.rel_path.split("/")) if uri.rel_path else ()
 
 
-def _is_lstat_readonly(st: os.stat_result) -> bool:
-    """輸入 st: os.stat_result -> Windows 驗 FILE_ATTRIBUTE_READONLY/S_IWRITE、POSIX 驗 0o222（無 I/O）-> 回傳 bool 表 OS 唯讀。"""
+def vfs_is_stat_os_readonly(st: os.stat_result, *, require_regular: bool = False) -> bool:
+    """輸入 st: os.stat_result -> 按需限常規檔，Windows 驗 FILE_ATTRIBUTE_READONLY/S_IWRITE、POSIX 驗 0o222 -> 回傳 bool 表 OS 唯讀。"""
+    if require_regular and not stat.S_ISREG(st.st_mode):
+        return False
     if IS_WINDOWS:
         return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY) or ((st.st_mode & stat.S_IWRITE) == 0)
     return (stat.S_IMODE(st.st_mode) & 0o222) == 0
@@ -359,6 +363,42 @@ def vfs_prepare_move_collision(raw_src: str, raw_dst: str, *, err_dst: str) -> N
             os.rmdir(raw_dst)
 
 
+@dataclass(frozen=True, slots=True)
+class _PhysicalWriteOptions:
+    """實體目錄原子寫入共用選項載體。"""
+
+    before_replace: Optional[BeforeReplaceHook] = None
+    expose_path: bool = True
+    executable: Optional[bool] = None
+    owner_only: bool = False
+
+
+def _execute_physical_atomic_write(
+    scheme: str,
+    root_dir: HostPath,
+    uri: SemanticUri,
+    opts: _PhysicalWriteOptions,
+    write_fn: Callable[[HostPath, Optional[int]], _TPhysWrite],
+) -> _TPhysWrite:
+    """共用實體目錄原子寫入骨架：解析非根目標、檢查目錄衝突、確保 config.local 私有祖先並轉譯 SECURITY_GATED。"""
+    require_pure_bool(opts.owner_only, "owner_only")
+    target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
+    raw_t = str(target)
+    err_target = raw_t if opts.expose_path else str(uri)
+    if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_target)
+    is_private_scheme = scheme == "config.local"
+    eff_mode = 0o600 if (is_private_scheme or opts.owner_only) else None
+    try:
+        if is_private_scheme:
+            _ensure_private_mount_ancestors(root_dir, HostPath(target.path.parent))
+        return write_fn(target, eff_mode)
+    except YscbError as exc:
+        if exc.detail.code == ErrorCode.SECURITY_GATED:
+            raise YscbError(ErrorCode.ACCESS_DENIED, exc.detail.message, remediation=exc.detail.remediation) from exc
+        raise
+
+
 def _physical_write_bytes_atomic(
     scheme: str,
     root_dir: HostPath,
@@ -370,30 +410,23 @@ def _physical_write_bytes_atomic(
     executable: Optional[bool] = None,
     owner_only: bool = False,
 ) -> None:
-    """輸入 scheme、root_dir、uri、data: bytes、before_replace、expose_path、executable 與 owner_only -> 解析非根目標（config.local 或 owner_only 強制 0o600 檔案權限）並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
+    """輸入 scheme、root_dir、uri、data: bytes 與選項 -> 解析非根目標並呼叫 atomic_write_bytes -> 回傳 None，目錄拋 IsADirectoryError。"""
     if not isinstance(data, bytes):
         raise ValueError(f"write_bytes_atomic requires plain bytes, got {type(data).__name__}")
-    require_pure_bool(owner_only, "owner_only")
-    target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
-    raw_t = str(target)
-    err_target = raw_t if expose_path else str(uri)
-    if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
-        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_target)
-    is_private_scheme = scheme == "config.local"
-    try:
-        if is_private_scheme:
-            _ensure_private_mount_ancestors(root_dir, HostPath(target.path.parent))
-        atomic_write_bytes(
+    opts = _PhysicalWriteOptions(before_replace, expose_path, executable, owner_only)
+    _execute_physical_atomic_write(
+        scheme,
+        root_dir,
+        uri,
+        opts,
+        lambda target, eff_mode: atomic_write_bytes(
             target,
             data,
-            before_replace=before_replace,
-            file_mode=0o600 if (is_private_scheme or owner_only) else None,
-            executable=executable,
-        )
-    except YscbError as exc:
-        if exc.detail.code == ErrorCode.SECURITY_GATED:
-            raise YscbError(ErrorCode.ACCESS_DENIED, exc.detail.message, remediation=exc.detail.remediation) from exc
-        raise
+            before_replace=opts.before_replace,
+            file_mode=eff_mode,
+            executable=opts.executable,
+        ),
+    )
 
 
 def _physical_write_stream_atomic(
@@ -407,28 +440,21 @@ def _physical_write_stream_atomic(
     executable: Optional[bool] = None,
     owner_only: bool = False,
 ) -> int:
-    """輸入 scheme、root_dir、uri、chunks 與可選旗標 -> 解析非根目標並串流原子寫入（config.local 或 owner_only 套 0o600） -> 回傳總寫入位元組數。"""
-    require_pure_bool(owner_only, "owner_only")
-    target = _resolve_physical_dir_target(scheme, root_dir, uri, allow_root=False)
-    raw_t = str(target)
-    err_target = raw_t if expose_path else str(uri)
-    if os.path.isdir(raw_t) and not is_symlink_or_reparse(raw_t):
-        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), err_target)
-    is_private_scheme = scheme == "config.local"
-    try:
-        if is_private_scheme:
-            _ensure_private_mount_ancestors(root_dir, HostPath(target.path.parent))
-        return atomic_write_stream(
+    """輸入 scheme、root_dir、uri、chunks 與選項 -> 解析非根目標並串流原子寫入 -> 回傳總寫入位元組數。"""
+    opts = _PhysicalWriteOptions(before_replace, expose_path, executable, owner_only)
+    return _execute_physical_atomic_write(
+        scheme,
+        root_dir,
+        uri,
+        opts,
+        lambda target, eff_mode: atomic_write_stream(
             target,
             chunks,
-            before_replace=before_replace,
-            file_mode=0o600 if (is_private_scheme or owner_only) else None,
-            executable=executable,
-        )
-    except YscbError as exc:
-        if exc.detail.code == ErrorCode.SECURITY_GATED:
-            raise YscbError(ErrorCode.ACCESS_DENIED, exc.detail.message, remediation=exc.detail.remediation) from exc
-        raise
+            before_replace=opts.before_replace,
+            file_mode=eff_mode,
+            executable=opts.executable,
+        ),
+    )
 
 
 def _physical_delete(
@@ -620,7 +646,7 @@ def vfs_stat_resolved_physical(
         err_lbl = raw_t if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {err_lbl}")
     is_dir = stat.S_ISDIR(st.st_mode)
-    is_ro = _is_lstat_readonly(st) or (VfsCapabilities.WRITABLE not in provider.base_capabilities)
+    is_ro = vfs_is_stat_os_readonly(st) or (VfsCapabilities.WRITABLE not in provider.base_capabilities)
     return VfsStat(
         exists=True,
         is_dir=is_dir,
@@ -646,7 +672,7 @@ def vfs_stat_posix_fast_path(
         err_lbl = raw_path if VfsCapabilities.PHYSICAL_PATH in terminal_provider.base_capabilities else str(terminal_uri)
         raise YscbError(ErrorCode.ACCESS_DENIED, f"Refusing symlink or reparse target: {err_lbl}")
     is_dir = stat.S_ISDIR(st.st_mode)
-    is_ro = _is_lstat_readonly(st) or (VfsCapabilities.WRITABLE not in provider.base_capabilities)
+    is_ro = vfs_is_stat_os_readonly(st) or (VfsCapabilities.WRITABLE not in provider.base_capabilities)
     return VfsStat(
         exists=True,
         is_dir=is_dir,
@@ -740,6 +766,9 @@ def vfs_read_bytes_posix_fast_path(
                 ErrorCode.ACCESS_DENIED,
                 f"Refusing to read non-regular or symlinked path: {err_lbl}",
             )
+        if not IS_WINDOWS:
+            os.set_blocking(fd, True)
+        os.set_inheritable(fd, False)
         raw_io = os.fdopen(fd, "rb")
     except BaseException:
         try:
@@ -917,7 +946,7 @@ class PhysicalDirectoryProvider:
         description: str = "",
     ) -> None:
         """輸入 scheme、root_dir: HostPath、base_capabilities 與 description -> 驗型別與根無 symlink 後註冊 -> 回傳 None，違規拋 ValueError 或 ACCESS_DENIED。"""
-        clean_scheme = _validate_vfs_scheme(scheme)
+        clean_scheme = vfs_validate_scheme(scheme)
         if not isinstance(root_dir, HostPath):
             raise ValueError(f"PhysicalDirectoryProvider requires HostPath root_dir, got {root_dir!r}")
         if not isinstance(base_capabilities, VfsCapabilities):
@@ -981,7 +1010,7 @@ class PhysicalDirectoryProvider:
         return VfsStat(
             exists=True,
             is_dir=is_dir,
-            is_readonly=_is_lstat_readonly(st),
+            is_readonly=vfs_is_stat_os_readonly(st),
             size_bytes=0 if is_dir else int(st.st_size),
             mtime_ns=int(st.st_mtime_ns),
             ino=int(st.st_ino),
@@ -1270,7 +1299,7 @@ class MemoryVfsProvider:
         description: str = "",
     ) -> None:
         """輸入 scheme、無 PHYSICAL_PATH 之 base_capabilities 與 description -> 驗參後建 RLock 與根 '' (ino=1) -> 回傳 None，違規拋 ValueError。"""
-        clean_scheme = _validate_vfs_scheme(scheme)
+        clean_scheme = vfs_validate_scheme(scheme)
         if not isinstance(base_capabilities, VfsCapabilities):
             raise ValueError(f"MemoryVfsProvider requires VfsCapabilities, got {base_capabilities!r}")
         if VfsCapabilities.PHYSICAL_PATH in base_capabilities:

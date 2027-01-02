@@ -6,7 +6,7 @@ I/O：純記憶體路徑代數，以 os.path.normcase 與 POSIX '/' 對齊跨平
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 import os
 from pathlib import Path
@@ -14,14 +14,13 @@ from types import MappingProxyType
 from typing import Callable, Final, Mapping, Optional, Sequence
 
 from core.foundation.errors import ErrorCode, YscbError
+from core.foundation.glob_matcher import compile_posix_glob_matcher
 from core.foundation.primitives import (
     HostPath,
-    ModuleId,
     SemanticUri,
     SnapshotGen,
     SpaceId,
     SpacePath,
-    compile_posix_glob_matcher,
     require_non_none,
     require_pure_bool,
     require_pure_int,
@@ -30,8 +29,8 @@ from core.foundation.primitives import (
 
 SpcUriResolver = Callable[[SemanticUri, str], Optional[HostPath]]
 
-_WILDCARD_CHARS: Final[frozenset[str]] = frozenset({"*", "?", "["})
-_UNIVERSAL_GLOBS: Final[frozenset[str]] = frozenset({"*", "**", "**/*"})
+SPC_WILDCARD_CHARS: Final[frozenset[str]] = frozenset({"*", "?", "["})
+SPC_UNIVERSAL_GLOBS: Final[frozenset[str]] = frozenset({"*", "**", "**/*"})
 
 
 class HashPolicy(Enum):
@@ -462,7 +461,7 @@ def _extract_static_rel_prefix(norm_pat: str) -> str:
     segs = [s for s in norm_pat.split("/") if s]
     static_segs: list[str] = []
     for seg in segs:
-        if any(ch in _WILDCARD_CHARS for ch in seg):
+        if any(ch in SPC_WILDCARD_CHARS for ch in seg):
             break
         static_segs.append(seg)
     if not static_segs:
@@ -489,7 +488,7 @@ def _compile_uri_coordinate_rule(
 
     wildcard_idx = -1
     for idx, ch in enumerate(rest_stripped):
-        if ch in _WILDCARD_CHARS:
+        if ch in SPC_WILDCARD_CHARS:
             wildcard_idx = idx
             break
 
@@ -567,17 +566,17 @@ def _compile_single_spc_rule(
     clean_pat = norm_raw.strip("/")
     if not clean_pat:
         return None
-    if clean_pat in _UNIVERSAL_GLOBS and not norm_raw.startswith("/"):
+    if clean_pat in SPC_UNIVERSAL_GLOBS and not norm_raw.startswith("/"):
         return _SpcCompiledRule(item=item, coordinate="all", dir_only=dir_only)
 
     if clean_pat.endswith("/**"):
         dir_only = True
 
-    has_wildcard = any(ch in _WILDCARD_CHARS for ch in clean_pat)
+    has_wildcard = any(ch in SPC_WILDCARD_CHARS for ch in clean_pat)
     norm_pat = os.path.normcase(clean_pat).replace("\\", "/")
 
     if "/" in norm_pat or had_path_slash:
-        if norm_pat.endswith("/**") and not any(ch in _WILDCARD_CHARS for ch in norm_pat[:-3]):
+        if norm_pat.endswith("/**") and not any(ch in SPC_WILDCARD_CHARS for ch in norm_pat[:-3]):
             base_seg = norm_pat[:-3].strip("/")
             return _SpcCompiledRule(
                 item=item,
@@ -606,7 +605,7 @@ def _compile_single_spc_rule(
 
     if not has_wildcard:
         return _SpcCompiledRule(item=item, coordinate="name", exact_val=norm_pat, dir_only=dir_only)
-    if norm_pat.startswith("*.") and not any(ch in _WILDCARD_CHARS for ch in norm_pat[1:]):
+    if norm_pat.startswith("*.") and not any(ch in SPC_WILDCARD_CHARS for ch in norm_pat[1:]):
         return _SpcCompiledRule(item=item, coordinate="name", ext_suffix=norm_pat[1:], dir_only=dir_only)
     return _SpcCompiledRule(
         item=item,
@@ -714,7 +713,6 @@ class SpcCompiledRuleSet:
         uri_resolver: SpcUriResolver,
     ) -> None:
         """編譯 rules，非 dir_only 精確／前後綴入快篩表，餘入 _fallback；非法 glob 拋 YscbError(CONFIG_INVALID)。"""
-        self._rules: tuple[SpcRuleItem, ...] = tuple(rules)
         compiled_items: list[_SpcCompiledRule] = []
         fallback_items: list[_SpcCompiledRule] = []
         exact_names: set[str] = set()
@@ -728,7 +726,7 @@ class SpcCompiledRuleSet:
         uri_prefixes: list[str] = []
         has_all = False
 
-        for r_item in self._rules:
+        for r_item in rules:
             eff_owner = r_item.source_space.owner or owner
             comp = _compile_single_spc_rule(r_item, eff_owner, uri_resolver)
             if comp is None:
@@ -800,11 +798,6 @@ class SpcCompiledRuleSet:
     def leaf_fast_view(self) -> SpcLeafRuleView:
         """回傳預建置之唯讀葉節點快篩檢視 SpcLeafRuleView，無 I/O 無鎖。"""
         return self._leaf_view
-
-    @property
-    def items(self) -> tuple[SpcRuleItem, ...]:
-        """回傳原始規則元組 _rules；回傳 tuple[SpcRuleItem, ...]，不拋錯。"""
-        return self._rules
 
     def find_match(self, coords: SpcCandidateCoords) -> Optional[SpcRuleItem]:
         """按宣告順序走訪 _compiled 找首條命中供診斷溯源；回傳 SpcRuleItem 或 None。"""
@@ -911,222 +904,3 @@ class SpcCompiledRuleSet:
                         return True
         return False
 
-
-_SPC_KERNEL_ONLY_SCHEMES: frozenset[str] = frozenset(
-    {"yscb", "module", "module.mirror", "snapshot", "yscb.venv"}
-)
-_SPC_PRIVATE_MODULE_SCHEMES: frozenset[str] = frozenset(
-    {"config.local", "cache", "storage.local"}
-)
-_SPC_HOST_ROOT_CONTROL_FILENAMES: frozenset[str] = frozenset(
-    {"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore", ".yscbignore"}
-)
-_EMPTY_AUTH_SCHEMES: Final[Mapping[str, frozenset[str]]] = MappingProxyType({})
-
-
-def _empty_auth_schemes_map() -> Mapping[str, frozenset[str]]:
-    """回傳唯讀空授權 Scheme 映射（無可變預設）。"""
-    return _EMPTY_AUTH_SCHEMES
-
-
-@dataclass(frozen=True, slots=True)
-class SpcControlPlaneRoots:
-    """控制面物理根值物件。保存可選 yscb_root/host_dir/proj_root 與唯讀授權表供邊界檢查參照。"""
-
-    yscb_root: Optional[HostPath] = None
-    host_dir: Optional[HostPath] = None
-    proj_root: Optional[HostPath] = None
-    authorized_readonly_schemes: Mapping[str, frozenset[str]] = field(default_factory=_empty_auth_schemes_map)
-
-
-def spc_check_space_uri_owner_boundary(
-    uri: SemanticUri,
-    owner: str,
-    *,
-    is_readonly_space: bool = False,
-    authorized_schemes: frozenset[str] = frozenset(),
-) -> Optional[str]:
-    """'core' 放行，餘攔截核心 scheme、'@/' 誤用、他模組私有區與未授權唯讀鎖定；合法回傳 None，違規回傳原因 str。"""
-    if owner == "core":
-        return None
-    scheme = uri.scheme
-    if scheme in _SPC_KERNEL_ONLY_SCHEMES:
-        return f"Non-core space owner '{owner or 'project'}' cannot reference kernel-reserved scheme '{scheme}://'."
-    if is_readonly_space and owner not in ("", "project") and scheme in authorized_schemes:
-        return None
-    if is_readonly_space and scheme in ("config", "yscb.host"):
-        return f"Non-core readonly space '{owner}/readonly' cannot lock '{scheme}://'."
-    bound = uri
-    if uri.uses_module_placeholder:
-        if not owner or owner == "project":
-            return f"Space owner '{owner or 'project'}' cannot use '@/' module placeholder in '{uri}'."
-        try:
-            bound = uri.bind_module(ModuleId(owner))
-        except ValueError as exc:
-            return str(exc)
-    first_seg = bound.rel_path.split("/", 1)[0] if bound.rel_path else ""
-    if owner in ("", "project") and scheme in ("config.local", "storage.local"):
-        return f"Non-core space owner '{owner or 'project'}' cannot reference module-private scheme '{scheme}://'."
-    if is_readonly_space:
-        if owner in ("", "project") and scheme in (*_SPC_PRIVATE_MODULE_SCHEMES, "storage", "module.source", "module.build"):
-            return f"Non-core readonly space '{owner or 'project'}/readonly' cannot lock '{scheme}://'."
-        if owner not in ("", "project") and scheme in ("storage", "module.source", "module.build") and first_seg != owner:
-            return f"Module readonly space '{owner}/readonly' cannot lock foreign '{scheme}://' URI '{uri}'."
-    if owner and owner != "project":
-        if scheme in _SPC_PRIVATE_MODULE_SCHEMES and first_seg != owner:
-            return f"Module space owner '{owner}' cannot reference foreign module-isolated URI '{uri}'."
-        if scheme == "config" and first_seg != owner:
-            return f"Module space owner '{owner}' cannot reference foreign config URI '{uri}'."
-    return None
-
-
-def spc_extract_embedded_rule_uri(raw_pattern: str) -> Optional[SemanticUri]:
-    """剝空白／註解／'!'，擷取 '://' 後萬用字元前靜態基底交 SemanticUri.parse；回傳 SemanticUri 或 None，非法拋 ValueError。"""
-    cleaned = raw_pattern.strip()
-    if not cleaned or cleaned.startswith("#"):
-        return None
-    if cleaned.startswith("!"):
-        cleaned = cleaned[1:].strip()
-    if "://" not in cleaned:
-        return None
-    scheme_part, rest_part = cleaned.split("://", 1)
-    scheme_clean = scheme_part.strip()
-    rest_clean = rest_part.strip().lstrip("/\\").replace("\\", "/").rstrip("/")
-    wildcard_idx = -1
-    for idx, ch in enumerate(rest_clean):
-        if ch in _WILDCARD_CHARS:
-            wildcard_idx = idx
-            break
-    if wildcard_idx == -1:
-        base_rel = rest_clean
-    else:
-        static_prefix = rest_clean[:wildcard_idx]
-        base_rel = static_prefix.rsplit("/", 1)[0] if "/" in static_prefix else ""
-    raw_uri_str = f"{scheme_clean}://{base_rel}" if base_rel else f"{scheme_clean}://"
-    return SemanticUri.parse(raw_uri_str)
-
-
-_SPC_YSCB_PROTECTED_SUBTREES: tuple[str, ...] = (
-    ".modules",
-    ".build",
-    ".mirror",
-    ".snapshots",
-    ".temp",
-    ".venv",
-    "config/core",
-    "config.local/core",
-    "storage/core",
-    "storage.local/core",
-    ".cache/core",
-    ".cache/locks",
-    ".cache/daemon",
-    ".cache/wheels",
-    "source/core",
-    ".yscbignore",
-    "yscb.config.json",
-    "yscb.config.local.json",
-)
-
-
-def spc_is_foreign_yscb_subtree(
-    rel_yscb: str,
-    owner: str,
-    *,
-    is_readonly_space: bool,
-    authorized_schemes: frozenset[str] = frozenset(),
-) -> bool:
-    """判定非 'core' 於 rel_yscb 是否觸及他模組私有區或唯讀禁鎖子樹；越界回傳 True。"""
-    if owner == "core":
-        return False
-    parts = [p for p in rel_yscb.split("/") if p]
-    if not parts:
-        return True
-    area = parts[0].lower()
-    sub_owner = parts[1] if len(parts) >= 2 else ""
-    if area in ("config.local", "storage.local"):
-        if owner in ("", "project") or not sub_owner or sub_owner != owner:
-            return True
-    elif area == ".cache":
-        if is_readonly_space and owner in ("", "project"):
-            return True
-        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
-            return True
-    elif area == "config":
-        if is_readonly_space:
-            return True
-        if owner not in ("", "project") and (not sub_owner or sub_owner != owner):
-            return True
-    elif area == "storage":
-        if is_readonly_space and (owner in ("", "project") or not sub_owner or sub_owner != owner):
-            return True
-    elif area == "source":
-        if is_readonly_space and ("module.source" not in authorized_schemes) and (
-            owner in ("", "project") or not sub_owner or sub_owner != owner
-        ):
-            return True
-    return False
-
-
-def spc_is_control_plane_reserved_path(
-    cand_hp: HostPath,
-    roots: SpcControlPlaneRoots,
-    *,
-    entry_hp: Optional[HostPath] = None,
-    owner: Optional[str] = None,
-    is_readonly_space: bool = False,
-    allow_source_core_read: bool = False,
-) -> bool:
-    """檢查 cand_hp 是否落於受保護 yscb 子樹、暫存項、他模組區、控制檔、proj_root/.gitignore 或 .git；回傳 bool。"""
-    cand_p = cand_hp.path
-    owner_auth: frozenset[str] = (
-        roots.authorized_readonly_schemes.get(owner, frozenset())
-        if (is_readonly_space and owner and owner not in ("core", "project"))
-        else frozenset()
-    )
-    if roots.yscb_root is not None:
-        rel_yscb = spc_compute_rel_str(cand_p, roots.yscb_root.path)
-        if rel_yscb is not None:
-            is_flat_or_sub_proj = (
-                roots.proj_root is not None
-                and spc_compute_rel_str(roots.proj_root.path, roots.yscb_root.path) is not None
-                and spc_compute_rel_str(cand_p, roots.proj_root.path) is not None
-            )
-            if not is_flat_or_sub_proj and (
-                entry_hp is None or spc_compute_rel_str(entry_hp.path, roots.yscb_root.path) is None
-            ):
-                return True
-            norm_rel = rel_yscb.lower()
-            norm_first = norm_rel.split("/", 1)[0]
-            allow_source_core = (is_readonly_space and ("module.source" in owner_auth)) or (
-                allow_source_core_read and not is_readonly_space
-            )
-            if norm_first.startswith((".staging_", ".tmp_")) or any(
-                (not (allow_source_core and pfx == "source/core"))
-                and (norm_rel == pfx or norm_rel.startswith(f"{pfx}/"))
-                for pfx in _SPC_YSCB_PROTECTED_SUBTREES
-            ):
-                return True
-            if norm_rel == "":
-                if not is_flat_or_sub_proj:
-                    return True
-            elif owner is not None and spc_is_foreign_yscb_subtree(
-                rel_yscb,
-                owner,
-                is_readonly_space=is_readonly_space,
-                authorized_schemes=owner_auth,
-            ):
-                return True
-    if roots.host_dir is not None and cand_p.parent == roots.host_dir.path:
-        if os.path.normcase(cand_p.name) in _SPC_HOST_ROOT_CONTROL_FILENAMES:
-            return True
-    if roots.proj_root is not None and cand_p.parent == roots.proj_root.path:
-        if os.path.normcase(cand_p.name) == ".gitignore":
-            return True
-    for base_hp in (roots.proj_root, roots.host_dir):
-        if base_hp is None:
-            continue
-        rel = spc_compute_rel_str(cand_p, base_hp.path)
-        if rel:
-            if any(os.path.normcase(seg) == ".git" for seg in rel.split("/") if seg):
-                return True
-    return False

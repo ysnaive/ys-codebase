@@ -24,14 +24,8 @@ from core.filesystem.fs import (
     resolve_contained_subpath,
 )
 from core.foundation.errors import YscbError, safe_exception_summary
-from core.foundation.primitives import (
-    HostPath,
-    JsonObject,
-    ModuleId,
-    MutableJsonObject,
-    is_valid_relative_segment,
-    strict_parse_json_object,
-)
+from core.foundation.json_strict import JsonObject, MutableJsonObject, strict_parse_json_object
+from core.foundation.primitives import HostPath, ModuleId, is_valid_relative_segment
 from core.metadata.contributes.provenance import ctb_join_pointer
 from core.metadata.contributes.validator import (
     ValidationIssue,

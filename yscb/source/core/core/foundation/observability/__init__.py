@@ -12,6 +12,7 @@ from core.foundation.observability.cancel import (
     ProgressEvent,
     clamp_positive_sec,
     ms_to_safe_sec,
+    now_utc_and_epoch_ms,
 )
 from core.foundation.observability.locale import (
     MAX_LOCALE_INTERPOLATION_DEPTH,
@@ -22,7 +23,6 @@ from core.foundation.observability.rotator import (
     LogRecord,
     LogRotator,
     StructuredLogger,
-    _is_symlink_path,
 )
 from core.foundation.observability.streams import (
     guard_standard_streams,
@@ -30,15 +30,9 @@ from core.foundation.observability.streams import (
     tty_read_stdin_secret,
     tty_write_stdout,
 )
-from core.foundation.primitives import (
-    MAX_SAFE_WAIT_SEC,
-    clamp_wait_sec,
-    safe_real_to_float,
-)
 
 __all__ = (
     "MAX_LOCALE_INTERPOLATION_DEPTH",
-    "MAX_SAFE_WAIT_SEC",
     "MAX_TIMEOUT_MS",
     "CancellationToken",
     "DeadlineGuard",
@@ -48,12 +42,10 @@ __all__ = (
     "LogRotator",
     "ProgressEvent",
     "StructuredLogger",
-    "_is_symlink_path",
     "clamp_positive_sec",
-    "clamp_wait_sec",
     "guard_standard_streams",
     "ms_to_safe_sec",
-    "safe_real_to_float",
+    "now_utc_and_epoch_ms",
     "tty_read_stdin_line",
     "tty_read_stdin_secret",
     "tty_write_stdout",

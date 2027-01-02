@@ -29,20 +29,24 @@ import time
 from typing import BinaryIO, Callable, ClassVar, Final, Mapping, Optional, Sequence, cast
 import uuid
 
-from core.foundation.errors import safe_exception_summary
-from core.foundation.primitives import (
+from core.foundation._rss_abi import read_target_pid_rss_kb
+from core.foundation.env_policy import (
     FORCE_FLIGHT_LOGS_ENV_KEY,
-    IS_WINDOWS,
+    HIJACK_ENV_UPPER,
     PUBLIC_ENV_ALLOWLIST,
     PUBLIC_TEST_SANDBOX_ENV_KEY,
     PYTHON_LAUNCHER_HIJACK_ENV_KEYS,
     TEST_SANDBOX_ENV_KEY,
     TREE_ID_ENV_KEY,
-    HostPath,
-    _HIJACK_ENV_UPPER,
-    _scrub_inline_url_credentials,
-    clamp_wait_sec,
     extract_toolchain_env,
+    is_strict_truthy_env_token,
+    sanitize_env_mapping_entries,
+)
+from core.foundation.errors import safe_exception_summary
+from core.foundation.primitives import (
+    IS_WINDOWS,
+    HostPath,
+    clamp_wait_sec,
     invoke_observer_safely,
     require_pure_bool,
     require_pure_int,
@@ -50,6 +54,15 @@ from core.foundation.primitives import (
     require_typed_tuple,
     safe_real_to_float,
 )
+
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION: Final[int] = 0x1000
+_WIN_SYNCHRONIZE: Final[int] = 0x00100000
+_WIN_WAIT_TIMEOUT: Final[int] = 0x00000102
+_WIN_ERROR_ACCESS_DENIED: Final[int] = 5
+_WIN_DETACHED_PROCESS: Final[int] = 0x00000008
+_WIN_CREATE_NEW_PROCESS_GROUP: Final[int] = 0x00000200
+_WIN_CREATE_BREAKAWAY_FROM_JOB: Final[int] = 0x01000000
+_WIN_CREATE_NO_WINDOW: Final[int] = 0x08000000
 
 if IS_WINDOWS:
     import ctypes
@@ -161,20 +174,6 @@ if IS_WINDOWS:
     _WIN_RESUME_PROC.argtypes = (wintypes.HANDLE,)
     _WIN_RESUME_PROC.restype = wintypes.LONG
 
-    class _WinProcessMemoryCounters(ctypes.Structure):
-        _fields_ = (
-            ("cb", wintypes.DWORD),
-            ("PageFaultCount", wintypes.DWORD),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-        )
-
     class _WinMemoryStatusEx(ctypes.Structure):
         _fields_ = (
             ("dwLength", wintypes.DWORD),
@@ -187,14 +186,6 @@ if IS_WINDOWS:
             ("ullAvailVirtual", ctypes.c_uint64),
             ("ullAvailExtendedVirtual", ctypes.c_uint64),
         )
-
-    _WIN_K32_MEM_INFO = _WIN_K32.K32GetProcessMemoryInfo
-    _WIN_K32_MEM_INFO.argtypes = (
-        wintypes.HANDLE,
-        ctypes.POINTER(_WinProcessMemoryCounters),
-        wintypes.DWORD,
-    )
-    _WIN_K32_MEM_INFO.restype = wintypes.BOOL
 
     _WIN_GLOBAL_MEM_STATUS_EX = _WIN_K32.GlobalMemoryStatusEx
     _WIN_GLOBAL_MEM_STATUS_EX.argtypes = (ctypes.POINTER(_WinMemoryStatusEx),)
@@ -237,28 +228,6 @@ elif sys.platform == "darwin":
     _DARWIN_PROC_LISTPIDS.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
     _DARWIN_PROC_LISTPIDS.restype = ctypes.c_int
 
-    class _DarwinProcTaskInfo(ctypes.Structure):
-        _fields_ = (
-            ("pti_virtual_size", ctypes.c_uint64),
-            ("pti_resident_size", ctypes.c_uint64),
-            ("pti_total_user", ctypes.c_uint64),
-            ("pti_total_system", ctypes.c_uint64),
-            ("pti_threads_user", ctypes.c_uint64),
-            ("pti_threads_system", ctypes.c_uint64),
-            ("pti_policy", ctypes.c_int32),
-            ("pti_faults", ctypes.c_int32),
-            ("pti_pageins", ctypes.c_int32),
-            ("pti_cow_faults", ctypes.c_int32),
-            ("pti_messages_sent", ctypes.c_int32),
-            ("pti_messages_received", ctypes.c_int32),
-            ("pti_syscalls_mach", ctypes.c_int32),
-            ("pti_syscalls_unix", ctypes.c_int32),
-            ("pti_csw", ctypes.c_int32),
-            ("pti_threadnum", ctypes.c_int32),
-            ("pti_numrunning", ctypes.c_int32),
-            ("pti_priority", ctypes.c_int32),
-        )
-
 
 @dataclass(frozen=True, slots=True)
 class HostMemorySnapshot:
@@ -280,45 +249,8 @@ class HostMemorySnapshot:
 
 
 def read_pid_rss_kb(pid: int) -> int:
-    """輸入前提：`pid` 為待查進程整數 PID（非法型別、bool、非正或越界一律 fail-open 回 0）。OS 互動：Linux 讀 `/proc/<pid>/status` `VmRSS:`，Windows 經 `OpenProcess` + `K32GetProcessMemoryInfo` 讀 `WorkingSetSize // 1024`，macOS 經 `proc_pidinfo(PROC_PIDTASKINFO)` 讀 `pti_resident_size // 1024`。回傳保證與拋錯條件：回傳非負純 `int`（KiB），失敗或不可讀時恆回傳 `0` 且不拋出例外。"""
-    max_pid = 0xFFFFFFFF if IS_WINDOWS else 0x7FFFFFFF
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > max_pid:
-        return 0
-    if IS_WINDOWS:
-        handle = _WIN_OPEN_PROC(0x1000 | 0x0010, False, pid)
-        if not handle:
-            handle = _WIN_OPEN_PROC(0x1000, False, pid)
-        if not handle:
-            return 0
-        try:
-            counters = _WinProcessMemoryCounters()
-            counters.cb = ctypes.sizeof(counters)
-            if _WIN_K32_MEM_INFO(handle, ctypes.byref(counters), counters.cb):
-                return max(0, int(counters.WorkingSetSize) // 1024)
-        except OSError:
-            pass
-        finally:
-            _WIN_CLOSE_HANDLE(handle)
-        return 0
-    if sys.platform == "darwin":
-        tinfo = _DarwinProcTaskInfo()
-        sz = ctypes.sizeof(tinfo)
-        ret = int(_DARWIN_PROC_PIDINFO(pid, 4, 0, ctypes.byref(tinfo), sz))
-        if ret == sz:
-            return max(0, int(tinfo.pti_resident_size) // 1024)
-        return 0
-    if sys.platform.startswith("linux"):
-        try:
-            raw = Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="ignore")
-        except OSError:
-            return 0
-        for line in raw.splitlines():
-            if line.startswith("VmRSS:"):
-                parts = line.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    return max(0, int(parts[1]))
-                return 0
-    return 0
+    """輸入前提：`pid` 為待查進程整數 PID（非法型別、bool、非正或越界一律 fail-open 回 0）。OS 互動：委派共用底層 RSS ABI 查詢指定進程即時常駐記憶體（KiB）。回傳保證與拋錯條件：回傳非負純 `int`（KiB），失敗或不可讀時恆回傳 `0` 且不拋出例外。"""
+    return read_target_pid_rss_kb(pid)
 
 
 def read_host_memory_info() -> Optional[HostMemorySnapshot]:
@@ -422,7 +354,7 @@ def _terminate_and_drain_win32_job(job_handle: int, timeout_sec: float = 1.5) ->
     proc_handles: list[int] = []
     try:
         for pid in _snapshot_win32_job_pids(job_handle):
-            h = _WIN_OPEN_PROC(0x00100000, False, pid)
+            h = _WIN_OPEN_PROC(_WIN_SYNCHRONIZE, False, pid)
             if h:
                 proc_handles.append(int(h))
         _WIN_TERM_JOB(job_h, 1)
@@ -437,22 +369,17 @@ def _terminate_and_drain_win32_job(job_handle: int, timeout_sec: float = 1.5) ->
 
 def _is_process_alive_windows(pid: int) -> bool:
     """輸入前提：僅於 Windows 呼叫且 `pid` 為合法正整數。OS 互動：優先以 `SYNCHRONIZE` 執行零逾時 `WaitForSingleObject`（防退出碼 `259` 偽裝存活），受限時降級查 `GetExitCodeProcess` 或 `ERROR_ACCESS_DENIED`，句柄於 `finally` 關閉。回傳保證與拋錯條件：未終止回傳 `True`，否則回傳 `False`；不拋出例外。"""
-    synchronize = 0x00100000
-    process_query_limited = 0x1000
-    wait_timeout = 0x00000102
-    error_access_denied = 5
-
     # Why: Windows 子進程若刻意以 exit(259) 退出會使 GetExitCodeProcess 誤判為 STILL_ACTIVE，必須優先用 WaitForSingleObject(0) 探測
-    handle = _WIN_OPEN_PROC(synchronize | process_query_limited, False, pid)
+    handle = _WIN_OPEN_PROC(_WIN_SYNCHRONIZE | _WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if handle:
         try:
-            return int(_WIN_WAIT_SINGLE(handle, 0)) == wait_timeout
+            return int(_WIN_WAIT_SINGLE(handle, 0)) == _WIN_WAIT_TIMEOUT
         finally:
             _WIN_CLOSE_HANDLE(handle)
 
-    handle = _WIN_OPEN_PROC(process_query_limited, False, pid)
+    handle = _WIN_OPEN_PROC(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        return int(ctypes.get_last_error()) == error_access_denied
+        return int(ctypes.get_last_error()) == _WIN_ERROR_ACCESS_DENIED
     try:
         exit_code = wintypes.DWORD(0)
         if _WIN_GET_EXIT(handle, ctypes.byref(exit_code)):
@@ -543,7 +470,7 @@ def _read_windows_proc_starttime(pid: int) -> Optional[int]:
     """輸入前提：Windows 正整數 `pid`。OS 互動：開啟有限查詢句柄呼叫 `GetProcessTimes` 擷取 64 位元 `FILETIME` 建立時間並於 `finally` 關閉句柄。回傳保證與拋錯條件：成功回傳 64 位元整數，失敗或非 Windows 回傳 `None`；不拋出例外。"""
     if not IS_WINDOWS or pid <= 0:
         return None
-    handle = _WIN_OPEN_PROC(0x1000, False, pid)
+    handle = _WIN_OPEN_PROC(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return None
     try:
@@ -642,9 +569,9 @@ def spawn_detached(
             "kw = {'cwd': cfg['cwd'], 'env': env, 'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'close_fds': True}",
             "if os.name == 'nt':",
             "    try:",
-            "        p = subprocess.Popen(cfg['argv'], **{**kw, 'creationflags': 0x00000008 | 0x00000200 | 0x01000000})",
+            f"        p = subprocess.Popen(cfg['argv'], **{{**kw, 'creationflags': {_WIN_DETACHED_PROCESS | _WIN_CREATE_NEW_PROCESS_GROUP | _WIN_CREATE_BREAKAWAY_FROM_JOB:#x}}})",
             "    except OSError:",
-            "        p = subprocess.Popen(cfg['argv'], **{**kw, 'creationflags': 0x00000008 | 0x00000200})",
+            f"        p = subprocess.Popen(cfg['argv'], **{{**kw, 'creationflags': {_WIN_DETACHED_PROCESS | _WIN_CREATE_NEW_PROCESS_GROUP:#x}}})",
             "else:",
             "    p = subprocess.Popen(cfg['argv'], **{**kw, 'start_new_session': True})",
             "sys.stdout.write(str(p.pid))",
@@ -679,7 +606,9 @@ def spawn_detached(
                     input=payload,
                     cwd=str(cwd),
                     env=outer_env,
-                    creationflags=0x00000200 | 0x01000000 | 0x08000000,
+                    creationflags=(
+                        _WIN_CREATE_NEW_PROCESS_GROUP | _WIN_CREATE_BREAKAWAY_FROM_JOB | _WIN_CREATE_NO_WINDOW
+                    ),
                     capture_output=True,
                     text=True,
                     timeout=10.0,
@@ -691,7 +620,7 @@ def spawn_detached(
                     input=payload,
                     cwd=str(cwd),
                     env=outer_env,
-                    creationflags=0x00000200 | 0x08000000,
+                    creationflags=_WIN_CREATE_NEW_PROCESS_GROUP | _WIN_CREATE_NO_WINDOW,
                     capture_output=True,
                     text=True,
                     timeout=10.0,
@@ -1412,7 +1341,7 @@ def _build_managed_child_env(
     """輸入前提：`env` 為選填自訂環境映射，`token_hex` 為本樹十六進位權杖。核心轉換／檢查：校驗自訂 `env`、剝離啟動器劫持變數、合併父子 `_YSCB_TREE_ID` 血統鏈，並顯式向下傳遞宿主 `-B`（`PYTHONDONTWRITEBYTECODE`）與 `-O`（`PYTHONOPTIMIZE`）直譯器旗標。回傳保證與拋錯條件：回傳新環境字典或 `None`（無須覆寫時）；`env` 非法拋出 `ValueError`。"""
     validated = _validate_process_env_map(env, "ManagedProcessTree env") if env is not None else None
     parent_tree_chain = os.environ.get(TREE_ID_ENV_KEY, "").strip(",")
-    has_hijack = validated is None and any(k.upper() in _HIJACK_ENV_UPPER for k in os.environ)
+    has_hijack = validated is None and any(k.upper() in HIJACK_ENV_UPPER for k in os.environ)
     need_flags = (
         sys.dont_write_bytecode
         or sys.flags.optimize > 0
@@ -1422,10 +1351,10 @@ def _build_managed_child_env(
     )
     if validated is not None:
         env_map: Optional[dict[str, str]] = {
-            k: v for k, v in validated.items() if k.upper() not in _HIJACK_ENV_UPPER
+            k: v for k, v in validated.items() if k.upper() not in HIJACK_ENV_UPPER
         }
     elif need_flags:
-        env_map = {k: v for k, v in os.environ.items() if k.upper() not in _HIJACK_ENV_UPPER}
+        env_map = {k: v for k, v in os.environ.items() if k.upper() not in HIJACK_ENV_UPPER}
     else:
         env_map = None
     if env_map is None:
@@ -1831,22 +1760,20 @@ def read_public_env_value(key: str) -> Optional[str]:
 
 
 def is_public_env_truthy(key: str) -> bool:
-    """輸入前提：`key` 為 `PUBLIC_ENV_ALLOWLIST`（或 `TEST_SANDBOX_ENV_KEY`）內之環境變數名。核心轉換：呼叫 `read_public_env_value(key)` 並不分大小寫檢查是否屬於 `('1', 'true', 'yes', 'on')`。回傳保證與拋錯條件：回傳純 `bool`；非白名單鍵拋出 `ValueError`。"""
-    val = read_public_env_value(key)
-    return val is not None and val.lower() in ("1", "true", "yes", "on")
+    """輸入前提：`key` 為 `PUBLIC_ENV_ALLOWLIST`（或 `TEST_SANDBOX_ENV_KEY`）內之環境變數名。核心轉換：呼叫 `read_public_env_value(key)` 並經嚴格真值表判定。回傳保證與拋錯條件：回傳純 `bool`；非白名單鍵拋出 `ValueError`。"""
+    return is_strict_truthy_env_token(read_public_env_value(key))
 
 
 def is_test_sandbox_active(env: Optional[Mapping[str, str]] = None) -> bool:
-    """輸入前提：`env` 為 `None`（讀 `os.environ`）或 `Mapping[str, str]`。核心轉換：雙相容檢查公開鍵 `YSCB_TEST_SANDBOX` 與舊私有鍵 `_YSCB_TEST_SANDBOX`（不分大小寫）是否為真值 `('1', 'true', 'yes', 'on')`。回傳保證與拋錯條件：回傳純 `bool`；若 `env` 非 `None` 且非 `Mapping` 則拋出 `ValueError`。"""
+    """輸入前提：`env` 為 `None`（讀 `os.environ`）或 `Mapping[str, str]`。核心轉換：雙相容檢查公開鍵 `YSCB_TEST_SANDBOX` 與舊私有鍵 `_YSCB_TEST_SANDBOX`（不分大小寫）是否命中嚴格真值表。回傳保證與拋錯條件：回傳純 `bool`；若 `env` 非 `None` 且非 `Mapping` 則拋出 `ValueError`。"""
     if env is None:
         return is_public_env_truthy(PUBLIC_TEST_SANDBOX_ENV_KEY) or is_public_env_truthy(TEST_SANDBOX_ENV_KEY)
     if not isinstance(env, Mapping):
         raise ValueError(f"is_test_sandbox_active requires Mapping[str, str] or None, got {type(env).__name__}")
     target_upper = (PUBLIC_TEST_SANDBOX_ENV_KEY.upper(), TEST_SANDBOX_ENV_KEY.upper())
     for k, v in env.items():
-        if type(k) is str and type(v) is str and k.upper() in target_upper:
-            if v.strip().lower() in ("1", "true", "yes", "on"):
-                return True
+        if type(k) is str and k.upper() in target_upper and is_strict_truthy_env_token(v):
+            return True
     return False
 
 
@@ -1882,26 +1809,14 @@ _ISOLATED_ENV_URL_CRED_KEYS: Final[frozenset[str]] = frozenset(
 
 
 def build_isolated_python_env(*, include_toolchain_env: bool = False) -> dict[str, str]:
-    """輸入前提：`include_toolchain_env` 為純 `bool`（預設 `False`）。OS 互動與脫敏：自 `os.environ` 僅放行系統基礎路徑／語系／CA 憑證白名單（`include_toolchain_env=True` 時直接併入已完成脫敏之 `extract_toolchain_env` 結果），徹底剝離 `PYTHON*`、`PIP_*`、`VIRTUAL_ENV`、`YSCB_*`、`_YSCB_*` 與 `_HIJACK_ENV_UPPER`，遮罩代理 URL 憑證並強制寫入 `PYTHONNOUSERSITE=1` 與 `PIP_DISABLE_PIP_VERSION_CHECK=1`。回傳保證與拋錯條件：回傳隔離環境 `dict[str, str]`；旗標非純 `bool` 拋出 `ValueError`。"""
+    """輸入前提：`include_toolchain_env` 為純 `bool`（預設 `False`）。OS 互動與脫敏：委派共用環境清洗器僅放行系統基礎路徑／語系／CA 憑證白名單（`include_toolchain_env=True` 時併入 `extract_toolchain_env`），徹底剝離劫持鍵並寫入 `PYTHONNOUSERSITE=1` 與 `PIP_DISABLE_PIP_VERSION_CHECK=1`。回傳保證與拋錯條件：回傳隔離環境 `dict[str, str]`；旗標非純 `bool` 拋出 `ValueError`。"""
     require_pure_bool(include_toolchain_env, "build_isolated_python_env.include_toolchain_env")
-    clean: dict[str, str] = {}
-    for k, v in os.environ.items():
-        if not k or "\x00" in k or "\x00" in v:
-            continue
-        try:
-            k.encode("utf-8")
-            v.encode("utf-8")
-        except UnicodeEncodeError:
-            continue
-        ku = k.upper()
-        if (
-            ku in _HIJACK_ENV_UPPER
-            or ku.startswith(("PYTHON", "PIP_", "_YSCB_", "YSCB_"))
-            or ku == "VIRTUAL_ENV"
-        ):
-            continue
-        if ku in _ISOLATED_SYS_ENV_ALLOW_UPPER or ku.startswith("LC_"):
-            clean[k] = _scrub_inline_url_credentials(v) if ku in _ISOLATED_ENV_URL_CRED_KEYS else v
+    clean = sanitize_env_mapping_entries(
+        os.environ,
+        allowlist=_ISOLATED_SYS_ENV_ALLOW_UPPER,
+        allow_prefixes=("LC_",),
+        url_cred_keys=_ISOLATED_ENV_URL_CRED_KEYS,
+    )
     if include_toolchain_env:
         clean.update(extract_toolchain_env(os.environ))
     clean["PYTHONNOUSERSITE"] = "1"

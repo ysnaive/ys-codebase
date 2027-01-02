@@ -20,10 +20,8 @@ from core.filesystem.fs.atomic import (
     resolve_contained_subpath,
 )
 from core.foundation.errors import ErrorCode, TaskCancelledException, YscbError, safe_exception_summary
-from core.foundation.observability import (
-    CancellationToken,
-    clamp_wait_sec,
-)
+from core.foundation.observability import CancellationToken
+from core.foundation.primitives import clamp_wait_sec
 from core.foundation.primitives import IS_WINDOWS, HostPath, require_pure_bool
 
 if IS_WINDOWS:

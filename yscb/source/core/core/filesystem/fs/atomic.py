@@ -16,24 +16,26 @@ import re
 import stat
 import time
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Callable, Final, Iterator, Optional
+from typing import BinaryIO, Callable, Final, Iterator, Optional, TypeVar
 import uuid
 
 from core.foundation.errors import ErrorCode, YscbError
-from core.foundation.primitives import (
-    IS_WINDOWS,
+from core.foundation.json_strict import (
     MAX_ENVELOPE_JSON_DEPTH,
-    HostPath,
     JsonObject,
     MutableJsonObject,
     clone_strict_json_object,
+    strict_parse_json_object,
+)
+from core.foundation.primitives import (
+    IS_WINDOWS,
+    HostPath,
     is_stat_symlink_or_reparse,
     is_valid_relative_segment,
     normalize_posix_root_alias,
     require_pure_bool,
     require_pure_int,
     safe_realpath,
-    strict_parse_json_object,
     validate_relative_segment,
 )
 
@@ -54,11 +56,6 @@ def _lstat_nofollow_or_none(raw_path: str) -> Optional[os.stat_result]:
         return os.lstat(raw_path)
     except (OSError, ValueError):
         return None
-
-
-def _is_stat_symlink_or_reparse(st: os.stat_result) -> bool:
-    """依既有 lstat 結果委派 `is_stat_symlink_or_reparse` 判定符號連結與危險 Windows 重解析點（零額外系統呼叫）。"""
-    return is_stat_symlink_or_reparse(st)
 
 
 def is_symlink_or_reparse(raw_path: str) -> bool:
@@ -113,7 +110,7 @@ def resolve_contained_subpath(root: HostPath, *parts: str) -> HostPath:
             if st is None:
                 ancestor_exists = False
             else:
-                if _is_stat_symlink_or_reparse(st):
+                if is_stat_symlink_or_reparse(st):
                     raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink or reparse point inside '{root}': {nxt}")
                 if idx < last_idx and not stat.S_ISDIR(st.st_mode):
                     raise YscbError(ErrorCode.SECURITY_GATED, f"Non-directory intermediate path inside '{root}': {nxt}")
@@ -147,7 +144,7 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
         return None
     walk_path = normalize_posix_root_alias(raw_path)
     walk_st = _lstat_nofollow_or_none(walk_path)
-    if walk_st is not None and _is_stat_symlink_or_reparse(walk_st):
+    if walk_st is not None and is_stat_symlink_or_reparse(walk_st):
         return None
     if not IS_WINDOWS and walk_path.startswith("/"):
         if walk_path == "/":
@@ -186,7 +183,7 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
     if not anchor:
         return None
     anchor_st = _lstat_nofollow_or_none(anchor)
-    if anchor_st is not None and _is_stat_symlink_or_reparse(anchor_st):
+    if anchor_st is not None and is_stat_symlink_or_reparse(anchor_st):
         return None
     cur = safe_realpath(anchor)
     cur_st = anchor_st
@@ -200,11 +197,11 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
                 return None
             continue
         if seg == "..":
-            if cur_st is None or _is_stat_symlink_or_reparse(cur_st) or not stat.S_ISDIR(cur_st.st_mode):
+            if cur_st is None or is_stat_symlink_or_reparse(cur_st) or not stat.S_ISDIR(cur_st.st_mode):
                 return None
             cur = os.path.dirname(cur)
             cur_st = _lstat_nofollow_or_none(cur)
-            if cur_st is not None and _is_stat_symlink_or_reparse(cur_st):
+            if cur_st is not None and is_stat_symlink_or_reparse(cur_st):
                 return None
             continue
         if not is_valid_relative_segment(seg):
@@ -215,7 +212,7 @@ def _walk_nonsymlink_path(raw_path: str) -> Optional[str]:
         cur = os.path.join(cur, seg)
         if parent_exists:
             cur_st = _lstat_nofollow_or_none(cur)
-            if cur_st is not None and _is_stat_symlink_or_reparse(cur_st):
+            if cur_st is not None and is_stat_symlink_or_reparse(cur_st):
                 return None
         else:
             cur_st = None
@@ -381,59 +378,34 @@ def _existing_posix_file_mode(dst_str: str) -> Optional[int]:
     return None
 
 
-def _write_stream_and_fsync_temp(
+_TWrite = TypeVar("_TWrite")
+
+
+def _write_temp_and_fsync(
     tmp_path: str,
-    chunks: Iterable[bytes],
+    write_body_fn: Callable[[BinaryIO], _TWrite],
     file_mode: Optional[int],
-) -> int:
-    """接收暫存路徑、bytes 區塊迭代器與目標權限，串流寫入、於 POSIX 套用權限並 fsync，回傳總寫入位元組數。"""
+) -> _TWrite:
+    """以 O_WRONLY|O_CREAT|O_EXCL 建立暫存檔，委派 write_body_fn 寫入並於 POSIX 套權限與 fsync。"""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if IS_WINDOWS else os.O_NOFOLLOW)
     mode = file_mode if (file_mode is not None and not IS_WINDOWS) else 0o666
     fd = os.open(tmp_path, flags, mode)
     try:
-        f = os.fdopen(fd, "wb")
+        fh = os.fdopen(fd, "wb")
     except BaseException:
         os.close(fd)
         raise
-    total_bytes = 0
-    with f:
-        for chunk in chunks:
-            if not isinstance(chunk, bytes):
-                raise ValueError(f"atomic_write_stream requires bytes chunks, got {type(chunk).__name__}")
-            if chunk:
-                f.write(chunk)
-                total_bytes += len(chunk)
-        f.flush()
+    with fh:
+        res = write_body_fn(fh)
+        fh.flush()
         if file_mode is not None and not IS_WINDOWS:
-            os.fchmod(f.fileno(), file_mode)
+            os.fchmod(fh.fileno(), file_mode)
         try:
-            os.fsync(f.fileno())
+            os.fsync(fh.fileno())
         except OSError as exc:
             if exc.errno not in _FSYNC_IGNORABLE_ERRNOS:
                 raise
-    return total_bytes
-
-
-def _write_and_fsync_temp(tmp_path: str, data: bytes, file_mode: Optional[int]) -> None:
-    """接收同目錄暫存檔路徑 tmp_path、位元組資料與目標權限模式，以 O_WRONLY|O_CREAT|O_EXCL 寫入全部位元組、於 POSIX 套用權限並執行 os.fsync 後關閉；失敗拋 OSError。"""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if IS_WINDOWS else os.O_NOFOLLOW)
-    mode = file_mode if (file_mode is not None and not IS_WINDOWS) else 0o666
-    fd = os.open(tmp_path, flags, mode)
-    try:
-        f = os.fdopen(fd, "wb")
-    except BaseException:
-        os.close(fd)
-        raise
-    with f:
-        f.write(data)
-        f.flush()
-        if file_mode is not None and not IS_WINDOWS:
-            os.fchmod(f.fileno(), file_mode)
-        try:
-            os.fsync(f.fileno())
-        except OSError as exc:
-            if exc.errno not in _FSYNC_IGNORABLE_ERRNOS:
-                raise
+    return res
 
 
 def _replace_with_nt_retry(tmp_path: str, dst_path: str) -> None:
@@ -468,15 +440,15 @@ def _resolve_effective_posix_mode(
     return base_mode & ~0o111
 
 
-def atomic_write_stream(
+def _atomic_stage_and_replace(
     dest: HostPath,
-    chunks: Iterable[bytes],
+    write_body_fn: Callable[[BinaryIO], _TWrite],
     *,
-    before_replace: Optional[BeforeReplaceHook] = None,
-    file_mode: Optional[int] = None,
-    executable: Optional[bool] = None,
-) -> int:
-    """接收目標 HostPath、bytes 區塊迭代器與可選鉤子／權限／可執行旗標，串流寫入同目錄暫存檔並 fsync 後原子替換，失敗或中途中斷時於 finally 清理殘留暫存檔；回傳實際寫入總位元組數。"""
+    before_replace: Optional[BeforeReplaceHook],
+    file_mode: Optional[int],
+    executable: Optional[bool],
+) -> _TWrite:
+    """共用無連結原子寫入外框：驗權、建父目錄、暫存寫入與 fsync、觸發回呼、重驗非連結並原子替換（finally 清理殘留暫存檔）。"""
     _validate_file_mode(file_mode)
     if executable is not None:
         require_pure_bool(executable, "executable")
@@ -488,9 +460,9 @@ def atomic_write_stream(
         assert_no_symlink_raw_path(dst_str)
     base_mode = file_mode if file_mode is not None else _existing_posix_file_mode(dst_str)
     eff_mode = _resolve_effective_posix_mode(base_mode, executable)
-    tmp_path = f"{dst_str}.tmp_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+    tmp_path = os.path.join(str(parent_dir), f".tmp_{os.getpid()}_{uuid.uuid4().hex[:12]}")
     try:
-        total_bytes = _write_stream_and_fsync_temp(tmp_path, chunks, eff_mode)
+        res = _write_temp_and_fsync(tmp_path, write_body_fn, eff_mode)
         if before_replace is not None:
             st = os.stat(tmp_path, follow_symlinks=False)
             before_replace(st.st_mtime_ns, st.st_size, st.st_ino)
@@ -498,13 +470,41 @@ def atomic_write_stream(
             raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing filesystem operation across symlink path: {dst_str}")
         _replace_with_nt_retry(tmp_path, dst_str)
         _fsync_parent_dir_posix(parent_dir)
-        return total_bytes
+        return res
     finally:
         if os.path.lexists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+def atomic_write_stream(
+    dest: HostPath,
+    chunks: Iterable[bytes],
+    *,
+    before_replace: Optional[BeforeReplaceHook] = None,
+    file_mode: Optional[int] = None,
+    executable: Optional[bool] = None,
+) -> int:
+    """接收目標 HostPath、bytes 區塊迭代器與可選鉤子／權限／可執行旗標，串流寫入同目錄暫存檔並 fsync 後原子替換，失敗或中途中斷時於 finally 清理殘留暫存檔；回傳實際寫入總位元組數。"""
+    def _write_chunks(fh: BinaryIO) -> int:
+        total_bytes = 0
+        for chunk in chunks:
+            if not isinstance(chunk, bytes):
+                raise ValueError(f"atomic_write_stream requires bytes chunks, got {type(chunk).__name__}")
+            if chunk:
+                fh.write(chunk)
+                total_bytes += len(chunk)
+        return total_bytes
+
+    return _atomic_stage_and_replace(
+        dest,
+        _write_chunks,
+        before_replace=before_replace,
+        file_mode=file_mode,
+        executable=executable,
+    )
 
 
 def atomic_write_bytes(
@@ -516,33 +516,16 @@ def atomic_write_bytes(
     executable: Optional[bool] = None,
 ) -> None:
     """接收目標 HostPath dest、bytes 資料與選填替換前鉤子／權限模式／可執行旗標，驗證目標與父目錄無連結後建立同目錄 .tmp_<pid>_<hex12> 完整寫入並 fsync、執行鉤子與原子 replace 並同步父目錄（finally 清理殘留暫存檔）；違規或 I/O 失敗拋錯。"""
-    _validate_file_mode(file_mode)
-    if executable is not None:
-        require_pure_bool(executable, "executable")
-    dst_str = str(dest)
-    assert_no_symlink_raw_path(dst_str)
-    parent_dir = dest.path.parent
-    if not os.path.isdir(parent_dir):
-        os.makedirs(parent_dir, exist_ok=True)
-        assert_no_symlink_raw_path(dst_str)
-    base_mode = file_mode if file_mode is not None else _existing_posix_file_mode(dst_str)
-    eff_mode = _resolve_effective_posix_mode(base_mode, executable)
-    tmp_path = f"{dst_str}.tmp_{os.getpid()}_{uuid.uuid4().hex[:12]}"
-    try:
-        _write_and_fsync_temp(tmp_path, data, eff_mode)
-        if before_replace is not None:
-            st = os.stat(tmp_path, follow_symlinks=False)
-            before_replace(st.st_mtime_ns, st.st_size, st.st_ino)
-        if is_symlink_or_reparse(dst_str):
-            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing filesystem operation across symlink path: {dst_str}")
-        _replace_with_nt_retry(tmp_path, dst_str)
-        _fsync_parent_dir_posix(parent_dir)
-    finally:
-        if os.path.lexists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    def _write_buf(fh: BinaryIO) -> None:
+        fh.write(data)
+
+    _atomic_stage_and_replace(
+        dest,
+        _write_buf,
+        before_replace=before_replace,
+        file_mode=file_mode,
+        executable=executable,
+    )
 
 
 def atomic_write_json(
@@ -843,20 +826,11 @@ def _rmtree_blocking_subdir_strict(raw_dir: str) -> None:
     _rmdir_strict_with_retry(raw_dir, "blocking directory")
 
 
-def sync_tree_from_manifest(
-    target_dir: HostPath,
+def _parse_sync_manifest_plan(
     files_map: Mapping[str, bytes],
-    *,
-    dirs: Sequence[str] = (),
-    exists: bool = True,
-    private_mode: bool = False,
-) -> None:
-    """接收目標目錄 HostPath target_dir、相對路徑對 bytes 映射 files_map 與存在／保留集合，驗證無大小寫碰撞與無連結後執行大小寫正名、逐檔原子寫入並嚴格清除不在清單內之多餘檔案與空目錄（exists=False 時整樹清除）；違規拋 YscbError。"""
-    if not isinstance(target_dir, HostPath):
-        raise ValueError(f"sync_tree_from_manifest requires HostPath target_dir, got {target_dir!r}")
-    raw_live = str(target_dir)
-    assert_no_symlink_raw_path(raw_live)
-
+    dirs: Sequence[str],
+) -> tuple[dict[str, bytes], set[str]]:
+    """驗證並正規化同步目標清單，拒絕空路徑、重複路徑與檔案／目錄碰撞。"""
     target_files: dict[str, bytes] = {}
     target_dirs: set[str] = set()
     for rel_dir in dirs:
@@ -876,87 +850,102 @@ def sync_tree_from_manifest(
         target_files[norm_rel] = bytes(payload)
         for idx in range(1, len(clean_parts)):
             target_dirs.add("/".join(clean_parts[:idx]))
-
     collisions = sorted(set(target_files) & target_dirs)
     if collisions:
         raise ValueError(f"File and directory path collision in sync_tree_from_manifest: {collisions[0]!r}")
+    return (target_files, target_dirs)
 
-    target_phys_files: list[str] = []
-    if exists:
-        if os.path.lexists(raw_live) and not os.path.isdir(raw_live):
-            _unlink_extra_file_strict(raw_live)
-        if private_mode:
-            ensure_private_dir(target_dir)
-        else:
-            os.makedirs(raw_live, exist_ok=True)
-        for rel_dir in sorted(target_dirs, key=lambda d: (d.count("/"), d)):
-            parts = rel_dir.split("/")
-            parent_hp = resolve_contained_subpath(target_dir, *parts[:-1]) if len(parts) > 1 else target_dir
-            _rename_case_variant_if_needed(str(parent_hp), parts[-1])
-            sub_hp = resolve_contained_subpath(target_dir, *parts)
-            raw_sub = str(sub_hp)
-            if is_symlink_or_reparse(raw_sub):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{target_dir}': {raw_sub}")
-            if os.path.lexists(raw_sub) and not os.path.isdir(raw_sub):
-                _unlink_extra_file_strict(raw_sub)
-            if private_mode:
-                ensure_private_dir(sub_hp)
-            else:
-                os.makedirs(raw_sub, exist_ok=True)
-        for rel_posix, f_bytes in sorted(target_files.items()):
-            parts = rel_posix.split("/")
-            parent_hp = resolve_contained_subpath(target_dir, *parts[:-1]) if len(parts) > 1 else target_dir
-            _rename_case_variant_if_needed(str(parent_hp), parts[-1])
-            f_hp = resolve_contained_subpath(target_dir, *parts)
-            raw_f = str(f_hp)
-            if is_symlink_or_reparse(raw_f):
-                raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{target_dir}': {raw_f}")
-            if os.path.isdir(raw_f):
-                _rmtree_blocking_subdir_strict(raw_f)
-            elif IS_WINDOWS and os.path.lexists(raw_f):
-                _make_entry_writable_nofollow(raw_f)
-            atomic_write_bytes(f_hp, f_bytes, file_mode=(0o600 if private_mode else None))
-            target_phys_files.append(raw_f)
-    elif os.path.lexists(raw_live) and not os.path.isdir(raw_live):
+
+def _materialize_sync_targets(
+    target_dir: HostPath,
+    target_files: Mapping[str, bytes],
+    target_dirs: set[str],
+    *,
+    private_mode: bool,
+) -> list[str]:
+    """依序建立目標目錄、處理大小寫正名並逐檔原子寫入，回傳實體目標檔路徑清單。"""
+    raw_live = str(target_dir)
+    if os.path.lexists(raw_live) and not os.path.isdir(raw_live):
         _unlink_extra_file_strict(raw_live)
-        return
+    if private_mode:
+        ensure_private_dir(target_dir)
+    else:
+        os.makedirs(raw_live, exist_ok=True)
+    for rel_dir in sorted(target_dirs, key=lambda d: (d.count("/"), d)):
+        parts = rel_dir.split("/")
+        parent_hp = resolve_contained_subpath(target_dir, *parts[:-1]) if len(parts) > 1 else target_dir
+        _rename_case_variant_if_needed(str(parent_hp), parts[-1])
+        sub_hp = resolve_contained_subpath(target_dir, *parts)
+        raw_sub = str(sub_hp)
+        if is_symlink_or_reparse(raw_sub):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{target_dir}': {raw_sub}")
+        if os.path.lexists(raw_sub) and not os.path.isdir(raw_sub):
+            _unlink_extra_file_strict(raw_sub)
+        if private_mode:
+            ensure_private_dir(sub_hp)
+        else:
+            os.makedirs(raw_sub, exist_ok=True)
+    target_phys_files: list[str] = []
+    for rel_posix, f_bytes in sorted(target_files.items()):
+        parts = rel_posix.split("/")
+        parent_hp = resolve_contained_subpath(target_dir, *parts[:-1]) if len(parts) > 1 else target_dir
+        _rename_case_variant_if_needed(str(parent_hp), parts[-1])
+        f_hp = resolve_contained_subpath(target_dir, *parts)
+        raw_f = str(f_hp)
+        if is_symlink_or_reparse(raw_f):
+            raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{target_dir}': {raw_f}")
+        if os.path.isdir(raw_f):
+            _rmtree_blocking_subdir_strict(raw_f)
+        elif IS_WINDOWS and os.path.lexists(raw_f):
+            _make_entry_writable_nofollow(raw_f)
+        atomic_write_bytes(f_hp, f_bytes, file_mode=(0o600 if private_mode else None))
+        target_phys_files.append(raw_f)
+    return target_phys_files
 
-    if not os.path.isdir(raw_live):
-        return
 
+def _prune_stale_sync_entries(
+    target_dir: HostPath,
+    target_files: Mapping[str, bytes],
+    target_dirs: set[str],
+    target_phys_files: Sequence[str],
+    *,
+    exists: bool,
+    private_mode: bool,
+) -> None:
+    """清除目標樹內不在清單中之殘留檔案與空目錄（`exists=False` 時連同根目錄清除）。"""
+    raw_live = str(target_dir)
     folded_targets: dict[str, list[str]] = {}
     for phys_p in target_phys_files:
         rel_k = os.path.relpath(phys_p, raw_live).replace("\\", "/").casefold()
         folded_targets.setdefault(rel_k, []).append(phys_p)
-
     existing_dirs: list[tuple[str, str]] = []
     for cur_dir, entries in walk_nonsymlink_dir_tree(raw_live, ignored_dir_prefixes=()):
         rel_cur = os.path.relpath(cur_dir, raw_live)
         dir_parts = () if rel_cur in ("", ".") else tuple(Path(rel_cur).parts)
         if dir_parts:
             existing_dirs.append(("/".join(dir_parts), cur_dir))
+        cur_rel_dir = "/".join(dir_parts)
         for ent in entries:
             if ent.is_symlink() or is_symlink_or_reparse(ent.path):
                 raise YscbError(ErrorCode.SECURITY_GATED, f"Refusing symlink inside '{target_dir}': {ent.path}")
-            if not ent.is_dir(follow_symlinks=False):
-                cur_rel_dir = "/".join(dir_parts)
-                if (
-                    exists
-                    and not private_mode
-                    and (not cur_rel_dir or cur_rel_dir in target_dirs)
-                    and is_atomic_staging_filename(ent.name)
-                ):
-                    continue
-                rel_file = "/".join((*dir_parts, ent.name))
-                if exists and rel_file in target_files:
-                    continue
-                same_target = any(
-                    _safe_samefile_nofollow(ent.path, cand_phys)
-                    for cand_phys in folded_targets.get(rel_file.casefold(), ())
-                )
-                if not same_target:
-                    _unlink_extra_file_strict(ent.path)
-
+            if ent.is_dir(follow_symlinks=False):
+                continue
+            if (
+                exists
+                and not private_mode
+                and (not cur_rel_dir or cur_rel_dir in target_dirs)
+                and is_atomic_staging_filename(ent.name)
+            ):
+                continue
+            rel_file = "/".join((*dir_parts, ent.name))
+            if exists and rel_file in target_files:
+                continue
+            same_target = any(
+                _safe_samefile_nofollow(ent.path, cand_phys)
+                for cand_phys in folded_targets.get(rel_file.casefold(), ())
+            )
+            if not same_target:
+                _unlink_extra_file_strict(ent.path)
     target_dir_phys = tuple(
         str(resolve_contained_subpath(target_dir, *d.split("/")))
         for d in target_dirs
@@ -974,6 +963,38 @@ def sync_tree_from_manifest(
         _rmdir_strict_with_retry(raw_dir, "stale directory")
     if not exists and os.path.lexists(raw_live):
         _rmdir_strict_with_retry(raw_live, "rollback root")
+
+
+def sync_tree_from_manifest(
+    target_dir: HostPath,
+    files_map: Mapping[str, bytes],
+    *,
+    dirs: Sequence[str] = (),
+    exists: bool = True,
+    private_mode: bool = False,
+) -> None:
+    """接收目標目錄 HostPath target_dir、相對路徑對 bytes 映射 files_map 與存在／保留集合，驗證無大小寫碰撞與無連結後執行大小寫正名、逐檔原子寫入並嚴格清除不在清單內之多餘檔案與空目錄（exists=False 時整樹清除）；違規拋 YscbError。"""
+    if not isinstance(target_dir, HostPath):
+        raise ValueError(f"sync_tree_from_manifest requires HostPath target_dir, got {target_dir!r}")
+    raw_live = str(target_dir)
+    assert_no_symlink_raw_path(raw_live)
+    target_files, target_dirs = _parse_sync_manifest_plan(files_map, dirs)
+    target_phys_files: list[str] = []
+    if exists:
+        target_phys_files = _materialize_sync_targets(target_dir, target_files, target_dirs, private_mode=private_mode)
+    elif os.path.lexists(raw_live) and not os.path.isdir(raw_live):
+        _unlink_extra_file_strict(raw_live)
+        return
+    if not os.path.isdir(raw_live):
+        return
+    _prune_stale_sync_entries(
+        target_dir,
+        target_files,
+        target_dirs,
+        target_phys_files,
+        exists=exists,
+        private_mode=private_mode,
+    )
 
 
 @contextmanager

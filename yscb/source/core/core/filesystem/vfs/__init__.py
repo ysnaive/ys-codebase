@@ -13,13 +13,14 @@ if TYPE_CHECKING:
     from core.filesystem.vfs.capabilities import VfsCapabilities, VfsStat
     from core.filesystem.vfs.echo import VfsEchoGuard
     from core.filesystem.vfs.mount import MountHealthEntry, MountRule, UriMountTable, build_standard_mount_rules
+    from core.filesystem.vfs.policy import AccessPolicy
     from core.filesystem.vfs.provider import MemoryVfsProvider, PhysicalDirectoryProvider, VfsProvider
     from core.filesystem.vfs.readonly import ReadonlyPolicy, ReadonlySyncResult
-    from core.filesystem.vfs.scoped import AccessPolicy, KernelVfs, ScopedVfs, VfsHub
+    from core.filesystem.vfs.scoped import KernelVfs, ScopedVfs, VfsHub
 
 _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
     {
-        "AccessPolicy": "core.filesystem.vfs.scoped",
+        "AccessPolicy": "core.filesystem.vfs.policy",
         "KernelVfs": "core.filesystem.vfs.scoped",
         "MemoryVfsProvider": "core.filesystem.vfs.provider",
         "MountHealthEntry": "core.filesystem.vfs.mount",

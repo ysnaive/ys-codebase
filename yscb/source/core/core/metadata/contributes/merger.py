@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final, Optional
 
-from core.foundation.primitives import JsonObject, JsonValue, MutableJsonObject
+from core.foundation.json_strict import JsonObject, JsonValue, MutableJsonObject
 from core.metadata.contributes.provenance import CtbProvenanceTracker, ctb_join_pointer
 from core.metadata.contributes.spec import ContributesSchemaBundle, MergeStrategy
 from core.metadata.contributes.validator import (

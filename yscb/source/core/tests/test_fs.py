@@ -7,7 +7,6 @@ from pathlib import Path
 import stat as _stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import unittest.mock
@@ -20,22 +19,27 @@ from core.filesystem.fs import (
     PollingDirectoryWatcher,
     atomic_write_bytes,
     atomic_write_json,
+    atomic_write_stream,
     ensure_private_dir,
     hash_nofollow_regular_sha256,
     is_contained_nonsymlink_path,
     is_symlink_or_reparse,
     read_json_dict,
+    read_nofollow_regular_bytes,
+    resolve_contained_child_dir,
     resolve_contained_subpath,
     robust_rmtree_nofollow,
     sync_tree_from_manifest,
+    try_acquire_contained_lock,
     try_resolve_contained_subpath,
 )
 from core.foundation import (
+    CancellationToken,
     ErrorCode,
     HostPath,
     IS_WINDOWS,
+    TaskCancelledException,
     YscbError,
-    compile_posix_glob_matcher,
     is_path_symlink_or_reparse,
 )
 from _unit_helpers import assert_raises_val_error, check, expect_yscb_code, wait_until
@@ -334,157 +338,166 @@ def _verify_private_dir_and_manifest_sync_edges(tmp_root: Path) -> None:
 
 def _verify_filelock_displaced_inode_and_nested_watch_roots(tmp_root: Path) -> None:
     # Verify FileLock displaced unlinked lock inode reopen on POSIX and downgrade_to_shared transition
-    with tempfile.TemporaryDirectory(prefix="yscb_lock_inode_") as lk_tmp_s:
-        lk_root = HostPath(Path(lk_tmp_s))
-        lk_file = lk_root.join("displaced.lock")
-        lock_a = FileLock(lk_file, allow_transitions=True)
-        lock_b = FileLock(lk_file, allow_transitions=True)
-        lock_c = FileLock(lk_file, allow_transitions=True)
-        lock_a.acquire(shared=False, timeout_sec=2.0)
-        try:
-            lock_a.downgrade_to_shared()
-            check(lock_a.is_shared, "FileLock.downgrade_to_shared must transition to shared mode")
-            lock_b.acquire(shared=True, timeout_sec=2.0)
-            lock_b.release()
-        finally:
-            lock_a.release()
-        if not IS_WINDOWS:
-            holder_a = FileLock(lk_file, allow_transitions=False)
-            holder_a.acquire(timeout_sec=2.0)
-            unlinked_while_held = threading.Event()
-            b_acquired_evt = threading.Event()
-            b_errors: list[BaseException] = []
+    lk_tmp_dir = tmp_root / "yscb_lock_inode"
+    lk_tmp_dir.mkdir(parents=True, exist_ok=True)
+    lk_root = HostPath(lk_tmp_dir)
+    lk_file = lk_root.join("displaced.lock")
+    lock_a = FileLock(lk_file, allow_transitions=True)
+    lock_b = FileLock(lk_file, allow_transitions=True)
+    lock_c = FileLock(lk_file, allow_transitions=True)
+    lock_a.acquire(shared=False, timeout_sec=2.0)
+    try:
+        lock_a.downgrade_to_shared()
+        check(lock_a.is_shared, "FileLock.downgrade_to_shared must transition to shared mode")
+        lock_b.acquire(shared=True, timeout_sec=2.0)
+        lock_b.release()
+    finally:
+        lock_a.release()
+    if not IS_WINDOWS:
+        holder_a = FileLock(lk_file, allow_transitions=False)
+        holder_a.acquire(timeout_sec=2.0)
+        unlinked_while_held = threading.Event()
+        b_acquired_evt = threading.Event()
+        b_errors: list[BaseException] = []
 
-            def _contend_after_unlink() -> None:
-                try:
-                    unlinked_while_held.wait(timeout=5.0)
-                    lock_c.acquire(timeout_sec=3.0)
-                    b_acquired_evt.set()
-                except BaseException as exc_b:
-                    b_errors.append(exc_b)
-
-            t_contend = threading.Thread(target=_contend_after_unlink)
-            t_contend.start()
-            os.unlink(str(lk_file))
-            unlinked_while_held.set()
-            time.sleep(0.05)
-            holder_a.release()
-            t_contend.join(timeout=5.0)
+        def _contend_after_unlink() -> None:
             try:
-                check(not b_errors and b_acquired_evt.is_set(), f"Waiter failed after lock unlink: {b_errors}")
-                lock_d = FileLock(lk_file, allow_transitions=False)
-                contended_timeout = False
-                try:
-                    lock_d.acquire(timeout_sec=0.05)
-                except YscbError:
-                    contended_timeout = True
-                finally:
-                    lock_d.release()
-                check(contended_timeout, "Displaced lock waiter must lock freshly recreated path inode rather than orphan inode")
+                unlinked_while_held.wait(timeout=5.0)
+                lock_c.acquire(timeout_sec=3.0)
+                b_acquired_evt.set()
+            except BaseException as exc_b:
+                b_errors.append(exc_b)
+
+        t_contend = threading.Thread(target=_contend_after_unlink)
+        t_contend.start()
+        os.unlink(str(lk_file))
+        unlinked_while_held.set()
+        time.sleep(0.05)
+        holder_a.release()
+        t_contend.join(timeout=5.0)
+        try:
+            check(not b_errors and b_acquired_evt.is_set(), f"Waiter failed after lock unlink: {b_errors}")
+            lock_d = FileLock(lk_file, allow_transitions=False)
+            contended_timeout = False
+            try:
+                lock_d.acquire(timeout_sec=0.05)
+            except YscbError:
+                contended_timeout = True
             finally:
-                lock_c.release()
+                lock_d.release()
+            check(contended_timeout, "Displaced lock waiter must lock freshly recreated path inode rather than orphan inode")
+        finally:
+            lock_c.release()
 
-        # Verify PollingDirectoryWatcher re-entrant stop() + resync_paths() inside on_changed without deadlock
-        w_dir = Path(lk_tmp_s) / "watch_reentrant"
-        w_dir.mkdir(parents=True, exist_ok=True)
-        (w_dir / "seed.txt").write_text("v0", encoding="utf-8")
-        cb_done_evt = threading.Event()
-        watcher_holder: list[PollingDirectoryWatcher] = []
+    # Verify PollingDirectoryWatcher re-entrant stop() + resync_paths() inside on_changed without deadlock
+    w_dir = lk_tmp_dir / "watch_reentrant"
+    w_dir.mkdir(parents=True, exist_ok=True)
+    (w_dir / "seed.txt").write_text("v0", encoding="utf-8")
+    cb_done_evt = threading.Event()
+    watcher_holder: list[PollingDirectoryWatcher] = []
 
-        def _reentrant_cb(_changed: tuple[HostPath, ...]) -> None:
-            w_inst = watcher_holder[0]
-            w_inst.resync_paths((HostPath(w_dir / "seed.txt"),))
-            w_inst.stop()
-            cb_done_evt.set()
+    def _reentrant_cb(_changed: tuple[HostPath, ...]) -> None:
+        w_inst = watcher_holder[0]
+        w_inst.resync_paths((HostPath(w_dir / "seed.txt"),))
+        w_inst.stop()
+        cb_done_evt.set()
 
-        w_obj = PollingDirectoryWatcher(
-            (HostPath(w_dir),),
-            _reentrant_cb,
-            poll_interval_sec=0.05,
+    w_obj = PollingDirectoryWatcher(
+        (HostPath(w_dir),),
+        _reentrant_cb,
+        poll_interval_sec=0.05,
+        debounce_sec=0.02,
+    )
+    watcher_holder.append(w_obj)
+    w_obj.start()
+    try:
+        time.sleep(0.06)
+        (w_dir / "seed.txt").write_text("v1", encoding="utf-8")
+        check(cb_done_evt.wait(timeout=3.0), "PollingDirectoryWatcher deadlocked on stop()+resync_paths() inside callback")
+    finally:
+        w_obj.stop()
+    _verify_case_only_watch_rename(lk_tmp_dir)
+
+
+def _verify_case_only_watch_rename(lk_tmp_dir: Path) -> None:
+    case_watch_dir = lk_tmp_dir / "case_watch_root"
+    case_watch_dir.mkdir(parents=True, exist_ok=True)
+    upper_file = case_watch_dir / "Readme.MD"
+    upper_file.write_text("same_body", encoding="utf-8")
+    orig_st_case = os.lstat(upper_file)
+    case_events: list[tuple[str, ...]] = []
+    case_evt_done = threading.Event()
+
+    def _on_case_changed(batch: frozenset[HostPath]) -> None:
+        case_events.append(tuple(sorted(str(p) for p in batch)))
+        case_evt_done.set()
+
+    orig_normcase = os.path.normcase
+    with unittest.mock.patch("os.path.normcase", side_effect=lambda p: orig_normcase(p).lower()):
+        cw = PollingDirectoryWatcher(
+            [HostPath(case_watch_dir)],
+            _on_case_changed,
+            poll_interval_sec=0.03,
             debounce_sec=0.02,
         )
-        watcher_holder.append(w_obj)
-        w_obj.start()
+        cw.start()
         try:
-            time.sleep(0.06)
-            (w_dir / "seed.txt").write_text("v1", encoding="utf-8")
-            check(cb_done_evt.wait(timeout=3.0), "PollingDirectoryWatcher deadlocked on stop()+resync_paths() inside callback")
+            lower_file = case_watch_dir / "readme.md"
+            os.rename(upper_file, lower_file)
+            os.utime(lower_file, ns=(orig_st_case.st_atime_ns, orig_st_case.st_mtime_ns))
+            check(
+                case_evt_done.wait(timeout=3.0)
+                and any(any(p.endswith("readme.md") for p in b) for b in case_events)
+                and [p.path.name for p in cw.tracked_paths] == ["readme.md"],
+                f"PollingDirectoryWatcher missed case-only rename with equal comparison_key: events={case_events}, tracked={cw.tracked_paths}",
+            )
         finally:
-            w_obj.stop()
+            cw.stop()
 
-        # Verify single-segment multi-star glob matcher runs in linear time without backtracking blowup
-        adv_glob_fn = compile_posix_glob_matcher("pkg/*a*a*a*a*a*a*a*a*b")
-        t0_glob = time.perf_counter()
-        matched_adv = adv_glob_fn("pkg/" + ("a" * 80) + "c")
-        dt_glob_ms = (time.perf_counter() - t0_glob) * 1000.0
-        check(
-            matched_adv is False and dt_glob_ms < 100.0,
-            f"Multi-star single-segment glob exceeded linear budget: matched={matched_adv}, ms={dt_glob_ms:.2f}",
-        )
-        check(adv_glob_fn("pkg/" + ("a" * 40) + "b") is True, "Expected positive multi-star glob match")
-        cls_glob_fn = compile_posix_glob_matcher("dir/[!a-c]?[0-9][")
-        check(
-            cls_glob_fn("dir/dx7[") is True
-            and cls_glob_fn("dir/ax7[") is False
-            and cls_glob_fn("dir/d/7[") is False,
-            "Character class and unclosed bracket literal semantics regressed",
-        )
-        got_rev_range = False
-        try:
-            _ = compile_posix_glob_matcher("dir/[z-a]")
-        except ValueError:
-            got_rev_range = True
-        check(got_rev_range, "Reversed character range [z-a] must raise ValueError")
+        single_dir = case_watch_dir / "single_root_case"
+        single_dir.mkdir(parents=True, exist_ok=True)
+        single_upper = single_dir / "HostCfg.JSON"
+        single_lower = single_dir / "hostcfg.json"
+        single_upper.write_text("{}", encoding="utf-8")
+        single_events: list[tuple[str, ...]] = []
+        single_evt_done = threading.Event()
 
-        # Verify case-only rename detection under case-insensitive HostPath comparison_key via public PollingDirectoryWatcher
-        case_watch_dir = Path(lk_tmp_s) / "case_watch_root"
-        case_watch_dir.mkdir(parents=True, exist_ok=True)
-        upper_file = case_watch_dir / "Readme.MD"
-        upper_file.write_text("same_body", encoding="utf-8")
-        orig_st_case = os.lstat(upper_file)
-        case_events: list[tuple[str, ...]] = []
-        case_evt_done = threading.Event()
+        def _on_single_case(batch_s: frozenset[HostPath]) -> None:
+            single_events.append(tuple(sorted(str(p) for p in batch_s)))
+            single_evt_done.set()
 
-        def _on_case_changed(batch: frozenset[HostPath]) -> None:
-            case_events.append(tuple(sorted(str(p) for p in batch)))
-            case_evt_done.set()
-
-        orig_normcase = os.path.normcase
-        with unittest.mock.patch("os.path.normcase", side_effect=lambda p: orig_normcase(p).lower()):
-            cw = PollingDirectoryWatcher(
-                [HostPath(case_watch_dir)],
-                _on_case_changed,
+        if single_lower.exists():
+            orig_st_single = os.lstat(single_upper)
+            cw_single = PollingDirectoryWatcher(
+                [HostPath(single_upper)],
+                _on_single_case,
                 poll_interval_sec=0.03,
                 debounce_sec=0.02,
             )
-            cw.start()
+            cw_single.start()
             try:
-                lower_file = case_watch_dir / "readme.md"
-                os.rename(upper_file, lower_file)
-                os.utime(lower_file, ns=(orig_st_case.st_atime_ns, orig_st_case.st_mtime_ns))
+                os.rename(single_upper, single_lower)
+                os.utime(single_lower, ns=(orig_st_single.st_atime_ns, orig_st_single.st_mtime_ns))
                 check(
-                    case_evt_done.wait(timeout=3.0)
-                    and any(any(p.endswith("readme.md") for p in b) for b in case_events)
-                    and [p.path.name for p in cw.tracked_paths] == ["readme.md"],
-                    f"PollingDirectoryWatcher missed case-only rename with equal comparison_key: events={case_events}, tracked={cw.tracked_paths}",
+                    single_evt_done.wait(timeout=3.0)
+                    and any(any(p.endswith("hostcfg.json") for p in b) for b in single_events)
+                    and [p.path.name for p in cw_single.tracked_paths] == ["hostcfg.json"],
+                    f"Single-file watch root missed case-only rename: events={single_events}, tracked={cw_single.tracked_paths}",
                 )
             finally:
-                cw.stop()
+                cw_single.stop()
+        else:
+            os.link(single_upper, single_lower)
+            renamed_active = [False]
+            orig_hp_init_s = HostPath.__init__
 
-            single_dir = case_watch_dir / "single_root_case"
-            single_dir.mkdir(parents=True, exist_ok=True)
-            single_upper = single_dir / "HostCfg.JSON"
-            single_lower = single_dir / "hostcfg.json"
-            single_upper.write_text("{}", encoding="utf-8")
-            single_events: list[tuple[str, ...]] = []
-            single_evt_done = threading.Event()
+            def _sim_win_single_init(self_hp: HostPath, raw_s: object) -> None:
+                if renamed_active[0] and str(raw_s).endswith("HostCfg.JSON"):
+                    orig_hp_init_s(self_hp, single_lower)
+                    return
+                orig_hp_init_s(self_hp, str(raw_s) if not isinstance(raw_s, (Path, HostPath)) else raw_s)
 
-            def _on_single_case(batch_s: frozenset[HostPath]) -> None:
-                single_events.append(tuple(sorted(str(p) for p in batch_s)))
-                single_evt_done.set()
-
-            if single_lower.exists():
-                orig_st_single = os.lstat(single_upper)
+            with unittest.mock.patch.object(HostPath, "__init__", _sim_win_single_init):
                 cw_single = PollingDirectoryWatcher(
                     [HostPath(single_upper)],
                     _on_single_case,
@@ -493,8 +506,7 @@ def _verify_filelock_displaced_inode_and_nested_watch_roots(tmp_root: Path) -> N
                 )
                 cw_single.start()
                 try:
-                    os.rename(single_upper, single_lower)
-                    os.utime(single_lower, ns=(orig_st_single.st_atime_ns, orig_st_single.st_mtime_ns))
+                    renamed_active[0] = True
                     check(
                         single_evt_done.wait(timeout=3.0)
                         and any(any(p.endswith("hostcfg.json") for p in b) for b in single_events)
@@ -503,37 +515,6 @@ def _verify_filelock_displaced_inode_and_nested_watch_roots(tmp_root: Path) -> N
                     )
                 finally:
                     cw_single.stop()
-            else:
-                os.link(single_upper, single_lower)
-                renamed_active = [False]
-                orig_hp_init_s = HostPath.__init__
-
-                def _sim_win_single_init(self_hp: HostPath, raw_s: object) -> None:
-                    if renamed_active[0] and str(raw_s).endswith("HostCfg.JSON"):
-                        orig_hp_init_s(self_hp, single_lower)
-                        return
-                    orig_hp_init_s(self_hp, str(raw_s) if not isinstance(raw_s, (Path, HostPath)) else raw_s)
-
-                with unittest.mock.patch.object(HostPath, "__init__", _sim_win_single_init):
-                    cw_single = PollingDirectoryWatcher(
-                        [HostPath(single_upper)],
-                        _on_single_case,
-                        poll_interval_sec=0.03,
-                        debounce_sec=0.02,
-                    )
-                    cw_single.start()
-                    try:
-                        renamed_active[0] = True
-                        check(
-                            single_evt_done.wait(timeout=3.0)
-                            and any(any(p.endswith("hostcfg.json") for p in b) for b in single_events)
-                            and [p.path.name for p in cw_single.tracked_paths] == ["hostcfg.json"],
-                            f"Single-file watch root missed case-only rename: events={single_events}, tracked={cw_single.tracked_paths}",
-                        )
-                    finally:
-                        cw_single.stop()
-
-from dev.testing import LogicalTestFixture
 
 
 def _verify_watcher_dir_pruner(base_root: Path) -> None:
@@ -632,12 +613,9 @@ def _verify_robust_rmtree_nofollow(base_root: Path) -> None:
     sym_tree.mkdir(parents=True, exist_ok=True)
     nested_link = sym_tree / "link_to_victim"
     top_link = base_root / "rmtree_top_link"
-    sym_created = True
-    try:
-        os.symlink(str(ext_victim), str(nested_link), target_is_directory=True)
-        os.symlink(str(ext_victim), str(top_link), target_is_directory=True)
-    except (OSError, NotImplementedError):
-        sym_created = False
+    sym_created = _try_create_symlink_or_junction(nested_link, ext_victim, is_dir=True) and _try_create_symlink_or_junction(
+        top_link, ext_victim, is_dir=True
+    )
     if sym_created:
         check(is_path_symlink_or_reparse(nested_link) is True, "Real symlink path must return True")
         robust_rmtree_nofollow(sym_tree)
@@ -739,3 +717,74 @@ class TestFs(LogicalTestFixture):
             check(bool(zero_deb_hits), "PollingDirectoryWatcher with debounce_sec=0.0 failed to emit change")
         finally:
             zero_watcher.stop()
+
+    def test_filelock_upgrade_cancel_and_atomic_stream_boundaries(self) -> None:
+        base_hp = HostPath(self.temp_dir / "et_fs_01")
+        base_hp.path.mkdir(parents=True, exist_ok=True)
+        lk_path = base_hp.join("upgrade.lock")
+
+        # 1. Dual shared holders attempting concurrent upgrade_to_exclusive trigger .upg gate ILLEGAL_LOCK_REENTRANCY
+        lk1 = FileLock(lk_path, allow_transitions=True)
+        lk2 = FileLock(lk_path, allow_transitions=True)
+        lk1.acquire(shared=True, timeout_sec=2.0)
+        lk2.acquire(shared=True, timeout_sec=2.0)
+        t1_err: list[BaseException] = []
+        t1_started = threading.Event()
+
+        def _upgrade_one() -> None:
+            t1_started.set()
+            try:
+                lk1.upgrade_to_exclusive(timeout_sec=1.5)
+            except BaseException as exc:
+                t1_err.append(exc)
+
+        thr_up = threading.Thread(target=_upgrade_one)
+        thr_up.start()
+        t1_started.wait(timeout=2.0)
+        time.sleep(0.06)
+        try:
+            expect_yscb_code(lambda: lk2.upgrade_to_exclusive(timeout_sec=1.0), ErrorCode.ILLEGAL_LOCK_REENTRANCY)
+        finally:
+            lk2.release()
+            thr_up.join(timeout=3.0)
+            lk1.release()
+        check(not t1_err, f"First upgrader should succeed once peer shared holder releases: {t1_err}")
+
+        # 2. acquire() wait cancellation raises TaskCancelledException & cross-thread release() clears held state
+        cancel_lk_path = base_hp.join("cancel.lock")
+        holder = FileLock(cancel_lk_path)
+        waiter = FileLock(cancel_lk_path)
+        holder.acquire(shared=False, timeout_sec=2.0)
+        tok = CancellationToken()
+        cancel_timer = threading.Timer(0.05, lambda: tok.cancel(reason="abort_wait"))
+        cancel_timer.start()
+        try:
+            with self.assertRaises(TaskCancelledException):
+                waiter.acquire(shared=False, blocking=True, timeout_sec=3.0, cancel_token=tok)
+        finally:
+            cancel_timer.cancel()
+            waiter.release()
+        rel_thr = threading.Thread(target=holder.release)
+        rel_thr.start()
+        rel_thr.join(timeout=2.0)
+        check(not holder.is_acquired, "Cross-thread release() must unlock FileLock cleanly")
+
+        # 3. atomic_write_stream, read_nofollow_regular_bytes(max_bytes), resolve_contained_child_dir, try_acquire_contained_lock
+        stream_target = base_hp.join("stream_out.bin")
+        written = atomic_write_stream(stream_target, (b"ab", b"cde"))
+        check(written == 5 and read_nofollow_regular_bytes(str(stream_target), max_bytes=16) == b"abcde")
+        check(read_nofollow_regular_bytes(str(stream_target), max_bytes=4) is None, "Exceeding max_bytes must return None")
+        assert_raises_val_error(lambda: atomic_write_stream(stream_target, ("bad-str",)))  # type: ignore[arg-type]
+
+        (base_hp.path / "nested_sub").mkdir(parents=True, exist_ok=True)
+        child_dir = resolve_contained_child_dir(base_hp, expected_name="nested_sub")
+        check(child_dir == base_hp.join("nested_sub"))
+        check(resolve_contained_child_dir(base_hp, expected_name="../escape") is None)
+        held_lk = try_acquire_contained_lock(base_hp, "locks", "a.lock", shared=False)
+        check(held_lk is not None and held_lk.is_acquired)
+        if held_lk is not None:
+            try:
+                check(try_acquire_contained_lock(base_hp, "locks", "a.lock", shared=False) is None)
+            finally:
+                held_lk.release()
+        check(try_acquire_contained_lock(base_hp, "..", "escape.lock", shared=False) is None)

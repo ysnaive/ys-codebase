@@ -60,15 +60,7 @@ from core.foundation import (
     MutableJsonObject,
     TaskId,
 )
-
-
-def _jint(mapping: Optional[Mapping[str, JsonValue]], key: str, default: int = 0) -> int:
-    if mapping is None:
-        return default
-    val = mapping.get(key, default)
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val
-    return default
+from _unit_helpers import jint as _jint
 
 
 class FileConfigView(ConfigViewPort):
@@ -266,7 +258,7 @@ class WorkspaceDispatcherRig:
 def resolve_dedicated_venv_py(hint_path: HostPath) -> HostPath:
     rel_bin = "Scripts/python.exe" if os.name == "nt" else "bin/python"
     for anc in (hint_path.path, *hint_path.path.parents):
-        cand = anc / "dedicated_gdrive_venv" / rel_bin
+        cand = anc / "dedicated_tier1_venv" / rel_bin
         if cand.is_file():
             return HostPath(cand)
     return hint_path if hint_path.path.is_file() else HostPath(Path(sys.executable))

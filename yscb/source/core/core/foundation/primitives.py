@@ -1,23 +1,14 @@
-"""提供全內核零外部依賴之不可變領域值物件（Domain Value Objects）、受控環境變數白名單與工具鏈環境萃取、跨平台路徑與重解析點安全原語、嚴格 int64/UTF-8/有限浮點 JSON 解析與深拷貝，以及線性時間無回溯 POSIX Glob 匹配器。
+"""提供全內核零外部依賴之不可變領域值物件（Domain Value Objects）、純型別收窄守衛、跨平台路徑與重解析點安全原語，以及工作區宿主控制檔常數。
 
 職責邊界：
-- 負責：在資料進入內核時一次性完成型別收窄、字串正規化、路徑穿越與保留裝置名封鎖、JSON 數值／深度／重複鍵／孤立 surrogate 攔截，提供下游各功能域可直接信賴其建構不變量之基礎型別與純驗證函式。
-- 不負責：不建立或修改任何磁碟檔案、不管理檔案鎖或進程生命週期、不執行結構化 `ErrorCode` 包裝（本模組驗證失敗統一拋出標準 `ValueError` / `TypeError` / `RuntimeError`，由上層編解碼器或邊界轉譯為 `YscbError`）。
-
-信任等級：
-- 邊界守衛入口（承接外部不可信原始輸入）：各值物件建構子與 `.parse()`、`extract_toolchain_env`、`is_valid_relative_segment` / `validate_relative_segment`、`strict_parse_json_object` / `clone_strict_json_object` / `validate_wire_json_object` / `validate_json_primitive`、`require_pure_*` / `require_typed_*`、`clamp_wait_sec`、`compile_posix_glob_matcher`。
-- 內部強型別受信任區：一旦取得 `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash` 實例，其內部欄位不變量恆成立，下游模組無須重複檢核格式或編碼。
-
-並發與跨平台不變量：
-- 所有匯出常數與值物件皆為不可變（`Final`、`frozenset`、`tuple`、`@dataclass(frozen=True, slots=True)`），零模組層級可變全域狀態，可跨多執行緒無鎖共享。
-- 路徑區段驗證於所有作業系統一致強制套用 Windows 保留裝置名、尾隨點空白與 NTFS `:` 資料流禁令，確保跨平台工作區與離線套件包 100% 互通；所有執行期關鍵不變量均不使用 `assert`，於 `python3 -O` 最佳化模式下維持同等防禦強度。
+- 負責：在資料進入內核時一次性完成值物件型別收窄、字串正規化、路徑穿越與保留裝置名封鎖、重解析點過濾，以及基礎安全等待夾限與觀察者隔離。
+- 不負責：環境白名單與方言偵測（歸屬 `env_policy.py`）、嚴格 JSON 解析與深拷貝（歸屬 `json_strict.py`）、POSIX Glob 編譯器（歸屬 `glob_matcher.py`）、磁碟寫入或 `ErrorCode` 包裝。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-import json
 import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -25,21 +16,15 @@ import re
 import stat
 import sys
 import threading
-from types import MappingProxyType
 from typing import (
     Callable,
     Final,
-    ForwardRef,
     Iterable,
     Literal,
-    Mapping,
     Optional,
     Sequence,
-    TYPE_CHECKING,
-    TypeAlias,
     TypeVar,
     cast,
-    get_args,
     get_origin,
     overload,
 )
@@ -51,82 +36,15 @@ if sys.version_info >= (3, 12):
 else:
     TYPE_ALIAS_TYPES: Final[tuple[type[object], ...]] = ()
 
-# 定義嚴格 JSON 遞迴型別別名、跨平台旗標與公開／工具鏈環境變數白名單
-# Python 3.12+ 使用 PEP 695 TypeAliasType 作為不可展開葉節點，避免 Python 3.14 PEP 649 get_type_hints 在消費端模組作用域求值內嵌 ForwardRef("JsonValue")
-if TYPE_CHECKING:
-    JsonPrimitive: TypeAlias = None | bool | int | float | str
-    JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
-    JsonObject: TypeAlias = Mapping[str, JsonValue]
-    MutableJsonObject: TypeAlias = dict[str, JsonValue]
-else:
-    JsonPrimitive: TypeAlias = None | bool | int | float | str
-    if sys.version_info >= (3, 12):
-        JsonValue = TypeAliasType(
-            "JsonValue",
-            JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"],
-        )
-    else:
-        JsonValue: TypeAlias = JsonPrimitive | Sequence["JsonValue"] | Mapping[str, "JsonValue"]
-        for _json_branch in get_args(JsonValue):
-            for _json_arg in get_args(_json_branch):
-                if isinstance(_json_arg, ForwardRef):
-                    object.__setattr__(_json_arg, "__forward_module__", __name__)
-    JsonObject: TypeAlias = Mapping[str, JsonValue]
-    MutableJsonObject: TypeAlias = dict[str, JsonValue]
 IS_WINDOWS: Final[bool] = sys.platform == "win32"
-PRIVATE_ENV_PREFIX: Final[str] = "_YSCB_"
-TREE_ID_ENV_KEY: Final[str] = "_YSCB_TREE_ID"
-TEST_SANDBOX_ENV_KEY: Final[str] = "_YSCB_TEST_SANDBOX"
-PUBLIC_TEST_SANDBOX_ENV_KEY: Final[str] = "YSCB_TEST_SANDBOX"
-FORCE_FLIGHT_LOGS_ENV_KEY: Final[str] = "_YSCB_FORCE_FLIGHT_LOGS"
-HOST_DIR_ENV_KEY: Final[str] = "_YSCB_HOST_DIR"
-ROOT_DIR_ENV_KEY: Final[str] = "_YSCB_ROOT_DIR"
-PUBLIC_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
+
+HOST_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
     {
-        "YSCB_NO_DAEMON",
-        "YSCB_FORCE_DAEMON",
-        "YSCB_LOG_LEVEL",
-        "YSCB_NO_UPDATE_CHECK",
-        "YSCB_LOCALE",
-        "YSCB_OFFLINE",
-        "YSCB_CALLER_MODE",
-        "YSCB_CI_APPROVE_GATED",
-        "YSCB_PROFILE_MEM",
-        "YSCB_TEST_SANDBOX",
-        "YSCB_AGENT_MODEL",
+        "yscb.config.json",
+        "yscb.config.local.json",
+        "yscb.py",
+        ".gitignore",
     }
-)
-TOOLCHAIN_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
-    {
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "SSH_AUTH_SOCK",
-        "GIT_SSH_COMMAND",
-        "GIT_AUTHOR_NAME",
-        "GIT_AUTHOR_EMAIL",
-        "GIT_COMMITTER_NAME",
-        "GIT_COMMITTER_EMAIL",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "GOMODCACHE",
-        "NPM_CONFIG_REGISTRY",
-        "HF_ENDPOINT",
-        "HF_HUB_OFFLINE",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-    }
-)
-PYTHON_LAUNCHER_HIJACK_ENV_KEYS: Final[tuple[str, ...]] = (
-    "__PYVENV_LAUNCHER__",
-    "PYTHONSTARTUP",
-    "PYTHONINSPECT",
 )
 
 WIN_IO_REPARSE_TAG_MOUNT_POINT: Final[int] = 0xA0000003
@@ -135,123 +53,7 @@ _WIN_FILE_ATTRIBUTE_REPARSE_POINT: Final[int] = stat.FILE_ATTRIBUTE_REPARSE_POIN
 _WIN_BLOCKED_REPARSE_TAGS: Final[frozenset[int]] = frozenset(
     {WIN_IO_REPARSE_TAG_MOUNT_POINT, WIN_IO_REPARSE_TAG_SYMLINK}
 )
-
-_CI_BOOL_ENV_KEYS: Final[tuple[str, ...]] = (
-    "CI",
-    "GITHUB_ACTIONS",
-    "GITLAB_CI",
-    "TF_BUILD",
-    "BUILDKITE",
-    "CIRCLECI",
-    "TRAVIS",
-)
-_CI_NONEMPTY_ENV_KEYS: Final[tuple[str, ...]] = (
-    "JENKINS_URL",
-    "BITBUCKET_BUILD_NUMBER",
-)
-_ANTIGRAVITY_ENV_KEYS: Final[tuple[str, ...]] = (
-    "ANTIGRAVITY_AGENT",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "ANTIGRAVITY_TRAJECTORY_ID",
-    "ANTIGRAVITY_SESSION",
-    "AGY_AGENT",
-    "AGY_SESSION",
-)
-_CLAUDE_ENV_KEYS: Final[tuple[str, ...]] = (
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_SSE_PORT",
-)
-_CODEX_ENV_KEYS: Final[tuple[str, ...]] = (
-    "CODEX_SANDBOX",
-    "CODEX_THREAD_ID",
-    "CODEX_CI",
-)
-_GEMINI_ENV_KEYS: Final[tuple[str, ...]] = ("GEMINI_CLI",)
-_CURSOR_ENV_KEYS: Final[tuple[str, ...]] = ("CURSOR_AGENT",)
-_OPENCODE_ENV_KEYS: Final[tuple[str, ...]] = ("OPENCODE",)
-_OTHER_AGENT_ENV_KEYS: Final[tuple[str, ...]] = (
-    "AIDER_SESSION",
-    "WINDSURF_AGENT",
-)
-_AGENT_EXACT_ENV_KEYS: Final[tuple[str, ...]] = (
-    *_ANTIGRAVITY_ENV_KEYS,
-    *_CLAUDE_ENV_KEYS,
-    *_CODEX_ENV_KEYS,
-    *_GEMINI_ENV_KEYS,
-    *_CURSOR_ENV_KEYS,
-    *_OPENCODE_ENV_KEYS,
-    *_OTHER_AGENT_ENV_KEYS,
-)
-_FALSY_ENV_TOKENS: Final[frozenset[str]] = frozenset({"", "0", "false", "no", "off"})
-EXPLICIT_CALLER_MODE_ALIASES: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        "agent": "agent",
-        "ai_agent": "agent",
-        "ci": "ci",
-        "ci_pipeline": "ci_pipeline",
-        "non_tty": "non_tty",
-        "noninteractive": "non_tty",
-        "human": "human",
-        "human_tty": "human",
-    }
-)
-EXPLICIT_CALLER_MODE_RANK: Final[Mapping[str, int]] = MappingProxyType(
-    {
-        "agent": 5,
-        "ci": 4,
-        "ci_pipeline": 4,
-        "__unknown__": 3,
-        "non_tty": 2,
-        "human": 1,
-    }
-)
-
-
-_HIJACK_ENV_UPPER: Final[frozenset[str]] = frozenset(k.upper() for k in PYTHON_LAUNCHER_HIJACK_ENV_KEYS)
-_INLINE_PROXY_CRED_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|(?<=[\s,;]))([a-zA-Z][a-zA-Z0-9+.-]*://|//)?[^/\s?#]+@")
-
-
-def _scrub_inline_url_credentials(raw_val: str) -> str:
-    """輸入前提：`raw_val` 為環境變數 URL 純 `str`。核心轉換：以正則剝除 URL 協議頭後方內嵌之 `user:pass@` 憑證區段。回傳保證與拋錯條件：回傳脫敏後純 `str`，不拋出例外。"""
-    return _INLINE_PROXY_CRED_RE.sub(lambda m: m.group(1) or "", raw_val)
-
-
-# 從不可信宿主環境篩選安全開發工具鏈變數，剝除內嵌憑證與命令注入字元
-def extract_toolchain_env(raw_env: Mapping[str, str]) -> dict[str, str]:
-    """輸入前提：`raw_env` 必須實作 `Mapping` 介面（通常為 `os.environ` 或呼叫端環境字典；內部會逐項過濾非純 `str` 鍵值）。核心轉換／檢查：以大小寫不敏感方式篩選命中 `TOOLCHAIN_ENV_ALLOWLIST` 之開發工具鏈、代理、CA 憑證路徑與 SSH Agent 變數；強制剔除含空字串、`=`、NUL 字元、孤立 UTF-16 surrogate、`PYTHON_LAUNCHER_HIJACK_ENV_KEYS`、`PYTHON*`、`PIP_*`、`_YSCB_*`、`YSCB_*`、`VIRTUAL_ENV`，攔截含命令注入字元之 `GIT_SSH_COMMAND`，並剝除代理與套件庫 URL 內嵌之 `user:pass@` 憑證。回傳保證與拋錯條件：當 `raw_env` 非 `Mapping` 時拋出 `ValueError`；否則回傳已完成憑證脫敏與注入過濾之全新 `dict[str, str]`。"""
-    if not isinstance(raw_env, Mapping):
-        raise ValueError(f"extract_toolchain_env requires a Mapping[str, str], got {type(raw_env).__name__}")
-    out: dict[str, str] = {}
-    for k, v in raw_env.items():
-        if type(k) is not str or type(v) is not str or not k or "=" in k or "\x00" in k or "\x00" in v:
-            continue
-        try:
-            k.encode("utf-8")
-            v.encode("utf-8")
-        except UnicodeEncodeError:
-            continue
-        ku = k.upper()
-        if (
-            ku in _HIJACK_ENV_UPPER
-            or ku.startswith(("PYTHON", "PIP_", PRIVATE_ENV_PREFIX, "YSCB_"))
-            or ku == "VIRTUAL_ENV"
-        ):
-            continue
-        if ku in TOOLCHAIN_ENV_ALLOWLIST:
-            if ku == "GIT_SSH_COMMAND" and any(ch in v for ch in (";", "&", "|", "`", "\n", "\r", "$", "<", ">")):
-                continue
-            if ku in ("HTTP_PROXY", "HTTPS_PROXY", "NPM_CONFIG_REGISTRY", "HF_ENDPOINT"):
-                out[k] = _scrub_inline_url_credentials(v)
-            else:
-                out[k] = v
-    return out
 _POSIX_SYS_ROOT_LINKS: Final[frozenset[str]] = frozenset({"tmp", "var", "etc", "run"})
-# JSON 巢狀深度護欄與跨平台（含 Windows 保留裝置名與重解析點）路徑區段驗證原語
-MAX_USER_JSON_DEPTH: Final[int] = 128
-MAX_ENVELOPE_JSON_DEPTH: Final[int] = MAX_USER_JSON_DEPTH + 6
-MAX_PARSE_JSON_DEPTH: Final[int] = MAX_ENVELOPE_JSON_DEPTH + 2
 _T = TypeVar("_T")
 
 _WIN_RESERVED_DEVICE_STEMS: Final[frozenset[str]] = frozenset(
@@ -1048,6 +850,19 @@ def make_trusted_host_path(raw: str) -> HostPath:
     return HostPath(_TrustedCanonicalHostPath(raw))
 
 
+def canonicalize_trusted_host_path(
+    raw_str: str,
+    *,
+    parent_realpath_memo: Optional[dict[str, str]] = None,
+) -> HostPath:
+    """於選配父目錄 realpath 備忘錄協助下完成路徑驗證並建構 `HostPath`。"""
+    _resolved, norm_key = _validate_and_canonicalize_host_path_str(
+        raw_str,
+        parent_realpath_memo=parent_realpath_memo,
+    )
+    return HostPath(_TrustedCanonicalHostPath(norm_key))
+
+
 def make_trusted_space_path(norm: str) -> SpacePath:
     """內部快速建構已逐段驗證之正規 POSIX SpacePath。"""
     trusted: object = _TrustedSpacePath(norm)
@@ -1238,20 +1053,9 @@ def _resolve_canonical_host_path(raw_str: str) -> Path:
     return Path(safe_realpath(cand_str))
 
 
-# 純型別執行期收窄守衛與無別名共享之嚴格 int64/UTF-8 JSON 解析與深拷貝原語
+# 純型別執行期收窄守衛
 INT64_MIN: Final[int] = -(1 << 63)
 INT64_MAX: Final[int] = (1 << 63) - 1
-
-
-def _parse_bounded_json_int(token: str) -> int:
-    """輸入前提：`token` 為 `json.loads` 傳入之整數字元序列。核心轉換／檢查：先以 20 位數上限防禦超大整數轉換 DoS，再轉為 `int` 並驗證落於 `[INT64_MIN, INT64_MAX]`。回傳保證與拋錯條件：回傳有號 64 位元 `int`；溢位時拋出 `ValueError`。"""
-    digits = token[1:] if token[:1] in ("+", "-") else token
-    if len(digits) > 20:
-        raise ValueError("JSON integer out of int64 range.")
-    val = int(token)
-    if not (INT64_MIN <= val <= INT64_MAX):
-        raise ValueError("JSON integer out of int64 range.")
-    return val
 
 
 def require_pure_str(val: object, label: str = "value", *, non_empty: bool = False) -> str:
@@ -1378,202 +1182,6 @@ def is_valid_type_annotation(tp_val: object) -> bool:
     )
 
 
-def _check_strict_json_scalar(val: object, *, label: str) -> JsonPrimitive:
-    """輸入前提：`val` 為待驗純量物件，`label` 為錯誤前綴。核心轉換／檢查：明確拒絕未編碼 `Enum` 與 `int`/`float`/`str` 自訂子類別，驗證 `None`、純 `bool`、int64 純 `int`、有限純 `float` 與合法 UTF-8 純 `str`。回傳保證與拋錯條件：回傳合法 `JsonPrimitive`；子類別或數值越界拋出 `ValueError`，不支援型別拋出 `TypeError`。"""
-    t = type(val)
-    if t is str:
-        if not val.isascii():
-            val.encode("utf-8")
-        return val
-    if t is int:
-        if val < INT64_MIN or val > INT64_MAX:
-            raise ValueError(f"{label} integer out of int64 range: {val!r}")
-        return val
-    if val is None or t is bool:
-        return val
-    if t is float:
-        if not math.isfinite(val):
-            raise ValueError(f"{label} float must be finite: {val!r}")
-        return val
-    if isinstance(val, Enum):
-        raise ValueError(f"{label} forbids unencoded Enum {t.__name__}")
-    if isinstance(val, (int, float, str)):
-        raise ValueError(f"{label} forbids custom scalar subclass {t.__name__}")
-    raise TypeError(f"{label} contains unsupported JSON type {t.__name__}")
-
-
-def validate_json_primitive(val: object, label: str = "payload") -> JsonPrimitive:
-    """輸入前提：`val` 為待驗 JSON 純量物件。核心轉換：呼叫 `_check_strict_json_scalar` 並將 `TypeError` 統一轉譯為 `ValueError`。回傳保證與拋錯條件：回傳合法 `JsonPrimitive`；任何非合法純量皆拋出 `ValueError`。"""
-    try:
-        return _check_strict_json_scalar(val, label=label)
-    except TypeError as exc:
-        raise ValueError(f"{label} contains unsupported JSON type {type(val).__name__}") from exc
-
-
-def _validate_wire_json_node(cur: object, depth: int, max_depth: int, label: str) -> None:
-    """無配置驗證線路 JSON 節點：優先精確內建型別快分派，避開熱路徑 ABC isinstance 與空字典配置。"""
-    if depth > max_depth:
-        raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
-    t = type(cur)
-    if t is str:
-        if not cur.isascii():
-            cur.encode("utf-8")
-        return
-    if t is int:
-        if cur < INT64_MIN or cur > INT64_MAX:
-            raise ValueError(f"{label} integer out of int64 range: {cur!r}")
-        return
-    if cur is None or t is bool:
-        return
-    if t is float:
-        if not math.isfinite(cur):
-            raise ValueError(f"{label} float must be finite: {cur!r}")
-        return
-    if t is dict:
-        next_d = depth + 1
-        for k, v in cur.items():
-            if type(k) is not str:
-                raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
-            if not k.isascii():
-                k.encode("utf-8")
-            _validate_wire_json_node(v, next_d, max_depth, label)
-        return
-    if t is list or t is tuple:
-        next_d = depth + 1
-        for item in cur:
-            _validate_wire_json_node(item, next_d, max_depth, label)
-        return
-    if isinstance(cur, Mapping):
-        next_d = depth + 1
-        for k, v in cur.items():
-            if type(k) is not str:
-                raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
-            if not k.isascii():
-                k.encode("utf-8")
-            _validate_wire_json_node(v, next_d, max_depth, label)
-        return
-    if isinstance(cur, (list, tuple)):
-        next_d = depth + 1
-        for item in cur:
-            _validate_wire_json_node(item, next_d, max_depth, label)
-        return
-    _check_strict_json_scalar(cur, label=label)
-
-
-def _walk_strict_json(
-    cur: object,
-    depth: int,
-    max_depth: int,
-    label: str,
-    *,
-    clone: bool,
-) -> JsonValue:
-    """輸入前提：`cur` 為待走訪 JSON 結構，`depth`/`max_depth` 控制巢狀深度，`clone` 指定是否同步建構深拷貝。核心轉換／檢查：遞迴驗證深度上限、`Mapping` 鍵必為合法 UTF-8 純 `str`、序列僅限 `list`/`tuple` 且葉節點符合 `_check_strict_json_scalar`；`clone=True` 時回傳全新 `dict`/`list` 樹。回傳保證與拋錯條件：回傳深拷貝樹或 `None`；超深、非法型別或數值越界拋出 `ValueError` / `TypeError`。"""
-    if not clone:
-        _validate_wire_json_node(cur, depth, max_depth, label)
-        return None
-    if depth > max_depth:
-        raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
-    t = type(cur)
-    if t is str:
-        if not cur.isascii():
-            cur.encode("utf-8")
-        return cur
-    if t is int:
-        if cur < INT64_MIN or cur > INT64_MAX:
-            raise ValueError(f"{label} integer out of int64 range: {cur!r}")
-        return cur
-    if cur is None or t is bool:
-        return cur
-    if t is float:
-        if not math.isfinite(cur):
-            raise ValueError(f"{label} float must be finite: {cur!r}")
-        return cur
-    if t is dict or isinstance(cur, Mapping):
-        next_d = depth + 1
-        out_map: MutableJsonObject = {}
-        for k, v in cur.items():
-            if type(k) is not str:
-                raise TypeError(f"{label} mapping key must be exact str, got {type(k).__name__}")
-            if not k.isascii():
-                k.encode("utf-8")
-            out_map[k] = _walk_strict_json(v, next_d, max_depth, label, clone=True)
-        return out_map
-    if t is list or t is tuple or isinstance(cur, (list, tuple)):
-        next_d = depth + 1
-        return [_walk_strict_json(item, next_d, max_depth, label, clone=True) for item in cur]
-    return _check_strict_json_scalar(cur, label=label)
-
-
-def _parse_strict_json_float(token: str) -> float:
-    """json.loads parse_float 回呼：拒絕溢位為非有限值之浮點數。"""
-    val = float(token)
-    if not math.isfinite(val):
-        raise ValueError(f"Overflowing non-finite JSON float rejected: {token}")
-    return val
-
-
-def reject_nonfinite_json_constant(token: str) -> None:
-    """json.loads parse_constant 回呼：拒絕 NaN / Infinity / -Infinity。"""
-    raise ValueError(f"Non-finite JSON constant rejected: {token}")
-
-
-def _validate_parsed_json_depth_only(cur: object, depth: int, max_depth: int, label: str) -> None:
-    """僅檢查已由 json.loads 完成純量驗證且無 \\u 轉義之樹巢狀深度。"""
-    if depth > max_depth:
-        raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
-    t = type(cur)
-    if t is dict:
-        next_d = depth + 1
-        for v in cur.values():
-            vt = type(v)
-            if vt is dict or vt is list:
-                _validate_parsed_json_depth_only(v, next_d, max_depth, label)
-            elif next_d > max_depth:
-                raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
-    elif t is list:
-        next_d = depth + 1
-        for item in cur:
-            it = type(item)
-            if it is dict or it is list:
-                _validate_parsed_json_depth_only(item, next_d, max_depth, label)
-            elif next_d > max_depth:
-                raise ValueError(f"{label} exceeded maximum JSON nesting depth ({max_depth}).")
-
-
-def validate_wire_json_object(
-    payload: object,
-    *,
-    max_depth: int = MAX_ENVELOPE_JSON_DEPTH,
-    label: str = "payload",
-) -> None:
-    """輸入前提：`payload` 預期為頂層 JSON 物件 `Mapping`，`max_depth` 預設為 `MAX_ENVELOPE_JSON_DEPTH`。核心轉換／檢查：不配置複本（`clone=False`）直接走訪驗證整棵樹符合嚴格線路 JSON 規範，並將 `RecursionError` 轉為 `ValueError`。回傳保證與拋錯條件：通過回傳 `None`；頂層或鍵型別錯誤拋出 `TypeError`，深度／數值／UTF-8 違規拋出 `ValueError`。"""
-    if not isinstance(payload, Mapping):
-        raise TypeError(f"{label} must be a JSON object Mapping, got {type(payload).__name__}")
-    try:
-        _walk_strict_json(payload, 0, max_depth, label, clone=False)
-    except RecursionError as exc:
-        raise ValueError(f"{label} exceeded maximum JSON recursion depth.") from exc
-
-
-def clone_strict_json_object(
-    payload: object,
-    *,
-    max_depth: int = MAX_USER_JSON_DEPTH,
-    label: str = "payload",
-) -> MutableJsonObject:
-    """輸入前提：`payload` 預期為 JSON 物件 `Mapping`，`max_depth` 預設為 `MAX_USER_JSON_DEPTH`。核心轉換／檢查：以 `clone=True` 執行完整嚴格 JSON 驗證並產生無容器別名共享（将 `tuple` 正規化為 `list`）之全新可變字典。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；任何型別、深度或數值違規統一拋出 `ValueError`。"""
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"{label} must be a JSON object Mapping, got {payload!r}")
-    try:
-        cloned = _walk_strict_json(payload, 0, max_depth, label, clone=True)
-    except (TypeError, RecursionError) as exc:
-        raise ValueError(f"{label} validation failed: {exc}") from exc
-    if not isinstance(cloned, dict):
-        raise ValueError(f"{label} must clone to dict.")
-    return cloned
-
-
 def require_non_none(val: Optional[_T], message: str = "Expected non-None invariant") -> _T:
     """輸入前提：`val` 為 `Optional[_T]`，`message` 為斷言失敗訊息。核心轉換／檢查：以顯式 `if val is None: raise RuntimeError` 取代會在 `python3 -O` 下被剝除之 `assert`，收窄執行期型別。回傳保證與拋錯條件：非 `None` 時原樣回傳 `val`；為 `None` 時拋出 `RuntimeError`。"""
     if val is None:
@@ -1581,56 +1189,7 @@ def require_non_none(val: Optional[_T], message: str = "Expected non-None invari
     return val
 
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, JsonValue]]) -> MutableJsonObject:
-    """輸入前提：`pairs` 為 `json.loads` `object_pairs_hook` 傳入之 `(key, value)` 序列。核心轉換／檢查：逐對寫入新字典，一旦發現同名鍵重複出現立即拒絕，防止權限或組態欄位遭重複鍵覆寫攻擊。回傳保證與拋錯條件：回傳無重複鍵之 `MutableJsonObject`；遇重複鍵拋出 `ValueError`。"""
-    out: MutableJsonObject = {}
-    for key, val in pairs:
-        if key in out:
-            raise ValueError(f"Duplicate JSON object key rejected: {key!r}")
-        out[key] = val
-    return out
-
-
-def strict_parse_json_value(
-    raw_text: str,
-    *,
-    max_depth: int = MAX_PARSE_JSON_DEPTH,
-) -> JsonValue:
-    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`，`max_depth` 為正整數深度上限。核心轉換／檢查：驗證 `raw_text` 為合法 UTF-8 純字串後呼叫 `json.loads`（掛載重複鍵攔截、int64 範圍限制、有限浮點與 `NaN`/`Infinity` 常數拒絕），並驗證巢狀深度與孤立 surrogate。回傳保證與拋錯條件：回傳任意合法 `JsonValue`；語法、型別、深度或編碼違規一律拋出 `ValueError`。"""
-    require_pure_str(raw_text, "raw_text")
-    require_pure_int(max_depth, "strict_parse_json_value.max_depth", min_val=1)
-    try:
-        decoded: JsonValue = json.loads(
-            raw_text,
-            object_pairs_hook=_reject_duplicate_json_keys,
-            parse_constant=reject_nonfinite_json_constant,
-            parse_float=_parse_strict_json_float,
-            parse_int=_parse_bounded_json_int,
-        )
-    except RecursionError as exc:
-        raise ValueError("JSON nesting depth limit exceeded.") from exc
-    if "\\u" not in raw_text:
-        try:
-            _validate_parsed_json_depth_only(decoded, 0, max_depth, "JSON")
-        except RecursionError as exc:
-            raise ValueError("JSON exceeded maximum JSON recursion depth.") from exc
-    else:
-        try:
-            validate_wire_json_object({"v": decoded}, max_depth=max_depth + 1, label="JSON")
-        except TypeError as exc:
-            raise ValueError(str(exc)) from exc
-    return decoded
-
-
-def strict_parse_json_object(raw_text: str) -> MutableJsonObject:
-    """輸入前提：`raw_text` 為原始 JSON 文字純 `str`。核心轉換／檢查：委派 `strict_parse_json_value` 解析並確認頂層為 `dict`。回傳保證與拋錯條件：回傳全新 `MutableJsonObject`；非頂層物件、語法、深度或編碼違規一律拋出 `ValueError`。"""
-    decoded = strict_parse_json_value(raw_text, max_depth=MAX_PARSE_JSON_DEPTH)
-    if not isinstance(decoded, dict):
-        raise ValueError("Expected top-level JSON object.")
-    return decoded
-
-
-# 跨平台安全等待秒數夾限、POSIX 系統根目錄符號連結白名單與線性 DP Glob 匹配器
+# 跨平台安全等待秒數夾限與 POSIX 系統根目錄符號連結白名單
 MAX_SAFE_WAIT_SEC: Final[float] = min(86400.0 * 7.0, float(threading.TIMEOUT_MAX) * 0.5)
 
 
@@ -1643,7 +1202,7 @@ def safe_real_to_float(val: object, *, label: str = "value") -> float:
     return val
 
 
-def _validate_min_sec(min_sec: float) -> float:
+def validate_min_sec(min_sec: float) -> float:
     """輸入前提：`min_sec` 為待驗最小等待秒數下限。核心轉換／檢查：經 `safe_real_to_float` 驗證有限且 `>= 0.0`，並截斷至不超過平台安全上限 `MAX_SAFE_WAIT_SEC`。回傳保證與拋錯條件：回傳 `[0.0, MAX_SAFE_WAIT_SEC]` 內之 `float`；負數、`NaN`、`Inf` 或非純數值拋出 `ValueError`。"""
     f_min = safe_real_to_float(min_sec, label="min_sec")
     if not math.isfinite(f_min) or f_min < 0.0:
@@ -1682,7 +1241,7 @@ def clamp_wait_sec(
     label: str = "timeout_sec",
 ) -> Optional[float]:
     """輸入前提：`timeout_sec` 為等待秒數或 `None`（由 `allow_none` 控制是否允許 `None`，`allow_inf` 控制是否允許無窮大或負值夾限），`min_sec` 為非負有限下限。核心轉換：驗證 `min_sec` 與旗標；`allow_inf=False` 時嚴格要求有限且 `>= 0.0`，`allow_inf=True` 時攔截 `NaN` 並將數值夾限於 `[safe_min, MAX_SAFE_WAIT_SEC]`。回傳保證與拋錯條件：回傳 `None`（僅當 `allow_none=True` 且輸入為 `None`）或安全區間內 `float`；違規時拋出 `ValueError`。"""
-    safe_min = _validate_min_sec(min_sec)
+    safe_min = validate_min_sec(min_sec)
     require_pure_bool(allow_inf, "clamp_wait_sec.allow_inf")
     require_pure_bool(allow_none, "clamp_wait_sec.allow_none")
     if timeout_sec is None:
@@ -1727,110 +1286,6 @@ def is_path_symlink_or_reparse(path: str | os.PathLike[str]) -> bool:
     return is_stat_symlink_or_reparse(st)
 
 
-def is_env_token_truthy(val: Optional[str]) -> bool:
-    """輸入前提：`val` 為選配環境變數值字串。核心轉換：修剪並轉小寫比對 `_FALSY_ENV_TOKENS`（空、`0`/`false`/`no`/`off` 為假）。回傳保證：回傳純 `bool`，不拋錯。"""
-    if val is None:
-        return False
-    return val.strip().lower() not in _FALSY_ENV_TOKENS
-
-
-def normalize_upper_env(env_map: Mapping[str, str]) -> dict[str, str]:
-    """輸入前提：`env_map` 為原始環境變數映射。核心轉換：正規化為大寫鍵，保留真值優於假值、精確大寫鍵優於混寫鍵。回傳保證：回傳新 `dict[str, str]`。"""
-    out: dict[str, str] = {}
-    exact_seen: set[str] = set()
-    for k, v in env_map.items():
-        if not (isinstance(k, str) and isinstance(v, str)):
-            continue
-        up = k.upper()
-        is_exact = k == up
-        new_truthy = is_env_token_truthy(v)
-        if up not in out:
-            out[up] = v
-            if is_exact:
-                exact_seen.add(up)
-        else:
-            old_truthy = is_env_token_truthy(out[up])
-            if new_truthy and not old_truthy:
-                out[up] = v
-                if is_exact:
-                    exact_seen.add(up)
-            elif new_truthy and old_truthy and is_exact and up not in exact_seen:
-                out[up] = v
-                exact_seen.add(up)
-    return out
-
-
-def _canonical_explicit_caller_mode_token(raw_val: str) -> str:
-    """將 `YSCB_CALLER_MODE` 原始值正規化為標準別名或 `'__unknown__'`（空字串回 `''`）。"""
-    cleaned = raw_val.strip().lower().replace("-", "_")
-    if not cleaned:
-        return ""
-    return EXPLICIT_CALLER_MODE_ALIASES.get(cleaned, "__unknown__")
-
-
-def resolve_explicit_caller_mode_token(env_map: Mapping[str, str]) -> str:
-    """輸入前提：`env_map` 為環境變數映射。核心轉換：精確非空 `YSCB_CALLER_MODE` 優先鎖定，否則依 `EXPLICIT_CALLER_MODE_RANK` 取最嚴格模式權杖。回傳保證：回傳正規化權杖或空字串。"""
-    exact_raw = env_map.get("YSCB_CALLER_MODE")
-    if isinstance(exact_raw, str):
-        exact_tok = _canonical_explicit_caller_mode_token(exact_raw)
-        if exact_tok:
-            return exact_tok
-    best_tok = ""
-    best_rank = 0
-    for k, v in env_map.items():
-        if isinstance(k, str) and isinstance(v, str) and k.upper() == "YSCB_CALLER_MODE":
-            cand = _canonical_explicit_caller_mode_token(v)
-            rank = EXPLICIT_CALLER_MODE_RANK.get(cand, 0)
-            if rank > best_rank:
-                best_rank = rank
-                best_tok = cand
-    return best_tok
-
-
-def detect_host_dialect_from_env(upper_env: Mapping[str, str]) -> Optional[str]:
-    """輸入前提：`upper_env` 為大寫鍵環境映射。核心轉換：依既定優先序比對內建 AI 宿主環境變數鍵群組。回傳保證：命中回傳方言識別字串，否則回傳 `None`。"""
-    if any(is_env_token_truthy(upper_env.get(key)) for key in _ANTIGRAVITY_ENV_KEYS):
-        return "nouns-antigravity"
-    if any(is_env_token_truthy(upper_env.get(key)) for key in _CLAUDE_ENV_KEYS):
-        return "nouns-claude"
-    if any(is_env_token_truthy(upper_env.get(key)) for key in _CODEX_ENV_KEYS):
-        return "nouns-codex"
-    if any(is_env_token_truthy(upper_env.get(key)) for key in _GEMINI_ENV_KEYS):
-        return "nouns-gemini"
-    if any(is_env_token_truthy(upper_env.get(key)) for key in _CURSOR_ENV_KEYS):
-        return "nouns-cursor"
-    if any(is_env_token_truthy(upper_env.get(key)) for key in _OPENCODE_ENV_KEYS):
-        return "nouns-opencode"
-    return None
-
-
-def matches_ci_env(upper_env: Mapping[str, str]) -> bool:
-    """輸入前提：`upper_env` 為大寫鍵環境映射。核心轉換：核對布林型與非空型 CI 環境鍵集合。回傳保證：命中回傳 `True`，否則回傳 `False`。"""
-    for key in _CI_BOOL_ENV_KEYS:
-        if is_env_token_truthy(upper_env.get(key)):
-            return True
-    for key in _CI_NONEMPTY_ENV_KEYS:
-        raw = upper_env.get(key)
-        if raw is not None and raw.strip() and is_env_token_truthy(raw):
-            return True
-    return False
-
-
-def matches_agent_env(upper_env: Mapping[str, str], extra_prefixes_upper: tuple[str, ...] = ()) -> bool:
-    """輸入前提：`upper_env` 為大寫鍵環境映射，`extra_prefixes_upper` 為已大寫化自訂前綴元組。核心轉換：比對內建 Agent 環境鍵與擴充前綴。回傳保證：命中回傳 `True`，否則回傳 `False`。"""
-    for exact_key in _AGENT_EXACT_ENV_KEYS:
-        if is_env_token_truthy(upper_env.get(exact_key)):
-            return True
-    if not extra_prefixes_upper:
-        return False
-    for key, val in upper_env.items():
-        if not is_env_token_truthy(val):
-            continue
-        if any(key.startswith(pfx) for pfx in extra_prefixes_upper if pfx):
-            return True
-    return False
-
-
 def is_allowed_posix_root_symlink(raw_path: str | os.PathLike[str]) -> bool:
     """輸入前提：`raw_path` 為絕對或相對路徑。核心轉換／檢查：僅於非 Windows 平台且路徑為根目錄直接子項 `/tmp`、`/var`、`/etc`、`/run` 時，以 `os.lstat` 確認該連結本身為 `uid == 0`（root 擁有）之 symlink 且目標為真實目錄（相容 macOS `/var -> /private/var` 與 Linux `/run`）。回傳保證與拋錯條件：符合系統根別名條件回傳 `True`，其餘或 `OSError` 回傳 `False`；不拋出例外。"""
     if IS_WINDOWS:
@@ -1865,222 +1320,3 @@ def normalize_posix_root_alias(raw_path: str) -> str:
         return raw_path
     return f"{real_top}/{rest}" if sep else real_top
 
-
-_GlobCharClassSpec: TypeAlias = tuple[frozenset[str], tuple[tuple[int, int], ...], bool]
-_GlobSegToken: TypeAlias = tuple[str, str | _GlobCharClassSpec]
-
-
-def _compile_single_glob_segment_matcher(seg_pat: str) -> Callable[[str], bool]:
-    """輸入前提：`seg_pat` 為不含 `'/'` 之單層 POSIX Glob 區段字串。核心轉換／檢查：將連續 `*` 折疊為單一萬用權杖、解析 `[!...]` 字元集並檢核 `ord(c1) <= ord(c2)`，產生雙指標單星號回退之線性時間匹配閉包（最壞時間 O(|P|*|S|) 且零回溯堆疊）。回傳保證與拋錯條件：回傳 `Callable[[str], bool]`；反向字元範圍如 `[z-a]` 時拋出 `ValueError`。"""
-    idx = 0
-    length = len(seg_pat)
-    seg_tokens: list[_GlobSegToken] = []
-    while idx < length:
-        ch = seg_pat[idx]
-        idx += 1
-        if ch == "*":
-            while idx < length and seg_pat[idx] == "*":
-                idx += 1
-            seg_tokens.append(("*", ""))
-        elif ch == "?":
-            seg_tokens.append(("?", ""))
-        elif ch == "[":
-            cur = idx
-            if cur < length and seg_pat[cur] == "!":
-                cur += 1
-                if cur < length and seg_pat[cur] == "]":
-                    cur += 1
-            elif (
-                cur + 1 < length
-                and seg_pat[cur] == "^"
-                and seg_pat[cur + 1] == "]"
-                and "]" in seg_pat[cur + 2 :]
-                and "[" not in seg_pat[cur + 2 : seg_pat.index("]", cur + 2)]
-            ):
-                cur += 2
-            elif cur < length and seg_pat[cur] == "]":
-                cur += 1
-            while cur < length and seg_pat[cur] != "]":
-                cur += 1
-            if cur >= length:
-                seg_tokens.append(("L", "["))
-            else:
-                body = seg_pat[idx:cur]
-                idx = cur + 1
-                negated = body.startswith("!")
-                inner = body[1:] if negated else body
-                lit_chars: set[str] = set()
-                ord_ranges: list[tuple[int, int]] = []
-                pos_in = 0
-                in_len = len(inner)
-                while pos_in < in_len:
-                    if pos_in + 2 < in_len and inner[pos_in + 1] == "-":
-                        c1 = inner[pos_in]
-                        c2 = inner[pos_in + 2]
-                        if ord(c1) > ord(c2):
-                            raise ValueError(
-                                f"Invalid POSIX glob segment {seg_pat!r}: reversed character range '{c1}-{c2}'."
-                            )
-                        ord_ranges.append((ord(c1), ord(c2)))
-                        pos_in += 3
-                    else:
-                        lit_chars.add(inner[pos_in])
-                        pos_in += 1
-                cls_spec: _GlobCharClassSpec = (frozenset(lit_chars), tuple(ord_ranges), negated)
-                seg_tokens.append(("C", cls_spec))
-        else:
-            seg_tokens.append(("L", ch))
-
-    frozen_toks = tuple(seg_tokens)
-    t_len = len(frozen_toks)
-    if t_len == 1 and frozen_toks[0][0] == "*":
-        return lambda seg: "/" not in seg
-
-    def _match_seg(cand_seg: str) -> bool:
-        if "/" in cand_seg:
-            return False
-        p_i = 0
-        s_i = 0
-        s_len = len(cand_seg)
-        star_i = -1
-        match_s = 0
-        while s_i < s_len:
-            if p_i < t_len and frozen_toks[p_i][0] == "*":
-                star_i = p_i
-                match_s = s_i
-                p_i += 1
-            elif p_i < t_len:
-                tk = frozen_toks[p_i]
-                tk_kind = tk[0]
-                c_ch = cand_seg[s_i]
-                matched_one = False
-                if tk_kind == "?":
-                    matched_one = True
-                elif tk_kind == "L":
-                    matched_one = c_ch == tk[1]
-                else:
-                    cls_p = tk[1]
-                    if isinstance(cls_p, tuple):
-                        c_set, r_tup, is_neg = cls_p
-                        cp_v = ord(c_ch)
-                        in_c = (c_ch in c_set) or any(lo <= cp_v <= hi for lo, hi in r_tup)
-                        matched_one = (not in_c) if is_neg else in_c
-                if matched_one:
-                    p_i += 1
-                    s_i += 1
-                elif star_i != -1:
-                    p_i = star_i + 1
-                    match_s += 1
-                    s_i = match_s
-                else:
-                    return False
-            elif star_i != -1:
-                p_i = star_i + 1
-                match_s += 1
-                s_i = match_s
-            else:
-                return False
-        while p_i < t_len and frozen_toks[p_i][0] == "*":
-            p_i += 1
-        return p_i == t_len
-
-    return _match_seg
-
-
-def compile_posix_glob_matcher(
-    pattern: str,
-    *,
-    allow_dir_prefix: bool = False,
-    preserve_leading_slash: bool = False,
-    require_trailing_descendant: bool = False,
-) -> Callable[[str], bool]:
-    """輸入前提：`pattern` 為非空純 `str`，三項匹配策略旗標為純 `bool`。核心轉換：折疊連續 `**` 並將各單層區段預編譯為無回溯正則，回傳基於一維狀態陣列動態規劃（DP）之閉包匹配器，徹底消除惡意多星號萬用字元引發之指數級 ReDoS 回溯風險。回傳保證與拋錯條件：回傳執行緒安全之 `Callable[[str], bool]`（對非 `str` 候選安全回傳 `False`）；非法 pattern 或旗標型別拋出 `ValueError`。"""
-    require_pure_str(pattern, "pattern", non_empty=True)
-    require_pure_bool(allow_dir_prefix, "allow_dir_prefix")
-    require_pure_bool(preserve_leading_slash, "preserve_leading_slash")
-    require_pure_bool(require_trailing_descendant, "require_trailing_descendant")
-
-    leading_slashes = ""
-    if preserve_leading_slash:
-        slash_cnt = len(pattern) - len(pattern.lstrip("/"))
-        leading_slashes = "/" * slash_cnt
-    body_pat = pattern[len(leading_slashes) :] if leading_slashes else pattern
-    raw_segs = [seg for seg in body_pat.split("/") if seg]
-    collapsed: list[str] = []
-    for seg in raw_segs:
-        if seg == "**" and collapsed and collapsed[-1] == "**":
-            continue
-        collapsed.append(seg)
-
-    def _extract_glob_sub(candidate: str) -> Optional[str]:
-        if type(candidate) is not str:
-            return None
-        if preserve_leading_slash:
-            if leading_slashes:
-                if not candidate.startswith(leading_slashes):
-                    return None
-                rem = candidate[len(leading_slashes) :]
-                return None if rem.startswith("/") else rem
-            return None if candidate.startswith("/") else candidate
-        return candidate
-
-    if not collapsed:
-        if allow_dir_prefix:
-            return lambda cand: _extract_glob_sub(cand) is not None
-        return lambda cand: (sub := _extract_glob_sub(cand)) is not None and not sub.strip("/")
-
-    if collapsed == ["**"]:
-        if require_trailing_descendant:
-            return lambda cand: (sub := _extract_glob_sub(cand)) is not None and bool(sub.strip("/"))
-        return lambda cand: _extract_glob_sub(cand) is not None
-
-    compiled_tokens: list[Optional[Callable[[str], bool]]] = []
-    for seg in collapsed:
-        if seg == "**":
-            compiled_tokens.append(None)
-        else:
-            compiled_tokens.append(_compile_single_glob_segment_matcher(seg))
-
-    tokens = tuple(compiled_tokens)
-    num_tokens = len(tokens)
-    trailing_ds_strict = require_trailing_descendant and tokens[-1] is None
-
-    def _advance_epsilon(states: list[bool], *, allow_final_ds: bool) -> None:
-        for t_idx in range(num_tokens):
-            if states[t_idx] and tokens[t_idx] is None:
-                if t_idx == num_tokens - 1 and not allow_final_ds:
-                    continue
-                states[t_idx + 1] = True
-
-    def _match(candidate: str) -> bool:
-        sub = _extract_glob_sub(candidate)
-        if sub is None:
-            return False
-        cand_segs = [s for s in sub.split("/") if s]
-        states = [False] * (num_tokens + 1)
-        states[0] = True
-        _advance_epsilon(states, allow_final_ds=(not trailing_ds_strict))
-        if not cand_segs:
-            return states[num_tokens]
-        for s_idx, c_seg in enumerate(cand_segs):
-            nxt = [False] * (num_tokens + 1)
-            consumed_final_ds = False
-            for t_idx in range(num_tokens):
-                if not states[t_idx]:
-                    continue
-                tok_fn = tokens[t_idx]
-                if tok_fn is None:
-                    nxt[t_idx] = True
-                    if t_idx == num_tokens - 1:
-                        consumed_final_ds = True
-                elif tok_fn(c_seg):
-                    nxt[t_idx + 1] = True
-            _advance_epsilon(nxt, allow_final_ds=(not trailing_ds_strict))
-            if consumed_final_ds:
-                nxt[num_tokens] = True
-            states = nxt
-            if allow_dir_prefix and states[num_tokens] and s_idx < len(cand_segs) - 1:
-                return True
-        return states[num_tokens]
-
-    return _match

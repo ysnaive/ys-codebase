@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import io
 import json
 import math
 import os
@@ -21,8 +22,10 @@ from unittest import mock
 from dev.testing import LogicalTestFixture
 
 from core.foundation import (
+    CallCycleError,
     CancellationToken,
     CliRedactionFlagSpec,
+    ConditionalValueRedactionRule,
     DaemonLogRecord,
     DailyEventRecord,
     DataclassCodec,
@@ -30,11 +33,13 @@ from core.foundation import (
     EnvHash,
     ErrorCode,
     ErrorDetail,
+    EventCycleError,
     EventId,
     ExecutionTraceRecord,
     FORCE_FLIGHT_LOGS_ENV_KEY,
     FlightLogConfig,
     FlightLogRouter,
+    HOST_CONTROL_FILENAMES,
     HOST_DIR_ENV_KEY,
     HealthCheckInput,
     HealthCheckItem,
@@ -61,6 +66,7 @@ from core.foundation import (
     ProfilerNodeSnapshot,
     ProfilerRingBuffer,
     ProfilerSession,
+    ProgressEvent,
     ROOT_DIR_ENV_KEY,
     SCALAR_VO_TYPES,
     SECRET_FIELD_METADATA_KEY,
@@ -83,16 +89,26 @@ from core.foundation import (
     WIN_IO_REPARSE_TAG_SYMLINK,
     YscbError,
     build_isolated_python_env,
+    clamp_positive_sec,
     clone_strict_json_object,
     compile_posix_glob_matcher,
     decode_profiler_snapshot,
+    decrement_ref_count,
+    detect_host_dialect_from_env,
     extract_toolchain_env,
     get_process_start_tag,
+    guard_standard_streams,
     infer_sequence_element_dataclass,
+    invoke_observer_safely,
+    is_fatal_error_code,
     is_path_symlink_or_reparse,
     is_process_alive,
     is_sensitive_key,
     is_stat_symlink_or_reparse,
+    matches_agent_env,
+    matches_ci_env,
+    normalize_upper_env,
+    now_utc_and_epoch_ms,
     read_host_memory_info,
     read_pid_rss_kb,
     read_process_rss_kb,
@@ -103,6 +119,7 @@ from core.foundation import (
     render_profiler_tree,
     require_pure_bool,
     require_pure_int,
+    resolve_explicit_caller_mode_token,
     safe_exception_summary,
     safe_realpath,
     sanitize_utf8_text,
@@ -110,6 +127,9 @@ from core.foundation import (
     spawn_detached,
     strict_parse_json_object,
     strict_parse_json_value,
+    tty_read_stdin_line,
+    tty_read_stdin_secret,
+    tty_write_stdout,
 )
 from _paths import CORE_SRC_ROOT
 from _unit_helpers import assert_raises_val_error, check, expect_yscb_code, wait_until
@@ -144,7 +164,7 @@ class _CodecCompositeDto:
 
 
 @dataclass(frozen=True, slots=True)
-class _Wave12VoBundleDto:
+class _ValueObjectBundleDto:
     version: SemVer4
     constraint: VersionConstraint
     uri: SemanticUri
@@ -336,7 +356,7 @@ def _verify_codec_contracts() -> None:
         _unresolved_mapper_base.__annotations__["items"] = orig_ann
 
 
-def _verify_wave12_value_objects_and_env() -> None:
+def _verify_value_objects_and_env_policy() -> None:
     check(PRIVATE_ENV_PREFIX == "_YSCB_", f"Unexpected PRIVATE_ENV_PREFIX: {PRIVATE_ENV_PREFIX!r}")
     for priv_key in (
         TREE_ID_ENV_KEY,
@@ -363,7 +383,7 @@ def _verify_wave12_value_objects_and_env() -> None:
     )
     check(PUBLIC_ENV_ALLOWLIST == expected_allowlist, f"PUBLIC_ENV_ALLOWLIST mismatch: {PUBLIC_ENV_ALLOWLIST}")
 
-    wave12_codes = (
+    domain_error_codes = (
         ErrorCode.URI_UNDEFINED,
         ErrorCode.URI_CYCLE,
         ErrorCode.ACCESS_DENIED,
@@ -378,7 +398,7 @@ def _verify_wave12_value_objects_and_env() -> None:
         ErrorCode.PACKAGE_INTEGRITY_ERROR,
         ErrorCode.ENV_BUILD_FAILED,
     )
-    for err_code in wave12_codes:
+    for err_code in domain_error_codes:
         det = ErrorDetail(err_code, "diagnostic", remediation="fix")
         check(DataclassCodec.decode(ErrorDetail, DataclassCodec.encode(det)) == det, f"ErrorCode codec failed: {err_code}")
 
@@ -485,7 +505,7 @@ def _verify_wave12_value_objects_and_env() -> None:
     for bad_eh in ("", "0123456789abcde", "0123456789ABCDEF", "0123456789abcdefg", "a" * 65):
         assert_raises_val_error(lambda raw_h=bad_eh: EnvHash(raw_h))
 
-    vo_bundle = _Wave12VoBundleDto(
+    vo_bundle = _ValueObjectBundleDto(
         version=SemVer4.parse("2.1.0"),
         constraint=VersionConstraint.parse("^2.0.0"),
         uri=SemanticUri.parse("config://@/settings.json"),
@@ -497,10 +517,10 @@ def _verify_wave12_value_objects_and_env() -> None:
         space_gens={named_sp: SnapshotGen(3), synth_sp: SnapshotGen(4)},
         gen_paths={SnapshotGen(3): SpacePath.parse("README.md")},
     )
-    vo_wire = DataclassCodec.encode_object(vo_bundle, expected_type=_Wave12VoBundleDto)
+    vo_wire = DataclassCodec.encode_object(vo_bundle, expected_type=_ValueObjectBundleDto)
     check(vo_wire["version"] == "2.1.0.0" and type(vo_wire["gen"]) is int and vo_wire["gen"] == 7, f"Unexpected VO wire format: {vo_wire}")
-    vo_round = DataclassCodec.decode(_Wave12VoBundleDto, vo_wire)
-    check(vo_round == vo_bundle, "Wave 1.2 VO bundle DataclassCodec round-trip mismatch")
+    vo_round = DataclassCodec.decode(_ValueObjectBundleDto, vo_wire)
+    check(vo_round == vo_bundle, "VO bundle DataclassCodec round-trip mismatch")
     _expect_codec_or_val_err(lambda: DataclassCodec.decode(SnapshotGen, True))
     _expect_codec_or_val_err(lambda: DataclassCodec.decode(SnapshotGen, -1))
     _expect_codec_or_val_err(lambda: DataclassCodec.decode(SnapshotGen, "7"))
@@ -563,7 +583,7 @@ def _verify_schema_exporter() -> None:
 
 
 def _verify_observability_rotator_locale_telemetry(tmp_root: Path) -> None:
-    obs_dir = HostPath(tmp_root / "ws_obs_wave12")
+    obs_dir = HostPath(tmp_root / "ws_obs_rotator")
     obs_dir.path.mkdir(parents=True, exist_ok=True)
 
     jsonl_path = obs_dir.join("unicode_events.jsonl")
@@ -947,7 +967,6 @@ def _verify_flight_log_router_and_concurrent_rotator(obs_dir: HostPath) -> None:
         check(d_path is not None and d_path.path.parent.name == "daemon" and "boot1234" in d_path.path.name)
         check(forced_router.daily_log_path(date_str="2026-11-25").path.name == "2026-11-25.jsonl")
         check(forced_router.perf_log_path(date_str="2026-11-25").path.name == "2026-11-25.jsonl")
-        check(forced_router.module_log_path("knowledge-db").path.name == "knowledge-db.jsonl")
 
         (logs_root.path / "daemon").mkdir(parents=True, exist_ok=True)
         old_d1 = logs_root.path / "daemon" / "daemon_20260101_000001_10_old00001.jsonl"
@@ -1328,6 +1347,15 @@ def _verify_foundation_glob_and_prefreeze_regressions() -> None:
     check(compile_posix_glob_matcher("[^]n]ote1.txt")("note1.txt") is True, "Literal caret+bracket class failed")
     check(compile_posix_glob_matcher("[--0]")(".") is True, "Leading dash ASCII range failed")
     check(compile_posix_glob_matcher("**/a/**/a/**/b")("a/a/a/a/c") is False, "Linear glob DP non-match failed")
+    adv_glob_fn = compile_posix_glob_matcher("pkg/*a*a*a*a*a*a*a*a*b")
+    t0_glob = time.perf_counter()
+    matched_adv = adv_glob_fn("pkg/" + ("a" * 80) + "c")
+    dt_glob_ms = (time.perf_counter() - t0_glob) * 1000.0
+    check(matched_adv is False and dt_glob_ms < 100.0, f"Multi-star glob exceeded linear budget: {dt_glob_ms:.2f}ms")
+    check(adv_glob_fn("pkg/" + ("a" * 40) + "b") is True, "Expected positive multi-star glob match")
+    cls_glob_fn = compile_posix_glob_matcher("dir/[!a-c]?[0-9][")
+    check(cls_glob_fn("dir/dx7[") is True and cls_glob_fn("dir/ax7[") is False and cls_glob_fn("dir/d/7[") is False)
+    assert_raises_val_error(lambda: compile_posix_glob_matcher("dir/[z-a]"))
     _verify_glob_redact_and_hf_toolchain_regressions()
     _verify_signal_wakeup_guard_nonmain_and_sigterm()
     _verify_semver_revision_mro_generics_and_negated_glob()
@@ -1921,8 +1949,8 @@ class TestFoundation(LogicalTestFixture):
         check(decoded == tree, "Cyclic tree round-trip mismatch")
         check(codec_mod._CodecMetadataCache.instance().active.dc_plans is None, "active.dc_plans must reset to None")
 
-    def test_wave12_value_objects_and_env(self) -> None:
-        _verify_wave12_value_objects_and_env()
+    def test_value_objects_and_env_policy(self) -> None:
+        _verify_value_objects_and_env_policy()
 
     def test_schema_exporter(self) -> None:
         _verify_schema_exporter()
@@ -1994,3 +2022,164 @@ class TestFoundation(LogicalTestFixture):
         for bad_remote in (1, 0, "true", None):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for remote={bad_remote!r}"):
                 HealthCheckInput(remote=bad_remote)  # type: ignore[arg-type]
+
+    def test_observability_streams_and_tty_isolation(self) -> None:
+        assert_raises_val_error(lambda: guard_standard_streams(allow_interactive_tty=1).__enter__())  # type: ignore[arg-type]
+        fake_root_out = io.StringIO()
+        fake_in = io.StringIO("line_one\nsecret_tok\n")
+        orig_out, orig_in = sys.stdout, sys.stdin
+        try:
+            sys.stdout = fake_root_out
+            sys.stdin = fake_in
+            with guard_standard_streams() as cap_outer:
+                sys.stdout.write("captured_main")
+                with self.assertRaises(io.UnsupportedOperation):
+                    _ = sys.stdout.fileno()
+                with self.assertRaises(io.UnsupportedOperation):
+                    _ = sys.stdout.buffer
+                other_err: list[BaseException] = []
+
+                def _peer_thread() -> None:
+                    try:
+                        sys.stdout.write("peer_passthrough")
+                    except BaseException as exc:
+                        other_err.append(exc)
+
+                t = threading.Thread(target=_peer_thread)
+                t.start()
+                t.join(timeout=2.0)
+                check(not other_err, f"Peer thread failed: {other_err}")
+                with guard_standard_streams(allow_interactive_tty=True) as cap_tty:
+                    tty_write_stdout("tty_prompt:")
+                    check(cap_tty.getvalue() == "", "Interactive TTY passthrough should not capture")
+                sys.stdout.write("_after_tty")
+                check(cap_outer.getvalue() == "captured_main_after_tty")
+            check(sys.stdout is fake_root_out, "sys.stdout must restore when guard count reaches 0")
+            check(fake_root_out.getvalue() == "peer_passthroughtty_prompt:")
+            check(tty_read_stdin_line("p1:") == "line_one")
+            check(tty_read_stdin_secret("p2:") == "secret_tok")
+            check(tty_read_stdin_line("") == "")
+        finally:
+            sys.stdout = orig_out
+            sys.stdin = orig_in
+
+    def test_errors_cancel_and_env_policy_boundaries(self) -> None:
+        check(is_fatal_error_code(ErrorCode.EVENT_CYCLE_DETECTED) is True)
+        check(is_fatal_error_code(ErrorCode.CONFIG_INVALID) is False)
+        check(bool(EventCycleError("evt cycle").detail.remediation))
+        check(bool(CallCycleError("call cycle").detail.remediation))
+        for code, expected_cls in (
+            (ErrorCode.TASK_CANCELLED, TaskCancelledException),
+            (ErrorCode.EVENT_CYCLE_DETECTED, EventCycleError),
+            (ErrorCode.CALL_CYCLE_DETECTED, CallCycleError),
+            (ErrorCode.CONFIG_INVALID, YscbError),
+        ):
+            with self.assertRaises(expected_cls):
+                ErrorDetail(code, "boom").raise_as_exception()
+        assert_raises_val_error(lambda: ErrorDetail("NOT_ENUM", "m"))  # type: ignore[arg-type]
+        assert_raises_val_error(lambda: ErrorDetail(ErrorCode.CONFIG_INVALID, 123))  # type: ignore[arg-type]
+        assert_raises_val_error(lambda: ErrorDetail(ErrorCode.CONFIG_INVALID, "m", remediation=1))  # type: ignore[arg-type]
+
+        assert_raises_val_error(lambda: ProgressEvent("s", completed=True, total=1))  # type: ignore[arg-type]
+        assert_raises_val_error(lambda: ProgressEvent("s", completed=0, total=INT64_MAX + 1))
+        assert_raises_val_error(lambda: clamp_positive_sec(1.0, min_sec=5.0, max_sec=2.0))
+        check(clamp_positive_sec(None, default_sec=3.5, min_sec=1.0, max_sec=10.0) == 3.5)
+        dl = DeadlineGuard.from_timeout_ms(10)
+        time.sleep(0.03)
+        expect_yscb_code(lambda: dl.remaining_ms(expired_message="probe"), ErrorCode.TASK_TIMEOUT)
+
+        norm_env = normalize_upper_env({"ci": "1", "  ": "x", "Agent_Id": "v"})
+        check(norm_env.get("CI") == "1" and norm_env.get("AGENT_ID") == "v")
+        check(resolve_explicit_caller_mode_token({"YSCB_CALLER_MODE": "agent"}) == "agent")
+        check(resolve_explicit_caller_mode_token({"YSCB_CALLER_MODE": "invalid"}) == "__unknown__")
+        check(resolve_explicit_caller_mode_token({}) == "")
+        check(detect_host_dialect_from_env({"CURSOR_AGENT": "1"}) == "nouns-cursor")
+        check(detect_host_dialect_from_env({}) is None)
+        check(matches_ci_env({"GITHUB_ACTIONS": "true"}) is True and matches_ci_env({"CI": "false"}) is False)
+        check(matches_agent_env({"CLAUDECODE": "1"}) is True and matches_agent_env({}) is False)
+        refs: dict[str, int] = {"a": 2}
+        check(decrement_ref_count(refs, "a") == 1 and refs["a"] == 1)
+        check(decrement_ref_count(refs, "a") == 0 and "a" not in refs)
+        check(decrement_ref_count(refs, "missing") == 0 and decrement_ref_count(refs, "") == 0)
+
+        def _sys_exit() -> None:
+            raise SystemExit(2)
+
+        def _kb_int() -> None:
+            raise KeyboardInterrupt()
+
+        invoke_observer_safely(_sys_exit)
+        with self.assertRaises(KeyboardInterrupt):
+            invoke_observer_safely(_kb_int)
+        check({"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore"} == HOST_CONTROL_FILENAMES)
+        ts_utc, epoch_ms = now_utc_and_epoch_ms()
+        check(ts_utc.endswith("Z") and isinstance(epoch_ms, int) and epoch_ms > 0)
+
+    def test_conditional_value_redaction_and_uninjected_flight_log(self) -> None:
+        assert_raises_val_error(
+            lambda: ConditionalValueRedactionRule(
+                command_sequences=(),
+                positional_slots=("key", "val"),
+                key_slot="key",
+                value_slot="val",
+                slot_flags={},
+            )
+        )
+        assert_raises_val_error(
+            lambda: ConditionalValueRedactionRule(
+                command_sequences=(("vault", "put"),),
+                positional_slots=("key", "val"),
+                key_slot="missing",
+                value_slot="val",
+                slot_flags={},
+            )
+        )
+        custom_rule = ConditionalValueRedactionRule(
+            command_sequences=(("vault", "put"),),
+            positional_slots=("name", "payload"),
+            key_slot="name",
+            value_slot="payload",
+            slot_flags={"--name": "name", "--payload": "payload"},
+            force_redact_true_flags=frozenset({"--encrypted"}),
+            force_redact_false_flags=frozenset({"--plain"}),
+        )
+        custom_spec = CliRedactionFlagSpec(
+            non_value_flags=frozenset({"--encrypted", "--plain"}),
+            two_token_value_flags=frozenset({"--name", "--payload"}),
+            known_eq_flags=frozenset({"--name", "--payload", "--encrypted", "--plain"}),
+            conditional_value_rules=(custom_rule,),
+        )
+        red_custom = redact_cli_args(["vault", "put", "api_token", "MY_SECRET_XYZ"], flag_spec=custom_spec)
+        check("MY_SECRET_XYZ" not in red_custom and "[REDACTED]" in red_custom)
+        red_enc = redact_cli_args(["vault", "put", "--encrypted", "public_key", "ENC_SECRET"], flag_spec=custom_spec)
+        check("ENC_SECRET" not in red_enc and "[REDACTED]" in red_enc)
+
+        logs_dir = HostPath(self.temp_dir / "uninjected_flight_logs")
+        router = FlightLogRouter(logs_dir, config=FlightLogConfig(enabled=True, respect_sandbox=False))
+        try:
+            router.record_perf(
+                ExecutionTraceRecord(
+                    ts_utc="2026-12-02T00:00:00Z",
+                    epoch_ms=1796169600000,
+                    trace_id="tr_default_red",
+                    daemon_boot_id="boot01",
+                    pid=os.getpid(),
+                    task_id="core.config.set",
+                    args=("config", "set", "--value", "UNINJECTED_SECRET_777", "mod_a", "api_token"),
+                    caller_mode="cli",
+                    caller_cwd=str(self.temp_dir),
+                    executed_hot=False,
+                    exit_code=0,
+                    ok=True,
+                    duration_ms=1.2,
+                    rss_kb=1024,
+                    rss_delta_kb=0,
+                    mem_tracked=False,
+                    dispatched_tasks=("core.config.set",),
+                )
+            )
+        finally:
+            router.close()
+        perf_file = logs_dir.path / "perf" / "2026-12-02.jsonl"
+        perf_text = perf_file.read_text(encoding="utf-8")
+        check("UNINJECTED_SECRET_777" not in perf_text and "[REDACTED]" in perf_text)

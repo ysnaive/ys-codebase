@@ -23,9 +23,9 @@ from core.filesystem.vfs.capabilities import VfsCapabilities, VfsStat
 from core.filesystem.vfs.provider import (
     PhysicalDirectoryProvider,
     VfsProvider,
-    _SCHEME_TOKEN_RE,
     vfs_resolve_posix_read_str,
     vfs_try_resolve_unmasked_host_path,
+    vfs_validate_scheme,
 )
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.primitives import (
@@ -77,14 +77,6 @@ _CAPS_RW_EPHEMERAL: Final[VfsCapabilities] = (
 )
 
 
-def _validate_mount_scheme_str(scheme: str, *, label: str = "scheme") -> str:
-    """scheme 與 label -> 驗非空純 str 與點分正則 -> scheme，非法拋錯。"""
-    require_pure_str(scheme, label, non_empty=True)
-    if _SCHEME_TOKEN_RE.fullmatch(scheme) is None:
-        raise ValueError(f"Invalid VFS {label}: {scheme!r}")
-    return scheme
-
-
 def _format_undefined_remediation(rule: Optional[MountRule], scheme: str) -> str:
     """選填 MountRule 與 scheme -> 依模組與 config_binding 組裝 CLI 指引 -> str。"""
     if rule is not None and rule.provider_module is not None and rule.config_binding is not None:
@@ -124,7 +116,7 @@ class MountRule:
 
     def __post_init__(self) -> None:
         """欄位 -> 驗 scheme、雙目標互斥與純型別，並綁定 @/ 佔位符 -> 違規拋錯。"""
-        _validate_mount_scheme_str(self.scheme, label="MountRule.scheme")
+        vfs_validate_scheme(self.scheme, label="MountRule.scheme")
         if self.target_path is not None and not isinstance(self.target_path, HostPath):
             raise ValueError(f"MountRule.target_path must be HostPath or None, got {self.target_path!r}")
         if self.target_uri is not None and not isinstance(self.target_uri, SemanticUri):
@@ -157,7 +149,7 @@ class MountHealthEntry:
 
     def __post_init__(self) -> None:
         """三欄位 -> 驗 scheme 正則、純 bool 與純 str -> 違規拋錯。"""
-        _validate_mount_scheme_str(self.scheme, label="MountHealthEntry.scheme")
+        vfs_validate_scheme(self.scheme, label="MountHealthEntry.scheme")
         require_pure_bool(self.healthy, "MountHealthEntry.healthy")
         require_pure_str(self.detail, "MountHealthEntry.detail")
 
@@ -706,7 +698,7 @@ class UriMountTable:
             if not isinstance(providers, Mapping):
                 raise ValueError("UriMountTable providers must be a Mapping[str, VfsProvider] or None.")
             for raw_k, prov in providers.items():
-                clean_k = _validate_mount_scheme_str(raw_k, label="providers key")
+                clean_k = vfs_validate_scheme(raw_k, label="providers key")
                 if prov.scheme != clean_k:
                     raise ValueError(
                         f"Provider scheme mismatch for key {clean_k!r}: provider.scheme={prov.scheme!r}"
@@ -830,7 +822,7 @@ class UriMountTable:
 
     def get_provider(self, scheme: str) -> VfsProvider:
         """scheme -> 驗語法後查不可變映射 -> VfsProvider，未註冊拋 URI_UNDEFINED，非法拋錯。"""
-        clean_scheme = _validate_mount_scheme_str(scheme)
+        clean_scheme = vfs_validate_scheme(scheme)
         prov = self._providers.get(clean_scheme)
         if prov is None:
             raise YscbError(
@@ -1163,16 +1155,9 @@ def vfs_iter_covering_mount_pairs_verified(
 ) -> tuple[tuple[str, str], ...]:
     """table 與已核驗無連結之 HostPath -> 零 SemanticUri 配置收集所有涵蓋掛載之 `(scheme, rel_path)` 元組。"""
     cand_trimmed = host_path.comparison_key.rstrip("/\\")
-    matches: list[tuple[str, str]] = []
     if os.name != "nt":
-        for entry in table._reverse_entries:
-            if cand_trimmed == entry.root_cmp_trimmed:
-                matches.append((entry.scheme, ""))
-            elif cand_trimmed.startswith(entry.root_cmp_prefix):
-                rel_tail = cand_trimmed[len(entry.root_cmp_prefix) :]
-                if rel_tail and ("@" not in rel_tail or "@" not in rel_tail.split("/")):
-                    matches.append((entry.scheme, rel_tail))
-        return tuple(matches)
+        return vfs_iter_covering_mount_pairs_verified_str(table, cand_trimmed)
+    matches: list[tuple[str, str]] = []
     for entry in table._reverse_entries:
         rel_path = _match_reverse_entry_rel_fast(
             entry,

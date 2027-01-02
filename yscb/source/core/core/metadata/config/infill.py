@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Mapping
 
 from core.foundation.errors import ErrorCode, YscbError
-from core.foundation.primitives import (
+from core.foundation.json_strict import (
     MAX_USER_JSON_DEPTH,
     JsonObject,
     JsonValue,

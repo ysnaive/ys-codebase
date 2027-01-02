@@ -31,10 +31,11 @@ from core.execution.runtime.wire import (
 )
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError
-from core.foundation.observability import MAX_SAFE_WAIT_SEC, MAX_TIMEOUT_MS, CancellationToken, DeadlineGuard
+from core.foundation.observability import MAX_TIMEOUT_MS, CancellationToken, DeadlineGuard
+from core.foundation.primitives import MAX_SAFE_WAIT_SEC
+from core.foundation.json_strict import JsonObject
 from core.foundation.primitives import (
     HostPath,
-    JsonObject,
     ModuleId,
     decrement_ref_count,
     invoke_observer_safely,

@@ -14,6 +14,7 @@ from typing import Final, Mapping, NoReturn, Optional, Sequence
 
 from core.execution.runtime import TaskExposure
 from core.foundation import (
+    DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES,
     CliRedactionFlagSpec,
     ErrorCode,
     INT64_MAX,
@@ -837,12 +838,13 @@ _CLI_REDACT_KNOWN_EQ_FLAGS: Final[frozenset[str]] = frozenset(
 
 
 def cli_redaction_flag_spec() -> CliRedactionFlagSpec:
-    """回傳供 `foundation.redact_cli_args` 注入之 CLI 旗標脫敏規格（零模組級物件狀態）。"""
+    """回傳供 `foundation.redact_cli_args` 注入之 CLI 旗標與命令槽位脫敏規格（零模組級物件狀態）。"""
     return CliRedactionFlagSpec(
         sensitive_flags=_CLI_REDACT_SENSITIVE_FLAGS,
         non_value_flags=_CLI_REDACT_NON_VALUE_FLAGS,
         two_token_value_flags=_CLI_REDACT_TWO_TOKEN_VALUE_FLAGS,
         known_eq_flags=_CLI_REDACT_KNOWN_EQ_FLAGS,
+        conditional_value_rules=DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES,
     )
 
 

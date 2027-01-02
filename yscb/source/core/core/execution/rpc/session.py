@@ -33,13 +33,10 @@ from core.execution.rpc.wire import (
     shutdown_and_close_sock,
 )
 from core.foundation.errors import ErrorCode, YscbError
-from core.foundation.observability import (
-    CancellationToken,
-    DeadlineGuard,
-    clamp_wait_sec,
-    ms_to_safe_sec,
-)
-from core.foundation.primitives import HostPath, JsonObject, require_pure_int
+from core.foundation.observability import CancellationToken, DeadlineGuard, ms_to_safe_sec
+from core.foundation.primitives import clamp_wait_sec
+from core.foundation.json_strict import JsonObject
+from core.foundation.primitives import HostPath, require_pure_int
 
 _MAX_CONCURRENT_HANDSHAKES: int = 32
 

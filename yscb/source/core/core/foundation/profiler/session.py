@@ -17,9 +17,9 @@ import time
 import tracemalloc
 from typing import ClassVar, Final, Mapping, Optional, Protocol, Sequence, cast
 
+from core.foundation.json_strict import MutableJsonObject
 from core.foundation.primitives import (
     INT64_MAX,
-    MutableJsonObject,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
@@ -28,6 +28,7 @@ from core.foundation.primitives import (
 )
 
 _MAX_CALLERS_PER_NODE: Final[int] = 16
+_MAX_SNAPSHOT_DECODE_CALLERS: Final[int] = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +116,7 @@ def _decode_snapshot_node(
         return None
     raw_callers = raw.get("callers", ())
     raw_children = raw.get("children", ())
-    if not isinstance(raw_callers, (list, tuple)) or len(raw_callers) > 64:
+    if not isinstance(raw_callers, (list, tuple)) or len(raw_callers) > _MAX_SNAPSHOT_DECODE_CALLERS:
         return None
     if not isinstance(raw_children, (list, tuple)):
         return None

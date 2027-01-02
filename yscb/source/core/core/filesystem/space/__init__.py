@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from core.filesystem.space.gitignore import GitignoreMaterializer
-    from core.filesystem.space.registry import SpaceRegistry
+    from core.filesystem.space.registry import (
+        SpaceRegistry,
+        build_stateless_readonly_matcher,
+        build_stateless_readonly_owner_matcher,
+    )
     from core.filesystem.space.rules import (
         ConsumerCursor,
         GitignoreSyncResult,
@@ -37,6 +41,8 @@ _LAZY_EXPORTS: MappingProxyType[str, str] = MappingProxyType(
         "SpaceScanner": "core.filesystem.space.scanner",
         "SpaceSpec": "core.filesystem.space.rules",
         "SpaceStatusSnapshot": "core.filesystem.space.rules",
+        "build_stateless_readonly_matcher": "core.filesystem.space.registry",
+        "build_stateless_readonly_owner_matcher": "core.filesystem.space.registry",
     }
 )
 
@@ -63,4 +69,6 @@ __all__ = (
     "SpaceScanner",
     "SpaceSpec",
     "SpaceStatusSnapshot",
+    "build_stateless_readonly_matcher",
+    "build_stateless_readonly_owner_matcher",
 )

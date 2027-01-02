@@ -15,6 +15,7 @@ import time
 from typing import Callable, Iterator, Optional, Sequence
 
 from core.filesystem.fs import has_symlink_raw_path
+from core.filesystem.vfs.provider import vfs_is_stat_os_readonly
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.primitives import IS_WINDOWS, HostPath, require_pure_int, require_pure_str, require_typed_tuple
 
@@ -33,15 +34,6 @@ def _validate_failed_path_pairs(raw: Sequence[tuple[HostPath, str]]) -> tuple[tu
         clean_reason = require_pure_str(reason, "failed_paths.reason")
         cleaned.append((hp, clean_reason))
     return tuple(cleaned)
-
-
-def _is_stat_os_readonly(st: os.stat_result) -> bool:
-    """stat_result -> 非檔案回 False，依 Windows 唯讀旗標或 POSIX 0o222 無寫入位元判定 -> bool。"""
-    if not stat.S_ISREG(st.st_mode):
-        return False
-    if IS_WINDOWS:
-        return bool(st.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY) or ((st.st_mode & stat.S_IWRITE) == 0)
-    return (stat.S_IMODE(st.st_mode) & 0o222) == 0
 
 
 # Why: Windows 防毒或索引暫佔檔案致 chmod 拋 PermissionError，需退避重試。
@@ -173,7 +165,7 @@ class ReadonlyPolicy:
             st = os.lstat(raw_p)
         except OSError:
             return False
-        return _is_stat_os_readonly(st)
+        return vfs_is_stat_os_readonly(st, require_regular=True)
 
     def lock_file(self, path: HostPath) -> bool:
         """HostPath -> 驗無連結後持 _lock lstat 並 chmod 剝除寫入位元(保留既有可執行位元)入集 -> 缺檔或目錄回 False，連結拋 ACCESS_DENIED。"""
@@ -223,7 +215,7 @@ class ReadonlyPolicy:
                             old_st = os.lstat(old_raw)
                         except OSError:
                             old_st = None
-                        if old_st is not None and _is_stat_os_readonly(old_st):
+                        if old_st is not None and vfs_is_stat_os_readonly(old_st, require_regular=True):
                             if self._set_file_readonly_verified_locked(old_hp, old_raw, readonly=False, pre_stat=old_st):
                                 unlocked_count += 1
                                 continue
@@ -239,7 +231,7 @@ class ReadonlyPolicy:
                     if not stat.S_ISREG(st.st_mode):
                         failed.append((hp, "Target path is not a regular file."))
                         continue
-                    if _is_stat_os_readonly(st):
+                    if vfs_is_stat_os_readonly(st, require_regular=True):
                         already_locked_count += 1
                         self._managed_locked.add(hp)
                     elif self._set_file_readonly_verified_locked(hp, raw_p, readonly=True, pre_stat=st):
@@ -268,7 +260,7 @@ class ReadonlyPolicy:
                 pre_st = os.lstat(raw_p)
             except OSError:
                 pre_st = None
-            was_os_ro = pre_st is not None and _is_stat_os_readonly(pre_st)
+            was_os_ro = pre_st is not None and vfs_is_stat_os_readonly(pre_st, require_regular=True)
             should_relock = was_os_ro or protected_by_policy
             if was_os_ro and pre_st is not None:
                 self._set_file_readonly_verified_locked(path, raw_p, readonly=False, pre_stat=pre_st)

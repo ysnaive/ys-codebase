@@ -25,15 +25,9 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
 )
 from core.foundation.errors import YscbError
-from core.foundation.observability import clamp_wait_sec
-from core.foundation.primitives import (
-    HostPath,
-    JsonObject,
-    JsonValue,
-    MutableJsonObject,
-    require_pure_int,
-    safe_real_to_float,
-)
+from core.foundation.primitives import clamp_wait_sec
+from core.foundation.json_strict import JsonObject, JsonValue, MutableJsonObject
+from core.foundation.primitives import HostPath, require_pure_int, safe_real_to_float
 from core.foundation.proc import is_process_alive, is_public_env_truthy, spawn_detached
 
 _SPAWN_PROBE_FILENAME: Final[str] = "spawn_probe.json"

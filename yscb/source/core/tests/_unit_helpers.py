@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,18 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Iterator, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Optional, Sequence
 
 from core.foundation import ErrorCode, HostPath, JsonValue, YscbError
+
+if TYPE_CHECKING:
+    from core.filesystem.vfs import (
+        AccessPolicy,
+        MemoryVfsProvider,
+        MountRule,
+        PhysicalDirectoryProvider,
+        VfsHub,
+    )
 
 
 def subprocess_creationflags() -> int:
@@ -73,30 +83,54 @@ def log(msg: str) -> None:
     sys.stdout.flush()
 
 
-def jint(mapping: Optional[Mapping[str, JsonValue]], key: str, default: int = 0) -> int:
+def jint(mapping: Optional[Mapping[str, JsonValue]], key: str, default: int = 0, *, strict: bool = False) -> int:
     if mapping is None:
+        if strict:
+            raise AssertionError(f"Expected JSON mapping for int key {key!r}, got None")
+        return default
+    if key not in mapping:
+        if strict:
+            raise AssertionError(f"Missing required int key {key!r} in JSON mapping")
         return default
     val = mapping.get(key, default)
     if isinstance(val, int) and not isinstance(val, bool):
         return val
+    if strict:
+        raise AssertionError(f"Expected pure int for key {key!r}, got {type(val).__name__}: {val!r}")
     return default
 
 
-def jfloat(mapping: Optional[Mapping[str, JsonValue]], key: str, default: float = 0.0) -> float:
+def jfloat(mapping: Optional[Mapping[str, JsonValue]], key: str, default: float = 0.0, *, strict: bool = False) -> float:
     if mapping is None:
+        if strict:
+            raise AssertionError(f"Expected JSON mapping for float key {key!r}, got None")
+        return default
+    if key not in mapping:
+        if strict:
+            raise AssertionError(f"Missing required float key {key!r} in JSON mapping")
         return default
     val = mapping.get(key, default)
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
+    if strict:
+        raise AssertionError(f"Expected numeric value for key {key!r}, got {type(val).__name__}: {val!r}")
     return default
 
 
-def jlist(mapping: Optional[Mapping[str, JsonValue]], key: str) -> list[JsonValue]:
+def jlist(mapping: Optional[Mapping[str, JsonValue]], key: str, *, strict: bool = False) -> list[JsonValue]:
     if mapping is None:
+        if strict:
+            raise AssertionError(f"Expected JSON mapping for list key {key!r}, got None")
+        return []
+    if key not in mapping:
+        if strict:
+            raise AssertionError(f"Missing required list key {key!r} in JSON mapping")
         return []
     val = mapping.get(key)
     if isinstance(val, list):
         return val
+    if strict:
+        raise AssertionError(f"Expected list for key {key!r}, got {type(val).__name__}: {val!r}")
     return []
 
 
@@ -184,7 +218,59 @@ def init_minimal_workspace(
     return (HostPath(host_dir), HostPath(yscb_root))
 
 
+@dataclass(frozen=True, slots=True)
+class VfsTestFixture:
+    hub: VfsHub
+    host_dir: HostPath
+    yscb_root: HostPath
+    project_root: Optional[HostPath]
+
+
+def provision_vfs_hub(
+    base_dir: Path,
+    *,
+    with_project: bool = True,
+    extra_rules: tuple[MountRule, ...] = (),
+    providers: Optional[dict[str, MemoryVfsProvider | PhysicalDirectoryProvider]] = None,
+    access_policy: Optional[AccessPolicy] = None,
+) -> VfsTestFixture:
+    from core.filesystem.vfs import (
+        ReadonlyPolicy,
+        UriMountTable,
+        VfsEchoGuard,
+        VfsHub,
+        build_standard_mount_rules,
+    )
+
+    host_p = base_dir / "host"
+    yscb_p = host_p / ".yscb"
+    proj_p = host_p / "project"
+    host_p.mkdir(parents=True, exist_ok=True)
+    yscb_p.mkdir(parents=True, exist_ok=True)
+    proj_hp: Optional[HostPath] = None
+    if with_project:
+        proj_p.mkdir(parents=True, exist_ok=True)
+        proj_hp = HostPath(proj_p)
+    host_hp = HostPath(host_p)
+    yscb_hp = HostPath(yscb_p)
+    rules = build_standard_mount_rules(
+        host_hp,
+        yscb_hp,
+        project_root=proj_hp,
+        extra_rules=extra_rules,
+    )
+    mount_table = UriMountTable(rules, providers=providers)
+    hub = VfsHub(
+        mount_table,
+        readonly_policy=ReadonlyPolicy(),
+        echo_guard=VfsEchoGuard(ttl_sec=10.0, max_entries=512),
+        access_policy=access_policy,
+    )
+    return VfsTestFixture(hub=hub, host_dir=host_hp, yscb_root=yscb_hp, project_root=proj_hp)
+
+
 __all__ = (
+    "VfsTestFixture",
     "assert_raises_val_error",
     "check",
     "expect_yscb_code",
@@ -193,6 +279,7 @@ __all__ = (
     "jint",
     "jlist",
     "log",
+    "provision_vfs_hub",
     "run_subprocess_utf8",
     "scoped_timer",
     "subprocess_creationflags",

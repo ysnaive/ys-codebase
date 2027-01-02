@@ -85,9 +85,22 @@ from core.foundation.errors import (
     ErrorCode, ErrorDetail, TaskCancelledException, YscbError, is_fatal_error_code, safe_exception_summary,
 )
 from core.foundation.observability import MAX_TIMEOUT_MS, CancellationToken, DeadlineGuard, LogLevel, ms_to_safe_sec
+from core.foundation.json_strict import (
+    MAX_USER_JSON_DEPTH,
+    JsonObject,
+    JsonValue,
+    MutableJsonObject,
+    validate_wire_json_object,
+)
 from core.foundation.primitives import (
-    MAX_USER_JSON_DEPTH, EventId, HostPath, JsonObject, JsonValue, ModuleId, MutableJsonObject, TaskId,
-    require_non_none, require_pure_int, require_pure_str, safe_real_to_float, validate_wire_json_object,
+    EventId,
+    HostPath,
+    ModuleId,
+    TaskId,
+    require_non_none,
+    require_pure_int,
+    require_pure_str,
+    safe_real_to_float,
 )
 from core.foundation.profiler import (
     DailyEventRecord,

@@ -34,19 +34,17 @@ from core.filesystem.fs import (
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.observability import clamp_positive_sec
+from core.foundation.json_strict import JsonObject, MutableJsonObject, strict_parse_json_object
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
-    JsonObject,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     VersionConstraint,
     is_valid_relative_segment,
     require_pure_bool,
     require_pure_str,
     safe_realpath,
-    strict_parse_json_object,
 )
 from core.foundation.proc import is_public_env_truthy
 from core.packaging.installer.models import (

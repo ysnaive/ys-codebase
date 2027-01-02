@@ -25,19 +25,21 @@ from types import MappingProxyType
 from typing import Final, Iterator, Optional, Protocol, Sequence
 
 from core.foundation.errors import ErrorCode, YscbError
+from core.foundation.json_strict import (
+    JsonObject,
+    MutableJsonObject,
+    clone_strict_json_object,
+    strict_parse_json_object,
+)
 from core.foundation.primitives import (
     INT64_MAX,
     IS_WINDOWS,
     HostPath,
-    JsonObject,
-    MutableJsonObject,
-    clone_strict_json_object,
     is_allowed_posix_root_symlink,
     is_path_symlink_or_reparse,
     is_stat_symlink_or_reparse,
     require_pure_int,
     require_pure_str,
-    strict_parse_json_object,
 )
 
 if IS_WINDOWS:
@@ -48,6 +50,12 @@ else:
 _ROT_TMP_INFIX: Final[str] = ".rot_tmp_"
 _STALE_ROT_TMP_MAX_AGE_SEC: Final[float] = 60.0
 _HEX12_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{12}$")
+_WIN_FILE_RETRY_ATTEMPTS: Final[int] = 8
+_WIN_FILE_RETRY_BASE_SEC: Final[float] = 0.005
+_WIN_REPLACE_RETRY_ATTEMPTS: Final[int] = 5
+_WIN_REPLACE_RETRY_BASE_SEC: Final[float] = 0.01
+_WIN_LOCK_TIMEOUT_SEC: Final[float] = 10.0
+_WIN_LOCK_POLL_SEC: Final[float] = 0.005
 
 
 class LogLevel(Enum):
@@ -104,16 +112,6 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
         written += n_bytes
 
 
-def _is_symlink_stat(st: os.stat_result) -> bool:
-    """輸入前提：`st` 為已取得之 `os.lstat` 結果。核心轉換：委派 `is_stat_symlink_or_reparse` 判定符號連結與危險 Windows 重解析點。回傳保證：回傳純 `bool`。"""
-    return is_stat_symlink_or_reparse(st)
-
-
-def _is_symlink_path(target: Path) -> bool:
-    """輸入前提：`target` 為待檢 `Path`。核心轉換與 I/O：委派 `is_path_symlink_or_reparse` 判定符號連結與危險 Windows 重解析點。回傳保證與拋錯條件：命中回傳 `True`，不存在或安全回傳 `False`。"""
-    return is_path_symlink_or_reparse(target)
-
-
 def _ensure_log_parent_dir(parent_dir: Path, *, create_missing: bool) -> None:
     """輸入前提：`parent_dir` 為目標父目錄 `Path`，`create_missing` 控制是否以 `0o700` 建立缺失目錄。核心轉換與 I/O：檢查現存祖先目錄皆非符號連結（豁免合法 POSIX 根別名），再按需建立缺失目錄。回傳保證與拋錯條件：通過回傳 `None`；偵測到符號連結或非目錄節點時拋出 `YscbError(ErrorCode.ACCESS_DENIED, ...)`。"""
     chain = (*reversed(parent_dir.parents[:-1]), parent_dir) if parent_dir.parents else ()
@@ -124,7 +122,7 @@ def _ensure_log_parent_dir(parent_dir: Path, *, create_missing: bool) -> None:
         except FileNotFoundError:
             parent_exists = False
             break
-        if _is_symlink_stat(a_st):
+        if is_stat_symlink_or_reparse(a_st):
             if is_allowed_posix_root_symlink(anc):
                 continue
             raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlinked ancestor directory: {anc}")
@@ -142,14 +140,14 @@ def _verify_log_target(target: Path, *, verify_parent: bool = True) -> Optional[
         st = os.lstat(target)
     except FileNotFoundError:
         return None
-    if _is_symlink_stat(st) or not stat.S_ISREG(st.st_mode):
+    if is_stat_symlink_or_reparse(st) or not stat.S_ISREG(st.st_mode):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlink or non-regular file: {target}")
     return st
 
 
 def _open_read_bytes_retry(target: Path) -> Optional[bytes]:
     """讀取目標檔案位元組；Windows 並發輪替遇短暫 PermissionError 時有限退避重試，缺失回傳 None。"""
-    max_attempts = 8 if IS_WINDOWS else 1
+    max_attempts = _WIN_FILE_RETRY_ATTEMPTS if IS_WINDOWS else 1
     for attempt in range(max_attempts):
         try:
             with open(target, "rb") as fh:
@@ -159,7 +157,7 @@ def _open_read_bytes_retry(target: Path) -> Optional[bytes]:
         except PermissionError:
             if not IS_WINDOWS or attempt + 1 >= max_attempts:
                 raise
-            time.sleep(0.005 * (attempt + 1))
+            time.sleep(_WIN_FILE_RETRY_BASE_SEC * (attempt + 1))
     return None
 
 
@@ -178,17 +176,17 @@ def _read_lf_lines_strict(target: Path, *, verify_parent: bool = True) -> list[s
 
 
 def _replace_with_retry(src_path: Path, dst_path: Path) -> None:
-    """輸入前提：`src_path` 為已寫妥暫存檔或來源檔，`dst_path` 為目標路徑。核心轉換與 I/O：確認目標非連結後執行原子 `os.replace`，針對 Windows 短暫句柄共享衝突（`PermissionError`）執行最多 5 次線性退避重試。回傳保證與拋錯條件：替換成功回傳 `None`；重試耗盡仍失敗時拋出最後一次 `PermissionError`。"""
+    """輸入前提：`src_path` 為已寫妥暫存檔或來源檔，`dst_path` 為目標路徑。核心轉換與 I/O：確認目標非連結後執行原子 `os.replace`，針對 Windows 短暫句柄共享衝突（`PermissionError`）執行有限次線性退避重試。回傳保證與拋錯條件：替換成功回傳 `None`；重試耗盡仍失敗時拋出最後一次 `PermissionError`。"""
     _verify_log_target(dst_path, verify_parent=False)
     last_exc: Optional[OSError] = None
-    for attempt in range(5):
+    for attempt in range(_WIN_REPLACE_RETRY_ATTEMPTS):
         try:
             os.replace(str(src_path), str(dst_path))
             return
         except PermissionError as exc:
             last_exc = exc
-            if attempt < 4:
-                time.sleep(0.01 * (attempt + 1))
+            if attempt + 1 < _WIN_REPLACE_RETRY_ATTEMPTS:
+                time.sleep(_WIN_REPLACE_RETRY_BASE_SEC * (attempt + 1))
     if last_exc is not None:
         raise last_exc
 
@@ -265,7 +263,7 @@ def _file_needs_newline_repair(log_file: Path, *, verify_parent: bool = True) ->
     """輸入前提：`log_file` 為日誌主檔 `Path`，`verify_parent` 控制是否檢查祖先鏈。核心轉換與 I/O：驗證常規檔案後定位末尾，檢查非空檔案最後一個位元組是否缺失 `\\n`（前次進程崩潰半寫入殘行）。回傳保證與拋錯條件：回傳 `(file_size_bytes, needs_leading_lf)` 二元組；檔案不存在或並發截斷回傳 `(0, False)`。"""
     if _verify_log_target(log_file, verify_parent=verify_parent) is None:
         return (0, False)
-    max_attempts = 8 if IS_WINDOWS else 1
+    max_attempts = _WIN_FILE_RETRY_ATTEMPTS if IS_WINDOWS else 1
     for attempt in range(max_attempts):
         try:
             with open(log_file, "rb") as fh:
@@ -282,7 +280,7 @@ def _file_needs_newline_repair(log_file: Path, *, verify_parent: bool = True) ->
         except PermissionError:
             if not IS_WINDOWS or attempt + 1 >= max_attempts:
                 raise
-            time.sleep(0.005 * (attempt + 1))
+            time.sleep(_WIN_FILE_RETRY_BASE_SEC * (attempt + 1))
     return (0, False)
 
 
@@ -290,7 +288,7 @@ def _file_needs_newline_repair(log_file: Path, *, verify_parent: bool = True) ->
 def _advisory_log_lock(target: Path) -> Iterator[None]:
     """純標準庫跨進程輪替互斥鎖（Win32 msvcrt.LK_NBLCK / POSIX fcntl.flock），無 ctypes 依賴。"""
     lock_path = target.parent / f"{target.name}.rot.lock"
-    if _is_symlink_path(lock_path):
+    if is_path_symlink_or_reparse(lock_path):
         raise YscbError(ErrorCode.ACCESS_DENIED, f"LogRotator refuses symlinked lock file: {lock_path}")
     flags = os.O_CREAT | os.O_RDWR | (os.O_BINARY if IS_WINDOWS else 0)
     fd = os.open(str(lock_path), flags, 0o600)
@@ -298,7 +296,7 @@ def _advisory_log_lock(target: Path) -> Iterator[None]:
     try:
         os.set_inheritable(fd, False)
         if IS_WINDOWS:
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_SEC
             while True:
                 os.lseek(fd, 0, os.SEEK_SET)
                 try:
@@ -308,7 +306,7 @@ def _advisory_log_lock(target: Path) -> Iterator[None]:
                 except OSError as exc:
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
                         raise
-                    time.sleep(0.005)
+                    time.sleep(_WIN_LOCK_POLL_SEC)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX)
             locked = True
@@ -328,14 +326,14 @@ def _advisory_log_lock(target: Path) -> Iterator[None]:
 
 def _open_append_fd_retry(target: Path, flags: int) -> int:
     """以追加模式開啟日誌檔 fd；Windows 並發輪替遇短暫 PermissionError 時有限退避重試。"""
-    max_attempts = 8 if IS_WINDOWS else 1
+    max_attempts = _WIN_FILE_RETRY_ATTEMPTS if IS_WINDOWS else 1
     for attempt in range(max_attempts):
         try:
             return os.open(str(target), flags, 0o600)
         except PermissionError:
             if not IS_WINDOWS or attempt + 1 >= max_attempts:
                 raise
-            time.sleep(0.005 * (attempt + 1))
+            time.sleep(_WIN_FILE_RETRY_BASE_SEC * (attempt + 1))
     return os.open(str(target), flags, 0o600)
 
 

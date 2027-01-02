@@ -18,34 +18,41 @@ import threading
 from types import MappingProxyType
 from typing import Callable, Final, Mapping, Optional, Sequence, cast
 
-from core.foundation.errors import ErrorCode, YscbError, sanitize_utf8_text
-from core.foundation.observability import LogLevel, LogRotator, _is_symlink_path
-from core.foundation.primitives import (
+from core.foundation.env_policy import (
     FORCE_FLIGHT_LOGS_ENV_KEY,
-    INT64_MAX,
-    INT64_MIN,
     PUBLIC_TEST_SANDBOX_ENV_KEY,
     TEST_SANDBOX_ENV_KEY,
-    HostPath,
+    is_strict_truthy_env_token,
+)
+from core.foundation.errors import ErrorCode, YscbError, sanitize_utf8_text
+from core.foundation.json_strict import (
     JsonObject,
-    ModuleId,
     MutableJsonObject,
     clone_strict_json_object,
+)
+from core.foundation.observability import LogLevel, LogRotator
+from core.foundation.primitives import (
+    INT64_MAX,
+    INT64_MIN,
+    HostPath,
+    is_path_symlink_or_reparse,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
     require_typed_tuple,
     safe_real_to_float,
 )
-from core.foundation.profiler.redaction import redact_cli_args, redact_sensitive_value
+from core.foundation.profiler.redaction import (
+    CliRedactionFlagSpec,
+    redact_cli_args,
+    redact_sensitive_value,
+)
 from core.foundation.profiler.session import (
     ProfilerNodeSnapshot,
     _encode_profiler_snapshot,
     decode_profiler_snapshot,
 )
 
-_LEGACY_TEST_SANDBOX_ENV_KEY: Final[str] = PUBLIC_TEST_SANDBOX_ENV_KEY
-_TRUTHY_ENV_STRINGS: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _DATE_STR_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DAEMON_LOG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^daemon_\d{8}_\d{6}_\d+_[A-Za-z0-9_-]+\.jsonl$")
 _BOOT_SAFE_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]+")
@@ -53,7 +60,7 @@ _BOOT_SAFE_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_-]+")
 
 @dataclass(frozen=True, slots=True)
 class FlightLogConfig:
-    """3+1 JSONL 飛行日誌之單檔大小、歷史輪替份數、保留天數、常駐進程日誌上限、慢任務門檻與測試沙盒靜默策略不可變組態。Post-init Invariants：所有整數與有限非負浮點門檻皆通過上下界校驗且實例凍結。"""
+    """3 軌 JSONL 飛行日誌之單檔大小、歷史輪替份數、保留天數、常駐進程日誌上限、慢任務門檻與測試沙盒靜默策略不可變組態。Post-init Invariants：所有整數與有限非負浮點門檻皆通過上下界校驗且實例凍結。"""
 
     enabled: bool = True
     max_bytes_per_file: int = 5242880
@@ -349,12 +356,11 @@ class ProfilerRingBuffer:
         }
 
 
-def _is_env_truthy(env: Optional[Mapping[str, str]], key: str) -> bool:
-    """輸入前提：`env` 為選填環境變數映射，`key` 為變數名。核心轉換：讀取純 `str` 值去除空白轉小寫後檢查是否命中 `'1'`/`'true'`/`'yes'`/`'on'`。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
+def _is_env_key_strict_truthy(env: Optional[Mapping[str, str]], key: str) -> bool:
+    """判定環境映射中指定鍵是否命中嚴格真值白名單。"""
     if env is None:
         return False
-    raw = env.get(key)
-    return type(raw) is str and raw.strip().lower() in _TRUTHY_ENV_STRINGS
+    return is_strict_truthy_env_token(env.get(key))
 
 
 def _utc_today_str() -> str:
@@ -390,7 +396,7 @@ def _resolve_contained_log_subpath(logs_root: HostPath, subdir: str, filename: s
     sub_p = root_p / subdir
     leaf_p = sub_p / filename
     for cand in (root_p, sub_p, leaf_p):
-        if _is_symlink_path(cand):
+        if is_path_symlink_or_reparse(cand):
             raise YscbError(ErrorCode.ACCESS_DENIED, f"FlightLogRouter refuses symlinked log path: {cand}")
     resolved = HostPath(leaf_p)
     if resolved.path.parent.parent != root_p:
@@ -400,7 +406,7 @@ def _resolve_contained_log_subpath(logs_root: HostPath, subdir: str, filename: s
 
 def _is_verified_child_log_dir(logs_root: HostPath, child_dir: Path) -> bool:
     """輸入前提：`logs_root` 為日誌根 `HostPath`，`child_dir` 為待清理子目錄。核心轉換與 I/O：確認雙方皆非連結、子目錄存在且解析後父目錄嚴格為 `logs_root`。回傳保證與拋錯條件：驗證通過回傳 `True`，否則回傳 `False`；不拋出例外。"""
-    if _is_symlink_path(logs_root.path) or _is_symlink_path(child_dir) or not child_dir.is_dir():
+    if is_path_symlink_or_reparse(logs_root.path) or is_path_symlink_or_reparse(child_dir) or not child_dir.is_dir():
         return False
     try:
         return HostPath(child_dir).path.parent == logs_root.path
@@ -411,10 +417,10 @@ def _is_verified_child_log_dir(logs_root: HostPath, child_dir: Path) -> bool:
 def _unlink_log_and_history(log_file: Path) -> None:
     """輸入前提：`log_file` 為待淘汰之日誌主檔 `Path`。核心轉換與 I/O：在確認非符號連結前提下，刪除主檔與所有數字後綴歷史輪替檔 `.1`..`.N`。回傳保證與拋錯條件：回傳 `None`，忽略刪除期間之 `OSError`。"""
     parent_dir = log_file.parent
-    if _is_symlink_path(parent_dir):
+    if is_path_symlink_or_reparse(parent_dir):
         return
     try:
-        if os.path.lexists(log_file) and not _is_symlink_path(log_file):
+        if os.path.lexists(log_file) and not is_path_symlink_or_reparse(log_file):
             os.unlink(log_file)
     except OSError:
         pass
@@ -425,7 +431,7 @@ def _unlink_log_and_history(log_file: Path) -> None:
                 if entry.is_symlink() or not entry.name.startswith(hist_prefix):
                     continue
                 suffix = entry.name[len(hist_prefix) :]
-                if suffix.isdigit() and not _is_symlink_path(Path(entry.path)):
+                if suffix.isdigit() and not is_path_symlink_or_reparse(Path(entry.path)):
                     try:
                         os.unlink(entry.path)
                     except OSError:
@@ -445,7 +451,7 @@ def _prune_daemon_dir(logs_root: HostPath, daemon_dir: Path, *, max_files: int, 
                 if (
                     not entry.is_symlink()
                     and _DAEMON_LOG_NAME_RE.fullmatch(entry.name) is not None
-                    and not _is_symlink_path(Path(entry.path))
+                    and not is_path_symlink_or_reparse(Path(entry.path))
                 ):
                     matched.append(entry.name)
     except OSError:
@@ -479,7 +485,7 @@ def _prune_dated_dir(logs_root: HostPath, target_dir: Path, *, ref_date_str: str
                 if (
                     entry.is_symlink()
                     or not entry.name.endswith(".jsonl")
-                    or _is_symlink_path(Path(entry.path))
+                    or is_path_symlink_or_reparse(Path(entry.path))
                 ):
                     continue
                 stem = entry.name[:-6]
@@ -496,7 +502,7 @@ def _prune_dated_dir(logs_root: HostPath, target_dir: Path, *, ref_date_str: str
 
 
 class FlightLogRouter:
-    """統一管理 `daemon`、`daily`、`perf`（加按需 `module` 路徑）之 3+1 JSONL 飛行日誌路由器。Post-init Invariants：所有寫盤入口強制先做敏感欄位與 CLI 參數脫敏，且磁碟滿載、權限異常或路徑攔截一律 fail-open 靜默返回以確保觀測故障絕不擊穿業務命令；測試沙盒環境下預設自動停用寫盤。"""
+    """統一管理 `daemon`、`daily`、`perf` 三軌 JSONL 飛行日誌路由器。Post-init Invariants：所有寫盤入口強制先做敏感欄位與 CLI 參數脫敏，且磁碟滿載、權限異常或路徑攔截一律 fail-open 靜默返回以確保觀測故障絕不擊穿業務命令；測試沙盒環境下預設自動停用寫盤。"""
 
     def __init__(
         self,
@@ -505,8 +511,9 @@ class FlightLogRouter:
         config: Optional[FlightLogConfig] = None,
         env: Optional[Mapping[str, str]] = None,
         daemon_boot_id: str = "",
+        redaction_spec: Optional[CliRedactionFlagSpec] = None,
     ) -> None:
-        """輸入前提：`logs_root` 必須為 `HostPath`，`config` 為選填 `FlightLogConfig`，`env` 為選填環境變數映射，`daemon_boot_id` 為純 `str`。核心轉換：判定測試沙盒抑制狀態、於具備 `daemon_boot_id` 時預組裝常駐日誌檔名，並初始化鎖與輪替器快取表。回傳保證與拋錯條件：回傳 `None`；參數型別錯誤時拋出 `ValueError`。"""
+        """輸入前提：`logs_root` 必須為 `HostPath`，`config` 為選填 `FlightLogConfig`，`env` 為選填環境變數映射，`daemon_boot_id` 為純 `str`，`redaction_spec` 為選填 `CliRedactionFlagSpec`。核心轉換：判定測試沙盒抑制狀態、於具備 `daemon_boot_id` 時預組裝常駐日誌檔名，並初始化鎖與輪替器快取表。回傳保證與拋錯條件：回傳 `None`；參數型別錯誤時拋出 `ValueError`。"""
         if not isinstance(logs_root, HostPath):
             raise ValueError(f"FlightLogRouter.logs_root must be HostPath, got {logs_root!r}")
         cfg = config if config is not None else FlightLogConfig()
@@ -514,13 +521,20 @@ class FlightLogRouter:
             raise ValueError(f"FlightLogRouter.config must be FlightLogConfig or None, got {config!r}")
         if env is not None and not isinstance(env, Mapping):
             raise ValueError("FlightLogRouter.env must be Mapping[str, str] or None.")
+        if redaction_spec is not None and not isinstance(redaction_spec, CliRedactionFlagSpec):
+            raise ValueError(
+                f"FlightLogRouter.redaction_spec must be CliRedactionFlagSpec or None, got {redaction_spec!r}"
+            )
         clean_boot = require_pure_str(daemon_boot_id, "FlightLogRouter.daemon_boot_id").strip()
-        sandbox_active = _is_env_truthy(env, TEST_SANDBOX_ENV_KEY) or _is_env_truthy(env, _LEGACY_TEST_SANDBOX_ENV_KEY)
-        force_enabled = _is_env_truthy(env, FORCE_FLIGHT_LOGS_ENV_KEY)
+        sandbox_active = _is_env_key_strict_truthy(env, TEST_SANDBOX_ENV_KEY) or _is_env_key_strict_truthy(
+            env, PUBLIC_TEST_SANDBOX_ENV_KEY
+        )
+        force_enabled = _is_env_key_strict_truthy(env, FORCE_FLIGHT_LOGS_ENV_KEY)
         suppressed = cfg.respect_sandbox and sandbox_active and (not force_enabled)
         self._logs_root = logs_root
         self._config = cfg
         self._daemon_boot_id = clean_boot
+        self._redaction_spec = redaction_spec
         self._enabled = cfg.enabled and (not suppressed)
         self._daemon_filename: Optional[str] = None
         if clean_boot:
@@ -564,11 +578,6 @@ class FlightLogRouter:
         """輸入前提：`date_str` 為選填 `'YYYY-MM-DD'` 純 `str`（預設今日 UTC）。核心轉換與 I/O：驗證日期並解析 `perf/<date>.jsonl` 安全路徑。回傳保證與拋錯條件：回傳 `HostPath`；日期非法拋出 `ValueError`，連結逃逸拋出 `YscbError`。"""
         eff_date = _validate_date_str(date_str) if date_str is not None else _utc_today_str()
         return _resolve_contained_log_subpath(self._logs_root, "perf", f"{eff_date}.jsonl")
-
-    def module_log_path(self, module_id: str) -> HostPath:
-        """輸入前提：`module_id` 為合法模組名稱字串。核心轉換與 I/O：經 `ModuleId` 驗證無路徑穿越後解析 `modules/<mod>.jsonl` 安全路徑。回傳保證與拋錯條件：回傳 `HostPath`；模組名非法拋出 `ValueError`，連結逃逸拋出 `YscbError`。"""
-        clean_mod = ModuleId(module_id).value
-        return _resolve_contained_log_subpath(self._logs_root, "modules", f"{clean_mod}.jsonl")
 
     def _get_rotator_locked(self, stream_key: str, target_path: HostPath) -> LogRotator:
         """輸入前提：呼叫端已持有 `self._lock`。核心轉換：查詢指定串流之快取 `LogRotator`；若跨日導致目標路徑變更則先關閉舊輪替器再建立新實例快取。回傳保證與拋錯條件：回傳對應目標路徑之 `LogRotator`。"""
@@ -693,7 +702,7 @@ class FlightLogRouter:
         if not self._enabled:
             return
         eff_date = _extract_date_from_ts(entry.ts_utc)
-        redacted_args = list(redact_cli_args(entry.args))
+        redacted_args = list(redact_cli_args(entry.args, flag_spec=self._redaction_spec))
         redacted_err = redact_sensitive_value(entry.error_detail) if entry.error_detail is not None else None
         redacted_snap = (
             redact_sensitive_value(entry.runtime_snapshot) if entry.runtime_snapshot is not None else None

@@ -58,20 +58,23 @@ if sys.version_info >= (3, 14):
     import annotationlib
 
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
+from core.foundation.json_strict import (
+    MAX_USER_JSON_DEPTH,
+    JsonObject,
+    JsonValue,
+    MutableJsonObject,
+    clone_strict_json_object,
+)
 from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
     IS_WINDOWS,
-    MAX_USER_JSON_DEPTH,
     SCALAR_VO_TYPES,
     TYPE_ALIAS_TYPES,
     EnvHash,
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     SemanticUri,
     SnapshotGen,
@@ -79,9 +82,7 @@ from core.foundation.primitives import (
     SpacePath,
     TaskId,
     VersionConstraint,
-    _TrustedCanonicalHostPath,
-    _validate_and_canonicalize_host_path_str,
-    clone_strict_json_object,
+    canonicalize_trusted_host_path,
     require_pure_bool,
     require_pure_str,
 )
@@ -355,8 +356,7 @@ def _decode_str_vo_instance(tp: type[object], raw_str: str) -> object:
     if tp is HostPath and not IS_WINDOWS:
         memo = _CodecMetadataCache.instance().active.parent_realpath_memo
         if memo is not None:
-            _resolved, norm_key = _validate_and_canonicalize_host_path_str(raw_str, parent_realpath_memo=memo)
-            return HostPath(_TrustedCanonicalHostPath(norm_key))
+            return canonicalize_trusted_host_path(raw_str, parent_realpath_memo=memo)
     return tp(raw_str)
 
 

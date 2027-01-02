@@ -14,6 +14,7 @@ from core.filesystem.storage.database import (
     SqlRow,
     StorageOpenOptions,
     WriteTransaction,
+    stg_open_readonly_connection,
 )
 
 __all__ = (
@@ -26,4 +27,5 @@ __all__ = (
     "SqlRow",
     "StorageOpenOptions",
     "WriteTransaction",
+    "stg_open_readonly_connection",
 )

@@ -11,21 +11,26 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Final, Mapping, Optional, Sequence
 
+from core.filesystem.space.control_plane import (
+    SpcControlPlaneRoots,
+    SpcFastControlRoots,
+    SpcPathPrefix,
+    spc_build_fast_control_roots,
+    spc_check_space_uri_owner_boundary,
+    spc_extract_embedded_rule_uri,
+    spc_make_path_prefix,
+    spc_rel_posix_from_prefix,
+)
 from core.filesystem.space.hasher import SPC_BLAKE2B_DIGEST_SIZE
 from core.filesystem.space.rules import (
+    SPC_UNIVERSAL_GLOBS,
     HashPolicy,
     SpaceSpec,
     SpcCompiledRuleSet,
-    SpcControlPlaneRoots,
     SpcRuleItem,
-    spc_check_space_uri_owner_boundary,
-    spc_compute_rel_str,
-    spc_extract_embedded_rule_uri,
-    spc_is_foreign_yscb_subtree,
     spc_normalize_space_id,
     spc_sort_owner_keys,
 )
@@ -83,63 +88,9 @@ _BUILTIN_WORKSPACE_EXCLUDE: Final[tuple[str, ...]] = (
     ".ruff_cache",
 )
 
-_WILDCARD_INC_TOKENS: Final[frozenset[str]] = frozenset({"*", "**", "**/*"})
-
-_FAST_HOST_ROOT_CONTROL_FILENAMES: Final[frozenset[str]] = frozenset(
-    {"yscb.config.json", "yscb.config.local.json", "yscb.py", ".gitignore", ".yscbignore"}
-)
-_FAST_YSCB_PROTECTED_FIRST: Final[frozenset[str]] = frozenset(
-    {
-        ".modules",
-        ".build",
-        ".mirror",
-        ".snapshots",
-        ".temp",
-        ".venv",
-        ".yscbignore",
-        "yscb.config.json",
-        "yscb.config.local.json",
-    }
-)
-_FAST_YSCB_PROTECTED_TWO_SEG: Final[frozenset[str]] = frozenset(
-    {
-        "config/core",
-        "config.local/core",
-        "storage/core",
-        "storage.local/core",
-        ".cache/core",
-        ".cache/locks",
-        ".cache/daemon",
-        ".cache/wheels",
-        "source/core",
-    }
-)
 _COVERING_ISOLATION_SCHEMES: Final[frozenset[str]] = frozenset(
     {"config.local", "storage.local", "cache", "config", "storage", "module", "module.build", "module.source"}
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _SpcPathPrefix:
-    """預計算 POSIX 絕對路徑前綴與正規化鍵，避免掃描熱路徑反覆呼叫 Path.relative_to()。Post-init Invariants：frozen 唯讀無 I/O。"""
-
-    exact: str
-    prefix: str
-    prefix_len: int
-    norm_exact: str
-    norm_prefix: str
-    depth: int
-
-
-@dataclass(frozen=True, slots=True)
-class _SpcFastControlRoots:
-    """預計算控制面根路徑前綴表，供熱路徑零 Path.relative_to() 保留區判定。Post-init Invariants：frozen 唯讀無 I/O。"""
-
-    yscb: Optional[_SpcPathPrefix]
-    host: Optional[_SpcPathPrefix]
-    proj: Optional[_SpcPathPrefix]
-    proj_under_yscb: bool
-    authorized_readonly_schemes: Mapping[str, frozenset[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +99,7 @@ class SpcWalkEntry:
 
     uri: SemanticUri
     host_path: HostPath
-    prefix: _SpcPathPrefix
+    prefix: SpcPathPrefix
     name: str
     under_yscb: bool
 
@@ -159,7 +110,7 @@ class _SpcResolvedEntry:
 
     uri: SemanticUri
     host_path: Optional[HostPath]
-    prefix: Optional[_SpcPathPrefix] = None
+    prefix: Optional[SpcPathPrefix] = None
     under_yscb: bool = False
 
 
@@ -209,8 +160,8 @@ class _SpcRegistrySnapshot:
     proj_root: Optional[HostPath]
     control_roots: SpcControlPlaneRoots
     dynamic_specs: tuple[SpaceSpec, ...]
-    fast_roots: _SpcFastControlRoots
-    pos_entry_prefixes: Mapping[SpaceId, tuple[_SpcPathPrefix, ...]]
+    fast_roots: SpcFastControlRoots
+    pos_entry_prefixes: Mapping[SpaceId, tuple[SpcPathPrefix, ...]]
 
 
 def _build_builtin_specs() -> tuple[SpaceSpec, ...]:
@@ -261,7 +212,7 @@ def _merge_two_specs_pass1(base: SpaceSpec, incoming: SpaceSpec) -> SpaceSpec:
         if inc not in combined_inc:
             combined_inc.append(inc)
     final_include: tuple[str, ...] = (
-        ("*",) if (combined_inc and any(tok in _WILDCARD_INC_TOKENS for tok in combined_inc)) else tuple(combined_inc)
+        ("*",) if (combined_inc and any(tok in SPC_UNIVERSAL_GLOBS for tok in combined_inc)) else tuple(combined_inc)
     )
     eff_desc = incoming.description if incoming.description else base.description
     eff_watch = False if base.space_id.name in ("gitignore", "readonly") else incoming.watch
@@ -390,143 +341,16 @@ def _resolve_uri_safe(
     return res
 
 
-def _make_path_prefix(hp: HostPath) -> _SpcPathPrefix:
-    """將 HostPath 轉為預計算 _SpcPathPrefix 供熱路徑零 Path.relative_to() 運算，無 I/O -> 回傳 _SpcPathPrefix。"""
-    raw = hp.path.as_posix()
-    exact = raw
-    prefix = raw if raw.endswith("/") else f"{raw}/"
-    norm_exact = os.path.normcase(exact).replace("\\", "/") if IS_WINDOWS else exact
-    norm_prefix = os.path.normcase(prefix).replace("\\", "/") if IS_WINDOWS else prefix
-    return _SpcPathPrefix(
-        exact=exact,
-        prefix=prefix,
-        prefix_len=len(prefix),
-        norm_exact=norm_exact,
-        norm_prefix=norm_prefix,
-        depth=len(hp.path.parts),
-    )
-
-
-def _rel_posix_from_prefix(target_posix: str, target_norm: str, base: _SpcPathPrefix) -> Optional[str]:
-    """純字串前綴計算相對 POSIX 路徑；相等回傳 ''，非子路徑回傳 None（等價 spc_compute_rel_str）。"""
-    if IS_WINDOWS:
-        if target_norm == base.norm_exact:
-            return ""
-        if target_norm.startswith(base.norm_prefix):
-            if len(base.norm_prefix) == base.prefix_len and len(target_norm) == len(target_posix):
-                return target_posix[base.prefix_len :].rstrip("/")
-            return spc_compute_rel_str(Path(target_posix), Path(base.exact))
-        return None
-    if target_posix == base.exact:
-        return ""
-    if target_posix.startswith(base.prefix):
-        return target_posix[base.prefix_len :].rstrip("/")
-    return None
-
-
-def _build_fast_control_roots(control_roots: SpcControlPlaneRoots) -> _SpcFastControlRoots:
-    """由 SpcControlPlaneRoots 預計算 _SpcFastControlRoots 前綴表，無 I/O -> 回傳 _SpcFastControlRoots。"""
-    yscb_pfx = _make_path_prefix(control_roots.yscb_root) if control_roots.yscb_root is not None else None
-    host_pfx = _make_path_prefix(control_roots.host_dir) if control_roots.host_dir is not None else None
-    proj_pfx = _make_path_prefix(control_roots.proj_root) if control_roots.proj_root is not None else None
-    proj_under_yscb = bool(
-        yscb_pfx is not None
-        and proj_pfx is not None
-        and _rel_posix_from_prefix(proj_pfx.exact, proj_pfx.norm_exact, yscb_pfx) is not None
-    )
-    return _SpcFastControlRoots(
-        yscb=yscb_pfx,
-        host=host_pfx,
-        proj=proj_pfx,
-        proj_under_yscb=proj_under_yscb,
-        authorized_readonly_schemes=control_roots.authorized_readonly_schemes,
-    )
-
-
-def spc_fast_is_control_plane_reserved(
-    cand_posix: str,
-    cand_norm: str,
-    cand_name: str,
-    roots: _SpcFastControlRoots,
-    *,
-    entry_under_yscb: bool,
-    owner: Optional[str],
-    is_readonly_space: bool,
-    allow_source_core_read: bool = False,
-) -> bool:
-    """以預計算字串前綴判定候選路徑是否屬控制面保留區（等價 spc_is_control_plane_reserved_path），無 I/O -> 回傳 bool。"""
-    if roots.yscb is not None:
-        rel_yscb = _rel_posix_from_prefix(cand_posix, cand_norm, roots.yscb)
-        if rel_yscb is not None:
-            is_flat_or_sub_proj = bool(
-                roots.proj_under_yscb
-                and roots.proj is not None
-                and _rel_posix_from_prefix(cand_posix, cand_norm, roots.proj) is not None
-            )
-            if not is_flat_or_sub_proj and not entry_under_yscb:
-                return True
-            owner_auth: frozenset[str] = (
-                roots.authorized_readonly_schemes.get(owner, frozenset())
-                if (is_readonly_space and owner and owner not in ("core", "project"))
-                else frozenset()
-            )
-            norm_rel = rel_yscb.lower()
-            slash_idx = norm_rel.find("/")
-            norm_first = norm_rel if slash_idx == -1 else norm_rel[:slash_idx]
-            if norm_first.startswith((".staging_", ".tmp_")) or norm_first in _FAST_YSCB_PROTECTED_FIRST:
-                return True
-            if slash_idx != -1:
-                rest_rel = norm_rel[slash_idx + 1 :]
-                slash2 = rest_rel.find("/")
-                norm_second = rest_rel if slash2 == -1 else rest_rel[:slash2]
-                two_seg = f"{norm_first}/{norm_second}"
-                if two_seg in _FAST_YSCB_PROTECTED_TWO_SEG:
-                    allow_sc = (is_readonly_space and ("module.source" in owner_auth)) or (
-                        allow_source_core_read and not is_readonly_space
-                    )
-                    if not (allow_sc and two_seg == "source/core"):
-                        return True
-            if norm_rel == "":
-                if not is_flat_or_sub_proj:
-                    return True
-            elif owner is not None and spc_is_foreign_yscb_subtree(
-                rel_yscb,
-                owner,
-                is_readonly_space=is_readonly_space,
-                authorized_schemes=owner_auth,
-            ):
-                return True
-    name_nc = os.path.normcase(cand_name) if IS_WINDOWS else cand_name
-    if roots.host is not None:
-        rel_host = _rel_posix_from_prefix(cand_posix, cand_norm, roots.host)
-        if rel_host:
-            if "/" not in rel_host and name_nc in _FAST_HOST_ROOT_CONTROL_FILENAMES:
-                return True
-            host_chk = rel_host.lower() if IS_WINDOWS else rel_host
-            if ".git" in host_chk and any(seg == ".git" for seg in host_chk.split("/") if seg):
-                return True
-    if roots.proj is not None:
-        rel_proj = _rel_posix_from_prefix(cand_posix, cand_norm, roots.proj)
-        if rel_proj:
-            if "/" not in rel_proj and name_nc == ".gitignore":
-                return True
-            if roots.proj != roots.host:
-                proj_chk = rel_proj.lower() if IS_WINDOWS else rel_proj
-                if ".git" in proj_chk and any(seg == ".git" for seg in proj_chk.split("/") if seg):
-                    return True
-    return False
-
-
 def _build_pos_entry_prefixes_map(
     ordered_ids: Sequence[SpaceId],
     compiled_map: Mapping[SpaceId, _SpcCompiledSpace],
-) -> dict[SpaceId, tuple[_SpcPathPrefix, ...]]:
+) -> dict[SpaceId, tuple[SpcPathPrefix, ...]]:
     """為每個空間預計算自身與遞迴 pos_compose 閉包之去重實體入口前綴，供 match_path 與 readonly 快速剪枝。"""
-    out: dict[SpaceId, tuple[_SpcPathPrefix, ...]] = {}
+    out: dict[SpaceId, tuple[SpcPathPrefix, ...]] = {}
     for root_sid in ordered_ids:
         seen_sids: set[SpaceId] = set()
         seen_norms: set[str] = set()
-        pfxs: list[_SpcPathPrefix] = []
+        pfxs: list[SpcPathPrefix] = []
         stack: list[SpaceId] = [root_sid]
         while stack:
             cur_id = stack.pop()
@@ -551,7 +375,7 @@ def spc_target_norm_for_fast_prefix(target_hp: HostPath) -> str:
     return target_hp.comparison_key
 
 
-def spc_target_under_any_prefix(target_norm: str, prefixes: tuple[_SpcPathPrefix, ...]) -> bool:
+def spc_target_under_any_prefix(target_norm: str, prefixes: tuple[SpcPathPrefix, ...]) -> bool:
     """純記憶體前綴檢查 target_norm 是否落於任一空間正向入口子樹內（零 I/O）。"""
     for pfx in prefixes:
         if target_norm == pfx.norm_exact or target_norm.startswith(pfx.norm_prefix):
@@ -718,18 +542,13 @@ def spc_extract_space_dep_closure(
     return (sub_static, sub_dyn)
 
 
-def spc_compile_all_spaces(
-    vfs: KernelVfs,
+def _merge_and_synthesize_space_specs(
     static_specs: Sequence[SpaceSpec],
     dynamic_specs: Sequence[SpaceSpec],
     overlay_specs: Sequence[SpaceSpec],
-    *,
-    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
-) -> _SpcRegistrySnapshot:
-    """接收 KernelVfs 與三層規格 -> 執行 Pass1 合併與無主合成、Pass2 DAG 無環編譯、readonly 越界審計與雜湊 -> 回傳快照，非法或成環拋 ValueError/YscbError。"""
-    frozen_auth = _freeze_auth_readonly_schemes(authorized_readonly_schemes)
+) -> tuple[dict[SpaceId, SpaceSpec], dict[str, list[str]], list[str]]:
+    """Pass 1：依四層優先序合併同名 SpaceSpec 並為每個短名合成無主聯集空間（如 workspace/readonly）。"""
     merged_by_id: dict[SpaceId, SpaceSpec] = {}
-    # Why: Pass 1 先依四層優先序同名疊加並合成無主空間（workspace/readonly），確保 Pass 2 展開跨層 presets/compose 前向引用時目標已就緒。
     for layer_spec in (*_build_builtin_specs(), *static_specs, *dynamic_specs, *overlay_specs):
         if not isinstance(layer_spec, SpaceSpec):
             raise ValueError(f"Expected SpaceSpec, got {layer_spec!r}")
@@ -737,19 +556,16 @@ def spc_compile_all_spaces(
         merged_by_id[layer_spec.space_id] = (
             layer_spec if existing is None else _merge_two_specs_pass1(existing, layer_spec)
         )
-
     owners_by_name: dict[str, list[str]] = {}
     all_names: set[str] = {"readonly"}
     present_owners = spc_sort_owner_keys([sid.owner for sid in merged_by_id if sid.owner != ""])
     for owner in present_owners:
-        owner_names = sorted(sid.name for sid in merged_by_id if sid.owner == owner)
-        for name in owner_names:
+        for name in sorted(sid.name for sid in merged_by_id if sid.owner == owner):
             all_names.add(name)
             owners_by_name.setdefault(name, []).append(owner)
     for sid in list(merged_by_id.keys()):
         if sid.owner == "":
             all_names.add(sid.name)
-
     for short_name in sorted(all_names):
         synth_id = SpaceId("", short_name)
         member_owners = owners_by_name.get(short_name, [])
@@ -777,7 +593,64 @@ def spc_compile_all_spaces(
         merged_by_id[synth_id] = (
             _merge_two_specs_pass1(synth_base, explicit_synth) if explicit_synth is not None else synth_base
         )
+    return (merged_by_id, owners_by_name, present_owners)
 
+
+def _audit_readonly_compose_closure(
+    ro_sid: SpaceId,
+    compiled_map: Mapping[SpaceId, _SpcCompiledSpace],
+    vfs: KernelVfs,
+    frozen_auth: Mapping[str, frozenset[str]],
+) -> None:
+    """非 core 模組 readonly 空間編譯期遞迴審計 pos_compose 閉包與規則內嵌 URI，防組合他方空間越權鎖檔。"""
+    ro_owner = ro_sid.owner
+    ro_auth = frozen_auth.get(ro_owner, frozenset())
+    visited_ro: set[SpaceId] = set()
+    stack_ro: list[SpaceId] = [ro_sid]
+    while stack_ro:
+        cur_id = stack_ro.pop()
+        if cur_id in visited_ro:
+            continue
+        visited_ro.add(cur_id)
+        if cur_id != ro_sid and cur_id.owner != ro_owner:
+            raise YscbError(
+                ErrorCode.ACCESS_DENIED,
+                f"Non-core readonly space '{ro_sid}' cannot compose foreign or core space '{cur_id}'.",
+            )
+        cur_comp = compiled_map[cur_id]
+        for ent_u in cur_comp.spec.entries:
+            v_msg = _check_space_uri_owner_boundary(
+                ent_u, ro_owner, is_readonly_space=True, vfs=vfs, authorized_schemes=ro_auth
+            )
+            if v_msg is not None:
+                raise YscbError(ErrorCode.ACCESS_DENIED, v_msg)
+        for r_it in (*cur_comp.effective_include, *cur_comp.effective_exclude):
+            try:
+                emb_u = spc_extract_embedded_rule_uri(r_it.raw_pattern)
+            except ValueError as exc:
+                raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid embedded URI in '{cur_id}': {exc}") from exc
+            if emb_u is not None:
+                rv_msg = _check_space_uri_owner_boundary(
+                    emb_u, ro_owner, is_readonly_space=True, vfs=vfs, authorized_schemes=ro_auth
+                )
+                if rv_msg is not None:
+                    raise YscbError(ErrorCode.ACCESS_DENIED, rv_msg)
+        stack_ro.extend(cur_comp.pos_compose)
+
+
+def spc_compile_all_spaces(
+    vfs: KernelVfs,
+    static_specs: Sequence[SpaceSpec],
+    dynamic_specs: Sequence[SpaceSpec],
+    overlay_specs: Sequence[SpaceSpec],
+    *,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
+) -> _SpcRegistrySnapshot:
+    """接收 KernelVfs 與三層規格 -> 執行 Pass1 合併與無主合成、Pass2 DAG 無環編譯、readonly 越界審計與雜湊 -> 回傳快照，非法或成環拋 ValueError/YscbError。"""
+    frozen_auth = _freeze_auth_readonly_schemes(authorized_readonly_schemes)
+    merged_by_id, owners_by_name, present_owners = _merge_and_synthesize_space_specs(
+        static_specs, dynamic_specs, overlay_specs
+    )
     proj_root = _resolve_uri_safe(vfs, SemanticUri("project", ""), "")
     control_roots = SpcControlPlaneRoots(
         yscb_root=_resolve_uri_safe(vfs, SemanticUri("yscb", ""), "core"),
@@ -785,7 +658,7 @@ def spc_compile_all_spaces(
         proj_root=proj_root,
         authorized_readonly_schemes=frozen_auth,
     )
-    fast_roots = _build_fast_control_roots(control_roots)
+    fast_roots = spc_build_fast_control_roots(control_roots)
 
     compiled_map: dict[SpaceId, _SpcCompiledSpace] = {}
 
@@ -862,7 +735,7 @@ def spc_compile_all_spaces(
                     if t_comp.has_explicit_include:
                         for inc_it in t_comp.effective_include:
                             orig_src = inc_it.source_space
-                            if inc_it.raw_pattern in _WILDCARD_INC_TOKENS:
+                            if inc_it.raw_pattern in SPC_UNIVERSAL_GLOBS:
                                 if preset_wild_inc is None:
                                     preset_wild_inc = SpcRuleItem("*", orig_src)
                             else:
@@ -877,7 +750,7 @@ def spc_compile_all_spaces(
                         if all(existing.spec.space_id != child_neg.spec.space_id for existing in neg_presets):
                             neg_presets.append(child_neg)
 
-        own_has_wild = any(p in _WILDCARD_INC_TOKENS for p in spec.include)
+        own_has_wild = any(p in SPC_UNIVERSAL_GLOBS for p in spec.include)
         has_explicit_inc = bool(spec.include) or bool(preset_non_wild_inc) or (preset_wild_inc is not None)
         eff_inc: list[SpcRuleItem] = []
 
@@ -922,10 +795,10 @@ def spc_compile_all_spaces(
                 vfs, ent_u, sid.owner, is_readonly_space=is_ro_space, authorized_schemes=sp_auth, cache=uri_resolve_cache
             )
             if ent_hp is not None:
-                ent_pfx = _make_path_prefix(ent_hp)
+                ent_pfx = spc_make_path_prefix(ent_hp)
                 ent_under_yscb = bool(
                     fast_roots.yscb is not None
-                    and _rel_posix_from_prefix(ent_pfx.exact, ent_pfx.norm_exact, fast_roots.yscb) is not None
+                    and spc_rel_posix_from_prefix(ent_pfx.exact, ent_pfx.norm_exact, fast_roots.yscb) is not None
                 )
             else:
                 ent_pfx = None
@@ -976,46 +849,9 @@ def spc_compile_all_spaces(
             remediation="Break the cyclic 'compose' reference chain across SpaceSpec definitions.",
         ) from exc
 
-    # Why: 非 core 模組 readonly 空間驅動 VFS 寫入攔截，須於編譯期遞迴審計 pos_compose 閉包與規則內嵌 URI，防組合他方空間越權鎖檔。
-    def _audit_readonly_compose_closure(ro_sid: SpaceId) -> None:
-        ro_owner = ro_sid.owner
-        ro_auth = frozen_auth.get(ro_owner, frozenset())
-        visited_ro: set[SpaceId] = set()
-        stack_ro: list[SpaceId] = [ro_sid]
-        while stack_ro:
-            cur_id = stack_ro.pop()
-            if cur_id in visited_ro:
-                continue
-            visited_ro.add(cur_id)
-            if cur_id != ro_sid and cur_id.owner != ro_owner:
-                raise YscbError(
-                    ErrorCode.ACCESS_DENIED,
-                    f"Non-core readonly space '{ro_sid}' cannot compose foreign or core space '{cur_id}'.",
-                )
-            cur_comp = compiled_map[cur_id]
-            for ent_u in cur_comp.spec.entries:
-                v_msg = _check_space_uri_owner_boundary(
-                    ent_u, ro_owner, is_readonly_space=True, vfs=vfs, authorized_schemes=ro_auth
-                )
-                if v_msg is not None:
-                    raise YscbError(ErrorCode.ACCESS_DENIED, v_msg)
-            for r_it in (*cur_comp.effective_include, *cur_comp.effective_exclude):
-                try:
-                    emb_u = spc_extract_embedded_rule_uri(r_it.raw_pattern)
-                except ValueError as exc:
-                    raise YscbError(ErrorCode.CONFIG_INVALID, f"Invalid embedded URI in '{cur_id}': {exc}") from exc
-                if emb_u is not None:
-                    rv_msg = _check_space_uri_owner_boundary(
-                        emb_u, ro_owner, is_readonly_space=True, vfs=vfs, authorized_schemes=ro_auth
-                    )
-                    if rv_msg is not None:
-                        raise YscbError(ErrorCode.ACCESS_DENIED, rv_msg)
-            for child_c in cur_comp.pos_compose:
-                stack_ro.append(child_c)
-
     for sid in ordered_ids:
         if sid.name == "readonly" and sid.owner not in ("", "core"):
-            _audit_readonly_compose_closure(sid)
+            _audit_readonly_compose_closure(sid, compiled_map, vfs, frozen_auth)
 
     cfg_hashes: dict[SpaceId, str] = {}
     dep_payload_cache: dict[SpaceId, bytes] = {}

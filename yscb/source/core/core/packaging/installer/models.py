@@ -27,19 +27,17 @@ from core.filesystem.fs import (
     robust_rmtree_nofollow,
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
+from core.foundation.json_strict import JsonObject, MutableJsonObject, strict_parse_json_object
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
-    JsonObject,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     VersionConstraint,
     is_valid_relative_segment,
     require_pure_bool,
     require_pure_str,
     require_typed_tuple,
-    strict_parse_json_object,
 )
 from core.metadata.config import (
     ModuleManifest,

@@ -21,17 +21,19 @@ from typing import Callable, Mapping, Optional, Protocol, Sequence
 from core.filesystem.fs import read_json_dict
 from core.foundation.errors import ErrorCode, safe_exception_summary
 from core.foundation.observability import CancellationToken
-from core.foundation.primitives import (
-    IS_WINDOWS,
+from core.foundation.json_strict import (
     MAX_ENVELOPE_JSON_DEPTH,
-    HostPath,
     JsonObject,
     clone_strict_json_object,
+    strict_parse_json_object,
+    validate_wire_json_object,
+)
+from core.foundation.primitives import (
+    IS_WINDOWS,
+    HostPath,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
-    strict_parse_json_object,
-    validate_wire_json_object,
 )
 
 if IS_WINDOWS:

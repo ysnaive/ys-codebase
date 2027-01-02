@@ -26,11 +26,11 @@ from core.filesystem.fs import (
     robust_rmtree_nofollow,
 )
 from core.foundation.errors import YscbError
+from core.foundation.json_strict import JsonObject
 from core.foundation.primitives import (
     IS_WINDOWS,
     EnvHash,
     HostPath,
-    JsonObject,
     ModuleId,
     require_pure_bool,
     require_pure_int,

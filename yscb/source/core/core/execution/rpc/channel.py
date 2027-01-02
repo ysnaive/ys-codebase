@@ -32,20 +32,10 @@ from core.execution.rpc.wire import (
     shutdown_and_close_sock,
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
-from core.foundation.observability import (
-    MAX_SAFE_WAIT_SEC,
-    CancellationToken,
-    clamp_positive_sec,
-    clamp_wait_sec,
-    ms_to_safe_sec,
-)
-from core.foundation.primitives import (
-    JsonObject,
-    JsonValue,
-    invoke_observer_safely,
-    require_non_none,
-    require_pure_int,
-)
+from core.foundation.observability import CancellationToken, clamp_positive_sec, ms_to_safe_sec
+from core.foundation.primitives import MAX_SAFE_WAIT_SEC, clamp_wait_sec
+from core.foundation.json_strict import JsonObject, JsonValue
+from core.foundation.primitives import invoke_observer_safely, require_non_none, require_pure_int
 
 _MAX_INBOUND_CALLS_PER_CHANNEL: int = 512
 _MAX_INBOUND_CONTROLS_PER_CHANNEL: int = 128

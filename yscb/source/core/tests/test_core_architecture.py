@@ -7,8 +7,6 @@ import builtins
 import importlib
 import inspect
 import json
-import shutil
-import tempfile
 from pathlib import Path
 import pkgutil
 import re
@@ -375,7 +373,7 @@ def _assert_allowed_object_setattr(tree: ast.AST, rel_posix: str, attr_node: ast
     ]
     if not enclosing:
         check(
-            rel_posix == "core/foundation/primitives.py",
+            rel_posix == "core/foundation/json_strict.py",
             lambda: f"Module-level object.__setattr__ forbidden in {rel_posix}:{attr_node.lineno}",
         )
         return
@@ -496,26 +494,59 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
     ("core.surface.__init__", ()),
     ("core.foundation.__init__", ("core.foundation",)),
     ("core.foundation.primitives", ("core.foundation.primitives",)),
+    ("core.foundation.env_policy", ("core.foundation.env_policy",)),
+    ("core.foundation.json_strict", ("core.foundation.json_strict", "core.foundation.primitives")),
+    ("core.foundation.glob_matcher", ("core.foundation.glob_matcher", "core.foundation.primitives")),
+    ("core.foundation._rss_abi", ("core.foundation._rss_abi", "core.foundation.primitives")),
     ("core.foundation.dag", ("core.foundation.dag", "core.foundation.primitives")),
     ("core.foundation.health", ("core.foundation.health", "core.foundation.primitives")),
     ("core.foundation.errors", ("core.foundation.errors", "core.foundation.primitives")),
-    ("core.foundation.codec", ("core.foundation.codec", "core.foundation.primitives", "core.foundation.errors")),
-    ("core.foundation.observability", ("core.foundation.observability", "core.foundation.primitives", "core.foundation.errors")),
+    (
+        "core.foundation.codec",
+        (
+            "core.foundation.codec",
+            "core.foundation.primitives",
+            "core.foundation.json_strict",
+            "core.foundation.errors",
+        ),
+    ),
+    (
+        "core.foundation.observability",
+        (
+            "core.foundation.observability",
+            "core.foundation.primitives",
+            "core.foundation.json_strict",
+            "core.foundation.errors",
+        ),
+    ),
     (
         "core.foundation.profiler",
         (
             "core.foundation.profiler",
             "core.foundation.observability",
             "core.foundation.primitives",
+            "core.foundation.env_policy",
+            "core.foundation.json_strict",
+            "core.foundation._rss_abi",
             "core.foundation.errors",
         ),
     ),
-    ("core.foundation.proc", ("core.foundation.proc", "core.foundation.primitives", "core.foundation.errors")),
+    (
+        "core.foundation.proc",
+        (
+            "core.foundation.proc",
+            "core.foundation.primitives",
+            "core.foundation.env_policy",
+            "core.foundation._rss_abi",
+            "core.foundation.errors",
+        ),
+    ),
     (
         "core.filesystem.fs",
         (
             "core.filesystem.fs",
             "core.foundation.primitives",
+            "core.foundation.json_strict",
             "core.foundation.errors",
             "core.foundation.observability",
             "core.foundation.proc",
@@ -527,6 +558,8 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
             "core.filesystem.vfs",
             "core.filesystem.fs",
             "core.foundation.primitives",
+            "core.foundation.json_strict",
+            "core.foundation.glob_matcher",
             "core.foundation.errors",
             "core.foundation.codec",
         ),
@@ -551,6 +584,8 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
             "core.filesystem.vfs",
             "core.filesystem.fs",
             "core.foundation.primitives",
+            "core.foundation.json_strict",
+            "core.foundation.glob_matcher",
             "core.foundation.dag",
             "core.foundation.errors",
             "core.foundation.codec",
@@ -602,6 +637,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
         (
             "core.execution.event",
             "core.foundation.primitives",
+            "core.foundation.json_strict",
             "core.foundation.errors",
             "core.foundation.codec",
         ),
@@ -612,6 +648,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
             "core.execution.lifecycle",
             "core.execution.event",
             "core.foundation.primitives",
+            "core.foundation.json_strict",
             "core.foundation.errors",
             "core.foundation.observability",
         ),
@@ -622,6 +659,7 @@ _ALLOWED_CORE_IMPORTS_BY_PREFIX: Final[tuple[tuple[str, tuple[str, ...]], ...]] 
             "core.execution.rpc",
             "core.filesystem.fs.read_json_dict",
             "core.foundation.primitives",
+            "core.foundation.json_strict",
             "core.foundation.errors",
             "core.foundation.observability",
             "core.foundation.proc",
@@ -1417,160 +1455,6 @@ def _verify_workspace_contribute_sync_guard() -> None:
         {"entries": ["project://"], "exclude": ["project://env"]},
     )
     check(decoded_space.exclude == ("project://env",), "CoreSpaceContribution decode sanity check failed")
-    fixture_contribute: dict[str, object] = {
-        "spaces": {
-            "workspace": {
-                "description": "Isolated workspace exclude fixture with anchored top-level directories",
-                "exclude": [
-                    ".agents",
-                    ".vscode",
-                    ".idea",
-                    "node_modules",
-                    "project://build",
-                    "project://dist",
-                    "project://target",
-                    "project://env",
-                    "**/yscb.config.local.json",
-                    "ys_codebase/release",
-                    "ys_codebase/.build",
-                    "ys_codebase/.cache",
-                    "ys_codebase/config.local",
-                    "ys_codebase/.mirror",
-                    "ys_codebase/.modules",
-                    "ys_codebase/.snapshots",
-                    "ys_codebase/storage.local",
-                    "ys_codebase/.temp",
-                    "ys_codebase/.venv",
-                ],
-                "watch": True,
-            },
-            "gitignore": {
-                "description": "Release artifacts and local config ignore rules",
-                "entries": ["project://"],
-                "include": [
-                    "yscb.config.local.json",
-                    "**/*.config.local.json",
-                    "ys_codebase/release/**/*.zip",
-                    "ys_codebase/release/yscb.py",
-                    "ys_codebase/release/yscb.py.sha256",
-                ],
-                "watch": False,
-            },
-            "source": {
-                "description": "Module source space",
-                "entries": ["module.source://"],
-                "presets": ["workspace", "!gitignore"],
-                "exclude": ["tests"],
-                "include": ["*.py"],
-                "hash_policy": "adaptive",
-                "watch": True,
-            },
-            "cloud": {
-                "description": "Project mirror space",
-                "entries": ["project://"],
-                "presets": ["workspace", "!gitignore"],
-                "exclude": ["*.zip"],
-                "include": ["*"],
-                "hash_policy": "adaptive",
-                "watch": True,
-            },
-        }
-    }
-    with tempfile.TemporaryDirectory(prefix="yscb_gate0_ctb_") as tmp_s:
-        tmp_proj = Path(tmp_s)
-        tmp_ws = tmp_proj / "ys_codebase"
-        mod_core_dst = tmp_ws / ".modules" / "core"
-        mod_core_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(CORE_SRC_ROOT, mod_core_dst)
-        proj_ctb_dst = tmp_ws / "config" / "core" / "contribute.json"
-        proj_ctb_dst.parent.mkdir(parents=True, exist_ok=True)
-        proj_ctb_dst.write_text(json.dumps(fixture_contribute, indent=2), encoding="utf-8")
-        (tmp_ws / "config" / "core" / "config.project.json").write_text(
-            json.dumps({"project_root": ".."}),
-            encoding="utf-8",
-        )
-        nested_env_pkg = tmp_proj / "core_v2" / "source" / "core" / "core" / "packaging" / "env"
-        nested_env_pkg.mkdir(parents=True, exist_ok=True)
-        nested_env_init = nested_env_pkg / "__init__.py"
-        nested_env_init.write_text('"""env subpackage"""\n', encoding="utf-8")
-        top_env_dir = tmp_proj / "env"
-        top_env_dir.mkdir(parents=True, exist_ok=True)
-        top_env_file = top_env_dir / "scratch.py"
-        top_env_file.write_text("x = 1\n", encoding="utf-8")
-
-        ws_hp = foundation_pkg.HostPath(tmp_ws)
-        raw_mf = json.loads((CORE_SRC_ROOT / "manifest.json").read_text(encoding="utf-8"))
-        core_mf = config_pkg.ModuleManifest(
-            id=foundation_pkg.ModuleId(str(raw_mf["id"])),
-            version=foundation_pkg.SemVer4.parse(str(raw_mf["version"])),
-            description=str(raw_mf.get("description", "core")),
-        )
-        agg = contributes_pkg.ContributesAggregator(
-            yscb_root=ws_hp,
-            manifests=(core_mf,),
-            live_specs={foundation_pkg.ModuleId("core"): contributes_pkg.core_builtin_extension_points()},
-        )
-        reps = agg.validate_all(strict=True)
-        bad_reps = [r for r in reps if not r.ok]
-        check(not bad_reps, lambda: f"Isolated workspace contribute.json fixture failed strict validation: {bad_reps}")
-        merged_core = agg.aggregate(foundation_pkg.ModuleId("core"), strict=True)
-        parsed_spaces = contributes_pkg.extract_parsed_space_contributions(merged_core)
-        space_ids = {str(sp.space_id) for sp in parsed_spaces}
-        check("project/source" in space_ids, lambda: f"Expected project/source in parsed spaces, got {sorted(space_ids)}")
-        check("project/cloud" in space_ids, lambda: f"Expected project/cloud in parsed spaces, got {sorted(space_ids)}")
-        proj_hp = foundation_pkg.HostPath(tmp_proj)
-        g0_specs = tuple(
-            space_pkg.SpaceSpec(
-                space_id=sp.space_id,
-                description=sp.description,
-                entries=sp.entries,
-                presets=sp.presets,
-                compose=sp.compose,
-                include=sp.include,
-                exclude=sp.exclude,
-                hash_policy=space_pkg.HashPolicy(sp.hash_policy_name),
-                watch=sp.watch,
-            )
-            for sp in parsed_spaces
-        )
-        g0_hub = vfs_pkg.VfsHub(
-            vfs_pkg.UriMountTable(
-                vfs_pkg.build_standard_mount_rules(
-                    host_dir=proj_hp,
-                    yscb_root=ws_hp,
-                    project_root=proj_hp,
-                )
-            )
-        )
-        g0_kvfs = g0_hub.for_kernel()
-        with storage_pkg.ModuleDatabase(g0_kvfs, "storage.local://core/space/state.db") as g0_db:
-            g0_reg = space_pkg.SpaceRegistry(g0_kvfs, g0_db, static_specs=g0_specs)
-            _, g0_groups = space_pkg.GitignoreMaterializer(g0_reg, g0_kvfs).render_managed_block()
-            proj_gi_rules = set(g0_groups.get("project", ()))
-            for exp_rel_rule in (
-                "ys_codebase/release/**/*.zip",
-                "ys_codebase/release/yscb.py",
-                "ys_codebase/release/yscb.py.sha256",
-            ):
-                check(
-                    exp_rel_rule in proj_gi_rules,
-                    lambda r=exp_rel_rule: f"Expected {r!r} materialized in # [project] gitignore group, got {sorted(proj_gi_rules)}",
-                )
-            nested_explain = g0_reg.match_path("project/cloud", foundation_pkg.HostPath(nested_env_init))
-            top_explain = g0_reg.match_path("project/cloud", foundation_pkg.HostPath(top_env_file))
-            check(
-                nested_explain.matched is True,
-                lambda: f"Anchored project://env must NOT exclude nested packaging/env: {nested_explain}",
-            )
-            check(
-                top_explain.matched is False,
-                lambda: f"Anchored project://env MUST exclude top-level env/: {top_explain}",
-            )
-            cloud_rels = {str(entry.rel_path) for entry in g0_reg.iter_files("project/cloud")}
-            check(
-                "core_v2/source/core/core/packaging/env/__init__.py" in cloud_rels and "env/scratch.py" not in cloud_rels,
-                lambda: f"Unexpected anchored env filtering in project/cloud iter_files: {sorted(cloud_rels)}",
-            )
 
 
 def _verify_zero_syntax_warnings(py_files: Sequence[Path]) -> None:

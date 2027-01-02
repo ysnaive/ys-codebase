@@ -24,18 +24,20 @@ from core.filesystem.fs import (
 from core.foundation.codec import DataclassCodec
 from core.foundation.dag import DagNodeSpec, compile_dag
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
+from core.foundation.json_strict import (
+    JsonObject,
+    MutableJsonObject,
+    clone_strict_json_object,
+    strict_parse_json_object,
+)
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
-    JsonObject,
     ModuleId,
-    MutableJsonObject,
-    clone_strict_json_object,
     is_valid_type_annotation,
     require_pure_bool,
     require_pure_str,
     require_typed_tuple,
-    strict_parse_json_object,
 )
 from core.metadata.config import ModuleManifest
 from core.metadata.contributes import core_policy as _core_policy

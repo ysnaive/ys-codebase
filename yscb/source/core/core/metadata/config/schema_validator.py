@@ -17,16 +17,14 @@ from types import MappingProxyType
 from typing import Callable, Final, Mapping, Optional, Sequence
 
 from core.foundation.errors import ErrorCode, YscbError
+from core.foundation.json_strict import JsonObject, JsonValue, MutableJsonObject
 from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
     EnvHash,
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     SemanticUri,
     SnapshotGen,

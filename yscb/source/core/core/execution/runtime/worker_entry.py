@@ -77,18 +77,18 @@ from core.execution.runtime.wire import (
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, ms_to_safe_sec
-from core.foundation.primitives import (
+from core.foundation.env_policy import (
     FORCE_FLIGHT_LOGS_ENV_KEY,
     PRIVATE_ENV_PREFIX,
     TEST_SANDBOX_ENV_KEY,
+)
+from core.foundation.json_strict import JsonObject, JsonValue, strict_parse_json_object
+from core.foundation.primitives import (
     IS_WINDOWS,
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
     TaskId,
-    strict_parse_json_object,
 )
 from core.foundation.proc import SignalWakeupGuard
 from core.foundation.profiler import (

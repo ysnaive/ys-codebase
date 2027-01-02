@@ -10,14 +10,18 @@ import fnmatch
 import re
 from typing import Final, Optional
 
+from core.filesystem.space.control_plane import (
+    SPC_COLOCATED_GITIGNORE_RESERVED_DIRS,
+    SPC_HOST_ROOT_CONTROL_FILENAMES,
+    SpcControlPlaneRoots,
+    spc_check_space_uri_owner_boundary,
+    spc_is_control_plane_reserved_path,
+)
 from core.filesystem.space.registry import SpaceRegistry, spc_capture_registry_view
 from core.filesystem.space.rules import (
     GitignoreSyncResult,
-    SpcControlPlaneRoots,
     SpcRuleItem,
-    spc_check_space_uri_owner_boundary,
     spc_compute_rel_str,
-    spc_is_control_plane_reserved_path,
     spc_sort_owner_keys,
 )
 from core.filesystem.vfs import KernelVfs
@@ -26,13 +30,7 @@ from core.foundation.primitives import ModuleId, SemanticUri
 
 
 _GITIGNORE_WILDCARD_CHARS = frozenset({"*", "?", "["})
-_RESERVED_GITIGNORE_ROOT_FILES = (
-    ".gitignore",
-    ".yscbignore",
-    "yscb.config.json",
-    "yscb.config.local.json",
-    "yscb.py",
-)
+_RESERVED_GITIGNORE_ROOT_FILES: Final[tuple[str, ...]] = tuple(sorted(SPC_HOST_ROOT_CONTROL_FILENAMES))
 
 
 _GITIGNORE_ESCAPABLE_CHARS: Final[frozenset[str]] = frozenset({"#", "!", " ", "?", "*", "[", "]", "\\"})
@@ -156,21 +154,7 @@ def _targets_reserved_gitignore_control_name(
                 and orig_segs[0] == "release"
                 and _find_first_unescaped_gitignore_wildcard(orig_segs[0]) == -1
             )
-            reserved_dirs.update(
-                {
-                    ".modules",
-                    ".build",
-                    ".mirror",
-                    ".snapshots",
-                    ".temp",
-                    ".cache",
-                    "config.local",
-                    "storage.local",
-                    ".venv",
-                    "config",
-                    "storage",
-                }
-            )
+            reserved_dirs.update(SPC_COLOCATED_GITIGNORE_RESERVED_DIRS)
             if not allow_coloc_release:
                 reserved_dirs.add("release")
             if fnmatch.fnmatchcase("source", segs[0]) and (

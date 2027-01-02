@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import shutil
 import sqlite3
 import threading
 import time
+from unittest import mock
 
 from dev.testing import LogicalTestFixture
 
@@ -17,30 +19,30 @@ from core.filesystem.storage import (
     SchemaMigration,
     StorageOpenOptions,
     WriteTransaction,
+    stg_open_readonly_connection,
 )
-from core.filesystem.vfs import (
-    MemoryVfsProvider,
-    MountRule,
-    ReadonlyPolicy,
-    UriMountTable,
-    VfsCapabilities,
-    VfsEchoGuard,
-    VfsHub,
-    build_standard_mount_rules,
-)
+from core.filesystem.vfs import MemoryVfsProvider, MountRule, VfsCapabilities
 from core.foundation import (
     CancellationToken,
     ErrorCode,
     HostPath,
+    INT64_MAX,
+    INT64_MIN,
     IS_WINDOWS,
     ModuleId,
+    Profiler,
+    ProfilerSession,
     SemanticUri,
     SnapshotGen,
     TaskCancelledException,
     YscbError,
 )
-from _unit_helpers import assert_raises_val_error, check, expect_yscb_code
-from test_vfs import _provision_vfs_hub
+from _unit_helpers import (
+    assert_raises_val_error,
+    check,
+    expect_yscb_code,
+    provision_vfs_hub as _provision_vfs_hub,
+)
 
 
 def _migrate_v3_backfill(tx: WriteTransaction) -> None:
@@ -303,18 +305,6 @@ def _verify_storage_gatekeeping_wal_mvcc_migrations_and_vault(suite_root: Path) 
         c_thr.join(timeout=5.0)
         check(close_done.is_set() and drain_db.is_closed, "close() failed to finish after reader drained")
 
-    surrogate_uri = "storage.local://@/bad_surrogate.json"
-    mod_idx_vfs.write_bytes(surrogate_uri, b'{"bad": "\\ud800"}')
-    assert_raises_val_error(lambda: mod_idx_vfs.read_json(surrogate_uri))
-    ok_deep_json = "[" * 128 + "1" + "]" * 128
-    ok_deep_uri = "storage.local://@/ok_deep_array.json"
-    mod_idx_vfs.write_bytes(ok_deep_uri, ok_deep_json.encode("utf-8"))
-    check(isinstance(mod_idx_vfs.read_json(ok_deep_uri), list))
-    deep_json = "[" * 129 + "1" + "]" * 129
-    deep_uri = "storage.local://@/deep_array.json"
-    mod_idx_vfs.write_bytes(deep_uri, deep_json.encode("utf-8"))
-    assert_raises_val_error(lambda: mod_idx_vfs.read_json(deep_uri))
-
     vault = BlobVault(mod_idx_vfs, "storage.local://@/blobs")
     check(vault.root_uri == SemanticUri.parse("storage.local://kdb/blobs"))
     blob_payload = b"vector_payload_" * 1024
@@ -347,203 +337,12 @@ def _verify_storage_gatekeeping_wal_mvcc_migrations_and_vault(suite_root: Path) 
     check(not storage_local_dir.exists(), "Closed ModuleDatabase and BlobVault must release all OS file handles")
 
 
-def _verify_covering_mounts_open_read_and_local_isolation(suite_root: Path) -> None:
-    sec_root = suite_root / "covering_isolation_suite"
-    sec_host = sec_root / "repo"
-    sec_yscb = sec_host / ".yscb"
-    sec_host.mkdir(parents=True, exist_ok=True)
-    sec_yscb.mkdir(parents=True, exist_ok=True)
-
-    ro_plans_rule = MountRule(
-        scheme="ro.plans",
-        target_uri=SemanticUri.parse("project://plans"),
-        capabilities=VfsCapabilities.READABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
-    )
-    ro_masked_rule = MountRule(
-        scheme="ro.masked",
-        target_uri=SemanticUri.parse("project://masked_ro"),
-        capabilities=VfsCapabilities.READABLE | VfsCapabilities.ENUMERABLE,
-    )
-    foreign_cfg_alias = MountRule(
-        scheme="foreign.cfg",
-        target_uri=SemanticUri.parse("config.local://mod-b"),
-        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
-    )
-    foreign_stg_alias = MountRule(
-        scheme="foreign.stg",
-        target_uri=SemanticUri.parse("storage.local://mod-b"),
-        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
-    )
-    mem_rule = MountRule(
-        scheme="mem",
-        capabilities=VfsCapabilities.READABLE | VfsCapabilities.WRITABLE | VfsCapabilities.ENUMERABLE,
-    )
-    mt = UriMountTable(
-        build_standard_mount_rules(
-            HostPath(sec_host),
-            HostPath(sec_yscb),
-            project_root=HostPath(sec_host),
-            extra_rules=(ro_plans_rule, ro_masked_rule, foreign_cfg_alias, foreign_stg_alias, mem_rule),
-        ),
-        providers={"mem": MemoryVfsProvider("mem")},
-    )
-    hub = VfsHub(mt)
-    kern = hub.for_kernel()
-    mod_a = hub.for_module(ModuleId("mod-a"))
-    mod_b = hub.for_module(ModuleId("mod-b"))
-
-    yscb_py_covers = {sch for sch, _ in mt.iter_covering_mounts(HostPath(sec_host / "yscb.py"))}
-    check({"project", "yscb.host"}.issubset(yscb_py_covers), f"Missing colocated covering mounts: {yscb_py_covers}")
-    plan_covers = {sch for sch, _ in mt.iter_covering_mounts(HostPath(sec_host / "plans" / "secret.md"))}
-    check({"project", "yscb.host", "ro.plans"}.issubset(plan_covers), f"Missing alias covering mount: {plan_covers}")
-    masked_covers = {sch for sch, _ in mt.iter_covering_mounts(HostPath(sec_host / "masked_ro" / "doc.txt"))}
-    check({"project", "ro.masked"}.issubset(masked_covers), f"Missing masked alias covering mount: {masked_covers}")
-
-    for ctrl_rel in ("yscb.py", "yscb.config.json", "yscb.config.local.json", ".gitignore", ".git/config"):
-        kern.write_text(f"project://{ctrl_rel}", f"kernel_{ctrl_rel}\n")
-        check(not mod_a.can_write(f"project://{ctrl_rel}"), f"Control file {ctrl_rel} must not report writable")
-        expect_yscb_code(lambda r=ctrl_rel: mod_a.write_text(f"project://{r}", "tamper"), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda r=ctrl_rel: mod_a.delete(f"project://{r}"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: mod_a.move("project://yscb.py", "project://stolen.py"), ErrorCode.ACCESS_DENIED)
-    mod_a.write_text("project://app/main.py", "ok = 1\n")
-    check(mod_a.read_text("project://app/main.py") == "ok = 1\n")
-
-    kern.write_text("project://plans/secret.md", "locked_plan\n")
-    kern.write_text("project://masked_ro/doc.txt", "locked_masked\n")
-    check(not mod_a.can_write("project://plans/secret.md"))
-    check(not mod_a.can_write("project://masked_ro/doc.txt"))
-    expect_yscb_code(lambda: mod_a.write_text("project://plans/secret.md", "tamper"), ErrorCode.READONLY_VIOLATION)
-    expect_yscb_code(lambda: mod_a.delete("project://plans/secret.md"), ErrorCode.READONLY_VIOLATION)
-    expect_yscb_code(lambda: mod_a.write_text("project://masked_ro/doc.txt", "tamper"), ErrorCode.READONLY_VIOLATION)
-
-    ro_proj_mt = UriMountTable(
-        build_standard_mount_rules(
-            HostPath(sec_host),
-            HostPath(sec_yscb),
-            project_root=HostPath(sec_host),
-            extra_rules=(
-                MountRule(
-                    scheme="ro.proj",
-                    target_uri=SemanticUri.parse("project://"),
-                    capabilities=VfsCapabilities.READABLE | VfsCapabilities.ENUMERABLE | VfsCapabilities.PHYSICAL_PATH,
-                ),
-            ),
-        )
-    )
-    ro_proj_mod = VfsHub(ro_proj_mt).for_module(ModuleId("mod-a"))
-    check(not ro_proj_mod.can_write("project://blocked.txt"))
-    expect_yscb_code(lambda: ro_proj_mod.write_text("project://blocked.txt", "nope"), ErrorCode.READONLY_VIOLATION)
-
-    with mod_a.open_read("project://app/main.py") as phys_fh:
-        check(phys_fh.read() == b"ok = 1\n", "ScopedVfs.open_read physical stream mismatch")
-    kern.write_bytes("mem://stream/bin.dat", b"\x00\x01\x02")
-    with mod_a.open_read("mem://stream/bin.dat") as mem_fh:
-        check(mem_fh.read() == b"\x00\x01\x02", "ScopedVfs.open_read memory stream mismatch")
-    missing_caught = False
-    try:
-        with mod_a.open_read("project://app/missing.py"):
-            pass
-    except FileNotFoundError:
-        missing_caught = True
-    check(missing_caught, "ScopedVfs.open_read on missing file must raise FileNotFoundError")
-    dir_caught = False
-    try:
-        with mod_a.open_read("project://app"):
-            pass
-    except IsADirectoryError:
-        dir_caught = True
-    check(dir_caught, "ScopedVfs.open_read on directory must raise IsADirectoryError")
-
-    mod_b.write_json("config.local://@/token.json", {"secret": "mod_b_only"})
-    mod_b.write_bytes("storage.local://@/state.bin", b"private_b")
-    mod_b.write_bytes("cache://@/entry.bin", b"cache_b")
-    mod_a.write_json("config.local://@/own.json", {"owner": "mod_a"})
-    mod_a.write_bytes("storage.local://@/own.bin", b"private_a")
-    kern.write_text("module://mod-b/manifest.json", '{"id":"mod-b"}\n')
-    kern.write_bytes("yscb.venv://bin/py", b"venv_bin")
-    kern.write_bytes("snapshot://s1/meta.json", b"{}")
-    kern.write_bytes("module.mirror://mod-b/pkg.zip", b"PK")
-    kern.write_bytes("yscb://.temp/staging.tmp", b"tmp")
-
-    check(mod_a.can_read("config.local://@/own.json") and mod_a.read_json("config.local://@/own.json") == {"owner": "mod_a"})
-    with mod_a.open_read("storage.local://@/own.bin") as own_fh:
-        check(own_fh.read() == b"private_a")
-    check(mod_a.try_get_physical_path(SemanticUri("storage.local", "")) == HostPath(sec_yscb / "storage.local"))
-    with ModuleDatabase(mod_a, "storage.local://@/own.db") as own_db:
-        check(own_db.verify_integrity())
-
-    for readable_uri, expected_bytes in (
-        ("storage.local://mod-b/state.bin", b"private_b"),
-        ("project://.yscb/storage.local/mod-b/state.bin", b"private_b"),
-        ("foreign.stg://state.bin", b"private_b"),
-        ("cache://mod-b/entry.bin", b"cache_b"),
-        ("module://mod-b/manifest.json", b'{"id":"mod-b"}\n'),
-        ("yscb.host://yscb.py", b"kernel_yscb.py\n"),
-        ("yscb.host://yscb.config.json", b"kernel_yscb.config.json\n"),
-        ("project://yscb.config.json", b"kernel_yscb.config.json\n"),
-    ):
-        check(mod_a.can_read(readable_uri), f"Same-workspace read-only URI must be readable: {readable_uri}")
-        check(mod_a.read_bytes(readable_uri) == expected_bytes, f"Read mismatch for {readable_uri}")
-        check(mod_a.exists(readable_uri) and mod_a.stat(readable_uri).exists, f"Stat/exists failed for {readable_uri}")
-    check(any(str(u) == "storage.local://mod-b/state.bin" for u in mod_a.iter_entries("storage.local://", recursive=True)))
-    for write_denied_uri in (
-        "storage.local://mod-b/tamper.bin",
-        "foreign.stg://tamper.bin",
-        "yscb.host://yscb.py",
-        "module://mod-b/manifest.json",
-    ):
-        check(not mod_a.can_write(write_denied_uri), f"Foreign/kernel URI must remain non-writable: {write_denied_uri}")
-        expect_yscb_code(lambda u=write_denied_uri: mod_a.write_bytes(u, b"tamper"), ErrorCode.ACCESS_DENIED)
-
-    for denied_uri in (
-        "config.local://mod-b/token.json",
-        "project://.yscb/config.local/mod-b/token.json",
-        "foreign.cfg://token.json",
-        "yscb.host://yscb.config.local.json",
-        "project://yscb.config.local.json",
-        "yscb://config.local/mod-b/token.json",
-        "yscb://storage.local/mod-b/state.bin",
-        "yscb.venv://bin/py",
-        "project://.yscb/.venv/bin/py",
-        "snapshot://s1/meta.json",
-        "project://.yscb/.snapshots/s1/meta.json",
-        "module.mirror://mod-b/pkg.zip",
-        "project://.yscb/.mirror/mod-b/pkg.zip",
-        "project://.yscb/.temp/staging.tmp",
-    ):
-        check(not mod_a.can_read(denied_uri), f"Protected secret/kernel URI must not report readable: {denied_uri}")
-        expect_yscb_code(lambda u=denied_uri: mod_a.read_bytes(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=denied_uri: mod_a.read_text(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=denied_uri: mod_a.read_json(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=denied_uri: mod_a.open_read(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=denied_uri: mod_a.exists(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=denied_uri: mod_a.stat(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=denied_uri: mod_a.try_get_physical_path(u), ErrorCode.ACCESS_DENIED)
-
-    for forbidden_root in ("config.local://", "config.local://mod-b", "yscb://", "yscb.venv://", "snapshot://", "module.mirror://"):
-        expect_yscb_code(lambda u=forbidden_root: list(mod_a.iter_entries(u, recursive=True)), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: mod_a.try_get_physical_path("config.local://"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: mod_a.try_get_physical_path("yscb://storage.local"), ErrorCode.ACCESS_DENIED)
-
-    host_visible = {str(u) for u in mod_a.iter_entries("yscb.host://", recursive=True)}
-    check(
-        not any(
-            s in item
-            for item in host_visible
-            for s in ("yscb.config.local.json", "config.local/mod-b", ".venv/", ".snapshots/", ".mirror/", ".temp/")
-        ),
-        f"Recursive yscb.host:// listing leaked denied secrets or kernel dirs: {host_visible}",
-    )
-    check(kern.read_json("config.local://mod-b/token.json") == {"secret": "mod_b_only"})
-    check(kern.read_bytes("storage.local://mod-b/state.bin") == b"private_b")
-
-
 def _mig_duplicate_pk(tx: WriteTransaction) -> None:
     tx.execute("INSERT INTO kv (k, v) VALUES (?, ?)", ("dup", "first"))
     tx.execute("INSERT INTO kv (k, v) VALUES (?, ?)", ("dup", "second"))
 
 
-def _verify_sqlite_error_classification_and_uri_globs(suite_root: Path) -> None:
+def _verify_sqlite_error_classification(suite_root: Path) -> None:
     cls_root = suite_root / "sqlite_and_uri_glob_suite"
     fx = _provision_vfs_hub(cls_root, with_project=True)
     kern = fx.hub.for_kernel()
@@ -650,17 +449,193 @@ def _verify_residual_wal_checkpoint(base_root: Path) -> None:
 
 
 
+def _verify_authorizer_fts5_unc_and_vtab_cache(suite_root: Path) -> None:
+    import core.filesystem.storage.database as db_mod
+
+    fx = _provision_vfs_hub(suite_root / "auth_fts5_unc")
+    auth_db_vfs = fx.hub.for_module(ModuleId("alpha_db"))
+    with ModuleDatabase(
+        auth_db_vfs,
+        "storage.local://@/guarded.db",
+        migrations=(
+            SchemaMigration(
+                version=1,
+                description="init items and fts5",
+                sql_statements=(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)",
+                    "CREATE VIRTUAL TABLE docs_fts USING fts5(title, body)",
+                ),
+            ),
+        ),
+    ) as guarded_db:
+        with guarded_db.write_transaction() as gtx:
+            _ = gtx.execute("INSERT INTO items (id, v) VALUES (1, 'ok')")
+            _ = gtx.execute("CREATE TABLE myscb_items (id INT)")
+            _ = gtx.execute("ALTER TABLE myscb_items ADD COLUMN tag TEXT")
+            gtx.set_watermark("wm_k", "wm_v")
+            _ = gtx.mark_generation_bumped()
+            expect_yscb_code(lambda: gtx.execute("CREATE TABLE _yscb_rogue (x INT)"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx.execute("UPDATE _yscb_generation SET committed_gen = 999"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx.execute("DELETE FROM _yscb_watermarks"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx.execute("SAVEPOINT sp_user_bypass"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx.execute("ALTER TABLE items RENAME TO _yscb_sneak"), ErrorCode.ACCESS_DENIED)
+            _ = gtx.execute("INSERT INTO docs_fts(title, body) VALUES (?, ?)", ("Beta Notes", "sqlite fts5 bm25"))
+            _ = gtx.execute("INSERT INTO docs_fts(docs_fts) VALUES('optimize')")
+            ver_row = gtx.query_one("PRAGMA data_version")
+            check(ver_row is not None and isinstance(ver_row[0], int))
+            expect_yscb_code(lambda: gtx.execute("PRAGMA data_version = 1"), ErrorCode.ACCESS_DENIED)
+        check(guarded_db.get_watermark("wm_k") == "wm_v" and guarded_db.committed_gen().value == 1)
+
+        with guarded_db.write_transaction() as gtx2:
+            expect_yscb_code(lambda: gtx2.execute("PRAGMA user_version = 999"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx2.execute("PRAGMA foreign_keys = OFF"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx2.execute("COMMIT"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: gtx2.execute("/*_yscb_int*/ COMMIT"), ErrorCode.ACCESS_DENIED)
+            _ = gtx2.execute(
+                "CREATE TRIGGER tr_attack AFTER INSERT ON items BEGIN "
+                "UPDATE _yscb_generation SET committed_gen = 777; END"
+            )
+            expect_yscb_code(lambda: gtx2.execute("INSERT INTO items (id, v) VALUES (2, 'boom')"), ErrorCode.ACCESS_DENIED)
+
+        with guarded_db.read_snapshot() as greader:
+            expect_yscb_code(lambda: greader.query_all("PRAGMA query_only = OFF"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: greader.query_all("ROLLBACK"), ErrorCode.ACCESS_DENIED)
+            expect_yscb_code(lambda: greader.query_all("/*_yscb_int*/ SELECT 1"), ErrorCode.ACCESS_DENIED)
+            rows = greader.query_all("SELECT title, bm25(docs_fts) FROM docs_fts WHERE docs_fts MATCH ?", ("fts5",))
+            check(len(rows) == 1 and rows[0][0] == "Beta Notes" and isinstance(rows[0][1], float))
+            expect_yscb_code(lambda: greader.query_one("PRAGMA cache_size"), ErrorCode.ACCESS_DENIED)
+
+        # Verify DDL-only internal-object audit and schema_version-cached vtab discovery
+        audit_calls = [0]
+        orig_audit = db_mod._stg_assert_no_unauthorized_internal_objects
+
+        def _spy_audit(conn, uri_text):
+            audit_calls[0] += 1
+            return orig_audit(conn, uri_text)
+
+        with mock.patch.object(db_mod, "_stg_assert_no_unauthorized_internal_objects", side_effect=_spy_audit):
+            with guarded_db.write_transaction() as tx_dml:
+                tx_dml.execute("INSERT INTO docs_fts (title, body) VALUES (?, ?)", ("T2", "hello perf world"))
+            check(audit_calls[0] == 0, f"Pure DML ran internal-object audit: {audit_calls[0]}")
+            with guarded_db.write_transaction() as tx_ddl:
+                tx_ddl.execute("CREATE TABLE extra_tbl (k TEXT)")
+            check(audit_calls[0] == 1, f"DDL must run internal-object audit: {audit_calls[0]}")
+
+        with guarded_db.read_snapshot() as _warm:
+            _ = _warm.query_one("SELECT 1")
+
+        master_scans = [0]
+        orig_qall = db_mod._stg_query_all_sql
+
+        def _spy_qall(conn, sql, params, uri_text):
+            if "CREATE VIRTUAL TABLE%" in sql:
+                master_scans[0] += 1
+            return orig_qall(conn, sql, params, uri_text)
+
+        with mock.patch.object(db_mod, "_stg_query_all_sql", side_effect=_spy_qall):
+            for _ in range(3):
+                with guarded_db.read_snapshot() as snap:
+                    check(snap.query_all("SELECT title FROM docs_fts WHERE docs_fts MATCH ?", ("perf",)) == [("T2",)])
+            check(master_scans[0] == 0, f"Pooled reader re-scanned sqlite_master: {master_scans[0]}")
+            with guarded_db.write_transaction() as tx_v2:
+                tx_v2.execute("CREATE VIRTUAL TABLE docs_fts2 USING fts5(title)")
+                tx_v2.execute("INSERT INTO docs_fts2 (title) VALUES (?)", ("second",))
+            with guarded_db.read_snapshot() as snap:
+                check(snap.query_all("SELECT title FROM docs_fts2 WHERE docs_fts2 MATCH ?", ("second",)) == [("second",)])
+            check(master_scans[0] == 1, f"Expected 1 sqlite_master refresh after schema_version bump: {master_scans[0]}")
+
+    # Windows UNC 4-slash empty-authority SQLite read-only URI normalization
+    captured_ro_uris: list[str] = []
+    real_sqlite_connect = sqlite3.connect
+    with ModuleDatabase(auth_db_vfs, "storage.local://@/unc_ro_probe.db") as unc_db:
+        real_ro_uri = f"{unc_db.physical_path.path.as_uri()}?mode=rw"
+
+        def _spy_connect(target: str, *args: object, **kwargs: object) -> sqlite3.Connection:
+            if kwargs.get("uri") is True:
+                captured_ro_uris.append(str(target))
+                return real_sqlite_connect(real_ro_uri, *args, **kwargs)
+            return real_sqlite_connect(target, *args, **kwargs)
+
+        with (
+            mock.patch.object(type(unc_db.physical_path.path), "as_uri", return_value="file://nas01/team/repo/unc_ro_probe.db"),
+            mock.patch("sqlite3.connect", side_effect=_spy_connect),
+        ):
+            with unc_db.read_snapshot() as ro_snap:
+                _ = ro_snap.query_one("SELECT 1")
+    check(captured_ro_uris == ["file:////nas01/team/repo/unc_ro_probe.db?mode=rw"], f"Unexpected UNC URI: {captured_ro_uris}")
+
+
 class TestStorage(LogicalTestFixture):
     """Unit tests for core.filesystem.storage."""
 
     def test_storage_gatekeeping_wal_mvcc_migrations_and_vault(self) -> None:
         _verify_storage_gatekeeping_wal_mvcc_migrations_and_vault(self.temp_dir)
 
-    def test_covering_mounts_open_read_and_local_isolation(self) -> None:
-        _verify_covering_mounts_open_read_and_local_isolation(self.temp_dir)
-
     def test_sqlite_error_classification(self) -> None:
-        _verify_sqlite_error_classification_and_uri_globs(self.temp_dir)
+        _verify_sqlite_error_classification(self.temp_dir)
 
     def test_residual_wal_checkpoint(self) -> None:
         _verify_residual_wal_checkpoint(self.temp_dir)
+
+    def test_authorizer_fts5_unc_and_vtab_cache(self) -> None:
+        _verify_authorizer_fts5_unc_and_vtab_cache(self.temp_dir)
+
+    def test_storage_leases_params_and_blob_vault_boundaries(self) -> None:
+        fx = _provision_vfs_hub(self.temp_dir / "stg_et")
+        kern = fx.hub.for_kernel()
+        prof = ProfilerSession(root_name="StorageTest")
+        with ModuleDatabase(
+            kern,
+            "storage.local://core/et.db",
+            migrations=(SchemaMigration(version=1, description="kv", sql_statements=("CREATE TABLE kv (k TEXT, n REAL)",)),),
+            profiler=prof,
+        ) as db:
+            # 1. WriteTransaction.delete_watermark idempotency & post-exit lease TEARDOWN_ERROR
+            with db.write_transaction() as tx:
+                tx.set_watermark("k1", "v1")
+                check(tx.get_watermark("k1") == "v1")
+                tx.delete_watermark("k1")
+                tx.delete_watermark("k1")
+                check(tx.get_watermark("k1") is None)
+                # SQL parameter int64 overflow & NaN/Inf rejection
+                assert_raises_val_error(lambda: tx.execute("INSERT INTO kv VALUES (?, ?)", ("hi", INT64_MAX + 1)))
+                assert_raises_val_error(lambda: tx.execute("INSERT INTO kv VALUES (?, ?)", ("lo", INT64_MIN - 1)))
+                assert_raises_val_error(lambda: tx.execute("INSERT INTO kv VALUES (?, ?)", ("nan", math.nan)))
+                assert_raises_val_error(lambda: tx.execute("INSERT INTO kv VALUES (?, ?)", ("inf", math.inf)))
+                leaked_tx = tx
+            expect_yscb_code(lambda: leaked_tx.execute("SELECT 1"), ErrorCode.TEARDOWN_ERROR)
+            expect_yscb_code(lambda: leaked_tx.set_watermark("k2", "v2"), ErrorCode.TEARDOWN_ERROR)
+
+            with db.read_snapshot() as snap:
+                check(snap.query_one("SELECT 1") == (1,))
+                leaked_snap = snap
+            expect_yscb_code(lambda: leaked_snap.query_one("SELECT 1"), ErrorCode.TEARDOWN_ERROR)
+
+            # 2. stg_open_readonly_connection opens DB read-only and blocks writes
+            ro_conn = stg_open_readonly_connection(db.physical_path, "storage.local://core/et.db")
+            try:
+                check(ro_conn.execute("SELECT 1").fetchone() == (1,))
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_conn.execute("CREATE TABLE nope (x INT)")
+            finally:
+                ro_conn.close()
+        snap_tree = prof.snapshot()
+        check(snap_tree.total_ms >= 0.0 and bool(snap_tree.children), "Expected storage profiler hooks recorded")
+
+        # 3. BlobVault CAS collision, self-heal, bare 64-hex lookup, and regular-file root collision STORAGE_CORRUPT
+        bv = BlobVault(kern, "storage.local://core/blobs")
+        expect_yscb_code(lambda: bv.put_keyed("ab/collide.bin", b"bad"), ErrorCode.ACCESS_DENIED)
+        expect_yscb_code(lambda: bv.put_keyed("a" * 64, b"bad"), ErrorCode.ACCESS_DENIED)
+        cas_payload = b"verified_cas_bytes"
+        cas_ref = bv.put_content_addressed(cas_payload)
+        bare_hex = Path(cas_ref).stem
+        check(len(bare_hex) == 64 and bv.get_bytes(bare_hex) == cas_payload and bv.exists(bare_hex))
+        corrupt_cas_file = fx.yscb_root.path / "storage.local" / "core" / "blobs" / cas_ref
+        corrupt_cas_file.write_bytes(b"tampered_cas_bytes")
+        _ = bv.put_content_addressed(cas_payload)
+        check(bv.get_bytes(cas_ref) == cas_payload, "put_content_addressed must heal same-size corrupted CAS file")
+
+        blocker_file = fx.yscb_root.path / "storage.local" / "core" / "blob_blocker"
+        blocker_file.parent.mkdir(parents=True, exist_ok=True)
+        blocker_file.write_bytes(b"not-a-directory")
+        expect_yscb_code(lambda: BlobVault(kern, "storage.local://core/blob_blocker"), ErrorCode.STORAGE_CORRUPT)

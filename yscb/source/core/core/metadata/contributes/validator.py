@@ -18,17 +18,20 @@ import re
 from typing import Final, Optional, Sequence
 
 from core.foundation.errors import YscbError, safe_exception_summary, sanitize_utf8_text
+from core.foundation.json_strict import (
+    MAX_USER_JSON_DEPTH,
+    JsonObject,
+    JsonValue,
+    MutableJsonObject,
+    clone_strict_json_object,
+)
 from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
-    MAX_USER_JSON_DEPTH,
     EnvHash,
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     SemanticUri,
     SnapshotGen,
@@ -36,7 +39,6 @@ from core.foundation.primitives import (
     SpacePath,
     TaskId,
     VersionConstraint,
-    clone_strict_json_object,
     require_pure_str,
     require_typed_tuple,
 )

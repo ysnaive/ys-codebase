@@ -22,10 +22,11 @@ from core.filesystem.space.compiler import (
     spc_target_norm_for_fast_prefix,
     spc_target_under_any_prefix,
 )
+from core.filesystem.space.control_plane import spc_is_control_plane_reserved_path
 from core.filesystem.space.persistence import _parse_dynamic_spec_rows
-from core.filesystem.space.rules import SpaceSpec, spc_is_control_plane_reserved_path
+from core.filesystem.space.rules import SpaceSpec
 from core.filesystem.space.walker import _matches_space_fast_recursive
-from core.filesystem.storage import ModuleDatabase
+from core.filesystem.storage import stg_open_readonly_connection
 from core.filesystem.vfs import KernelVfs
 from core.foundation.errors import YscbError
 from core.foundation.primitives import HostPath, SpaceId
@@ -48,7 +49,7 @@ def _load_stateless_dynamic_specs(
         return ()
     rows: list[tuple[object, object, object]] = []
     try:
-        with closing(ModuleDatabase.open_readonly_connection(dynamic_db_path, raw_db, busy_timeout_ms=5000)) as conn:
+        with closing(stg_open_readonly_connection(dynamic_db_path, raw_db, busy_timeout_ms=5000)) as conn:
             with closing(conn.execute("SELECT owner, name, spec_json FROM dynamic_spaces")) as cur:
                 rows = [(r[0], r[1], r[2]) for r in cur.fetchall()]
     except (OSError, sqlite3.Error, YscbError):

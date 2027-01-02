@@ -20,7 +20,8 @@ from core.filesystem.fs.atomic import (
     is_symlink_or_reparse,
     walk_nonsymlink_dir_tree,
 )
-from core.foundation.observability import MAX_SAFE_WAIT_SEC, clamp_positive_sec, clamp_wait_sec
+from core.foundation.observability import clamp_positive_sec
+from core.foundation.primitives import MAX_SAFE_WAIT_SEC, clamp_wait_sec
 from core.foundation.primitives import IS_WINDOWS, HostPath, require_typed_frozenset, require_typed_tuple
 
 EchoSuppressionHook = Callable[[HostPath, int, int, int], bool]

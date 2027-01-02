@@ -14,7 +14,7 @@ related_docs:
   - "./foundation.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-30"
+last_updated: "2027-01-02"
 ---
 
 # `core.filesystem`：底層檔案原語、能力 VFS、WAL 儲存與邏輯檔案空間
@@ -71,8 +71,9 @@ flowchart TD
 - 當 `project_root` 為 `None` 時，解析 `project://` 確定性拋出 `YscbError(ErrorCode.URI_UNDEFINED)`，嚴禁隱式回退 `os.getcwd()`。
 - 模組自訂協議由 `MountRule` 宣告（支援指向 `project://...` 或非保留 `yscb://<subdir>`），`UriMountTable` 於建構期展開別名鏈並以位元交集（`&`）僅允許收緊能力、不可越權放大；若偵測到循環引用立即拋出 `YscbError(ErrorCode.URI_CYCLE)`。
 
-### 3.2 Provider、雙層唯讀、免回音與隔離不變量
-- **可抽換 `VfsProvider`**：生產環境使用 `PhysicalDirectoryProvider`（全程委派 `filesystem.fs` 原子寫入與無符號連結圍欄，且 `write_text` 預設將純文字正規化為 UTF-8 LF）；單元測試可注入純記憶體 `MemoryVfsProvider` 達成零磁碟等價驗證。
+### 3.2 Provider、策略矩陣、雙層唯讀與隔離不變量
+- **可抽換 `VfsProvider`**：生產環境使用 `PhysicalDirectoryProvider`（全程委派 `filesystem.fs` 原子寫入與無符號連結圍欄，POSIX 唯讀快路徑於 `O_NONBLOCK` 檢查後切回 `os.set_blocking(fd, True)` 與 `os.set_inheritable(fd, False)` 防短讀與子進程句柄洩漏，且 `write_text` 預設將純文字正規化為 UTF-8 LF）；單元測試可注入純記憶體 `MemoryVfsProvider` 達成零磁碟等價驗證。
+- **獨立存取策略層（`policy.py`）**：`AccessPolicy` 與各協議讀／寫／控制面隔離規則集中於 `vfs/policy.py`（消費 `core.foundation.HOST_CONTROL_FILENAMES` 作為宿主控制檔單一真相），與 `vfs/scoped.py` 執行期讀寫／搬移／匯入操作解耦。
 - **跨協議同實體路徑收斂**：`ReadonlyPolicy` 與 `VfsEchoGuard` 一律以正規化 `HostPath` 為鍵，確保指向同一實體檔的多組協議（如 `aw.plans://a.md` 與 `project://plans/a.md`）共用一致的唯讀防護與自寫回音抑制。
 - **雙層唯讀防護（`ReadonlyPolicy`）**：
   1. **VFS 層**：未授權 `ScopedVfs` 寫入受保護路徑一律拋 `YscbError(ErrorCode.READONLY_VIOLATION)`。
@@ -97,7 +98,7 @@ flowchart TD
 
 ### 4.2 標準 PRAGMA、系統表與事務模型
 - **標準連線初始化**：寫連線設定 `PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL`、`PRAGMA foreign_keys = ON`、`PRAGMA temp_store = MEMORY`、`PRAGMA cache_size = -32768`（32 MiB）、`PRAGMA busy_timeout = 5000`、`PRAGMA wal_autocheckpoint = 1000`（可透過 `StorageOpenOptions` 調整，`read_only_pool_size=4`）。
-- **唯讀快照連線與 `virtiofs` 防護**：開庫前逐一以 `lstat` 封鎖主檔及 `-wal`/`-shm`/`-journal` 旁路符號連結；唯讀連線優先以 `?mode=rw` 搭配 `PRAGMA query_only = ON`（僅 OS 唯讀拒寫時回退 `?mode=ro`），新建遷移或偵測到殘留 WAL 時先行 checkpoint 並重開寫連線，根治 Linux 容器 `virtiofs`/FUSE 上唯讀映射 `-shm` 觸發 `SIGBUS`。
+- **唯讀快照連線與 `virtiofs` 防護**：開庫前逐一以 `lstat` 封鎖主檔及 `-wal`/`-shm`/`-journal` 旁路符號連結；唯讀連線優先以 `?mode=rw` 搭配 `PRAGMA query_only = ON`（僅 OS 唯讀拒寫時回退 `?mode=ro`），新建遷移或偵測到殘留 WAL 時先行 checkpoint 並重開寫連線，根治 Linux 容器 `virtiofs`/FUSE 上唯讀映射 `-shm` 觸發 `SIGBUS`。跨內部子系統（如 `space.readonly_factory`）之無狀態唯讀連線統一經模組級 `stg_open_readonly_connection` 開啟，不擴大 `ModuleDatabase` 公開 SDK 表面。
 - **系統中繼表與 Authorizer 保護**：自動維護 `_yscb_generation`（單調提交世代 `SnapshotGen`）與 `_yscb_watermarks`（鍵值水位表）；透過 SQLite `set_authorizer` 與 `SAVEPOINT` 事後掃描 `sqlite_master` 攔截業務 SQL 竄改 `_yscb_*` 系統表、私開交易邊界或 `ATTACH` 外部庫。
 - **單向 Schema 遷移**：開庫於獨佔 `BEGIN IMMEDIATE` 事務比對 `PRAGMA user_version` 與遞增 `SchemaMigration` 序列（1 起算無跳號）；若磁碟版本高於程式碼版本立即拋出 `YscbError(ErrorCode.SCHEMA_MIGRATION_ERROR)`，嚴禁靜默降級。
 - **零鎖讀取與取消安全寫入**：
@@ -117,7 +118,8 @@ flowchart TD
 `core.filesystem.space` 將邏輯空間定義、持久化動態空間、檔案指紋快照與多消費者增量游標收斂於單一 SQLite WAL 庫（`storage.local://core/space/state.db`），徹底消除多檔同步鎖撕裂。
 
 ### 5.1 三源兩趟編譯拓撲與內建空間
-`SpaceRegistry`（`registry.py` 門面，內部正交拆分 `persistence.py` SQLite DDL／持久化、`compiler.py` 四層編譯與雜湊、`walker.py` 目錄剪枝／匹配／診斷與 `readonly_factory.py` 無狀態唯讀匹配器工廠）透過 DI 接收靜態 `SpaceSpec` 並合併 `state.db` 內持久化動態空間（零匯入 `metadata`）：
+`SpaceRegistry`（`registry.py` 門面，內部正交拆分 `control_plane.py` 控制面保留檔名與保護子樹單一事實源、`persistence.py` SQLite DDL／持久化、`compiler.py` 四層編譯與雜湊、`walker.py` 目錄剪枝／匹配／診斷，以及模組級 `build_stateless_readonly_matcher` / `build_stateless_readonly_owner_matcher` 無狀態唯讀工廠）透過 DI 接收靜態 `SpaceSpec` 並合併 `state.db` 內持久化動態空間（零匯入 `metadata`）：
+- **無連結單點匹配不變量**：`SpaceRegistry.match_path` 與 `SpcCapturedRegistryView.match_path` 共用純 `os.lstat` 與入口前綴 $O(1)$ 快篩實作，絕不呼叫跟隨符號連結之 `Path.is_dir()`，防止外部目錄符號連結穿透規則判定。
 1. **三源優先疊加**：模組靜態貢獻 -> 專案組態覆寫 -> `state.db` 動態空間（及測試期 `SpaceRegistry.with_overlay`）。
 2. **Pass 1（同名聯集與無主合成）**：同一 `<owner>/<name>` 的 `entries`/`include`/`exclude`/`presets`/`compose` 取保序去重聯集（`["*"] ∪ [any] = ["*"]`）；為每個 `<name>` 自動合成無主聯集空間 `/<name>`。
 3. **Pass 2（無環展開）**：先委派 `compile_dag` 檢環並依拓撲序展開 `presets`，再展開 `compose`；成環即拋 `YscbError(ErrorCode.SPACE_CYCLE)`。非 `core` 模組之 `readonly` 空間額外執行遞迴審計，防透過 `compose` 或規則內嵌 URI 越權鎖定他方路徑。

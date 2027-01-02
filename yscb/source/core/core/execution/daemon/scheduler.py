@@ -18,12 +18,12 @@ from core.filesystem.fs import (
     read_json_dict,
 )
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
-from core.foundation.observability import clamp_positive_sec, clamp_wait_sec
+from core.foundation.observability import clamp_positive_sec
+from core.foundation.primitives import clamp_wait_sec
+from core.foundation.json_strict import JsonObject, MutableJsonObject
 from core.foundation.primitives import (
     MAX_SAFE_WAIT_SEC,
     HostPath,
-    JsonObject,
-    MutableJsonObject,
     TaskId,
     require_non_none,
     safe_real_to_float,

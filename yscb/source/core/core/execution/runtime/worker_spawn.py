@@ -43,16 +43,18 @@ from core.filesystem.fs import (
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.observability import DeadlineGuard
-from core.foundation.primitives import (
+from core.foundation.env_policy import (
     PYTHON_LAUNCHER_HIJACK_ENV_KEYS,
-    HostPath,
-    JsonObject,
-    ModuleId,
     detect_host_dialect_from_env,
-    invoke_observer_safely,
     normalize_upper_env,
-    require_non_none,
     resolve_explicit_caller_mode_token,
+)
+from core.foundation.json_strict import JsonObject
+from core.foundation.primitives import (
+    HostPath,
+    ModuleId,
+    invoke_observer_safely,
+    require_non_none,
 )
 from core.foundation.proc import (
     ManagedProcessTree,

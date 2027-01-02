@@ -24,9 +24,13 @@ from core.filesystem.space.compiler import (
     spc_target_norm_for_fast_prefix,
     spc_target_under_any_prefix,
 )
+from core.filesystem.space.control_plane import (
+    SPC_WATCH_INTERNAL_YSCB_SUBDIRS,
+    spc_extract_embedded_rule_uri,
+)
 from core.filesystem.space.hasher import spc_compute_file_hash
 from core.filesystem.space.persistence import (
-    SPC_ITER_RACY_CLEAN_WINDOW_NS,
+    SPC_RACY_CLEAN_WINDOW_NS,
     spc_load_cached_space_hashes,
     spc_load_dynamic_specs_from_db,
     _parse_dynamic_spec_rows,
@@ -42,7 +46,6 @@ from core.filesystem.space.rules import (
     SpaceMatchExplain,
     SpaceSpec,
     SpcRuleItem,
-    spc_extract_embedded_rule_uri,
     spc_normalize_space_id,
     spc_sort_owner_keys,
 )
@@ -60,13 +63,13 @@ from core.filesystem.vfs import KernelVfs
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.observability import CancellationToken
+from core.foundation.glob_matcher import compile_posix_glob_matcher
 from core.foundation.primitives import (
     HostPath,
     ModuleId,
     SemanticUri,
     SpaceId,
     SpacePath,
-    compile_posix_glob_matcher,
     require_pure_str,
 )
 
@@ -148,7 +151,7 @@ class SpaceRegistry:
         overlay_specs: tuple[SpaceSpec, ...],
         authorized_readonly_schemes: Mapping[str, frozenset[str]],
     ) -> None:
-        """接收 VFS、DB 與三層規格 tuple -> 供 with_overlay 配獨立 RLock 並免查庫編譯覆疊快照與更新弱引用表 -> 無回傳，失敗拋 YscbError。"""
+        """接收 VFS、DB 與三層規格 tuple -> 供 with_overlay 配獨立 RLock 並免查庫編譯覆疊快照（不寫入活躍弱引用表）-> 無回傳，失敗拋 YscbError。"""
         self._vfs = vfs
         self._db = db
         self._static_specs = static_specs
@@ -396,28 +399,7 @@ class SpaceRegistry:
         else:
             raise ValueError(f"target must be HostPath or SemanticUri, got {target!r}")
 
-        is_sym, is_d, is_nonreg = _probe_target_lstat_kind(target_hp)
-        if is_sym:
-            return SpaceMatchExplain(space_id=sid, matched=False, reason="symlink_rejected")
-        if is_nonreg:
-            return SpaceMatchExplain(space_id=sid, matched=False, reason="non_regular_file")
-        pos_prefixes = snap.pos_entry_prefixes.get(sid, ())
-        target_norm = spc_target_norm_for_fast_prefix(target_hp)
-        if not spc_target_under_any_prefix(target_norm, pos_prefixes):
-            if is_d and pos_prefixes:
-                t_pfx = "/" if target_norm == "/" else f"{target_norm}/"
-                if any(pfx.norm_exact.startswith(t_pfx) for pfx in pos_prefixes):
-                    return SpaceMatchExplain(space_id=sid, matched=False, reason="ancestor_of_entry")
-            return SpaceMatchExplain(space_id=sid, matched=False, reason="outside_entries")
-        return _explain_space_match_recursive(
-            comp,
-            snap.compiled_by_id,
-            target_hp,
-            snap.proj_root,
-            snap.control_roots,
-            is_dir=is_d,
-            prechecked_lstat=True,
-        )
+        return _match_host_path_on_snapshot(snap, comp, target_hp)
 
     def _iter_matched_file_records(
         self,
@@ -480,8 +462,8 @@ class SpaceRegistry:
             else (0, {})
         )
         now_ns = time.time_ns()
-        racy_now_floor = now_ns - SPC_ITER_RACY_CLEAN_WINDOW_NS
-        racy_prev_floor = updated_at_ns - SPC_ITER_RACY_CLEAN_WINDOW_NS if updated_at_ns > 0 else 0
+        racy_now_floor = now_ns - SPC_RACY_CLEAN_WINDOW_NS
+        racy_prev_floor = updated_at_ns - SPC_RACY_CLEAN_WINDOW_NS if updated_at_ns > 0 else 0
 
         def _gen() -> Iterator[SpaceFileEntry]:
             for rec in matched_recs:
@@ -579,7 +561,7 @@ class SpaceRegistry:
         matched_internal_key: Optional[str] = None
         if yscb_root is not None:
             yr_key = yscb_root.comparison_key.rstrip("/\\")
-            for sub in (".modules", ".cache", ".venv", ".snapshots", ".mirror", ".temp", "config.local", "storage.local", ".build"):
+            for sub in SPC_WATCH_INTERNAL_YSCB_SUBDIRS:
                 sub_key = f"{yr_key}{os.sep}{os.path.normcase(sub)}"
                 if dir_key == sub_key or dir_key.startswith(f"{sub_key}{os.sep}"):
                     matched_internal_key = sub_key
@@ -610,43 +592,74 @@ class SpaceRegistry:
                 return False
         return covered_any or (matched_internal_key is not None)
 
-    @staticmethod
-    def build_stateless_readonly_matcher(
-        vfs: KernelVfs,
-        *,
-        static_specs: Sequence[SpaceSpec] = (),
-        dynamic_db_path: Optional[HostPath] = None,
-        reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
-        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
-    ) -> Callable[[HostPath], bool]:
-        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 驗純型別後編譯 readonly 空間包，回傳隨動態庫變更自動刷新之閉包；型別不符拋 ValueError。"""
-        return spc_build_stateless_readonly_matcher(
-            vfs,
-            static_specs=static_specs,
-            dynamic_db_path=dynamic_db_path,
-            reserved_filter=reserved_filter,
-            authorized_readonly_schemes=authorized_readonly_schemes,
-            peek_in_proc_fn=_ActiveSpaceRegistries.peek_dynamic_specs,
-        )
 
-    @staticmethod
-    def build_stateless_readonly_owner_matcher(
-        vfs: KernelVfs,
-        *,
-        static_specs: Sequence[SpaceSpec] = (),
-        dynamic_db_path: Optional[HostPath] = None,
-        reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
-        authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
-    ) -> Callable[[HostPath, str], bool]:
-        """接收 KernelVfs、靜態規格、可選庫路徑與過濾器 -> 建構含擁有者豁免判定之無狀態唯讀閉包；型別不符拋 ValueError。"""
-        return spc_build_stateless_readonly_owner_matcher(
-            vfs,
-            static_specs=static_specs,
-            dynamic_db_path=dynamic_db_path,
-            reserved_filter=reserved_filter,
-            authorized_readonly_schemes=authorized_readonly_schemes,
-            peek_in_proc_fn=_ActiveSpaceRegistries.peek_dynamic_specs,
-        )
+def _match_host_path_on_snapshot(
+    snap: _SpcRegistrySnapshot,
+    comp: _SpcCompiledSpace,
+    target_hp: HostPath,
+) -> SpaceMatchExplain:
+    """以單次純 os.lstat 探測與 pos_entry_prefixes O(1) 快篩判定 target_hp 匹配結果（絕不跟隨符號連結）。"""
+    sid = comp.spec.space_id
+    is_sym, is_d, is_nonreg = _probe_target_lstat_kind(target_hp)
+    if is_sym:
+        return SpaceMatchExplain(space_id=sid, matched=False, reason="symlink_rejected")
+    if is_nonreg:
+        return SpaceMatchExplain(space_id=sid, matched=False, reason="non_regular_file")
+    pos_prefixes = snap.pos_entry_prefixes.get(sid, ())
+    target_norm = spc_target_norm_for_fast_prefix(target_hp)
+    if not spc_target_under_any_prefix(target_norm, pos_prefixes):
+        if is_d and pos_prefixes:
+            t_pfx = "/" if target_norm == "/" else f"{target_norm}/"
+            if any(pfx.norm_exact.startswith(t_pfx) for pfx in pos_prefixes):
+                return SpaceMatchExplain(space_id=sid, matched=False, reason="ancestor_of_entry")
+        return SpaceMatchExplain(space_id=sid, matched=False, reason="outside_entries")
+    return _explain_space_match_recursive(
+        comp,
+        snap.compiled_by_id,
+        target_hp,
+        snap.proj_root,
+        snap.control_roots,
+        is_dir=is_d,
+        prechecked_lstat=True,
+    )
+
+
+def build_stateless_readonly_matcher(
+    vfs: KernelVfs,
+    *,
+    static_specs: Sequence[SpaceSpec] = (),
+    dynamic_db_path: Optional[HostPath] = None,
+    reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
+) -> Callable[[HostPath], bool]:
+    """編譯 readonly 空間包並回傳隨動態庫變更自動刷新之唯讀判定閉包（結合同行程活躍快照優先查詢）。"""
+    return spc_build_stateless_readonly_matcher(
+        vfs,
+        static_specs=static_specs,
+        dynamic_db_path=dynamic_db_path,
+        reserved_filter=reserved_filter,
+        authorized_readonly_schemes=authorized_readonly_schemes,
+        peek_in_proc_fn=_ActiveSpaceRegistries.peek_dynamic_specs,
+    )
+
+
+def build_stateless_readonly_owner_matcher(
+    vfs: KernelVfs,
+    *,
+    static_specs: Sequence[SpaceSpec] = (),
+    dynamic_db_path: Optional[HostPath] = None,
+    reserved_filter: Optional[Callable[[HostPath, str], bool]] = None,
+    authorized_readonly_schemes: Optional[Mapping[str, frozenset[str]]] = None,
+) -> Callable[[HostPath, str], bool]:
+    """建構含擁有者豁免判定之無狀態唯讀閉包（結合同行程活躍快照優先查詢）。"""
+    return spc_build_stateless_readonly_owner_matcher(
+        vfs,
+        static_specs=static_specs,
+        dynamic_db_path=dynamic_db_path,
+        reserved_filter=reserved_filter,
+        authorized_readonly_schemes=authorized_readonly_schemes,
+        peek_in_proc_fn=_ActiveSpaceRegistries.peek_dynamic_specs,
+    )
 
 
 class SpcCapturedRegistryView:
@@ -677,21 +690,10 @@ class SpcCapturedRegistryView:
         return self._snap.config_hashes[spec.space_id]
 
     def match_path(self, space_id: SpaceId | str, target_hp: HostPath) -> SpaceMatchExplain:
-        """接收空間識別與 HostPath -> 於綁定快照驗空間存在後，無鎖執行 is_dir/lstat 探測與遞迴規則診斷 -> 回傳 SpaceMatchExplain，未註冊拋 SPACE_NOT_FOUND。"""
+        """接收空間識別與 HostPath -> 於綁定快照以純 os.lstat 與 pos_entry_prefixes O(1) 快篩執行無連結規則診斷 -> 回傳 SpaceMatchExplain，未註冊拋 SPACE_NOT_FOUND。"""
         spec = self.get_space(space_id)
         comp = self._snap.compiled_by_id[spec.space_id]
-        try:
-            is_d = target_hp.path.is_dir()
-        except OSError:
-            is_d = False
-        return _explain_space_match_recursive(
-            comp,
-            self._snap.compiled_by_id,
-            target_hp,
-            self._snap.proj_root,
-            self._snap.control_roots,
-            is_dir=is_d,
-        )
+        return _match_host_path_on_snapshot(self._snap, comp, target_hp)
 
     def collect_positive_closure(self, root_sid: SpaceId) -> tuple[SpaceId, ...]:
         """接收快照內既有 root_sid -> 純記憶體以堆疊前序展開自身與遞迴 pos_compose 正向依賴並保序去重，無鎖無 I/O -> 回傳 SpaceId tuple，缺鍵拋 KeyError。"""

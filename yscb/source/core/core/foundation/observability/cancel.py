@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 import threading
 import time
@@ -24,12 +25,12 @@ from core.foundation.primitives import (
     INT64_MAX,
     INT64_MIN,
     MAX_SAFE_WAIT_SEC,
-    _validate_min_sec,
     clamp_wait_sec,
     require_pure_bool,
     require_pure_int,
     require_pure_str,
     safe_real_to_float,
+    validate_min_sec,
 )
 
 
@@ -219,9 +220,15 @@ def clamp_positive_sec(
     return min(eff_max, max(eff_min, f_strict))
 
 
+def now_utc_and_epoch_ms() -> tuple[str, int]:
+    """擷取當前 UTC ISO-8601 微秒字串與非負毫秒時間戳（零 I/O）。"""
+    now_dt = datetime.now(timezone.utc)
+    return (now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), max(0, int(now_dt.timestamp() * 1000.0)))
+
+
 def ms_to_safe_sec(ms: int, *, min_sec: float = 0.0) -> float:
     """輸入前提：`ms` 為純 `int`（排除 `bool`），`min_sec` 為非負有限下限。核心轉換：將 `ms` 夾限至 `[0, MAX_TIMEOUT_MS]` 轉秒後夾限於 `[safe_min, MAX_SAFE_WAIT_SEC]`。回傳保證與拋錯條件：回傳安全非負 `float`；型別非法時拋出 `ValueError`。"""
-    safe_min = _validate_min_sec(min_sec)
+    safe_min = validate_min_sec(min_sec)
     if type(ms) is not int:
         raise ValueError(f"Duration in ms must be an int (not bool), got {ms!r}")
     clamped_ms = min(max(0, ms), MAX_TIMEOUT_MS)

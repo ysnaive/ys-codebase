@@ -50,11 +50,12 @@ from core.foundation.errors import (
     is_fatal_error_code,
     safe_exception_summary,
 )
-from core.foundation.observability import clamp_wait_sec, guard_standard_streams
+from core.foundation.observability import guard_standard_streams
+from core.foundation.primitives import clamp_wait_sec
+from core.foundation.json_strict import JsonObject
 from core.foundation.primitives import (
     EventId,
     HostPath,
-    JsonObject,
     ModuleId,
     TaskId,
     invoke_observer_safely,

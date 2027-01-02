@@ -29,10 +29,17 @@ from core.execution.runtime.context_vars import resolve_active_call_tree_id, res
 from core.execution.runtime.worker_handle import tier1_group_key_for
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import CallCycleError, ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
-from core.foundation.observability import CancellationToken, MAX_SAFE_WAIT_SEC, clamp_positive_sec, ms_to_safe_sec, safe_real_to_float
+from core.foundation.observability import CancellationToken, clamp_positive_sec, ms_to_safe_sec
+from core.foundation.primitives import MAX_SAFE_WAIT_SEC, safe_real_to_float
+from core.foundation.json_strict import JsonObject, JsonValue
 from core.foundation.primitives import (
-    HostPath, JsonObject, JsonValue, ModuleId, TaskId, decrement_ref_count, invoke_observer_safely,
-    require_non_none, require_pure_int,
+    HostPath,
+    ModuleId,
+    TaskId,
+    decrement_ref_count,
+    invoke_observer_safely,
+    require_non_none,
+    require_pure_int,
 )
 
 

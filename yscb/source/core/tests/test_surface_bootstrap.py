@@ -38,6 +38,8 @@ from core.filesystem.space import (
     SpaceDiffBatch,
     SpaceRegistry,
     SpaceSpec,
+    build_stateless_readonly_matcher,
+    build_stateless_readonly_owner_matcher,
 )
 from core.filesystem.storage import ModuleDatabase
 from core.filesystem.vfs import (
@@ -105,8 +107,13 @@ from core.surface.sdk import (
 import core.surface.sdk.advanced as sdk_adv
 from core.surface.sdk.advanced import InMemoryModule, YscbClient
 from _paths import CORE_SRC_ROOT, LAUNCHER_2_0_PATH
-from _unit_helpers import assert_raises_val_error, check, expect_yscb_code, init_minimal_workspace
-from test_vfs import _provision_vfs_hub
+from _unit_helpers import (
+    assert_raises_val_error,
+    check,
+    expect_yscb_code,
+    init_minimal_workspace,
+    provision_vfs_hub as _provision_vfs_hub,
+)
 
 
 class _EmptyProvider(ModuleProviderPort):
@@ -1203,12 +1210,12 @@ def _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(fx_root: Path) 
         include=("module.source://*/manifest.json",),
     )
     auth_map = {"dev": frozenset({"module.source", "module.build"})}
-    matcher = SpaceRegistry.build_stateless_readonly_matcher(
+    matcher = build_stateless_readonly_matcher(
         kvfs,
         static_specs=(dev_ro_spec, rogue_ro_spec),
         authorized_readonly_schemes=auth_map,
     )
-    owner_matcher = SpaceRegistry.build_stateless_readonly_owner_matcher(
+    owner_matcher = build_stateless_readonly_owner_matcher(
         kvfs,
         static_specs=(dev_ro_spec, rogue_ro_spec),
         authorized_readonly_schemes=auth_map,
@@ -1219,7 +1226,7 @@ def _verify_r1b_authorized_readonly_and_contributed_yscb_subpath(fx_root: Path) 
     check(owner_matcher(HostPath(demo_mf), "dev"), "Authorized dev must own tunnel over demo/manifest.json")
     check(not owner_matcher(HostPath(demo_mf), "rogue"), "Unauthorized rogue must not own tunnel over demo/manifest.json")
 
-    rogue_only_matcher = SpaceRegistry.build_stateless_readonly_matcher(
+    rogue_only_matcher = build_stateless_readonly_matcher(
         kvfs,
         static_specs=(rogue_ro_spec,),
         authorized_readonly_schemes={},

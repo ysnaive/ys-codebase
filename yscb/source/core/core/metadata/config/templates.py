@@ -24,11 +24,8 @@ from core.filesystem.fs import (
     walk_nonsymlink_dir_tree,
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
-from core.foundation.primitives import (
-    HostPath,
-    strict_parse_json_object,
-    validate_relative_segment,
-)
+from core.foundation.json_strict import strict_parse_json_object
+from core.foundation.primitives import HostPath, validate_relative_segment
 
 _CFG_TMPL_SUFFIX: Final[str] = ".tmpl"
 

@@ -10,12 +10,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping, Optional
 
-from core.foundation.primitives import (
-    JsonValue,
-    MutableJsonObject,
-    require_pure_str,
-    require_typed_tuple,
-)
+from core.foundation.json_strict import JsonValue, MutableJsonObject
+from core.foundation.primitives import require_pure_str, require_typed_tuple
 
 
 def ctb_join_pointer(parent: str, token: str) -> str:

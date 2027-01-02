@@ -66,22 +66,19 @@ from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledExceptio
 from core.foundation.observability import CancellationToken, LocaleCatalog, ProgressEvent, StructuredLogger
 from core.foundation.proc import HostMemorySnapshot, ManagedProcessTree, build_isolated_python_env
 from core.foundation.profiler import NullProfiler, Profiler
+from core.foundation.env_policy import PRIVATE_ENV_PREFIX, TOOLCHAIN_ENV_ALLOWLIST
+from core.foundation.json_strict import JsonObject, JsonValue, clone_strict_json_object
 from core.foundation.primitives import (
     INT64_MAX,
     IS_WINDOWS,
-    PRIVATE_ENV_PREFIX,
-    TOOLCHAIN_ENV_ALLOWLIST,
     TYPE_ALIAS_TYPES,
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
     SemanticUri,
     SpaceId,
     SpacePath,
     TaskId,
-    clone_strict_json_object,
     is_valid_type_annotation,
     require_pure_bool,
     require_pure_int,

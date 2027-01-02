@@ -20,19 +20,21 @@ from core.execution.runtime.cli_contracts import (
     validate_profiler_contract,
 )
 from core.foundation.errors import ErrorDetail, safe_exception_summary
-from core.foundation.primitives import (
+from core.foundation.json_strict import (
     MAX_PARSE_JSON_DEPTH,
     MAX_USER_JSON_DEPTH,
-    HostPath,
     JsonObject,
     JsonValue,
     MutableJsonObject,
+    validate_wire_json_object,
+)
+from core.foundation.primitives import (
+    HostPath,
     TaskId,
     require_pure_bool,
     require_pure_str,
     require_typed_frozenset,
     require_typed_tuple,
-    validate_wire_json_object,
 )
 import core.foundation as _fnd
 

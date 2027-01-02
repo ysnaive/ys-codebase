@@ -39,7 +39,8 @@ from core.execution.runtime.wire import ModuleSdkCatalogEntry
 from core.execution.runtime.worker_pool import OneShotVenvHost
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken
-from core.foundation.primitives import HostPath, JsonObject, ModuleId, TaskId
+from core.foundation.json_strict import JsonObject
+from core.foundation.primitives import HostPath, ModuleId, TaskId
 
 
 def merge_deadlines(d1: Optional[float], d2: Optional[float]) -> Optional[float]:

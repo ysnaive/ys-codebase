@@ -12,11 +12,9 @@ from types import MappingProxyType
 from typing import Generic, Mapping, Optional, TypeVar
 
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary, sanitize_utf8_text
+from core.foundation.json_strict import JsonObject, MutableJsonObject, clone_strict_json_object
 from core.foundation.primitives import (
-    JsonObject,
     ModuleId,
-    MutableJsonObject,
-    clone_strict_json_object,
     is_valid_type_annotation,
     require_pure_bool,
     require_pure_int,

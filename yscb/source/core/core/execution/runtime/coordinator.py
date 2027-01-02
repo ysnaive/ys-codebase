@@ -17,7 +17,13 @@ from core.execution.runtime.context_vars import resolve_active_profiler
 from core.filesystem.fs import FileLock, resolve_contained_subpath
 from core.foundation.errors import ErrorCode, YscbError
 from core.foundation.observability import CancellationToken, ms_to_safe_sec
-from core.foundation.primitives import HostPath, JsonObject, JsonValue, TaskId, invoke_observer_safely, require_non_none
+from core.foundation.json_strict import JsonObject, JsonValue
+from core.foundation.primitives import (
+    HostPath,
+    TaskId,
+    invoke_observer_safely,
+    require_non_none,
+)
 
 TResult = TypeVar("TResult")
 _MAX_LOCK_WAITERS_SNAPSHOT: Final[int] = 32

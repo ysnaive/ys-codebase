@@ -29,14 +29,12 @@ from core.filesystem.fs import (
 )
 from core.filesystem.vfs import KernelVfs
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
+from core.foundation.json_strict import JsonObject, MutableJsonObject, strict_parse_json_object
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
-    JsonObject,
     ModuleId,
-    MutableJsonObject,
     SemanticUri,
-    strict_parse_json_object,
 )
 from core.foundation.proc import is_process_alive
 from core.metadata.config import ConfigStore, ModuleManifest, extract_json_schema_defaults

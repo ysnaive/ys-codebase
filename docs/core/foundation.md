@@ -11,7 +11,7 @@ related_docs:
   - "./filesystem.md"
   - "./metadata.md"
   - "../_project/ARCHITECTURE.md"
-last_updated: "2026-12-30"
+last_updated: "2027-01-02"
 ---
 
 # `core.foundation`：零依賴底座、編解碼、可觀測性與進程原語
@@ -28,7 +28,11 @@ last_updated: "2026-12-30"
 
 ```mermaid
 flowchart TD
-    P["primitives.py<br/>值物件 / 路徑守衛 / 嚴格 JSON / 環境白名單"]
+    P["primitives.py<br/>值物件 / 路徑與重解析點守衛 / 控制面常數"]
+    EP["env_policy.py<br/>AI/CI 環境策略 / 工具鏈白名單 / 憑證清洗"]
+    JS["json_strict.py<br/>嚴格 int64/UTF-8 JSON 編解碼"]
+    GM["glob_matcher.py<br/>線性時間 POSIX Glob 編譯器"]
+    RA["_rss_abi.py<br/>跨平台 Win32/Darwin/Linux RSS ABI"]
     E["errors.py<br/>ErrorCode / ErrorDetail / YscbError"]
     D["dag.py<br/>DagNodeSpec / CompiledDag / compile_dag"]
     C["codec.py<br/>DataclassCodec / SchemaExporter"]
@@ -36,26 +40,38 @@ flowchart TD
     PR["proc.py<br/>ManagedProcessTree / SignalWakeupGuard"]
     PF["profiler/<br/>rss / redaction / session / flight_log"]
 
+    EP --> P
+    JS --> P
+    GM --> P
     D --> P
     C --> P
+    C --> JS
     C --> E
     O --> P
     O --> E
     PR --> P
+    PR --> EP
+    PR --> RA
     PR --> E
     PF --> O
     PF --> P
+    PF --> EP
+    PF --> JS
+    PF --> RA
     PF --> E
 ```
 
 | 內部模組 | 核心職責 | 主要公開符號 |
 | :--- | :--- | :--- |
-| `primitives.py` | 不可變領域識別符與值物件、Windows 重解析點標籤精準過濾、嚴格 int64/UTF-8 JSON 解析與複製、Agent/CI 環境與 `YSCB_CALLER_MODE` 優先序表、跨平台路徑區段安全、環境變數白名單、線性時間 POSIX Glob | `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`、`SCALAR_VO_TYPES`、`TYPE_ALIAS_TYPES`、`is_stat_symlink_or_reparse`、`is_path_symlink_or_reparse`、`strict_parse_json_value`、`reject_nonfinite_json_constant`、`compile_posix_glob_matcher` |
+| `primitives.py` | 不可變領域識別符與值物件、Windows 重解析點標籤精準過濾、跨平台路徑區段安全與宿主控制面檔名常數 | `ModuleId`、`TaskId`、`EventId`、`HostPath`、`SemVer4`、`VersionConstraint`、`SemanticUri`、`SpaceId`、`SpacePath`、`SnapshotGen`、`EnvHash`、`HOST_CONTROL_FILENAMES`、`SCALAR_VO_TYPES`、`TYPE_ALIAS_TYPES`、`is_stat_symlink_or_reparse`、`is_path_symlink_or_reparse` |
+| `env_policy.py` | 公開／私有環境變數白名單、工具鏈環境消毒、Agent/CI 環境與 `YSCB_CALLER_MODE` 優先序偵測 | `PUBLIC_ENV_ALLOWLIST`、`TOOLCHAIN_ENV_ALLOWLIST`、`extract_toolchain_env`、`read_public_env_value`、`detect_host_dialect_from_env`、`matches_ci_env`、`matches_agent_env`、`resolve_explicit_caller_mode_token` |
+| `json_strict.py` | 嚴格 int64/UTF-8 JSON 解析、深拷貝與跨版本遞迴型別別名 | `JsonValue`、`JsonObject`、`strict_parse_json_value`、`strict_parse_json_object`、`clone_strict_json_object`、`reject_nonfinite_json_constant` |
+| `glob_matcher.py` | 線性時間 POSIX Glob 動態規劃編譯器 | `compile_posix_glob_matcher` |
 | `errors.py` | 跨子系統正規錯誤碼、診斷負載、標準例外階層與 UTF-8 孤立代理消毒 | `ErrorCode`、`ErrorDetail`、`YscbError`、`EventCycleError`、`CallCycleError`、`TaskCancelledException`、`is_fatal_error_code` |
 | `dag.py` | 零 I/O、零鎖之確定性偏序 DAG 編譯器（雙向夾層、終端封閉、波次與最小閉環） | `DagNodeSpec`、`CompiledDag`、`DagCycleError`、`compile_dag` |
 | `codec.py` | 純標準庫雙向強型別編解碼器、敏感欄位標記與 JSON Schema Draft 2020-12 導出器 | `DataclassCodec`、`SchemaExporter`、`secret_field`、`resolve_dataclass_init_hints`、`infer_sequence_element_dataclass` |
-| `observability/` | 協作式取消權杖與截止時間守衛（`cancel.py`）、標準流隔離（`streams.py`）、跨進程原子日誌輪替（`rotator.py`）與多語系查表（`locale.py`） | `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`guard_standard_streams`、`LogRotator`、`LocaleCatalog` |
-| `profiler/` | 跨平台 RSS 探測（`rss.py`）、機密脫敏引擎（`redaction.py`）、無全域單例階層式剖析器（`session.py`）與 3+1 JSONL 飛行日誌路由（`flight_log.py`） | `Profiler`、`ProfilerSession`、`NullProfiler`、`MemoryTrackingGuard`、`ProfilerRingBuffer`、`FlightLogRouter` |
+| `observability/` | 協作式取消權杖、截止時間守衛與 UTC 時間戳（`cancel.py`）、標準流隔離（`streams.py`）、跨進程原子日誌輪替（`rotator.py`）與多語系查表（`locale.py`） | `CancellationToken`、`DeadlineGuard`、`ProgressEvent`、`now_utc_and_epoch_ms`、`guard_standard_streams`、`LogRotator`、`LocaleCatalog` |
+| `profiler/` | 跨平台 RSS 探測（`rss.py`，與 `proc.py` 共用 `_rss_abi.py`）、宣告式機密脫敏引擎（`redaction.py`）、無全域單例階層式剖析器（`session.py`）與 3 軌 JSONL 飛行日誌路由（`flight_log.py`） | `Profiler`、`ProfilerSession`、`NullProfiler`、`MemoryTrackingGuard`、`ProfilerRingBuffer`、`ConditionalValueRedactionRule`、`CliRedactionFlagSpec`、`FlightLogRouter` |
 | `proc.py` | 跨平台子進程樹連坐監管、分離背景啟動、防殭屍存活探測與主執行緒訊號協調 | `ManagedProcessTree`、`spawn_detached`、`SignalWakeupGuard`、`is_process_alive`、`get_process_start_tag`、`build_isolated_python_env` |
 
 ---
@@ -125,10 +141,10 @@ flowchart TD
 - **`LogRotator`**：預設 `max_bytes=524288`、`max_history_files=5`；強制以 `\n` 切行（避免 `\u2028`/`\u2029` 破壞 JSONL）、設定 `os.set_inheritable(fd, False)`、以單向鎖序 `RLock` -> 跨進程鎖（Win32 `msvcrt.LK_NBLCK` / POSIX `fcntl.flock`）、基本 Symlink 檢查、`O_APPEND` 追加與 `.tmp -> os.replace` 完成原子輪替。
 - **`LocaleCatalog`**：嚴格依顯式語系鏈查表（零隱式父語系猜測），`{placeholder}` 遞迴展開深度上限為 `MAX_LOCALE_INTERPOLATION_DEPTH = 5`（防環不崩潰）並支援 `{{` / `}}` 轉義。
 
-### 4.2 階層式剖析、脫敏與 3+1 飛行日誌（`profiler/`）
-- **`ProfilerSession` / `NullProfiler`**：採實例私有 `threading.local` 堆疊（無全域單例），將 `inspect.currentframe()` 來源採樣移至鎖外降低競爭；離開 Scope 自動拆算 `self_ms` / `total_ms`，`ProfilerSession.merge_subtree` 合併子進程剖析樹時自動扣除子樹耗時避免重複計數；`MemoryTrackingGuard` 以實例級所有權守衛避免誤關外部既有 `tracemalloc`；跨平台 RSS 探測統一正規化為 KiB（`read_process_rss_kb` / `read_pid_rss_kb`）。
-- **敏感資訊脫敏**：`redact_sensitive_value` 與 `redact_cli_args` 依 `is_sensitive_key` 與內嵌憑證特徵進行非變異遮罩；上層 CLI 旗標清單透過不可變 `CliRedactionFlagSpec` 由 `core.surface.cli` 注入，底座不硬編碼上層 CLI 旗標。
-- **`FlightLogRouter`（3+1 JSONL 路由）**：分別路由 `daemon`（`DaemonLogRecord`）、`daily`（`DailyEventRecord`）、`perf`（`ExecutionTraceRecord`）與模組日誌路徑；預設 `FlightLogConfig(max_bytes_per_file=5242880, max_history_files=3, retention_days=7, max_daemon_files=10, slow_threshold_ms=1000.0, respect_sandbox=True)`。在沙盒環境（`_YSCB_TEST_SANDBOX` / `YSCB_TEST_SANDBOX`）預設靜音，除非設定 `_YSCB_FORCE_FLIGHT_LOGS` 或 `respect_sandbox=False`；寫盤前強制脫敏且採 fail-open 保護主流程。
+### 4.2 階層式剖析、脫敏與 3 軌飛行日誌（`profiler/`）
+- **`ProfilerSession` / `NullProfiler`**：採實例私有 `threading.local` 堆疊（無全域單例），將 `inspect.currentframe()` 來源採樣移至鎖外降低競爭；離開 Scope 自動拆算 `self_ms` / `total_ms`，`ProfilerSession.merge_subtree` 合併子進程剖析樹時自動扣除子樹耗時避免重複計數；`MemoryTrackingGuard` 以實例級所有權守衛避免誤關外部既有 `tracemalloc`；跨平台 RSS 探測經 `_rss_abi.py` 共用 Win32/Darwin（`proc_pidinfo` 即時值）/Linux `/proc` ABI 並統一正規化為 KiB（`read_process_rss_kb` / `read_pid_rss_kb`）。
+- **敏感資訊脫敏**：`redact_sensitive_value` 與 `redact_cli_args` 依 `is_sensitive_key` 與內嵌憑證特徵進行非變異遮罩；上層 CLI 旗標與命令槽位條件脫敏規則透過不可變 `CliRedactionFlagSpec` 與 `ConditionalValueRedactionRule` 宣告式注入（預設保留 `DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES` 保底，確保 Daemon/Worker 未注入路徑仍安全脫敏）。
+- **`FlightLogRouter`（3 軌 JSONL 路由）**：分別路由 `daemon`（`DaemonLogRecord`）、`daily`（`DailyEventRecord`）與 `perf`（`ExecutionTraceRecord`），支援選配注入 `CliRedactionFlagSpec`；預設 `FlightLogConfig(max_bytes_per_file=5242880, max_history_files=3, retention_days=7, max_daemon_files=10, slow_threshold_ms=1000.0, respect_sandbox=True)`。在沙盒環境（`_YSCB_TEST_SANDBOX` / `YSCB_TEST_SANDBOX`）預設靜音，除非設定 `_YSCB_FORCE_FLIGHT_LOGS` 或 `respect_sandbox=False`；寫盤前強制脫敏且採 fail-open 保護主流程。
 
 ### 4.3 跨平台進程樹監管與訊號喚醒（`proc.py`）
 - **`ManagedProcessTree`**：Windows 綁定 Job Object（允許明確 `CREATE_BREAKAWAY_FROM_JOB` 以支援 `spawn_detached`，其餘子進程樹隨 Job 關閉連坐終止）；POSIX 以獨立 Session / PGID 搭配 `_YSCB_TREE_ID` 環境標記追捕孤兒進程，並於結束時以 `WNOWAIT` 預檢根進程防 PGID 重用競態；Windows 以 `WaitForSingleObject(0)` 優先判活，防 `exit(259)` 觸發 `STILL_ACTIVE` 誤判。

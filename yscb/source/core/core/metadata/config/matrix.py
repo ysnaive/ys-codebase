@@ -34,17 +34,19 @@ from core.filesystem.fs import (
 )
 from core.foundation.codec import DataclassCodec, resolve_dataclass_init_hints
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
+from core.foundation.json_strict import (
+    JsonObject,
+    JsonValue,
+    MutableJsonObject,
+    strict_parse_json_object,
+)
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     require_pure_bool,
     require_pure_str,
-    strict_parse_json_object,
 )
 from core.metadata.config.infill import (
     cfg_clone_json_object,

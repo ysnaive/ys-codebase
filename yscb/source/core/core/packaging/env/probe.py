@@ -10,7 +10,8 @@ import time
 from typing import Final, Optional, Sequence
 
 from core.foundation.errors import safe_exception_summary
-from core.foundation.observability import CancellationToken, clamp_wait_sec
+from core.foundation.observability import CancellationToken
+from core.foundation.primitives import clamp_wait_sec
 from core.foundation.primitives import (
     HostPath,
     require_pure_bool,

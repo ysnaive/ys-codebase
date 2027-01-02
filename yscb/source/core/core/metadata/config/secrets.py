@@ -19,7 +19,7 @@ from core.foundation.codec import (
     resolve_dataclass_init_hints,
 )
 from core.foundation.errors import YscbError
-from core.foundation.primitives import JsonObject, JsonValue, MutableJsonObject
+from core.foundation.json_strict import JsonObject, JsonValue, MutableJsonObject
 from core.foundation.profiler import is_sensitive_key, redact_sensitive_value
 from core.metadata.config.schema_validator import (
     _CFG_MAX_REGEX_PATTERN_LEN,

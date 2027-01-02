@@ -25,12 +25,8 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
     walk_nonsymlink_dir_tree,
 )
-from core.foundation.primitives import (
-    IS_WINDOWS,
-    HostPath,
-    ModuleId,
-    strict_parse_json_object,
-)
+from core.foundation.json_strict import strict_parse_json_object
+from core.foundation.primitives import IS_WINDOWS, HostPath, ModuleId
 
 _MAX_OFFLINE_FP_FILE_BYTES: Final[int] = 262144
 _CORE_TREE_RACY_WINDOW_NS: Final[int] = 1_000_000_000

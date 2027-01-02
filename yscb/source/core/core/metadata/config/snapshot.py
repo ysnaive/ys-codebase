@@ -40,12 +40,10 @@ from core.filesystem.fs import (
 )
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
 from core.foundation.proc import is_process_alive
+from core.foundation.json_strict import JsonObject, JsonValue, MutableJsonObject
 from core.foundation.primitives import (
     IS_WINDOWS,
     HostPath,
-    JsonObject,
-    JsonValue,
-    MutableJsonObject,
     require_pure_bool,
     require_pure_int,
     require_pure_str,

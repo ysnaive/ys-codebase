@@ -27,7 +27,7 @@ LAUNCHER_2_0_PATH: Final[Path] = CORE_V2_ROOT / "yscb.py"
 def create_isolated_venvs(tmp_root: Path) -> Path:
     """Create shared and dedicated offline venvs under tmp_root; return shared python path."""
     venv_dir = tmp_root / "shared_venv"
-    ded_venv_dir = tmp_root / "dedicated_gdrive_venv"
+    ded_venv_dir = tmp_root / "dedicated_tier1_venv"
     win_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     for target_dir in (venv_dir, ded_venv_dir):
         subprocess.run(

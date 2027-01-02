@@ -56,8 +56,10 @@ from core.execution.runtime.worker_spawn import (
 )
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, TaskCancelledException, YscbError, safe_exception_summary
-from core.foundation.observability import MAX_SAFE_WAIT_SEC, CancellationToken, DeadlineGuard, ms_to_safe_sec
-from core.foundation.primitives import HostPath, JsonObject, ModuleId, require_non_none
+from core.foundation.observability import CancellationToken, DeadlineGuard, ms_to_safe_sec
+from core.foundation.primitives import MAX_SAFE_WAIT_SEC
+from core.foundation.json_strict import JsonObject
+from core.foundation.primitives import HostPath, ModuleId, require_non_none
 from core.foundation.proc import HostMemorySnapshot, read_host_memory_info, read_pid_rss_kb
 
 _GROUP_WARMUP_TIMEOUT_MS: int = 15000

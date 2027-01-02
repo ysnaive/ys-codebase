@@ -86,11 +86,11 @@ from core.filesystem.fs import (
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorCode, ErrorDetail, YscbError, safe_exception_summary
 from core.foundation.observability import CancellationToken, LogLevel, clamp_positive_sec, ms_to_safe_sec
+from core.foundation.json_strict import JsonObject
 from core.foundation.primitives import (
     IS_WINDOWS,
     MAX_SAFE_WAIT_SEC,
     HostPath,
-    JsonObject,
     ModuleId,
     TaskId,
     require_pure_bool,

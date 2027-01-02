@@ -45,11 +45,10 @@ from core.foundation.observability import (
     tty_write_stdout,
 )
 from core.foundation.profiler import Profiler
+from core.foundation.json_strict import JsonObject, JsonValue
 from core.foundation.primitives import (
     EventId,
     HostPath,
-    JsonObject,
-    JsonValue,
     ModuleId,
     TaskId,
     invoke_observer_safely,

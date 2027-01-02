@@ -8,13 +8,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final, Sequence
+from typing import Final, Optional, Sequence
 
 from core.filesystem.space.rules import SpaceSpec, spc_sort_owner_keys
 from core.filesystem.storage import ModuleDatabase, WriteTransaction
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import YscbError
-from core.foundation.primitives import SpaceId, require_pure_str, strict_parse_json_object
+from core.foundation.json_strict import strict_parse_json_object
+from core.foundation.primitives import SpaceId, require_pure_str
 
 _SPACE_REQUIRED_TABLES: Final[frozenset[str]] = frozenset(
     {
@@ -144,29 +145,58 @@ def spc_load_dynamic_specs_from_db(db: ModuleDatabase) -> tuple[SpaceSpec, ...]:
     return _parse_dynamic_spec_rows(rows)
 
 
-def spc_purge_evicted_space_scan_state_tx(tx: WriteTransaction, evicted_sids: Sequence[SpaceId]) -> None:
-    """接收 WriteTransaction 與逐出 SpaceId 序列 -> 交易內推進 gen_floor/pruned_gen 水位線並刪四張掃描表，有刪除則 bump generation -> 無回傳。"""
-    bumped = False
-    for ev_sid in sorted(set(evicted_sids), key=str):
-        tk = str(ev_sid)
-        snap_row = tx.query_one("SELECT generation FROM space_snapshots WHERE target_key = ?", (tk,))
-        snap_gen = int(snap_row[0] or 0) if snap_row is not None and isinstance(snap_row[0], int) else 0
+SPC_RACY_CLEAN_WINDOW_NS: Final[int] = 20_000_000
+
+
+def spc_raise_floor_and_delete_space_tables_tx(
+    tx: WriteTransaction,
+    snaps: Sequence[tuple[str, int]],
+    *,
+    single_target_key: Optional[str] = None,
+    delete_all_when_single_none: bool = False,
+) -> int:
+    """於寫入交易內先將目標空間之最高世代墊高至 gen_floor 與 pruned_gen 水位，再刪除四張掃描表並視需要推進資料庫世代。"""
+    for tk, sg in snaps:
         raw_fl = tx.get_watermark(f"gen_floor:{tk}")
         cur_fl = int(raw_fl) if isinstance(raw_fl, str) and raw_fl.isdigit() else 0
         raw_pr = tx.get_watermark(f"pruned_gen:{tk}")
         cur_pr = int(raw_pr) if isinstance(raw_pr, str) and raw_pr.isdigit() else 0
-        new_floor = max(cur_fl, cur_pr, snap_gen)
+        new_floor = max(cur_fl, cur_pr, sg)
         if new_floor > 0:
             tx.set_watermark(f"gen_floor:{tk}", str(new_floor))
             tx.set_watermark(f"pruned_gen:{tk}", str(new_floor))
-        del_cnt = tx.execute("DELETE FROM consumer_cursors WHERE target_key = ?", (tk,))
-        del_cnt += tx.execute("DELETE FROM space_change_log WHERE target_key = ?", (tk,))
-        del_cnt += tx.execute("DELETE FROM space_files WHERE target_key = ?", (tk,))
-        del_cnt += tx.execute("DELETE FROM space_snapshots WHERE target_key = ?", (tk,))
-        if del_cnt > 0:
-            bumped = True
-    if bumped:
+    if single_target_key is not None:
+        removed = tx.execute("DELETE FROM consumer_cursors WHERE target_key = ?", (single_target_key,))
+        removed += tx.execute("DELETE FROM space_change_log WHERE target_key = ?", (single_target_key,))
+        removed += tx.execute("DELETE FROM space_files WHERE target_key = ?", (single_target_key,))
+        removed += tx.execute("DELETE FROM space_snapshots WHERE target_key = ?", (single_target_key,))
+    elif delete_all_when_single_none:
+        removed = tx.execute("DELETE FROM consumer_cursors")
+        removed += tx.execute("DELETE FROM space_change_log")
+        removed += tx.execute("DELETE FROM space_files")
+        removed += tx.execute("DELETE FROM space_snapshots")
+    else:
+        removed = 0
+        for tk, _sg in snaps:
+            removed += tx.execute("DELETE FROM consumer_cursors WHERE target_key = ?", (tk,))
+            removed += tx.execute("DELETE FROM space_change_log WHERE target_key = ?", (tk,))
+            removed += tx.execute("DELETE FROM space_files WHERE target_key = ?", (tk,))
+            removed += tx.execute("DELETE FROM space_snapshots WHERE target_key = ?", (tk,))
+    if removed > 0:
         tx.mark_generation_bumped()
+    return removed
+
+
+def spc_purge_evicted_space_scan_state_tx(tx: WriteTransaction, evicted_sids: Sequence[SpaceId]) -> None:
+    """接收 WriteTransaction 與逐出 SpaceId 序列 -> 委派 spc_raise_floor_and_delete_space_tables_tx 墊高水位並清理四張掃描表。"""
+    snaps: list[tuple[str, int]] = []
+    for ev_sid in sorted(set(evicted_sids), key=str):
+        tk = str(ev_sid)
+        snap_row = tx.query_one("SELECT generation FROM space_snapshots WHERE target_key = ?", (tk,))
+        snap_gen = int(snap_row[0] or 0) if snap_row is not None and isinstance(snap_row[0], int) else 0
+        snaps.append((tk, snap_gen))
+    if snaps:
+        spc_raise_floor_and_delete_space_tables_tx(tx, snaps)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,9 +207,6 @@ class _CachedSpaceFileHash:
     size_bytes: int
     mtime_ns: int
     content_hash: str
-
-
-SPC_ITER_RACY_CLEAN_WINDOW_NS: Final[int] = 20_000_000
 
 
 def spc_load_cached_space_hashes(

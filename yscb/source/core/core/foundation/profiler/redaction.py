@@ -1,21 +1,20 @@
 """結構化遙測欄位、內嵌憑證與 CLI 命令列參數之非變異機密脫敏引擎。
 
 職責邊界：
-- 負責：`CliRedactionFlagSpec`、`is_sensitive_key`、`redact_sensitive_value`、`redact_cli_args`。
+- 負責：`ConditionalValueRedactionRule`、`DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES`、`CliRedactionFlagSpec`、`is_sensitive_key`、`redact_sensitive_value`、`redact_cli_args`。
 - 不負責：剖析計時樹與飛行日誌落盤路由。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
+from types import MappingProxyType
 from typing import Final, Mapping, Optional, Sequence
 
 from core.foundation.errors import sanitize_utf8_text
+from core.foundation.json_strict import MAX_USER_JSON_DEPTH, JsonValue, MutableJsonObject
 from core.foundation.primitives import (
-    MAX_USER_JSON_DEPTH,
-    JsonValue,
-    MutableJsonObject,
     require_pure_str,
     require_typed_frozenset,
     require_typed_tuple,
@@ -79,19 +78,96 @@ _SENSITIVE_CLI_FLAGS: Final[frozenset[str]] = frozenset(
         "-bearer",
     }
 )
+_URL_CRED_RE: Final[re.Pattern[str]] = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#]+)@")
+_BEARER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?i)\bBearer\s+\S+")
+_URL_QUERY_PARAM_RE: Final[re.Pattern[str]] = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&#\s]*)")
+_CLEAN_CLI_ASSIGN_LHS_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CLI_FLAG_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^--?[A-Za-z][A-Za-z0-9_-]*$")
+_FALSY_FLAG_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off", ""})
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionalValueRedactionRule:
+    """宣告式命令槽位條件脫敏規格（當鍵槽命中敏感特徵或條件旗標為真時遮罩值槽位）。"""
+
+    command_sequences: tuple[tuple[str, ...], ...]
+    positional_slots: tuple[str, ...]
+    key_slot: str
+    value_slot: str
+    slot_flags: Mapping[str, str]
+    force_redact_true_flags: frozenset[str] = frozenset()
+    force_redact_false_flags: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        """建構期驗證並正規化所有命令序列、槽位與小寫旗標映射。"""
+        if not isinstance(self.command_sequences, (tuple, list)) or not self.command_sequences:
+            raise ValueError("ConditionalValueRedactionRule.command_sequences must be a non-empty tuple of tuples.")
+        norm_seqs: list[tuple[str, ...]] = []
+        for seq in self.command_sequences:
+            clean_seq = require_typed_tuple(seq, str, "ConditionalValueRedactionRule.command_sequences[]")
+            if not clean_seq or any(not tok.strip() for tok in clean_seq):
+                raise ValueError("ConditionalValueRedactionRule command sequence must contain non-empty str tokens.")
+            norm_seqs.append(clean_seq)
+        slots = require_typed_tuple(self.positional_slots, str, "ConditionalValueRedactionRule.positional_slots")
+        if not slots or any(not s.strip() for s in slots):
+            raise ValueError("ConditionalValueRedactionRule.positional_slots must be non-empty str tuple.")
+        key_s = require_pure_str(self.key_slot, "ConditionalValueRedactionRule.key_slot", non_empty=True)
+        val_s = require_pure_str(self.value_slot, "ConditionalValueRedactionRule.value_slot", non_empty=True)
+        if key_s not in slots or val_s not in slots:
+            raise ValueError("ConditionalValueRedactionRule key_slot and value_slot must exist in positional_slots.")
+        if not isinstance(self.slot_flags, Mapping):
+            raise ValueError("ConditionalValueRedactionRule.slot_flags must be a Mapping[str, str].")
+        norm_flags: dict[str, str] = {}
+        for flg, target_slot in self.slot_flags.items():
+            clean_flg = require_pure_str(flg, "ConditionalValueRedactionRule.slot_flags key", non_empty=True).lower()
+            clean_slot = require_pure_str(target_slot, "ConditionalValueRedactionRule.slot_flags val", non_empty=True)
+            if clean_slot not in slots:
+                raise ValueError(f"ConditionalValueRedactionRule.slot_flags target {clean_slot!r} not in positional_slots.")
+            norm_flags[clean_flg] = clean_slot
+        true_flgs = frozenset(
+            tok.lower()
+            for tok in require_typed_frozenset(
+                self.force_redact_true_flags, str, "ConditionalValueRedactionRule.force_redact_true_flags"
+            )
+        )
+        false_flgs = frozenset(
+            tok.lower()
+            for tok in require_typed_frozenset(
+                self.force_redact_false_flags, str, "ConditionalValueRedactionRule.force_redact_false_flags"
+            )
+        )
+        object.__setattr__(self, "command_sequences", tuple(norm_seqs))
+        object.__setattr__(self, "positional_slots", slots)
+        object.__setattr__(self, "slot_flags", MappingProxyType(norm_flags))
+        object.__setattr__(self, "force_redact_true_flags", true_flgs)
+        object.__setattr__(self, "force_redact_false_flags", false_flgs)
+
+
+DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES: Final[tuple[ConditionalValueRedactionRule, ...]] = (
+    ConditionalValueRedactionRule(
+        command_sequences=(("core.config.set",), ("config", "set")),
+        positional_slots=("module", "key", "value"),
+        key_slot="key",
+        value_slot="value",
+        slot_flags=MappingProxyType({"--module": "module", "--key": "key", "--value": "value"}),
+        force_redact_true_flags=frozenset({"--local"}),
+        force_redact_false_flags=frozenset({"--no-local"}),
+    ),
+)
 
 
 @dataclass(frozen=True, slots=True)
 class CliRedactionFlagSpec:
-    """由上層 CLI 注入之旗標脫敏規格（底座零硬編碼上層 CLI 旗標）。"""
+    """由上層 CLI 注入之旗標與命令槽位脫敏規格（底座零硬編碼上層旗標，預設保留條件值保底規則）。"""
 
     sensitive_flags: frozenset[str] = frozenset()
     non_value_flags: frozenset[str] = frozenset()
     two_token_value_flags: frozenset[str] = frozenset()
     known_eq_flags: frozenset[str] = frozenset()
+    conditional_value_rules: tuple[ConditionalValueRedactionRule, ...] = DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES
 
     def __post_init__(self) -> None:
-        """輸入前提：建構期自動驗證並正規化四組旗標集合為小寫不可變 `frozenset[str]`。"""
+        """輸入前提：建構期自動驗證並正規化四組旗標集合與條件脫敏規則元組。"""
         for attr_name, raw_val in (
             ("sensitive_flags", self.sensitive_flags),
             ("non_value_flags", self.non_value_flags),
@@ -100,12 +176,12 @@ class CliRedactionFlagSpec:
         ):
             raw_set = require_typed_frozenset(raw_val, str, f"CliRedactionFlagSpec.{attr_name}")
             object.__setattr__(self, attr_name, frozenset(tok.lower() for tok in raw_set))
-
-
-_URL_CRED_RE: Final[re.Pattern[str]] = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#]+)@")
-_BEARER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?i)\bBearer\s+\S+")
-_URL_QUERY_PARAM_RE: Final[re.Pattern[str]] = re.compile(r"([?&])([A-Za-z0-9_.-]+)=([^&#\s]*)")
-_CLEAN_CLI_ASSIGN_LHS_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]+$")
+        rules = require_typed_tuple(
+            self.conditional_value_rules,
+            ConditionalValueRedactionRule,
+            "CliRedactionFlagSpec.conditional_value_rules",
+        )
+        object.__setattr__(self, "conditional_value_rules", rules)
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -176,120 +252,238 @@ def redact_sensitive_value(value: JsonValue, *, key_hint: str = "") -> JsonValue
     return _redact_value_recursive(value, key_hint=key_hint, depth=0)
 
 
-def _is_truthy_local_flag_tokens(raw_args: tuple[str, ...]) -> bool:
-    """輸入前提：`raw_args` 為純字串元組。核心轉換：掃描 `'--'` 前最後一次出現之 `--local` / `--no-local` / `--local=<val>` 判定最終本地寫入旗標狀態。回傳保證與拋錯條件：回傳純 `bool`，不拋出例外。"""
-    after_dd = False
+def _is_sensitive_cli_flag_token(tok: str, tok_lower: str, eff_sensitive_flags: frozenset[str]) -> bool:
+    """判定 CLI 權杖是否為敏感鍵名旗標（精確集合、長旗標 `--<secret>` 或多字元短旗標 `-<secret>`）。"""
+    return (
+        tok_lower in eff_sensitive_flags
+        or (tok.startswith("--") and _is_sensitive_key(tok[2:]))
+        or (len(tok) > 2 and tok.startswith("-") and not tok.startswith("--") and _is_sensitive_key(tok[1:]))
+    )
+
+
+def _evaluate_force_redact_flags(raw_args: tuple[str, ...], rule: ConditionalValueRedactionRule) -> bool:
+    """掃描 `'--'` 前最後一次出現之條件強制脫敏開關旗標狀態。"""
+    if not rule.force_redact_true_flags and not rule.force_redact_false_flags:
+        return False
     state = False
     for tok in raw_args:
-        if not after_dd and tok == "--":
-            after_dd = True
-            continue
-        if after_dd:
-            continue
+        if tok == "--":
+            break
         low = tok.lower()
-        if low == "--local":
+        if low in rule.force_redact_true_flags:
             state = True
-        elif low == "--no-local":
+        elif low in rule.force_redact_false_flags:
             state = False
-        elif low.startswith("--local="):
-            rhs = low.split("=", 1)[1].strip()
-            state = rhs not in ("0", "false", "no", "off", "")
+        elif "=" in low:
+            lhs, _, rhs = low.partition("=")
+            if lhs in rule.force_redact_true_flags:
+                state = rhs.strip() not in _FALSY_FLAG_VALUES
     return state
 
 
-def _next_unfilled_cfg_slot(filled: set[str]) -> Optional[str]:
-    """輸入前提：`filled` 為已填槽位集合。核心轉換：依 `('module', 'key', 'value')` 順序回傳首個未填槽位名。回傳保證與拋錯條件：回傳槽位 `str` 或 `None`，不拋出例外。"""
-    for cand in ("module", "key", "value"):
+@dataclass(frozen=True, slots=True)
+class _CliRedactionContext:
+    """不可變單次掃描設定上下文。"""
+
+    sensitive_flags: frozenset[str]
+    non_value_flags: frozenset[str]
+    two_token_flags: frozenset[str]
+    known_eq_flags: frozenset[str]
+    conditional_rules: tuple[ConditionalValueRedactionRule, ...]
+    force_redact_by_rule: tuple[bool, ...]
+
+
+@dataclass(slots=True)
+class _RuleMatchState:
+    """單趟 CLI 權杖掃描期間之條件規則狀態追蹤器。"""
+
+    active_rule_idx: int = -1
+    filled_slots: set[str] = field(default_factory=set)
+    pos_history: list[str] = field(default_factory=list)
+    key_is_secret: bool = False
+
+
+def _next_unfilled_slot(rule: ConditionalValueRedactionRule, filled: set[str]) -> Optional[str]:
+    for cand in rule.positional_slots:
         if cand not in filled:
             return cand
     return None
 
 
-def _scan_config_set_has_secret_key(
+def _try_activate_rule(
+    pos_history: list[str],
+    rules: tuple[ConditionalValueRedactionRule, ...],
+) -> int:
+    """檢查位置權杖尾段是否命中任一條件規則之命令序列；命中回傳規則索引，否則回傳 `-1`。"""
+    hist_len = len(pos_history)
+    for idx, rule in enumerate(rules):
+        for seq in rule.command_sequences:
+            seq_len = len(seq)
+            if hist_len >= seq_len and tuple(pos_history[-seq_len:]) == seq:
+                return idx
+    return -1
+
+
+def _run_cli_token_pass(
     raw_args: tuple[str, ...],
+    ctx: _CliRedactionContext,
     *,
-    eff_sensitive_flags: frozenset[str],
-    eff_non_value_flags: frozenset[str],
-    eff_two_token_flags: frozenset[str],
-) -> bool:
-    """預掃描 `config set` 命令參數是否指定敏感鍵名，供後續亂序位置或具名值遮罩判定。"""
-    cfg_secret_key = False
-    scan_dd = False
-    scan_in_cfg_set = False
-    scan_seen_cfg = False
-    scan_slots: set[str] = set()
-    scan_skip_val = False
-    scan_expect_key = False
-    for raw_t in raw_args:
-        if scan_expect_key:
-            if _is_sensitive_key(raw_t):
-                cfg_secret_key = True
-            scan_expect_key = False
+    emit_output: bool,
+    preknown_secret_rules: frozenset[int],
+) -> tuple[tuple[str, ...], frozenset[int]]:
+    """單一權杖狀態機：同時承擔敏感鍵預掃描（`emit_output=False`）與實際脫敏輸出（`emit_output=True`）。"""
+    out: list[str] = []
+    secret_rules: set[int] = set(preknown_secret_rules)
+    st = _RuleMatchState()
+    after_dd = False
+    redact_next = False
+    skip_next_val = False
+    pending_slot_name: Optional[str] = None
+
+    all_false_flags = frozenset().union(*(r.force_redact_false_flags for r in ctx.conditional_rules))
+    for tok in raw_args:
+        active_rule = ctx.conditional_rules[st.active_rule_idx] if st.active_rule_idx >= 0 else None
+        rule_should_redact = (
+            st.active_rule_idx >= 0
+            and (ctx.force_redact_by_rule[st.active_rule_idx] or st.active_rule_idx in secret_rules or st.key_is_secret)
+        )
+        if redact_next:
+            if emit_output:
+                out.append(_REDACTED_LITERAL)
+            tok_l = tok.lower()
+            is_next_sens_flag = (
+                not after_dd
+                and _CLI_FLAG_TOKEN_RE.fullmatch(tok) is not None
+                and _is_sensitive_cli_flag_token(tok, tok_l, ctx.sensitive_flags)
+            )
+            redact_next = is_next_sens_flag
             continue
-        if scan_skip_val:
-            scan_skip_val = False
-            if scan_dd or re.fullmatch(r"^--?[A-Za-z][A-Za-z0-9_-]*$", raw_t) is None:
-                continue
-        if not scan_dd and raw_t == "--":
-            scan_dd = True
-            continue
-        tl = raw_t.lower()
-        if not scan_dd:
-            if tl in eff_non_value_flags or tl == "--no-local":
-                continue
-            if scan_in_cfg_set and tl in ("--module", "--key", "--value"):
-                if tl == "--module":
-                    scan_skip_val = True
-                    scan_slots.add("module")
-                elif tl == "--key":
-                    scan_expect_key = True
-                    scan_slots.add("key")
+        if pending_slot_name is not None and active_rule is not None:
+            slot_kind = pending_slot_name
+            pending_slot_name = None
+            if slot_kind == active_rule.key_slot and _is_sensitive_key(tok):
+                st.key_is_secret = True
+                secret_rules.add(st.active_rule_idx)
+            if emit_output:
+                if slot_kind == active_rule.value_slot and rule_should_redact:
+                    out.append(_REDACTED_LITERAL)
                 else:
-                    scan_skip_val = True
-                    scan_slots.add("value")
+                    out.append(_scrub_inline_secrets(tok))
+            continue
+        if skip_next_val:
+            skip_next_val = False
+            if emit_output:
+                out.append(_scrub_inline_secrets(tok))
                 continue
-            if scan_in_cfg_set and tl.startswith(("--module=", "--key=", "--value=")):
-                lhs_s, _, rhs_s = raw_t.partition("=")
-                lhs_sl = lhs_s.lower()
-                if lhs_sl == "--module":
-                    scan_slots.add("module")
-                elif lhs_sl == "--key":
-                    if _is_sensitive_key(rhs_s):
-                        cfg_secret_key = True
-                    scan_slots.add("key")
-                elif lhs_sl == "--value":
-                    scan_slots.add("value")
+            if after_dd or _CLI_FLAG_TOKEN_RE.fullmatch(tok) is None:
                 continue
-            if tl in eff_two_token_flags:
-                scan_skip_val = True
+        if not after_dd and tok == "--":
+            after_dd = True
+            if emit_output:
+                out.append(tok)
+            continue
+        tok_lower = tok.lower()
+        next_slot = _next_unfilled_slot(active_rule, st.filled_slots) if active_rule is not None else None
+        is_pending_secret_val = (
+            active_rule is not None and next_slot == active_rule.value_slot and rule_should_redact
+        )
+        if not after_dd:
+            if tok_lower in ctx.non_value_flags or tok_lower in all_false_flags:
+                if emit_output:
+                    out.append(tok)
                 continue
-            if raw_t.startswith("-") and "=" in raw_t:
+            if active_rule is not None and tok_lower in active_rule.slot_flags:
+                mapped_slot = active_rule.slot_flags[tok_lower]
+                st.filled_slots.add(mapped_slot)
+                pending_slot_name = mapped_slot
+                if emit_output:
+                    out.append(tok)
                 continue
-            if (
-                tl in eff_sensitive_flags
-                or (raw_t.startswith("--") and _is_sensitive_key(raw_t[2:]))
-                or (len(raw_t) > 2 and raw_t.startswith("-") and not raw_t.startswith("--") and _is_sensitive_key(raw_t[1:]))
-            ):
-                scan_skip_val = True
+            if active_rule is not None and "=" in tok:
+                lhs_c, _, rhs_c = tok.partition("=")
+                lhs_cl = lhs_c.lower()
+                if lhs_cl in active_rule.slot_flags:
+                    mapped_slot = active_rule.slot_flags[lhs_cl]
+                    st.filled_slots.add(mapped_slot)
+                    if mapped_slot == active_rule.key_slot and _is_sensitive_key(rhs_c):
+                        st.key_is_secret = True
+                        secret_rules.add(st.active_rule_idx)
+                    if emit_output:
+                        if mapped_slot == active_rule.value_slot and (
+                            rule_should_redact or st.active_rule_idx in secret_rules
+                        ):
+                            out.append(f"{lhs_c}={_REDACTED_LITERAL}")
+                        else:
+                            out.append(f"{lhs_c}={_scrub_inline_secrets(rhs_c)}")
+                    continue
+            if tok_lower in ctx.two_token_flags:
+                skip_next_val = True
+                if emit_output:
+                    out.append(tok)
                 continue
-        is_pos_s = scan_dd or not raw_t.startswith("-")
-        if scan_in_cfg_set and is_pos_s:
-            nxt_s = _next_unfilled_cfg_slot(scan_slots)
-            if nxt_s is not None:
-                if nxt_s == "key" and _is_sensitive_key(raw_t):
-                    cfg_secret_key = True
-                scan_slots.add(nxt_s)
+            if tok.startswith("-") and "=" in tok:
+                if emit_output:
+                    lhs, _, rhs = tok.partition("=")
+                    lhs_lower = lhs.lower()
+                    if lhs_lower in ctx.sensitive_flags:
+                        out.append(f"{lhs}={_REDACTED_LITERAL}")
+                    elif lhs_lower in ctx.known_eq_flags:
+                        out.append(f"{lhs}={_scrub_inline_secrets(rhs)}")
+                    elif not is_pending_secret_val and _is_sensitive_key(lhs.lstrip("-")):
+                        out.append(f"{lhs}={_REDACTED_LITERAL}")
+                    elif is_pending_secret_val and active_rule is not None:
+                        out.append(_REDACTED_LITERAL)
+                        st.filled_slots.add(active_rule.value_slot)
+                    else:
+                        out.append(f"{_scrub_inline_secrets(lhs)}={_scrub_inline_secrets(rhs)}")
                 continue
-        if is_pos_s:
-            if raw_t == "core.config.set":
-                scan_in_cfg_set = True
-                scan_slots.clear()
-            elif scan_seen_cfg and raw_t == "set":
-                scan_in_cfg_set = True
-                scan_slots.clear()
-            else:
-                scan_seen_cfg = raw_t == "config"
-    return cfg_secret_key
+        if is_pending_secret_val and active_rule is not None:
+            st.filled_slots.add(active_rule.value_slot)
+            if emit_output:
+                out.append(_REDACTED_LITERAL)
+            continue
+        if not after_dd and _is_sensitive_cli_flag_token(tok, tok_lower, ctx.sensitive_flags):
+            if emit_output:
+                out.append(tok)
+            redact_next = True
+            continue
+        is_positional = after_dd or not tok.startswith("-")
+        if active_rule is not None and is_positional and next_slot is not None:
+            if next_slot == active_rule.key_slot and _is_sensitive_key(tok):
+                st.key_is_secret = True
+                secret_rules.add(st.active_rule_idx)
+            st.filled_slots.add(next_slot)
+            if emit_output:
+                out.append(_scrub_inline_secrets(tok))
+            continue
+        if "=" in tok and not after_dd:
+            if emit_output:
+                out.append(_redact_assignment_token(tok))
+            continue
+        if is_positional:
+            st.pos_history.append(tok)
+            matched_idx = _try_activate_rule(st.pos_history, ctx.conditional_rules)
+            if matched_idx >= 0:
+                st.active_rule_idx = matched_idx
+                st.filled_slots.clear()
+                st.key_is_secret = False
+        if emit_output:
+            out.append(_scrub_inline_secrets(tok))
+    return (tuple(out), frozenset(secret_rules))
+
+
+def _redact_assignment_token(tok: str) -> str:
+    """脫敏位置賦值權杖 `key=value` 或含行內憑證之一般字串。"""
+    lhs, _, rhs = tok.partition("=")
+    if lhs.startswith("-"):
+        return f"{_scrub_inline_secrets(lhs)}={_scrub_inline_secrets(rhs)}"
+    if _CLEAN_CLI_ASSIGN_LHS_RE.fullmatch(lhs) is not None:
+        if _is_sensitive_key(lhs):
+            return f"{lhs}={_REDACTED_LITERAL}"
+        return f"{lhs}={_scrub_inline_secrets(rhs)}"
+    if "://" not in lhs and "?" not in lhs and "/" not in lhs and " " not in lhs and _is_sensitive_key(lhs):
+        return f"{_scrub_inline_secrets(lhs)}={_REDACTED_LITERAL}"
+    return _scrub_inline_secrets(tok)
 
 
 def redact_cli_args(
@@ -297,163 +491,38 @@ def redact_cli_args(
     *,
     flag_spec: Optional[CliRedactionFlagSpec] = None,
 ) -> tuple[str, ...]:
-    """輸入前提：`args` 為純 `str` 序列，`flag_spec` 為選配之 `CliRedactionFlagSpec`。核心轉換：轉不可變元組並結合注入旗標規格與通用敏感鍵規則，遮罩敏感雙詞旗標值、`--flag=secret`、`key=secret` 及行內憑證。回傳保證與拋錯條件：回傳等長脫敏 `tuple[str, ...]`；型別違規時拋出 `ValueError`。"""
+    """輸入前提：`args` 為純 `str` 序列，`flag_spec` 為選配之 `CliRedactionFlagSpec`。核心轉換：轉不可變元組並結合注入旗標規格與宣告式條件值規則，遮罩敏感雙詞旗標值、`--flag=secret`、`key=secret` 及行內憑證。回傳保證與拋錯條件：回傳等長脫敏 `tuple[str, ...]`；型別違規時拋出 `ValueError`。"""
     if isinstance(args, (str, bytes, bytearray)):
         raise ValueError("redact_cli_args.args must be a non-string Sequence[str]")
     if flag_spec is not None and not isinstance(flag_spec, CliRedactionFlagSpec):
         raise ValueError(f"redact_cli_args.flag_spec must be CliRedactionFlagSpec or None, got {flag_spec!r}")
-    eff_sensitive_flags = _SENSITIVE_CLI_FLAGS | (flag_spec.sensitive_flags if flag_spec is not None else frozenset())
-    eff_non_value_flags = flag_spec.non_value_flags if flag_spec is not None else frozenset()
-    eff_two_token_flags = flag_spec.two_token_value_flags if flag_spec is not None else frozenset()
-    eff_known_eq_flags = flag_spec.known_eq_flags if flag_spec is not None else frozenset()
+    eff_rules = (
+        flag_spec.conditional_value_rules
+        if flag_spec is not None
+        else DEFAULT_CONDITIONAL_VALUE_REDACTION_RULES
+    )
     cleaned_in = tuple(_replace_lone_surrogates_ufffd(s) if type(s) is str else s for s in args)
     raw_args = require_typed_tuple(cleaned_in, str, "redact_cli_args.args")
-    out: list[str] = []
-    redact_next = False
-    skip_next_flag_val = False
-    seen_config = False
-    in_config_set = False
-    expect_named_cfg_key = False
-    expect_named_cfg_val = False
-    filled_cfg_slots: set[str] = set()
-    after_double_dash = False
-    has_local_flag = _is_truthy_local_flag_tokens(raw_args)
-    cfg_secret_key = _scan_config_set_has_secret_key(
-        raw_args,
-        eff_sensitive_flags=eff_sensitive_flags,
-        eff_non_value_flags=eff_non_value_flags,
-        eff_two_token_flags=eff_two_token_flags,
+    ctx = _CliRedactionContext(
+        sensitive_flags=_SENSITIVE_CLI_FLAGS | (flag_spec.sensitive_flags if flag_spec is not None else frozenset()),
+        non_value_flags=flag_spec.non_value_flags if flag_spec is not None else frozenset(),
+        two_token_flags=flag_spec.two_token_value_flags if flag_spec is not None else frozenset(),
+        known_eq_flags=flag_spec.known_eq_flags if flag_spec is not None else frozenset(),
+        conditional_rules=eff_rules,
+        force_redact_by_rule=tuple(_evaluate_force_redact_flags(raw_args, r) for r in eff_rules),
     )
-    for tok in raw_args:
-        if redact_next:
-            out.append(_REDACTED_LITERAL)
-            tok_l = tok.lower()
-            is_next_sens_flag = (
-                not after_double_dash
-                and re.fullmatch(r"^--?[A-Za-z][A-Za-z0-9_-]*$", tok) is not None
-                and (
-                    tok_l in eff_sensitive_flags
-                    or (tok.startswith("--") and _is_sensitive_key(tok[2:]))
-                    or (len(tok) > 2 and tok.startswith("-") and not tok.startswith("--") and _is_sensitive_key(tok[1:]))
-                )
-            )
-            redact_next = is_next_sens_flag
-            continue
-        if expect_named_cfg_val:
-            if has_local_flag or cfg_secret_key:
-                out.append(_REDACTED_LITERAL)
-            else:
-                out.append(_scrub_inline_secrets(tok))
-            expect_named_cfg_val = False
-            continue
-        if expect_named_cfg_key:
-            if _is_sensitive_key(tok):
-                cfg_secret_key = True
-            out.append(_scrub_inline_secrets(tok))
-            expect_named_cfg_key = False
-            continue
-        if skip_next_flag_val:
-            out.append(_scrub_inline_secrets(tok))
-            skip_next_flag_val = False
-            continue
-        if not after_double_dash and tok == "--":
-            after_double_dash = True
-            out.append(tok)
-            continue
-        tok_lower = tok.lower()
-        next_cfg_slot = _next_unfilled_cfg_slot(filled_cfg_slots) if in_config_set else None
-        is_pending_cfg_secret_val = (
-            in_config_set and next_cfg_slot == "value" and (cfg_secret_key or has_local_flag)
+    preknown_secret_rules: frozenset[int] = frozenset()
+    if eff_rules:
+        _, preknown_secret_rules = _run_cli_token_pass(
+            raw_args,
+            ctx,
+            emit_output=False,
+            preknown_secret_rules=frozenset(),
         )
-        if not after_double_dash:
-            if tok_lower in eff_non_value_flags or tok_lower == "--no-local":
-                out.append(tok)
-                continue
-            if in_config_set and tok_lower in ("--module", "--key", "--value"):
-                out.append(tok)
-                if tok_lower == "--module":
-                    skip_next_flag_val = True
-                    filled_cfg_slots.add("module")
-                elif tok_lower == "--key":
-                    expect_named_cfg_key = True
-                    filled_cfg_slots.add("key")
-                else:
-                    expect_named_cfg_val = True
-                    filled_cfg_slots.add("value")
-                continue
-            if in_config_set and tok_lower.startswith(("--module=", "--key=", "--value=")):
-                lhs_c, _, rhs_c = tok.partition("=")
-                lhs_cl = lhs_c.lower()
-                if lhs_cl == "--module":
-                    filled_cfg_slots.add("module")
-                elif lhs_cl == "--key":
-                    if _is_sensitive_key(rhs_c):
-                        cfg_secret_key = True
-                    filled_cfg_slots.add("key")
-                elif lhs_cl == "--value":
-                    filled_cfg_slots.add("value")
-                if lhs_cl == "--value" and (has_local_flag or cfg_secret_key):
-                    out.append(f"{lhs_c}={_REDACTED_LITERAL}")
-                else:
-                    out.append(f"{lhs_c}={_scrub_inline_secrets(rhs_c)}")
-                continue
-            if tok_lower in eff_two_token_flags:
-                out.append(tok)
-                skip_next_flag_val = True
-                continue
-            if tok.startswith("-") and "=" in tok:
-                lhs, _, rhs = tok.partition("=")
-                lhs_lower = lhs.lower()
-                if lhs_lower in eff_sensitive_flags:
-                    out.append(f"{lhs}={_REDACTED_LITERAL}")
-                    continue
-                if lhs_lower in eff_known_eq_flags:
-                    out.append(f"{lhs}={_scrub_inline_secrets(rhs)}")
-                    continue
-                if not is_pending_cfg_secret_val and _is_sensitive_key(lhs.lstrip("-")):
-                    out.append(f"{lhs}={_REDACTED_LITERAL}")
-                    continue
-        if is_pending_cfg_secret_val:
-            out.append(_REDACTED_LITERAL)
-            filled_cfg_slots.add("value")
-            continue
-        if not after_double_dash and (
-            tok_lower in eff_sensitive_flags
-            or (tok.startswith("--") and _is_sensitive_key(tok[2:]))
-            or (len(tok) > 2 and tok.startswith("-") and not tok.startswith("--") and _is_sensitive_key(tok[1:]))
-        ):
-            out.append(tok)
-            redact_next = True
-            continue
-        is_positional = after_double_dash or not tok.startswith("-")
-        if in_config_set and is_positional and next_cfg_slot is not None:
-            if next_cfg_slot == "key" and _is_sensitive_key(tok):
-                cfg_secret_key = True
-            filled_cfg_slots.add(next_cfg_slot)
-            out.append(_scrub_inline_secrets(tok))
-            continue
-        if "=" in tok and not after_double_dash:
-            lhs, _, rhs = tok.partition("=")
-            if lhs.startswith("-"):
-                out.append(f"{_scrub_inline_secrets(lhs)}={_scrub_inline_secrets(rhs)}")
-            elif _CLEAN_CLI_ASSIGN_LHS_RE.fullmatch(lhs) is not None:
-                if _is_sensitive_key(lhs):
-                    out.append(f"{lhs}={_REDACTED_LITERAL}")
-                else:
-                    out.append(f"{lhs}={_scrub_inline_secrets(rhs)}")
-            elif "://" not in lhs and "?" not in lhs and "/" not in lhs and " " not in lhs and _is_sensitive_key(lhs):
-                out.append(f"{_scrub_inline_secrets(lhs)}={_REDACTED_LITERAL}")
-            else:
-                out.append(_scrub_inline_secrets(tok))
-            continue
-        if is_positional:
-            if tok == "core.config.set":
-                in_config_set = True
-                filled_cfg_slots.clear()
-            elif seen_config and tok == "set":
-                in_config_set = True
-                filled_cfg_slots.clear()
-            elif tok == "config":
-                seen_config = True
-        out.append(_scrub_inline_secrets(tok))
-    return tuple(out)
+    redacted, _ = _run_cli_token_pass(
+        raw_args,
+        ctx,
+        emit_output=True,
+        preknown_secret_rules=preknown_secret_rules,
+    )
+    return redacted

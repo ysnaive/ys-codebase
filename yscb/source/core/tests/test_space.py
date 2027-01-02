@@ -1,19 +1,15 @@
-"""Unit tests for core.filesystem.space (SpaceRegistry, SpaceScanner, algebra, gitignore, cursors, FTS5, perf)."""
+"""Unit tests for core.filesystem.space (SpaceRegistry, SpaceScanner, algebra, gitignore, cursors, perf)."""
 
 from __future__ import annotations
 
-import errno
+import json
 import os
 from pathlib import Path
-import shutil
-import sqlite3
-import sys
-import threading
 import time
 from typing import Optional
 from unittest import mock
 
-from dev.testing import LogicalTestFixture, test_timeout
+from dev.testing import LogicalTestFixture
 
 from core.filesystem.fs import atomic_write_bytes
 from core.filesystem.space import (
@@ -28,29 +24,20 @@ from core.filesystem.space import (
     SpaceScanner,
     SpaceSpec,
     SpaceStatusSnapshot,
+    build_stateless_readonly_matcher,
+    build_stateless_readonly_owner_matcher,
 )
-from core.filesystem.storage import (
-    BlobVault,
-    ModuleDatabase,
-    SchemaMigration,
-    StorageOpenOptions,
-    WriteTransaction,
-)
+from core.filesystem.storage import ModuleDatabase, SchemaMigration
 from core.filesystem.vfs import (
     AccessPolicy,
-    KernelVfs,
     MemoryVfsProvider,
-    MountHealthEntry,
     MountRule,
     PhysicalDirectoryProvider,
     ReadonlyPolicy,
-    ReadonlySyncResult,
-    ScopedVfs,
     UriMountTable,
     VfsCapabilities,
     VfsEchoGuard,
     VfsHub,
-    VfsStat,
     build_standard_mount_rules,
 )
 from core.foundation import (
@@ -70,8 +57,12 @@ from core.foundation import (
     TaskCancelledException,
     YscbError,
 )
-from _unit_helpers import assert_raises_val_error, check, expect_yscb_code
-from test_vfs import _provision_vfs_hub
+from _unit_helpers import (
+    assert_raises_val_error,
+    check,
+    expect_yscb_code,
+    provision_vfs_hub as _provision_vfs_hub,
+)
 
 
 def _verify_space_algebra_pruning_and_dynamic_gitignore(suite_root: Path) -> None:
@@ -1518,8 +1509,8 @@ def _verify_owner_readonly_tunnel_and_symlink_import(base_root: Path) -> None:
         kvfs = fx.hub.for_kernel()
         ro_pol = fx.hub.readonly_policy
         ro_pol.update_matcher(
-            SpaceRegistry.build_stateless_readonly_matcher(kvfs, static_specs=static_specs, dynamic_db_path=sp_db.physical_path),
-            owner_matcher=SpaceRegistry.build_stateless_readonly_owner_matcher(kvfs, static_specs=static_specs, dynamic_db_path=sp_db.physical_path),
+            build_stateless_readonly_matcher(kvfs, static_specs=static_specs, dynamic_db_path=sp_db.physical_path),
+            owner_matcher=build_stateless_readonly_owner_matcher(kvfs, static_specs=static_specs, dynamic_db_path=sp_db.physical_path),
         )
         vsc_vfs = fx.hub.for_module(ModuleId("vscode-support"))
         other_vfs = fx.hub.for_module(ModuleId("other-mod"))
@@ -1546,56 +1537,6 @@ def _verify_owner_readonly_tunnel_and_symlink_import(base_root: Path) -> None:
     finally:
         sp_db.close()
 
-    kdb_vfs = fx.hub.for_module(ModuleId("kdb"))
-    hf_cache = fx_root / "hf_cache_snap"
-    (hf_cache / "blobs").mkdir(parents=True, exist_ok=True)
-    (hf_cache / "snapshots" / "main" / "onnx").mkdir(parents=True, exist_ok=True)
-    (hf_cache / "blobs" / "weights_blob").write_bytes(b"ONNX_GRAPH_BYTES")
-    (hf_cache / "blobs" / "tok_blob").write_text('{"tok": 1}', encoding="utf-8")
-    if not os.name == "nt":
-        (hf_cache / "snapshots" / "main" / "onnx" / "model.onnx").symlink_to("../../../blobs/weights_blob")
-        (hf_cache / "snapshots" / "main" / "tokenizer.json").symlink_to("../../blobs/tok_blob")
-    else:
-        (hf_cache / "snapshots" / "main" / "onnx" / "model.onnx").write_bytes(b"ONNX_GRAPH_BYTES")
-        (hf_cache / "snapshots" / "main" / "tokenizer.json").write_text('{"tok": 1}', encoding="utf-8")
-    imported_n = kdb_vfs.import_tree_dereferencing_symlinks(HostPath(hf_cache), "storage.local://@/models/bge")
-    check(imported_n >= 4, f"Expected >= 4 dereferenced files imported, got {imported_n}")
-    check(kdb_vfs.read_bytes("storage.local://@/models/bge/snapshots/main/onnx/model.onnx") == b"ONNX_GRAPH_BYTES")
-
-    if not os.name == "nt":
-        outside_secret = fx_root / "outside_host_secret.txt"
-        outside_secret.write_text("TOP_SECRET", encoding="utf-8")
-        bad_src = fx_root / "bad_hf_src"
-        bad_src.mkdir(parents=True, exist_ok=True)
-        (bad_src / "escape.txt").symlink_to(outside_secret)
-        (bad_src / "00_good.txt").write_text("should_not_commit", encoding="utf-8")
-        expect_yscb_code(
-            lambda: kdb_vfs.import_tree_dereferencing_symlinks(HostPath(bad_src), "storage.local://@/models/escaped"),
-            ErrorCode.SECURITY_GATED,
-        )
-        check(not kdb_vfs.exists("storage.local://@/models/escaped/00_good.txt"))
-        abs_src = fx_root / "abs_sym_src"
-        abs_src.mkdir(parents=True, exist_ok=True)
-        (abs_src / "real.txt").write_text("x", encoding="utf-8")
-        (abs_src / "abs_link.txt").symlink_to((abs_src / "real.txt").resolve())
-        expect_yscb_code(
-            lambda: kdb_vfs.import_tree_dereferencing_symlinks(HostPath(abs_src), "storage.local://@/models/abs_rej"),
-            ErrorCode.SECURITY_GATED,
-        )
-    victim_vfs = fx.hub.for_module(ModuleId("victim"))
-    victim_vfs.write_text("config.local://@/secret.json", '{"k": "TOP_SECRET"}')
-    victim_loc_dir = fx.yscb_root.path / "config.local" / "victim"
-    expect_yscb_code(
-        lambda: kdb_vfs.import_tree_dereferencing_symlinks(HostPath(victim_loc_dir), "cache://@/stolen"),
-        ErrorCode.ACCESS_DENIED,
-    )
-    self_src = fx.yscb_root.path / ".cache" / "kdb" / "self_loop"
-    self_src.mkdir(parents=True, exist_ok=True)
-    (self_src / "seed.txt").write_text("1", encoding="utf-8")
-    expect_yscb_code(
-        lambda: kdb_vfs.import_tree_dereferencing_symlinks(HostPath(self_src), "cache://@/self_loop/sub"),
-        ErrorCode.SECURITY_GATED,
-    )
     with ModuleDatabase(fx.hub.for_kernel(), "storage.local://core/space/compose_guard.db") as cg_db:
         cg_reg = SpaceRegistry(fx.hub.for_kernel(), cg_db)
         cg_reg.set_dynamic_space(
@@ -1613,133 +1554,40 @@ def _verify_owner_readonly_tunnel_and_symlink_import(base_root: Path) -> None:
         )
 
 
-def _verify_concurrent_atomic_open_read_and_caret_rules(base_root: Path) -> None:
-    fx_root = base_root / "conc_read_and_caret"
+def _verify_space_caret_rules(base_root: Path) -> None:
+    fx_root = base_root / "space_caret_rules"
     fx = _provision_vfs_hub(fx_root)
     proj_hp = fx.project_root
     if proj_hp is None:
-        raise RuntimeError('Expected project_root')
+        raise RuntimeError("Expected project_root")
     (proj_hp.path / "[.txt").write_text("bracket", encoding="utf-8")
     (proj_hp.path / "^.txt").write_text("caret", encoding="utf-8")
     (proj_hp.path / "a.txt").write_text("alpha", encoding="utf-8")
     (proj_hp.path / "b.txt").write_text("plain", encoding="utf-8")
 
-    sp_db = ModuleDatabase(fx.hub.for_kernel(), "storage.local://core/space/caret_state.db")
-    try:
+    with ModuleDatabase(fx.hub.for_kernel(), "storage.local://core/space/caret_state.db") as sp_db:
         reg = SpaceRegistry(
             fx.hub.for_kernel(),
             sp_db,
             static_specs=(
-                SpaceSpec(
-                    space_id=SpaceId("core", "caret"),
-                    entries=(SemanticUri.parse("project://"),),
-                    include=("[[^a].txt",),
-                ),
-                SpaceSpec(
-                    space_id=SpaceId("core", "neg_caret"),
-                    entries=(SemanticUri.parse("project://"),),
-                    include=("[^a].txt",),
-                ),
+                SpaceSpec(space_id=SpaceId("core", "caret"), entries=(SemanticUri.parse("project://"),), include=("[[^a].txt",)),
+                SpaceSpec(space_id=SpaceId("core", "neg_caret"), entries=(SemanticUri.parse("project://"),), include=("[^a].txt",)),
             ),
         )
-        matched_rels = {str(e.rel_path) for e in reg.iter_files(SpaceId("core", "caret"))}
-        check(
-            matched_rels == {"[.txt", "^.txt", "a.txt"},
-            f"Inner caret class [[^a].txt mismatch: {matched_rels}",
-        )
+        check({str(e.rel_path) for e in reg.iter_files(SpaceId("core", "caret"))} == {"[.txt", "^.txt", "a.txt"})
         neg_rels = {str(e.rel_path) for e in reg.iter_files(SpaceId("core", "neg_caret"))}
-        check(
-            "b.txt" in neg_rels and "a.txt" not in neg_rels,
-            f"Leading caret class [^a].txt mismatch: {neg_rels}",
-        )
-    finally:
-        sp_db.close()
-
-    mod_vfs = fx.hub.for_module(ModuleId("reader"))
-    target_uri = "cache://@/hot_swap.bin"
-    mod_vfs.write_bytes(target_uri, b"initial-payload")
-    stop_ev = threading.Event()
-    errors: list[Exception] = []
-
-    def _writer() -> None:
-        idx = 0
-        while not stop_ev.is_set() and idx < 40:
-            mod_vfs.write_bytes(target_uri, f"payload-{idx}".encode("ascii"))
-            idx += 1
-
-    wt = threading.Thread(target=_writer, daemon=True)
-    wt.start()
-    try:
-        for _ in range(60):
-            try:
-                data = mod_vfs.read_bytes(target_uri)
-                check(data.startswith((b"initial-", b"payload-")))
-            except Exception as exc:
-                errors.append(exc)
-                break
-    finally:
-        stop_ev.set()
-        wt.join(timeout=5.0)
-    check(not errors, f"Concurrent atomic write + read raised unexpected error: {errors}")
+        check("b.txt" in neg_rels and "a.txt" not in neg_rels)
 
 
-
-
-
-def _verify_scoped_move_git_guards_and_ignored_watch_subroots(base_root: Path) -> None:
-    fx_root = base_root / "move_git_and_watch_subroots"
-    proj_dir = fx_root / "proj"
-    yscb_dir = proj_dir / ".yscb"
-    for sub_n in ("config/core", "config.local", "storage/core/space", "storage.local/core/space", ".cache", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
-        (yscb_dir / sub_n).mkdir(parents=True, exist_ok=True)
-    (proj_dir / "src" / "dir_in").mkdir(parents=True, exist_ok=True)
-    (proj_dir / "src" / "dir_in" / "locked.txt").write_text("payload", encoding="utf-8")
-    (proj_dir / "ro_dest").mkdir(parents=True, exist_ok=True)
-    (proj_dir / "sub" / ".git").mkdir(parents=True, exist_ok=True)
-    (proj_dir / "sub" / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-    (proj_dir / ".gitignore").write_text(".yscb/\n", encoding="utf-8")
-    (yscb_dir / ".snapshots" / "s1").mkdir(parents=True, exist_ok=True)
-    (yscb_dir / ".snapshots" / "s1" / "meta.json").write_text("{}", encoding="utf-8")
-    dist_sub = proj_dir / "build" / "kept_assets"
+def _verify_ignored_watch_subroots(base_root: Path) -> None:
+    fx = _provision_vfs_hub(base_root / "watch_subroots")
+    proj_hp = fx.project_root
+    if proj_hp is None:
+        raise RuntimeError("Expected project_root")
+    (proj_hp.path / "src").mkdir(parents=True, exist_ok=True)
+    dist_sub = proj_hp.path / "build" / "kept_assets"
     dist_sub.mkdir(parents=True, exist_ok=True)
-
-    ro_pol = ReadonlyPolicy()
-    locked_target = HostPath(proj_dir / "ro_dest" / "locked.txt")
-    ro_pol.update_matcher(lambda hp: hp == locked_target)
-    rules = build_standard_mount_rules(
-        host_dir=HostPath(proj_dir),
-        yscb_root=HostPath(yscb_dir),
-        project_root=HostPath(proj_dir),
-    )
-    hub = VfsHub(UriMountTable(rules), readonly_policy=ro_pol)
-    svfs = hub.for_module(ModuleId("writer"))
-
-    expect_yscb_code(
-        lambda: svfs.move("project://src/dir_in", "project://ro_dest"),
-        ErrorCode.READONLY_VIOLATION,
-    )
-    expect_yscb_code(
-        lambda: svfs.write_text("project://sub/.git/hooks", "bad"),
-        ErrorCode.ACCESS_DENIED,
-    )
-    expect_yscb_code(
-        lambda: svfs.write_text("project://.gitignore", "tampered"),
-        ErrorCode.ACCESS_DENIED,
-    )
-    expect_yscb_code(
-        lambda: svfs.move("project://sub", "project://sub_moved"),
-        ErrorCode.ACCESS_DENIED,
-    )
-
-    ext_src = fx_root / "ext_import"
-    ext_src.mkdir(parents=True, exist_ok=True)
-    (ext_src / "data.txt").write_text("hello", encoding="utf-8")
-    expect_yscb_code(
-        lambda: svfs.import_tree_dereferencing_symlinks(HostPath(ext_src), "project://.yscb/.snapshots/injected"),
-        ErrorCode.ACCESS_DENIED,
-    )
-
-    kvfs = hub.for_kernel()
+    kvfs = fx.hub.for_kernel()
     with ModuleDatabase(kvfs, "storage.local://core/space/subroot_state.db") as sp_db:
         reg = SpaceRegistry(
             kvfs,
@@ -1747,77 +1595,31 @@ def _verify_scoped_move_git_guards_and_ignored_watch_subroots(base_root: Path) -
             static_specs=(
                 SpaceSpec(
                     space_id=SpaceId("writer", "assets"),
-                    entries=(
-                        SemanticUri.parse("project://src"),
-                        SemanticUri.parse("project://build/kept_assets"),
-                    ),
+                    entries=(SemanticUri.parse("project://src"), SemanticUri.parse("project://build/kept_assets")),
                 ),
             ),
         )
         watch_roots = {p.path for p in reg.collect_watch_roots()}
-        check(dist_sub.resolve() in watch_roots, f"Expected sub-root under ignored 'build' to remain in watch_roots: {watch_roots}")
+        check(dist_sub.resolve() in watch_roots, f"Expected sub-root under ignored 'build' in watch_roots: {watch_roots}")
 
 
 
-def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path) -> None:
-    fx = base_root / "scheme_iso_and_gitignore_fx"
+def _verify_gitignore_rules_and_colocated_control_guards(base_root: Path) -> None:
+    fx = base_root / "gitignore_and_colocated_fx"
     proj = fx / "proj"
     yscb = proj / ".yscb"
-    for d_rel in ("config/core", "config.local/victim", "storage/victim", "storage.local/victim", ".cache/victim", ".modules", ".mirror", ".snapshots", ".build", ".venv"):
-        (yscb / d_rel).mkdir(parents=True, exist_ok=True)
-    (yscb / "storage" / "victim" / "priv.txt").write_text("secret", encoding="utf-8")
-    (yscb / "config.local" / "victim" / "config.local.json").write_text('{"k": "v"}', encoding="utf-8")
-    (proj / "src" / "with_link").mkdir(parents=True, exist_ok=True)
-    (proj / "src" / "target.txt").write_text("ok", encoding="utf-8")
+    yscb.mkdir(parents=True, exist_ok=True)
+    hub = VfsHub(UriMountTable(build_standard_mount_rules(HostPath(proj), HostPath(yscb), project_root=HostPath(proj))))
+    kvfs = hub.for_kernel()
 
-    rules = list(build_standard_mount_rules(HostPath(proj), HostPath(yscb), project_root=HostPath(proj)))
-    rules.append(
-        MountRule(
-            scheme="donor_alias",
-            target_uri=SemanticUri.parse("config.local://victim"),
-            provider_module=ModuleId("donor"),
-        )
-    )
-    for locked_scheme in ("config.local", "storage.local", "cache"):
-        got_pol_err = False
-        try:
-            _ = AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({locked_scheme})})
-        except ValueError:
-            got_pol_err = True
-        check(
-            got_pol_err,
-            f"AccessPolicy must reject granting isolated scheme '{locked_scheme}' in extra_writable_schemes",
-        )
-    pol = AccessPolicy(extra_writable_schemes={ModuleId("rogue"): frozenset({"project"})})
-    hub = VfsHub(UriMountTable(rules), access_policy=pol)
-    svfs = hub.for_module(ModuleId("rogue"))
-    expect_yscb_code(
-        lambda: svfs.write_text("storage://victim/hijack.txt", "bad"),
-        ErrorCode.ACCESS_DENIED,
-    )
-    expect_yscb_code(
-        lambda: svfs.read_text("donor_alias://config.local.json"),
-        ErrorCode.ACCESS_DENIED,
-    )
-    if os.name != "nt":
-        (proj / "src" / "with_link" / "inner_sym").symlink_to(proj / "src" / "target.txt")
-        expect_yscb_code(
-            lambda: svfs.move("project://src/with_link", "project://src/moved_dir"),
-            ErrorCode.SECURITY_GATED,
-        )
-
-    got_nl_err = False
-    try:
-        _ = SpaceSpec(
+    assert_raises_val_error(
+        lambda: SpaceSpec(
             space_id=SpaceId("rogue", "bad_nl"),
             entries=(SemanticUri.parse("project://src"),),
             include=("*.py\n!secret.key",),
         )
-    except (ValueError, YscbError):
-        got_nl_err = True
-    check(got_nl_err, "SpaceSpec must reject embedded newline in glob patterns")
+    )
 
-    kvfs = hub.for_kernel()
     with ModuleDatabase(kvfs, "storage.local://core/space/gi_marker_state.db") as sp_db:
         reg = SpaceRegistry(
             kvfs,
@@ -1834,8 +1636,7 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
                 ),
             ),
         )
-        gi_mat = GitignoreMaterializer(reg, kvfs)
-        gi_out = gi_mat.sync()
+        gi_out = GitignoreMaterializer(reg, kvfs).sync()
         proj_group = gi_out.groups.get("project", ())
         check("dist_ok/" in proj_group, f"Expected dist_ok/ in compiled gitignore: {proj_group}")
         check("!*/*.local.json" not in proj_group, f"Nested local.json exemption must be blocked: {proj_group}")
@@ -1844,109 +1645,28 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             f"Embedded managed block marker must be stripped: {proj_group}",
         )
 
-    imp_src = proj.parent / "import_tree_case_links"
-    (imp_src / "real_dir").mkdir(parents=True, exist_ok=True)
-    (imp_src / "real_dir" / "data.txt").write_text("ok_payload", encoding="utf-8")
-    try:
-        (imp_src / "link_a").symlink_to("real_dir", target_is_directory=True)
-        (imp_src / "link_b").symlink_to("link_a", target_is_directory=True)
-        has_symlinks = True
-    except OSError:
-        has_symlinks = False
-    if has_symlinks:
-        orig_nc = os.path.normcase
-        with mock.patch("os.path.normcase", side_effect=lambda s: orig_nc(s).lower()):
-            kvfs.import_tree_dereferencing_symlinks(HostPath(imp_src), SemanticUri.parse("storage.local://core/imported_case_tree"))
-            check(
-                kvfs.read_text(SemanticUri.parse("storage.local://core/imported_case_tree/link_b/data.txt")) == "ok_payload",
-                "Expected non-cyclic chained symlinks under case-folding normcase to import cleanly",
-            )
-
-    flat_ws = proj.parent / "flat_colocated_ws"
+    flat_ws = fx / "flat_colocated_ws"
     (flat_ws / "src").mkdir(parents=True, exist_ok=True)
-    (flat_ws / "drop_in").mkdir(parents=True, exist_ok=True)
-    (flat_ws / "drop_in" / "asset.txt").write_text("flat_asset", encoding="utf-8")
-    (flat_ws / "yscb.config.json").write_text('{"yscb_root": "."}', encoding="utf-8")
-    (flat_ws / "yscb.config.local.json").write_text('{"token": "secret"}', encoding="utf-8")
-    (flat_ws / "yscb.py").write_text("# launcher\n", encoding="utf-8", newline="\n")
-    (flat_ws / ".modules" / "core").mkdir(parents=True, exist_ok=True)
-    (flat_ws / ".modules" / "core" / "secret.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
-    (flat_ws / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
-    (flat_ws / ".venv" / "bin" / "py").write_text("py\n", encoding="utf-8", newline="\n")
-    (flat_ws / ".snapshots" / "s1").mkdir(parents=True, exist_ok=True)
-    (flat_ws / ".snapshots" / "s1" / "meta.json").write_text("{}\n", encoding="utf-8", newline="\n")
-    (flat_ws / ".mirror" / "m1").mkdir(parents=True, exist_ok=True)
-    (flat_ws / ".mirror" / "m1" / "a.zip").write_bytes(b"PK")
-    flat_hp = HostPath(flat_ws)
-    flat_hub = VfsHub(UriMountTable(build_standard_mount_rules(flat_hp, flat_hp, project_root=flat_hp)))
-    flat_mod = flat_hub.for_module(ModuleId("writer_mod"))
-    flat_mod.write_text("project://src/app.py", "print('ok')\n")
-    check(flat_mod.read_text("project://src/app.py") == "print('ok')\n")
-    check(flat_mod.resolve_caller_uri("src/app.py", flat_hp) == SemanticUri.parse("project://src/app.py"))
-    flat_mod.import_tree_dereferencing_symlinks(HostPath(flat_ws / "drop_in"), SemanticUri.parse("storage.local://@/imported"))
-    check(flat_mod.read_text("storage.local://@/imported/asset.txt") == "flat_asset")
-    check(flat_mod.read_text("yscb.host://yscb.py") == "# launcher\n")
-    check(flat_mod.read_text("yscb.host://yscb.config.json") == '{"yscb_root": "."}')
-    check(flat_mod.read_text("project://yscb.config.json") == '{"yscb_root": "."}')
-    check(flat_mod.read_text("module://core/secret.py") == "x = 1\n")
-    check(flat_mod.resolve_caller_uri(".modules/core/secret.py", flat_hp) == SemanticUri.parse("module://core/secret.py"))
-    expect_yscb_code(lambda: flat_mod.write_text("project://yscb.config.json", "{}"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: flat_mod.write_text("yscb.host://yscb.py", "bad"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: flat_mod.write_text("module://core/secret.py", "bad"), ErrorCode.ACCESS_DENIED)
-    for flat_denied in (
-        "yscb.host://yscb.config.local.json",
-        "project://yscb.config.local.json",
-        "yscb://yscb.config.json",
-        "yscb.venv://bin/py",
-        "snapshot://s1/meta.json",
-        "module.mirror://m1/a.zip",
-    ):
-        expect_yscb_code(lambda fd=flat_denied: flat_mod.read_bytes(fd), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: flat_mod.resolve_caller_uri("yscb.config.local.json", flat_hp), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: flat_mod.resolve_caller_uri(".venv/bin/py", flat_hp), ErrorCode.ACCESS_DENIED)
-
-    flat_kvfs = flat_hub.for_kernel()
+    (flat_ws / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
     (flat_ws / "storage.local" / "alpha_owner").mkdir(parents=True, exist_ok=True)
     (flat_ws / "storage.local" / "alpha_owner" / "priv.txt").write_text("priv_data", encoding="utf-8")
+    flat_hp = HostPath(flat_ws)
+    flat_hub = VfsHub(UriMountTable(build_standard_mount_rules(flat_hp, flat_hp, project_root=flat_hp)))
+    flat_kvfs = flat_hub.for_kernel()
     with ModuleDatabase(flat_kvfs, "storage.local://core/space/flat_space_state.db") as flat_db:
         flat_reg = SpaceRegistry(
             flat_kvfs,
             flat_db,
             static_specs=(
-                SpaceSpec(
-                    space_id=SpaceId("project", "flat_sources"),
-                    entries=(SemanticUri.parse("project://"),),
-                    include=("src/*.py",),
-                ),
-                SpaceSpec(
-                    space_id=SpaceId("alpha_owner", "priv_box"),
-                    entries=(SemanticUri.parse("storage.local://@/"),),
-                    include=("*.txt",),
-                ),
-                SpaceSpec(
-                    space_id=SpaceId("beta_reader", "composed_box"),
-                    compose=("alpha_owner/priv_box", "project/flat_sources"),
-                ),
+                SpaceSpec(space_id=SpaceId("project", "flat_sources"), entries=(SemanticUri.parse("project://"),), include=("src/*.py",)),
+                SpaceSpec(space_id=SpaceId("alpha_owner", "priv_box"), entries=(SemanticUri.parse("storage.local://@/"),), include=("*.txt",)),
+                SpaceSpec(space_id=SpaceId("beta_reader", "composed_box"), compose=("alpha_owner/priv_box", "project/flat_sources")),
             ),
         )
-        flat_files = [str(e.rel_path) for e in flat_reg.iter_files("project/flat_sources")]
-        check(flat_files == ["src/app.py"], f"Expected flat workspace space to enumerate src/app.py, got {flat_files}")
-        beta_files = [str(e.rel_path) for e in flat_reg.iter_files("beta_reader/composed_box")]
-        check(beta_files == ["src/app.py"], f"Cross-owner compose must exclude foreign storage.local files: {beta_files}")
+        check([str(e.rel_path) for e in flat_reg.iter_files("project/flat_sources")] == ["src/app.py"])
+        check([str(e.rel_path) for e in flat_reg.iter_files("beta_reader/composed_box")] == ["src/app.py"])
         priv_hp = HostPath(flat_ws / "storage.local" / "alpha_owner" / "priv.txt")
         check(not flat_reg.match_path("beta_reader/composed_box", priv_hp).matched)
-
-    anc_repo = proj.parent / "anc_repo_root"
-    anc_host = anc_repo / "sub_ws"
-    anc_yscb = anc_host / ".yscb"
-    (anc_host / "pkg").mkdir(parents=True, exist_ok=True)
-    anc_yscb.mkdir(parents=True, exist_ok=True)
-    (anc_host / "yscb.config.json").write_text('{"yscb_root": ".yscb"}', encoding="utf-8")
-    anc_hub = VfsHub(UriMountTable(build_standard_mount_rules(HostPath(anc_host), HostPath(anc_yscb), project_root=HostPath(anc_repo))))
-    anc_mod = anc_hub.for_module(ModuleId("anc_writer"))
-    anc_mod.write_text("project://sub_ws/pkg/mod.py", "X = 7\n")
-    check(anc_mod.resolve_caller_uri("pkg/mod.py", HostPath(anc_host)) == SemanticUri.parse("project://sub_ws/pkg/mod.py"))
-    expect_yscb_code(lambda: anc_mod.write_text("project://sub_ws/yscb.config.json", "{}"), ErrorCode.ACCESS_DENIED)
 
     gi_proj = proj.parent / "gi_multiseg_proj"
     gi_yscb = gi_proj / ".yscb"
@@ -1967,36 +1687,6 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
         gi_text = gi_hub.for_kernel().read_text("project://.gitignore")
         check(".agents/cache/*" in gi_text and "dist/*" in gi_text and "foo/*/tmp.log" in gi_text, f"Legitimate nested * rules dropped: {gi_text!r}")
         check("[.]yscb" not in gi_text and "*/secret" not in gi_text, f"Reserved control wildcard leaked into gitignore: {gi_text!r}")
-
-    auth_db_vfs = gi_hub.for_module(ModuleId("alpha_db"))
-    with ModuleDatabase(
-        auth_db_vfs,
-        "storage.local://@/guarded.db",
-        migrations=(SchemaMigration(version=1, description="init items", sql_statements=("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)",)),),
-    ) as guarded_db:
-        with guarded_db.write_transaction() as gtx:
-            _ = gtx.execute("INSERT INTO items (id, v) VALUES (1, 'ok')")
-            _ = gtx.execute("CREATE TABLE myscb_items (id INT)")
-            _ = gtx.execute("ALTER TABLE myscb_items ADD COLUMN tag TEXT")
-            gtx.set_watermark("wm_k", "wm_v")
-            _ = gtx.mark_generation_bumped()
-            expect_yscb_code(lambda: gtx.execute("CREATE TABLE _yscb_rogue (x INT)"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: gtx.execute("UPDATE _yscb_generation SET committed_gen = 999"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: gtx.execute("DELETE FROM _yscb_watermarks"), ErrorCode.ACCESS_DENIED)
-        check(guarded_db.get_watermark("wm_k") == "wm_v" and guarded_db.committed_gen().value == 1)
-        with guarded_db.write_transaction() as gtx2:
-            expect_yscb_code(lambda: gtx2.execute("PRAGMA user_version = 999"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: gtx2.execute("PRAGMA foreign_keys = OFF"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: gtx2.execute("COMMIT"), ErrorCode.ACCESS_DENIED)
-            _ = gtx2.execute(
-                "CREATE TRIGGER tr_attack AFTER INSERT ON items BEGIN "
-                "UPDATE _yscb_generation SET committed_gen = 777; END"
-            )
-            expect_yscb_code(lambda: gtx2.execute("INSERT INTO items (id, v) VALUES (2, 'boom')"), ErrorCode.ACCESS_DENIED)
-        with guarded_db.read_snapshot() as greader:
-            expect_yscb_code(lambda: greader.query_all("PRAGMA query_only = OFF"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: greader.query_all("ROLLBACK"), ErrorCode.ACCESS_DENIED)
-            check(greader.get_watermark("wm_k") == "wm_v")
 
     gi_hub.for_kernel().write_text(
         "project://.gitignore",
@@ -2024,57 +1714,6 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             and "!my.local.json" not in gi_text2,
             f"Gitignore caret-class / comment-anchor / escape guard failed: {gi_text2!r}",
         )
-
-    git_sub_vfs = gi_hub.for_module(ModuleId("alpha_gi"))
-    gi_hub.for_kernel().write_text("project://sub_repo/.git/HEAD", "ref: refs/heads/main\n")
-    expect_yscb_code(lambda: git_sub_vfs.delete("project://sub_repo", recursive=True), ErrorCode.ACCESS_DENIED)
-
-    with ModuleDatabase(
-        auth_db_vfs,
-        "storage.local://@/guarded.db",
-        migrations=(SchemaMigration(version=1, description="init items", sql_statements=("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)",)),),
-    ) as guarded_db_reopen:
-        with guarded_db_reopen.write_transaction() as gtx_alter:
-            expect_yscb_code(
-                lambda: gtx_alter.execute("ALTER TABLE items RENAME TO _yscb_sneak"),
-                ErrorCode.ACCESS_DENIED,
-            )
-
-    xp_mem = MemoryVfsProvider("memxp")
-    xp_hub = VfsHub(
-        UriMountTable(
-            (
-                *build_standard_mount_rules(HostPath(gi_proj), HostPath(gi_yscb), project_root=HostPath(gi_proj)),
-                MountRule(scheme="memxp", target_path=None),
-            ),
-            providers={"memxp": xp_mem},
-        )
-    )
-    xp_kvfs = xp_hub.for_kernel()
-    xp_kvfs.mkdir("memxp://src_dir")
-    xp_kvfs.write_text("memxp://src_dir/a.txt", "payload")
-    xp_kvfs.write_text("project://xp_file_target.txt", "existing_file")
-    xp_kvfs.mkdir("project://xp_nonempty_dir")
-    xp_kvfs.write_text("project://xp_nonempty_dir/keep.txt", "keep")
-    xp_kvfs.write_text("memxp://src_file.txt", "single")
-    err_notdir = 0
-    try:
-        xp_kvfs.move("memxp://src_dir", "project://xp_file_target.txt")
-    except OSError as exc_nd:
-        err_notdir = exc_nd.errno or 0
-    check(err_notdir == errno.ENOTDIR, f"Expected ENOTDIR moving dir onto file across providers, got {err_notdir}")
-    err_notempty = 0
-    try:
-        xp_kvfs.move("memxp://src_dir", "project://xp_nonempty_dir")
-    except OSError as exc_ne:
-        err_notempty = exc_ne.errno or 0
-    check(err_notempty == errno.ENOTEMPTY, f"Expected ENOTEMPTY moving dir onto non-empty dir, got {err_notempty}")
-    err_isdir = 0
-    try:
-        xp_kvfs.move("memxp://src_file.txt", "project://xp_nonempty_dir")
-    except OSError as exc_id:
-        err_isdir = exc_id.errno or 0
-    check(err_isdir == errno.EISDIR, f"Expected EISDIR moving file onto dir across providers, got {err_isdir}")
 
     gi_esc_proj = proj.parent / "gi_escaped_proj"
     gi_esc_yscb = gi_esc_proj / ".yscb"
@@ -2109,56 +1748,6 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             f"Gitignore escaped URI / metacharacter mount path serialization failed: {gi_esc_txt!r}",
         )
 
-    vault_guard_root = proj.parent / "vault_shard_guard"
-    vault_guard_yscb = vault_guard_root / ".yscb"
-    vault_guard_yscb.mkdir(parents=True, exist_ok=True)
-    vault_guard_hub = VfsHub(UriMountTable(build_standard_mount_rules(HostPath(vault_guard_root), HostPath(vault_guard_yscb), project_root=None)))
-    undef_mod_vfs = vault_guard_hub.for_module(ModuleId("undef_probe"))
-    got_undef_rem = False
-    try:
-        _ = undef_mod_vfs.resolve_caller_uri("project://src/main.py", HostPath(vault_guard_root))
-    except YscbError as exc_undef:
-        got_undef_rem = exc_undef.detail.code == ErrorCode.URI_UNDEFINED and bool(exc_undef.detail.remediation)
-    check(got_undef_rem, "resolve_caller_uri on undefined project:// must preserve URI_UNDEFINED and remediation")
-
-    bv_guard = BlobVault(vault_guard_hub.for_kernel(), "storage.local://core/blobs_guard")
-    expect_yscb_code(lambda: bv_guard.put_keyed("ab/collide.bin", b"bad"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: bv_guard.put_keyed("a" * 64, b"bad"), ErrorCode.ACCESS_DENIED)
-    cas_payload = b"verified_cas_bytes"
-    cas_ref = bv_guard.put_content_addressed(cas_payload)
-    corrupt_cas_file = vault_guard_yscb / "storage.local" / "core" / "blobs_guard" / cas_ref
-    corrupt_cas_file.write_bytes(b"tampered_cas_bytes")
-    _ = bv_guard.put_content_addressed(cas_payload)
-    check(
-        bv_guard.get_bytes(cas_ref) == cas_payload,
-        "put_content_addressed must verify content equality and heal same-size corrupted CAS file",
-    )
-
-    xp_hidden_src = gi_proj / "xp_dot_src"
-    (xp_hidden_src / ".staging_keep").mkdir(parents=True, exist_ok=True)
-    (xp_hidden_src / ".staging_keep" / "asset.bin").write_bytes(b"KEEP_ME")
-    xp_kvfs.move("project://xp_dot_src", "memxp://moved_dot_tree")
-    check(
-        xp_kvfs.read_bytes("memxp://moved_dot_tree/.staging_keep/asset.bin") == b"KEEP_ME"
-        and not xp_hidden_src.exists(),
-        "Cross-provider directory move must preserve .staging_* user subdirectories without data loss",
-    )
-
-    ro_sub_dir = gi_proj / "xp_ro_dest"
-    ro_sub_dir.mkdir(parents=True, exist_ok=True)
-    ro_locked_leaf = ro_sub_dir / "locked.txt"
-    ro_locked_leaf.write_text("IMMUTABLE", encoding="utf-8")
-    xp_hub.readonly_policy.update_matcher(lambda hp, target_hp=HostPath(ro_locked_leaf): hp == target_hp)
-    xp_kvfs.write_text("memxp://ro_attack/fresh.txt", "PARTIAL_WRITE")
-    xp_kvfs.write_text("memxp://ro_attack/locked.txt", "OVERWRITE_LOCKED")
-    xp_mod_vfs = xp_hub.for_module(ModuleId("xp_unpriv"))
-    expect_yscb_code(lambda: xp_mod_vfs.move("memxp://ro_attack", "project://xp_ro_dest"), ErrorCode.READONLY_VIOLATION)
-    check(
-        not (ro_sub_dir / "fresh.txt").exists() and ro_locked_leaf.read_text(encoding="utf-8") == "IMMUTABLE",
-        "Cross-provider move preflight must reject readonly destination subtree before writing any files",
-    )
-    xp_hub.readonly_policy.update_matcher(lambda _hp: False)
-
     gi_ent_proj = proj.parent / "gi_entry_scoped_proj"
     gi_ent_yscb = gi_ent_proj / ".yscb"
     (gi_ent_proj / "sub_pkg").mkdir(parents=True, exist_ok=True)
@@ -2183,150 +1772,7 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             f"Gitignore entry-scoped pattern expansion failed: {gi_ent_txt!r}",
         )
 
-        # Verify SQLITE_SAVEPOINT is blocked inside user write_transaction
-        savepoint_blocked = False
-        with gi_ent_db.write_transaction() as tx_sp:
-            try:
-                tx_sp.execute("SAVEPOINT sp_user_bypass")
-            except YscbError as exc_sp:
-                savepoint_blocked = exc_sp.detail.code in (ErrorCode.ACCESS_DENIED, ErrorCode.STORAGE_CORRUPT)
-        check(savepoint_blocked, "User SQL SAVEPOINT inside write_transaction must be denied by SQLite authorizer")
-
-    # Verify non-kernel move of nested .git directory OUT of project:// (both physical and cross-provider) is blocked
-    git_sub_repo = gi_ent_proj / "nested_repo" / ".git"
-    git_sub_repo.mkdir(parents=True, exist_ok=True)
-    (git_sub_repo / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
-    unpriv_git_vfs = gi_ent_hub.for_module(ModuleId("git_unpriv"))
-    expect_yscb_code(
-        lambda: unpriv_git_vfs.move("project://nested_repo", "cache://@/stolen_repo"),
-        ErrorCode.ACCESS_DENIED,
-    )
-    xp_kvfs.mkdir("project://xp_src_git_repo/.git", parents=True)
-    xp_kvfs.write_text("project://xp_src_git_repo/.git/HEAD", "ref: main\n")
-    expect_yscb_code(
-        lambda: xp_mod_vfs.move("project://xp_src_git_repo", "memxp://stolen_git"),
-        ErrorCode.ACCESS_DENIED,
-    )
-
-    # Verify moving directory out of ReadonlyPolicy-protected subtree unlocks child OS readonly mode
-    ro_move_src = gi_ent_proj / "ro_origin"
-    ro_move_src.mkdir(parents=True, exist_ok=True)
-    ro_move_leaf = ro_move_src / "doc.txt"
-    ro_move_leaf.write_text("locked_body", encoding="utf-8")
-    gi_ent_hub.readonly_policy.update_matcher(
-        lambda hp, base=HostPath(ro_move_src): hp.comparison_key.startswith(base.comparison_key)
-    )
-    _ = gi_ent_hub.readonly_policy.sync_files((HostPath(ro_move_leaf),))
-    check(gi_ent_hub.readonly_policy.is_os_readonly(HostPath(ro_move_leaf)) is True)
-    gi_ent_hub.for_kernel().move("project://ro_origin", "project://rw_moved")
-    moved_leaf_hp = HostPath(gi_ent_proj / "rw_moved" / "doc.txt")
-    check(
-        gi_ent_hub.readonly_policy.is_os_readonly(moved_leaf_hp) is False,
-        "Moving directory from ReadonlyPolicy subtree to unprotected path must clear OS readonly bits on children",
-    )
-    gi_ent_hub.readonly_policy.update_matcher(lambda _hp: False)
-
-    # Verify PhysicalDirectoryProvider.iter_entries(recursive=True) preserves caller URI prefix and non-directory '..' symlink hops fail
-    sub_iter_dir = gi_ent_proj / "iter_prefix_box" / "nested_leaf"
-    sub_iter_dir.mkdir(parents=True, exist_ok=True)
-    (sub_iter_dir / "item.txt").write_text("hello", encoding="utf-8")
-    rec_uris = tuple(str(u) for u in gi_ent_hub.for_kernel().iter_entries("project://iter_prefix_box", recursive=True))
-    check(
-        "project://iter_prefix_box/nested_leaf/item.txt" in rec_uris,
-        f"iter_entries(recursive=True) lost sub-URI structure: {rec_uris}",
-    )
-    bad_hop_src = gi_ent_proj.parent / "bad_symlink_hop_tree"
-    bad_hop_src.mkdir(parents=True, exist_ok=True)
-    (bad_hop_src / "secret.txt").write_text("ok", encoding="utf-8")
-    outside_escape = bad_hop_src.parent / "outside_escape.txt"
-    outside_escape.write_text("outside", encoding="utf-8")
-    can_make_rel_sym = True
-    try:
-        os.symlink("../outside_escape.txt", str(bad_hop_src / "escape_link.txt"))
-    except (OSError, NotImplementedError):
-        can_make_rel_sym = False
-    if can_make_rel_sym:
-        expect_yscb_code(
-            lambda: gi_ent_hub.for_kernel().import_tree_dereferencing_symlinks(
-                HostPath(bad_hop_src),
-                "project://imported_bad_hop",
-            ),
-            ErrorCode.SECURITY_GATED,
-        )
-        os.unlink(bad_hop_src / "escape_link.txt")
-        os.symlink(str((bad_hop_src / "secret.txt").resolve()), str(bad_hop_src / "abs_link.txt"))
-        expect_yscb_code(
-            lambda: gi_ent_hub.for_kernel().import_tree_dereferencing_symlinks(
-                HostPath(bad_hop_src),
-                "project://imported_bad_hop2",
-            ),
-            ErrorCode.SECURITY_GATED,
-        )
-
-    # Verify non-kernel mount root deletion guard, control-path subtree guard, reserved '@' segment rejection, and unregistered space DB cleanup
-    guard_fx = _provision_vfs_hub(bad_hop_src.parent / "vfs_mount_root_guard", with_project=True)
-    mod_alpha_vfs = guard_fx.hub.for_module(ModuleId("alpha"))
-    expect_yscb_code(lambda: mod_alpha_vfs.delete("project://"), ErrorCode.ACCESS_DENIED)
-    if guard_fx.project_root is not None:
-        (guard_fx.project_root.path / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
-    expect_yscb_code(lambda: mod_alpha_vfs.delete("project://.gitignore"), ErrorCode.ACCESS_DENIED)
-    imp_at_src = bad_hop_src.parent / "imp_at_src"
-    imp_at_src.mkdir(parents=True, exist_ok=True)
-    (imp_at_src / "@").write_text("hello", encoding="utf-8")
-    expect_yscb_code(
-        lambda: guard_fx.hub.for_kernel().import_tree_dereferencing_symlinks(HostPath(imp_at_src), "project://imported_at"),
-        ErrorCode.SECURITY_GATED,
-    )
-
-    # Verify yscb://.temp and staging/tmp swap root isolation, workspace space exclusion, and co-located gitignore protection
-    guard_kvfs = guard_fx.hub.for_kernel()
-    guard_kvfs.write_text("yscb://.temp/secret_scratch.txt", "scratch_payload")
-    (guard_fx.yscb_root.path / ".staging_pkg").mkdir(parents=True, exist_ok=True)
-    (guard_fx.yscb_root.path / ".staging_pkg" / "manifest.json").write_text("{}", encoding="utf-8")
-    (guard_fx.yscb_root.path / ".tmp_swap").mkdir(parents=True, exist_ok=True)
-    (guard_fx.yscb_root.path / ".tmp_swap" / "blob.bin").write_text("swap", encoding="utf-8")
-    check(guard_kvfs.read_text("yscb://.temp/secret_scratch.txt") == "scratch_payload")
-    for blocked_uri in (
-        "yscb://.temp/secret_scratch.txt",
-        "yscb://.staging_pkg/manifest.json",
-        "yscb://.tmp_swap/blob.bin",
-    ):
-        expect_yscb_code(lambda u=blocked_uri: mod_alpha_vfs.read_text(u), ErrorCode.ACCESS_DENIED)
-        expect_yscb_code(lambda u=blocked_uri: mod_alpha_vfs.write_text(u, "x"), ErrorCode.ACCESS_DENIED)
-    expect_yscb_code(lambda: mod_alpha_vfs.glob("yscb://", "*"), ErrorCode.ACCESS_DENIED)
-    alpha_host_glob = tuple(str(u) for u in mod_alpha_vfs.glob("yscb.host://", "**"))
-    check(
-        not any(".temp" in u or ".staging_" in u or ".tmp_" in u for u in alpha_host_glob),
-        f"Expected .temp/.staging_*/.tmp_* hidden from module glob: {alpha_host_glob}",
-    )
-    with ModuleDatabase(guard_kvfs, "storage.local://core/space/temp_guard_state.db") as tg_db:
-        tg_reg = SpaceRegistry(
-            guard_kvfs,
-            tg_db,
-            static_specs=(
-                SpaceSpec(
-                    space_id=SpaceId("alpha", "temp_static"),
-                    entries=(SemanticUri.parse("yscb://.temp"),),
-                ),
-            ),
-        )
-        expect_yscb_code(
-            lambda: tg_reg.set_dynamic_space(
-                ModuleId("alpha"),
-                "temp_leak",
-                SpaceSpec(
-                    space_id=SpaceId("alpha", "temp_leak"),
-                    entries=(SemanticUri.parse("yscb://.temp"),),
-                ),
-            ),
-            ErrorCode.ACCESS_DENIED,
-        )
-        static_explain = tg_reg.match_path(SpaceId("alpha", "temp_static"), SemanticUri.parse("yscb://.temp/secret_scratch.txt"))
-        check(static_explain.matched is False, f"yscb://.temp must be carved out of static non-core space: {static_explain}")
-        ws_explain = tg_reg.match_path(SpaceId("core", "workspace"), SemanticUri.parse("yscb://.temp/secret_scratch.txt"))
-        check(ws_explain.matched is False, f"yscb://.temp must be excluded from core/workspace: {ws_explain}")
-
-    coloc_dir = bad_hop_src.parent / "colocated_temp_gi_guard"
+    coloc_dir = proj.parent / "colocated_temp_gi_guard"
     coloc_dir.mkdir(parents=True, exist_ok=True)
     (coloc_dir / "src").mkdir(parents=True, exist_ok=True)
     coloc_hp = HostPath(coloc_dir)
@@ -2370,7 +1816,7 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
                 include=(".yscbignore", "source/core/", "config/", "release/"),
             ),
         )
-        coloc_ro_matcher = SpaceRegistry.build_stateless_readonly_matcher(
+        coloc_ro_matcher = build_stateless_readonly_matcher(
             coloc_kvfs,
             dynamic_db_path=coloc_db.physical_path,
         )
@@ -2385,7 +1831,29 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             f"Co-located control paths must be stripped from module gitignore group: {coloc_groups2}",
         )
 
-    sep_root = bad_hop_src.parent / "sep_git_and_cfg_hash"
+
+def _verify_space_temp_guard_config_hash_and_canon_patch(base_root: Path) -> None:
+    guard_fx = _provision_vfs_hub(base_root / "space_temp_guard", with_project=True)
+    guard_kvfs = guard_fx.hub.for_kernel()
+    guard_kvfs.write_text("yscb://.temp/secret_scratch.txt", "scratch_payload")
+    with ModuleDatabase(guard_kvfs, "storage.local://core/space/temp_guard_state.db") as tg_db:
+        tg_reg = SpaceRegistry(
+            guard_kvfs,
+            tg_db,
+            static_specs=(SpaceSpec(space_id=SpaceId("alpha", "temp_static"), entries=(SemanticUri.parse("yscb://.temp"),)),),
+        )
+        expect_yscb_code(
+            lambda: tg_reg.set_dynamic_space(
+                ModuleId("alpha"),
+                "temp_leak",
+                SpaceSpec(space_id=SpaceId("alpha", "temp_leak"), entries=(SemanticUri.parse("yscb://.temp"),)),
+            ),
+            ErrorCode.ACCESS_DENIED,
+        )
+        check(tg_reg.match_path(SpaceId("alpha", "temp_static"), SemanticUri.parse("yscb://.temp/secret_scratch.txt")).matched is False)
+        check(tg_reg.match_path(SpaceId("core", "workspace"), SemanticUri.parse("yscb://.temp/secret_scratch.txt")).matched is False)
+
+    sep_root = base_root / "sep_cfg_hash_and_patch"
     sep_h = sep_root / "h"
     sep_y = sep_root / "y"
     sep_p = sep_root / "p"
@@ -2407,10 +1875,6 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             )
         )
     )
-    expect_yscb_code(
-        lambda: sep_hub_v1.for_module(ModuleId("alpha")).write_text("cache://@/repo/.git/config", "[core]"),
-        ErrorCode.ACCESS_DENIED,
-    )
     doc_sp_spec = SpaceSpec(
         space_id=SpaceId("alpha", "docs"),
         entries=(SemanticUri.parse("project://"),),
@@ -2423,91 +1887,6 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
         ch_h1 = SpaceRegistry(sep_hub_v1.for_kernel(), ch_db1, static_specs=(doc_sp_spec,)).config_hash("alpha/docs")
         ch_h2 = SpaceRegistry(sep_hub_v2.for_kernel(), ch_db2, static_specs=(doc_sp_spec,)).config_hash("alpha/docs")
         check(ch_h1 != ch_h2, f"Expected SpaceRegistry.config_hash to change when embedded rule URI mount target moves: {ch_h1}")
-
-    # Verify config.local:// 0o700/0o600 private permissions across write_bytes, mkdir, and cross-scheme move
-    alpha_vfs = sep_hub_v1.for_module(ModuleId("alpha"))
-    alpha_vfs.write_bytes("config.local://@/secrets/api.json", b'{"k":"v"}')
-    alpha_vfs.write_bytes("cache://@/staged_secret.json", b'{"moved":true}')
-    alpha_vfs.move("cache://@/staged_secret.json", "config.local://@/secrets/moved.json")
-    if not IS_WINDOWS:
-        cfg_loc_dir = sep_y / "config.local" / "alpha" / "secrets"
-        cfg_loc_f1 = cfg_loc_dir / "api.json"
-        cfg_loc_f2 = cfg_loc_dir / "moved.json"
-        alpha_vfs.mkdir("config.local://@/loose_tree/sub")
-        alpha_vfs.write_bytes("config.local://@/loose_tree/sub/leaf.json", b"{}")
-        loose_dir_hp = sep_y / "config.local" / "alpha" / "loose_tree"
-        os.chmod(loose_dir_hp, 0o755)
-        os.chmod(loose_dir_hp / "sub", 0o755)
-        os.chmod(loose_dir_hp / "sub" / "leaf.json", 0o644)
-        alpha_vfs.move("config.local://@/loose_tree", "config.local://@/tight_tree")
-        tight_dir_hp = sep_y / "config.local" / "alpha" / "tight_tree"
-        check(
-            (os.lstat(cfg_loc_dir).st_mode & 0o777) == 0o700
-            and (os.lstat(cfg_loc_f1).st_mode & 0o777) == 0o600
-            and (os.lstat(cfg_loc_f2).st_mode & 0o777) == 0o600
-            and (os.lstat(tight_dir_hp).st_mode & 0o777) == 0o700
-            and (os.lstat(tight_dir_hp / "sub").st_mode & 0o777) == 0o700
-            and (os.lstat(tight_dir_hp / "sub" / "leaf.json").st_mode & 0o777) == 0o600,
-            "config.local:// directories, files, and moved directory subtrees must enforce 0o700 / 0o600",
-        )
-
-    # Verify ScopedVfs.move empty-directory overwrite and non-empty / type-mismatch collision normalization
-    alpha_vfs.mkdir("cache://@/mv_dir_src/nested")
-    alpha_vfs.write_bytes("cache://@/mv_dir_src/nested/item.txt", b"payload")
-    alpha_vfs.mkdir("cache://@/mv_dir_empty_dst")
-    alpha_vfs.move("cache://@/mv_dir_src", "cache://@/mv_dir_empty_dst")
-    check(
-        alpha_vfs.read_bytes("cache://@/mv_dir_empty_dst/nested/item.txt") == b"payload",
-        "ScopedVfs.move must overwrite an existing empty destination directory consistently",
-    )
-    alpha_vfs.write_bytes("cache://@/mv_file_one.txt", b"1")
-    got_eisdir = False
-    try:
-        alpha_vfs.move("cache://@/mv_file_one.txt", "cache://@/mv_dir_empty_dst")
-    except IsADirectoryError:
-        got_eisdir = True
-    check(got_eisdir, "Moving regular file onto existing directory must raise IsADirectoryError")
-    got_enotdir = False
-    try:
-        alpha_vfs.move("cache://@/mv_dir_empty_dst", "cache://@/mv_file_one.txt")
-    except NotADirectoryError:
-        got_enotdir = True
-    check(got_enotdir, "Moving directory onto existing regular file must raise NotADirectoryError")
-    alpha_vfs.mkdir("cache://@/mv_nonempty_src")
-    got_enotempty = False
-    try:
-        alpha_vfs.move("cache://@/mv_nonempty_src", "cache://@/mv_dir_empty_dst")
-    except OSError as exc_ne:
-        got_enotempty = exc_ne.errno == errno.ENOTEMPTY
-    check(got_enotempty, "Moving directory onto non-empty directory must raise OSError(ENOTEMPTY)")
-
-    # Verify Windows UNC PureWindowsPath.as_uri() normalizes to 4-slash empty-authority SQLite read-only URI via public ModuleDatabase
-    captured_ro_uris: list[str] = []
-    real_sqlite_connect = sqlite3.connect
-
-    with ModuleDatabase(alpha_vfs, "storage.local://@/unc_ro_probe.db") as unc_probe_db:
-        real_ro_uri = f"{unc_probe_db.physical_path.path.as_uri()}?mode=rw"
-
-        def _spy_sqlite_connect(target: str, *args: object, **kwargs: object) -> sqlite3.Connection:
-            if kwargs.get("uri") is True:
-                captured_ro_uris.append(str(target))
-                return real_sqlite_connect(real_ro_uri, *args, **kwargs)
-            return real_sqlite_connect(target, *args, **kwargs)
-
-        with (
-            mock.patch.object(type(unc_probe_db.physical_path.path), "as_uri", return_value="file://nas01/team/repo/unc_ro_probe.db"),
-            mock.patch("sqlite3.connect", side_effect=_spy_sqlite_connect),
-        ):
-            with unc_probe_db.read_snapshot() as ro_snap:
-                _ = ro_snap.query_one("SELECT 1")
-                expect_yscb_code(
-                    lambda: ro_snap.query_all("CREATE TABLE forbidden_ro_write (x INT)"),
-                    ErrorCode.ACCESS_DENIED,
-                )
-    check(
-        captured_ro_uris == ["file:////nas01/team/repo/unc_ro_probe.db?mode=rw"],
-        f"Expected 4-slash empty-authority SQLite UNC URI (?mode=rw + query_only), got {captured_ro_uris}",
-    )
 
     # Verify SpaceScanner incremental patch preserves canonical abs_path across consecutive Windows-style non-canonical patch_paths calls
     scan_canon_dir = sep_root / "scanner_canon_case"
@@ -2564,7 +1943,7 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             mock.patch("core.filesystem.space.scanner.is_symlink_or_reparse", return_value=False),
             mock.patch("core.filesystem.space.scanner.safe_realpath", return_value=str(canon_hp)),
             mock.patch("core.filesystem.space.scanner.spc_compute_file_hash", side_effect=_next_mock_hash),
-            mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir),
+            mock.patch("core.filesystem.space.walker.os.scandir", side_effect=_counting_scandir),
         ):
             b1_canon = canon_scanner.patch_paths((non_canon_hp,))
             b2_canon = canon_scanner.patch_paths((non_canon_hp,))
@@ -2684,100 +2063,14 @@ def _verify_scheme_isolation_subtree_move_and_gitignore_markers(base_root: Path)
             )
 
 
-def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> None:
-    fx_root = base_root / "non_utf8_ro_owner_and_iter_pattern"
+def _verify_readonly_owner_tunnel_faults_and_iter_pattern(base_root: Path) -> None:
+    fx_root = base_root / "ro_owner_tunnel_and_iter_pat"
     fx = _provision_vfs_hub(fx_root)
     proj_hp = fx.project_root
     if proj_hp is None:
         raise RuntimeError("Expected project_root")
     proj_dir = proj_hp.path
-    svfs = fx.hub.for_module(ModuleId("writer"))
     kvfs = fx.hub.for_kernel()
-
-    if os.name != "nt":
-        case_dir = proj_dir / "non_utf8_ro_case"
-        case_dir.mkdir(parents=True, exist_ok=True)
-        bad_subdir_raw = os.path.join(str(case_dir), os.fsdecode(b"bad_\xff_dir"))
-        bad_file_raw = os.path.join(bad_subdir_raw, "locked.txt")
-        created_bad = False
-        try:
-            os.mkdir(bad_subdir_raw)
-            fd_ro = os.open(bad_file_raw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd_ro, b"readonly-payload")
-            finally:
-                os.close(fd_ro)
-            os.chmod(bad_file_raw, 0o444)
-            created_bad = True
-        except OSError:
-            created_bad = False
-        if sys.platform.startswith("linux"):
-            check(created_bad, "Linux must support creating non-UTF-8 test directory")
-        if created_bad:
-            try:
-                del_code: Optional[ErrorCode] = None
-                try:
-                    svfs.delete("project://non_utf8_ro_case", recursive=True)
-                except YscbError as exc_del:
-                    del_code = exc_del.detail.code
-                check(
-                    del_code in (ErrorCode.READONLY_VIOLATION, ErrorCode.ACCESS_DENIED),
-                    f"ScopedVfs.delete must fail closed on non-UTF-8 readonly subdir, got {del_code}",
-                )
-                mv_code: Optional[ErrorCode] = None
-                try:
-                    svfs.move("project://non_utf8_ro_case", "project://non_utf8_ro_moved")
-                except YscbError as exc_mv:
-                    mv_code = exc_mv.detail.code
-                check(
-                    mv_code in (ErrorCode.READONLY_VIOLATION, ErrorCode.ACCESS_DENIED),
-                    f"ScopedVfs.move must fail closed on non-UTF-8 readonly subdir, got {mv_code}",
-                )
-                check(os.path.isfile(bad_file_raw), "Readonly file inside non-UTF-8 subdir must survive untouched")
-                fd_chk = os.open(bad_file_raw, os.O_RDONLY)
-                try:
-                    kept_bytes = os.read(fd_chk, 64)
-                finally:
-                    os.close(fd_chk)
-                check(kept_bytes == b"readonly-payload", f"Unexpected payload after blocked delete/move: {kept_bytes!r}")
-            finally:
-                try:
-                    os.chmod(bad_file_raw, 0o600)
-                except OSError:
-                    pass
-                priv_src_uri = "config.local://writer/priv_sur_src"
-                priv_dst_uri = "config.local://writer/priv_sur_dst"
-                kvfs.mkdir(priv_src_uri)
-                priv_src_hp = kvfs.try_get_physical_path(priv_src_uri)
-                if priv_src_hp is None:
-                    raise AssertionError("Expected physical path for config.local://writer/priv_sur_src")
-                priv_bad_raw = os.path.join(str(priv_src_hp), os.fsdecode(b"priv_\xff_secret.txt"))
-                fd_priv = os.open(priv_bad_raw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-                try:
-                    os.write(fd_priv, b"secret")
-                finally:
-                    os.close(fd_priv)
-                os.chmod(priv_bad_raw, 0o644)
-                priv_root_hp = HostPath(priv_src_hp.path.parent.parent)
-                priv_prov = PhysicalDirectoryProvider(
-                    "config.local",
-                    priv_root_hp,
-                    base_capabilities=(
-                        VfsCapabilities.READABLE
-                        | VfsCapabilities.WRITABLE
-                        | VfsCapabilities.ENUMERABLE
-                        | VfsCapabilities.PHYSICAL_PATH
-                    ),
-                )
-                priv_prov.move(SemanticUri.parse(priv_src_uri), SemanticUri.parse(priv_dst_uri))
-                priv_dst_hp = kvfs.try_get_physical_path(priv_dst_uri)
-                if priv_dst_hp is None:
-                    raise AssertionError("Expected physical path for config.local://writer/priv_sur_dst")
-                moved_bad_raw = os.path.join(str(priv_dst_hp), os.fsdecode(b"priv_\xff_secret.txt"))
-                check(
-                    (os.lstat(moved_bad_raw).st_mode & 0o777) == 0o600,
-                    "Moving non-UTF-8 file within config.local:// must tighten permissions to 0o600",
-                )
 
     alpha_zone = proj_dir / "alpha_zone"
     alpha_zone.mkdir(parents=True, exist_ok=True)
@@ -2794,7 +2087,7 @@ def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> 
         entries=(SemanticUri.parse("project://"),),
         include=("alpha_zone/*",),
     )
-    solo_owner_matcher = SpaceRegistry.build_stateless_readonly_owner_matcher(
+    solo_owner_matcher = build_stateless_readonly_owner_matcher(
         kvfs,
         static_specs=(alpha_ro_spec,),
     )
@@ -2802,7 +2095,7 @@ def _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(base_root: Path) -> 
         solo_owner_matcher(alpha_secret_hp, "alpha") is True and solo_owner_matcher(alpha_secret_hp, "beta") is False,
         "Positive control: exclusive alpha readonly owner tunnel must allow alpha and deny beta",
     )
-    dual_owner_matcher = SpaceRegistry.build_stateless_readonly_owner_matcher(
+    dual_owner_matcher = build_stateless_readonly_owner_matcher(
         kvfs,
         static_specs=(alpha_ro_spec, beta_ro_spec),
     )
@@ -2934,54 +2227,15 @@ def _verify_space_registry_dag_parallel_edges_and_errors(base_root: Path) -> Non
         )
 
 
-def _verify_task04_fts5_and_incremental_patch_paths(base_root: Path) -> None:
-    # 1. A1: SQLite FTS5 virtual table + optimize + bm25 MATCH query via SnapshotReader
-    ws = base_root / "task04_fts5_and_patch"
+def _verify_incremental_patch_paths(base_root: Path) -> None:
+    ws = base_root / "incremental_patch_paths"
     fx = _provision_vfs_hub(ws)
     proj_hp = fx.project_root
     if proj_hp is None:
         raise RuntimeError("Expected project_root")
     kern = fx.hub.for_kernel()
 
-    with ModuleDatabase(
-        kern,
-        "storage.local://core/fts5_test.db",
-        migrations=(
-            SchemaMigration(
-                version=1,
-                description="Create FTS5 virtual table",
-                sql_statements=("CREATE VIRTUAL TABLE docs USING fts5(title, body)",),
-            ),
-        ),
-    ) as fts_db:
-        with fts_db.write_transaction() as tx:
-            tx.execute(
-                "INSERT INTO docs(title, body) VALUES (?, ?)",
-                ("Alpha Architecture", "microkernel space scanner incremental patch"),
-            )
-            tx.execute(
-                "INSERT INTO docs(title, body) VALUES (?, ?)",
-                ("Beta Notes", "sqlite fts5 full text search ranking bm25"),
-            )
-            tx.execute("INSERT INTO docs(docs) VALUES('optimize')")
-            ver_row = tx.query_one("PRAGMA data_version")
-            check(ver_row is not None and isinstance(ver_row[0], int), f"PRAGMA data_version failed: {ver_row}")
-            expect_yscb_code(
-                lambda: tx.execute("PRAGMA data_version = 1"),
-                ErrorCode.ACCESS_DENIED,
-            )
-
-        with fts_db.read_snapshot() as snap:
-            rows = snap.query_all(
-                "SELECT title, bm25(docs) FROM docs WHERE docs MATCH ? ORDER BY bm25(docs)",
-                ("fts5",),
-            )
-            check(
-                len(rows) == 1 and rows[0][0] == "Beta Notes" and isinstance(rows[0][1], float),
-                f"FTS5 MATCH + bm25 query via SnapshotReader failed: {rows!r}",
-            )
-
-    # 2. C4: True O(k) incremental patch_paths for new files, multi-entry, composed/union, and skipping unscanned spaces
+    # True O(k) incremental patch_paths for new files, multi-entry, composed/union, and skipping unscanned spaces
     dir_a = proj_hp.path / "dir_a"
     dir_b = proj_hp.path / "dir_b"
     dir_c = proj_hp.path / "dir_c"
@@ -3052,7 +2306,7 @@ def _verify_task04_fts5_and_incremental_patch_paths(base_root: Path) -> None:
             scandir_calls[0] += 1
             return orig_scandir(str(p))
 
-        with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
+        with mock.patch("core.filesystem.space.walker.os.scandir", side_effect=_counting_scandir):
             b_add = c4_scanner.patch_paths(
                 frozenset({HostPath(new_a2), HostPath(new_b2), HostPath(new_skip), HostPath(new_c2)})
             )
@@ -3084,7 +2338,7 @@ def _verify_task04_fts5_and_incremental_patch_paths(base_root: Path) -> None:
         # Modify + delete incrementally with zero scandir calls
         new_a2.write_text("a = 222\n", encoding="utf-8")
         (dir_b / "b1.py").unlink()
-        with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
+        with mock.patch("core.filesystem.space.walker.os.scandir", side_effect=_counting_scandir):
             b_mod_del = c4_scanner.patch_paths(frozenset({HostPath(new_a2), HostPath(dir_b / "b1.py")}))
         check(scandir_calls[0] == 0, f"Modify/delete patch_paths unexpectedly triggered scandir: {scandir_calls[0]}")
         comp_md = next(b for b in b_mod_del if b.space_id == SpaceId("project", "composed_sp"))
@@ -3106,97 +2360,22 @@ def _verify_task04_fts5_and_incremental_patch_paths(base_root: Path) -> None:
         # .gitignore change triggers fallback scan as expected
         gi_file = proj_hp.path / ".gitignore"
         gi_file.write_text("*.tmp\n", encoding="utf-8")
-        with mock.patch("core.filesystem.space.registry.os.scandir", side_effect=_counting_scandir):
+        with mock.patch("core.filesystem.space.walker.os.scandir", side_effect=_counting_scandir):
             _ = c4_scanner.patch_paths(frozenset({HostPath(gi_file)}))
         check(scandir_calls[0] > 0, "Expected .gitignore mutation to trigger fallback scan")
 
 
-def _verify_storage_and_space_performance_invariants(base_root: Path) -> None:
-    import core.filesystem.storage.database as db_mod
+def _verify_space_performance_invariants(base_root: Path) -> None:
     import core.filesystem.space.scanner as scanner_mod
 
-    ws = base_root / "perf_storage_space"
+    ws = base_root / "perf_space_only"
     fx = _provision_vfs_hub(ws)
     proj_hp = fx.project_root
     if proj_hp is None:
         raise RuntimeError("Expected project_root")
     kern = fx.hub.for_kernel()
 
-    # 1. ModuleDatabase: cache_size=-32768, schema_version vtab cache, DDL-only audit, cached_statements authorizer isolation
-    with ModuleDatabase(
-        kern,
-        "storage.local://core/perf_db.db",
-        migrations=(
-            SchemaMigration(
-                version=1,
-                description="Init items and FTS5 table",
-                sql_statements=(
-                    "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-                    "CREATE VIRTUAL TABLE docs_fts USING fts5(body)",
-                ),
-            ),
-        ),
-    ) as perf_db:
-        with perf_db._write_auth_gate.internal_scope():
-            cs_row = perf_db._write_conn.execute("PRAGMA cache_size").fetchone()
-        check(cs_row == (-32768,), f"Expected PRAGMA cache_size = -32768, got {cs_row!r}")
-        with perf_db.read_snapshot() as r0:
-            check(r0.committed_gen() == SnapshotGen(0))
-
-        audit_calls = [0]
-        orig_audit = db_mod._stg_assert_no_unauthorized_internal_objects
-
-        def _spy_audit(conn, uri_text):
-            audit_calls[0] += 1
-            return orig_audit(conn, uri_text)
-
-        with mock.patch.object(db_mod, "_stg_assert_no_unauthorized_internal_objects", side_effect=_spy_audit):
-            with perf_db.write_transaction() as tx:
-                tx.execute("INSERT INTO items (id, name) VALUES (?, ?)", (1, "alpha"))
-                tx.execute("INSERT INTO docs_fts (body) VALUES (?)", ("hello perf world",))
-            check(audit_calls[0] == 0, f"Pure DML write_transaction unexpectedly ran internal-object audit: {audit_calls[0]}")
-
-            with perf_db.write_transaction() as tx:
-                tx.execute("CREATE TABLE extra_tbl (k TEXT)")
-            check(audit_calls[0] == 1, f"DDL write_transaction must run internal-object audit: {audit_calls[0]}")
-
-            with perf_db.write_transaction() as tx:
-                tx.execute("CREATE TEMP TABLE tmp_ok (k TEXT)")
-            check(audit_calls[0] == 2, f"TEMP DDL write_transaction must run internal-object audit: {audit_calls[0]}")
-
-        # Authorizer isolation must remain airtight with cached_statements=128
-        with perf_db.write_transaction() as tx:
-            expect_yscb_code(lambda: tx.execute("COMMIT"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: tx.execute("/*_yscb_int*/ COMMIT"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: tx.execute("DELETE FROM _yscb_watermarks WHERE watermark_key = ?", ("k",)), ErrorCode.ACCESS_DENIED)
-        with perf_db.read_snapshot() as snap:
-            expect_yscb_code(lambda: snap.query_all("ROLLBACK"), ErrorCode.ACCESS_DENIED)
-            expect_yscb_code(lambda: snap.query_all("/*_yscb_int*/ SELECT 1"), ErrorCode.ACCESS_DENIED)
-
-        # Virtual table discovery in read_snapshot() is cached per PRAGMA schema_version
-        master_scans = [0]
-        orig_qall = db_mod._stg_query_all_sql
-
-        def _spy_qall(conn, sql, params, uri_text):
-            if "CREATE VIRTUAL TABLE%" in sql:
-                master_scans[0] += 1
-            return orig_qall(conn, sql, params, uri_text)
-
-        with mock.patch.object(db_mod, "_stg_query_all_sql", side_effect=_spy_qall):
-            for _ in range(3):
-                with perf_db.read_snapshot() as snap:
-                    hit = snap.query_all("SELECT body FROM docs_fts WHERE docs_fts MATCH ?", ("perf",))
-                    check(hit == [("hello perf world",)], f"FTS5 query failed under vtab cache: {hit}")
-            check(master_scans[0] == 0, f"Pooled reader re-scanned sqlite_master despite unchanged schema_version: {master_scans[0]}")
-            with perf_db.write_transaction() as tx:
-                tx.execute("CREATE VIRTUAL TABLE docs_fts2 USING fts5(title)")
-                tx.execute("INSERT INTO docs_fts2 (title) VALUES (?)", ("second",))
-            with perf_db.read_snapshot() as snap:
-                hit2 = snap.query_all("SELECT title FROM docs_fts2 WHERE docs_fts2 MATCH ?", ("second",))
-                check(hit2 == [("second",)], f"New FTS5 table failed after schema_version bump: {hit2}")
-            check(master_scans[0] == 1, f"Expected exactly 1 sqlite_master refresh after schema_version bump: {master_scans[0]}")
-
-    # 2. SpaceScanner 0-change Merkle reuse, _patch_paths_locked non-matching fast exit, and SpaceRegistry.iter_files(include_hashes=False)
+    # 1. SpaceScanner 0-change Merkle reuse, _patch_paths_locked non-matching fast exit, and SpaceRegistry.iter_files(include_hashes=False)
     src_a = proj_hp.path / "src_a"
     other_b = proj_hp.path / "other_b"
     src_a.mkdir(parents=True, exist_ok=True)
@@ -3243,8 +2422,7 @@ def _verify_storage_and_space_performance_invariants(base_root: Path) -> None:
             non_match = sc.patch_paths(frozenset({HostPath(other_b / "notes.md")}))
         check(non_match == (), f"Expected empty patch_paths result for non-matching path: {non_match}")
 
-    # 3. SpaceRegistry neg_compose directory-level pruning (with re-inclusion preservation) & zero spc_compute_rel_str in hot walk
-    import core.filesystem.space.registry as reg_mod
+    # 2. SpaceRegistry neg_compose directory-level pruning (with re-inclusion preservation) & zero spc_compute_rel_str in hot walk
 
     ign_heavy = proj_hp.path / "ignored_heavy" / "nested"
     partial_ign = proj_hp.path / "partial_ign"
@@ -3376,30 +2554,188 @@ class TestSpace(LogicalTestFixture):
     def test_space_alias_isolation_gitignore_and_posix_reserved_delete(self) -> None:
         _verify_space_alias_isolation_gitignore_and_posix_reserved_delete(self.temp_dir)
 
-    def test_owner_readonly_tunnel_and_symlink_import(self) -> None:
+    def test_owner_readonly_tunnel_and_compose_guard(self) -> None:
         _verify_owner_readonly_tunnel_and_symlink_import(self.temp_dir)
 
-    def test_concurrent_atomic_open_read_and_caret_rules(self) -> None:
-        _verify_concurrent_atomic_open_read_and_caret_rules(self.temp_dir)
+    def test_space_caret_rules(self) -> None:
+        _verify_space_caret_rules(self.temp_dir)
 
-    def test_scoped_move_git_guards_and_ignored_watch_subroots(self) -> None:
-        _verify_scoped_move_git_guards_and_ignored_watch_subroots(self.temp_dir)
+    def test_ignored_watch_subroots(self) -> None:
+        _verify_ignored_watch_subroots(self.temp_dir)
 
-    @test_timeout(90_000)
-    def test_scheme_isolation_subtree_move_and_gitignore_markers(self) -> None:
-        _verify_scheme_isolation_subtree_move_and_gitignore_markers(self.temp_dir)
+    def test_gitignore_rules_and_colocated_control_guards(self) -> None:
+        _verify_gitignore_rules_and_colocated_control_guards(self.temp_dir)
 
-    def test_non_utf8_readonly_owner_tunnel_and_iter_pattern(self) -> None:
-        _verify_non_utf8_readonly_owner_tunnel_and_iter_pattern(self.temp_dir)
+    def test_space_temp_guard_config_hash_and_canon_patch(self) -> None:
+        _verify_space_temp_guard_config_hash_and_canon_patch(self.temp_dir)
+
+    def test_readonly_owner_tunnel_faults_and_iter_pattern(self) -> None:
+        _verify_readonly_owner_tunnel_faults_and_iter_pattern(self.temp_dir)
 
     def test_space_registry_dag_parallel_edges_and_errors(self) -> None:
         _verify_space_registry_dag_parallel_edges_and_errors(self.temp_dir)
 
-    def test_fts5_and_incremental_patch_paths(self) -> None:
-        _verify_task04_fts5_and_incremental_patch_paths(self.temp_dir)
+    def test_incremental_patch_paths(self) -> None:
+        _verify_incremental_patch_paths(self.temp_dir)
 
-    def test_storage_and_space_performance_invariants(self) -> None:
-        _verify_storage_and_space_performance_invariants(self.temp_dir)
+    def test_space_performance_invariants(self) -> None:
+        _verify_space_performance_invariants(self.temp_dir)
 
     def test_module_source_space_includes_source_core_while_gitignore_and_readonly_block(self) -> None:
         _verify_module_source_space_includes_source_core(self.temp_dir)
+
+    def test_workspace_contribute_anchored_env_and_gitignore_sync(self) -> None:
+        from core.foundation import SemVer4
+        from core.metadata.config import ModuleManifest
+        from core.metadata.contributes import (
+            ContributesAggregator,
+            core_builtin_extension_points,
+            extract_parsed_space_contributions,
+        )
+
+        tmp_proj = self.temp_dir / "ctb_anchored_env"
+        tmp_ws = tmp_proj / "ys_codebase"
+        (tmp_ws / ".modules" / "core").mkdir(parents=True, exist_ok=True)
+        (tmp_ws / ".modules" / "core" / "manifest.json").write_text(
+            json.dumps({"id": "core", "version": "2.0.0.0", "description": "Core"}), encoding="utf-8"
+        )
+        (tmp_ws / "config" / "core").mkdir(parents=True, exist_ok=True)
+        (tmp_ws / "config" / "core" / "config.project.json").write_text(json.dumps({"project_root": ".."}), encoding="utf-8")
+        fixture_ctb = {
+            "spaces": {
+                "workspace": {"exclude": ["project://env", "ys_codebase/.cache"], "watch": True},
+                "gitignore": {
+                    "entries": ["project://"],
+                    "include": ["ys_codebase/release/**/*.zip", "ys_codebase/release/yscb.py"],
+                    "watch": False,
+                },
+                "cloud": {"entries": ["project://"], "presets": ["workspace", "!gitignore"], "include": ["*"], "watch": True},
+            }
+        }
+        (tmp_ws / "config" / "core" / "contribute.json").write_text(json.dumps(fixture_ctb, indent=2), encoding="utf-8")
+        nested_env_init = tmp_proj / "core_v2" / "source" / "core" / "core" / "packaging" / "env" / "__init__.py"
+        nested_env_init.parent.mkdir(parents=True, exist_ok=True)
+        nested_env_init.write_text('"""env"""\n', encoding="utf-8")
+        top_env_file = tmp_proj / "env" / "scratch.py"
+        top_env_file.parent.mkdir(parents=True, exist_ok=True)
+        top_env_file.write_text("x = 1\n", encoding="utf-8")
+
+        ws_hp, proj_hp = HostPath(tmp_ws), HostPath(tmp_proj)
+        core_mf = ModuleManifest(id=ModuleId("core"), version=SemVer4.parse("2.0.0.0"), description="Core")
+        agg = ContributesAggregator(
+            yscb_root=ws_hp,
+            manifests=(core_mf,),
+            live_specs={ModuleId("core"): core_builtin_extension_points()},
+        )
+        check(all(r.ok for r in agg.validate_all(strict=True)))
+        parsed_spaces = extract_parsed_space_contributions(agg.aggregate(ModuleId("core"), strict=True))
+        specs = tuple(
+            SpaceSpec(
+                space_id=sp.space_id,
+                description=sp.description,
+                entries=sp.entries,
+                presets=sp.presets,
+                compose=sp.compose,
+                include=sp.include,
+                exclude=sp.exclude,
+                hash_policy=HashPolicy(sp.hash_policy_name),
+                watch=sp.watch,
+            )
+            for sp in parsed_spaces
+        )
+        kvfs = VfsHub(UriMountTable(build_standard_mount_rules(proj_hp, ws_hp, project_root=proj_hp))).for_kernel()
+        with ModuleDatabase(kvfs, "storage.local://core/space/ctb_state.db") as db:
+            reg = SpaceRegistry(kvfs, db, static_specs=specs)
+            _, groups = GitignoreMaterializer(reg, kvfs).render_managed_block()
+            check("ys_codebase/release/yscb.py" in set(groups.get("project", ())))
+            check(reg.match_path("project/cloud", HostPath(nested_env_init)).matched is True)
+            check(reg.match_path("project/cloud", HostPath(top_env_file)).matched is False)
+            cloud_rels = {str(e.rel_path) for e in reg.iter_files("project/cloud")}
+            check("core_v2/source/core/core/packaging/env/__init__.py" in cloud_rels and "env/scratch.py" not in cloud_rels)
+
+    def test_space_watch_pruner_captured_view_symlink_degraded_ro_and_clean(self) -> None:
+        from core.filesystem.space.registry import spc_capture_registry_view
+
+        fx = _provision_vfs_hub(self.temp_dir / "et_spc_01")
+        proj_hp = fx.project_root
+        check(proj_hp is not None)
+        if proj_hp is None:
+            return
+        kvfs = fx.hub.for_kernel()
+        (proj_hp.path / "src" / "kept").mkdir(parents=True, exist_ok=True)
+        (proj_hp.path / "src" / "kept" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (proj_hp.path / "src" / "ignored_sub").mkdir(parents=True, exist_ok=True)
+        (proj_hp.path / "src" / "ignored_sub" / "b.py").write_text("b = 2\n", encoding="utf-8")
+        (proj_hp.path / "nested_parent" / "child_entry").mkdir(parents=True, exist_ok=True)
+        (proj_hp.path / "nested_parent" / "child_entry" / "c.py").write_text("c = 3\n", encoding="utf-8")
+
+        with ModuleDatabase(kvfs, "storage.local://core/space/et_spc.db") as db:
+            specs = (
+                SpaceSpec(
+                    space_id=SpaceId("project", "src"),
+                    entries=(SemanticUri.parse("project://src"),),
+                    include=("*.py",),
+                    exclude=("ignored_sub",),
+                    watch=True,
+                ),
+                SpaceSpec(
+                    space_id=SpaceId("project", "deep"),
+                    entries=(SemanticUri.parse("project://nested_parent/child_entry"),),
+                    include=("*.py",),
+                    watch=True,
+                ),
+            )
+            reg = SpaceRegistry(kvfs, db, static_specs=specs)
+
+            # 1. is_watch_dir_pruned: control-plane reserved subtree pruned, multi-space ancestor NOT pruned, excluded dir pruned
+            check(reg.is_watch_dir_pruned(str(fx.yscb_root.path / ".venv")) is True)
+            check(reg.is_watch_dir_pruned(str(proj_hp.path / "src" / "ignored_sub")) is True)
+            check(reg.is_watch_dir_pruned(str(proj_hp.path / "nested_parent")) is False)
+            check(reg.is_watch_dir_pruned(str(proj_hp.path / "src" / "kept")) is False)
+
+            # 2. SpcCapturedRegistryView.match_path symlink zero-penetration (lstat guard)
+            ext_dir = self.temp_dir / "ext_sym_target"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            sym_dir = proj_hp.path / "src" / "kept" / "link_out"
+            sym_ok = True
+            try:
+                os.symlink(str(ext_dir), str(sym_dir), target_is_directory=True)
+            except (OSError, NotImplementedError):
+                sym_ok = False
+            view = spc_capture_registry_view(reg)
+            if sym_ok:
+                exp_sym = view.match_path("project/src", HostPath(sym_dir))
+                check(exp_sym.matched is False, f"Symlink dir must not penetrate SpcCapturedRegistryView.match_path: {exp_sym}")
+
+            # 3. SpaceScanner.clean() global reset and unregistered residual space cleanup
+            scanner = SpaceScanner(reg, db)
+            _ = scanner.scan("project/src")
+            _ = scanner.scan("project/deep")
+            check(scanner.status("project/src").generation == SnapshotGen(1))
+            with db.write_transaction() as tx:
+                tx.execute(
+                    "INSERT INTO space_snapshots (target_key, generation, config_hash, merkle_root, file_count, updated_at_ns) "
+                    "VALUES (?, 1, 'orphan', 'm', 0, 1)",
+                    ("ghost/orphan",),
+                )
+            check(scanner.clean("ghost/orphan") == 1)
+            check(scanner.clean() >= 2)
+            check(scanner.status("project/src").generation == SnapshotGen(0))
+
+        # 4. readonly_factory degraded minimal closure protects healthy peer module when one dynamic space is corrupt/cyclic
+        (proj_hp.path / "peer_locked").mkdir(parents=True, exist_ok=True)
+        peer_file = HostPath(proj_hp.path / "peer_locked" / "safe.txt")
+        peer_file.path.write_text("safe", encoding="utf-8")
+        with ModuleDatabase(kvfs, "storage.local://core/space/degraded_ro.db") as ro_db:
+            with ro_db.write_transaction() as tx:
+                tx.execute(
+                    "CREATE TABLE IF NOT EXISTS dynamic_spaces "
+                    "(owner TEXT NOT NULL, name TEXT NOT NULL, spec_json TEXT NOT NULL, updated_at_ns INTEGER NOT NULL, PRIMARY KEY (owner, name))"
+                )
+                tx.execute(
+                    "INSERT INTO dynamic_spaces VALUES (?, ?, ?, ?)",
+                    ("broken", "readonly", '{"space_id":"broken/readonly","compose":["broken/readonly"]}', 1),
+                )
+            peer_ro = SpaceSpec(space_id=SpaceId("healthy", "readonly"), entries=(SemanticUri.parse("project://peer_locked"),), include=("*",))
+            ro_matcher = build_stateless_readonly_matcher(kvfs, static_specs=(peer_ro,), dynamic_db_path=ro_db.physical_path)
+            check(ro_matcher(peer_file) is True, "Degraded readonly closure must still protect healthy peer readonly space")

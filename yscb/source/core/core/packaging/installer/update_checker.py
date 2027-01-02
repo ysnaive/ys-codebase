@@ -27,11 +27,10 @@ from core.filesystem.fs import (
     try_resolve_contained_subpath,
 )
 from core.foundation.errors import YscbError
+from core.foundation.json_strict import JsonValue, MutableJsonObject
 from core.foundation.primitives import (
     HostPath,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     require_pure_bool,
     require_pure_str,

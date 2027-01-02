@@ -16,16 +16,18 @@ from typing import Final, Generic, Mapping, Optional, Protocol, Sequence, TypeVa
 
 from core.foundation.codec import DataclassCodec
 from core.foundation.errors import ErrorDetail
-from core.foundation.primitives import (
-    INT64_MAX,
+from core.foundation.env_policy import (
     PRIVATE_ENV_PREFIX,
     PUBLIC_ENV_ALLOWLIST,
     PYTHON_LAUNCHER_HIJACK_ENV_KEYS,
     TREE_ID_ENV_KEY,
+)
+from core.foundation.json_strict import JsonPrimitive, validate_json_primitive
+from core.foundation.primitives import (
+    INT64_MAX,
     EnvHash,
     EventId,
     HostPath,
-    JsonPrimitive,
     ModuleId,
     SemVer4,
     SemanticUri,
@@ -39,7 +41,6 @@ from core.foundation.primitives import (
     require_pure_str,
     require_typed_tuple,
     safe_real_to_float,
-    validate_json_primitive,
 )
 import core.foundation as _fnd
 

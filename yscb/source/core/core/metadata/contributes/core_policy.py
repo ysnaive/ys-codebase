@@ -14,11 +14,10 @@ import re
 from typing import Final, Optional, Sequence
 
 from core.filesystem.fs import is_symlink_or_reparse, try_resolve_contained_subpath
+from core.foundation.json_strict import JsonValue, MutableJsonObject
 from core.foundation.primitives import (
     HostPath,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemanticUri,
     SpaceId,
     TaskId,

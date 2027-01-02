@@ -30,13 +30,12 @@ from typing import (
 
 from core.foundation.codec import SchemaExporter, resolve_dataclass_init_hints
 from core.foundation.errors import ErrorCode, YscbError, safe_exception_summary
+from core.foundation.json_strict import JsonValue, MutableJsonObject
 from core.foundation.primitives import (
     EnvHash,
     EventId,
     HostPath,
-    JsonValue,
     ModuleId,
-    MutableJsonObject,
     SemVer4,
     SemanticUri,
     SnapshotGen,
